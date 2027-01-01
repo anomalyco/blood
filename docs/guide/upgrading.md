@@ -74,7 +74,7 @@ Migration { rules: [
 ] }
 ```
 
-- Order: manifest `.Pass`, `.Rename`/`.Note`, `.Replace` (exact `pub`; `old_sig` stubs absent `pub fn`/`const`, `.Note` types), `leading-dot`, syntax `.Pass`. `--to` overlays removed externals, isolates `.Replace`, holds pin if deferred, skipped, colliding, or unbound (`std`, present pkg, bare).
+- Order: manifest `.Pass`, `.Rename`/`.Note`, `.Replace` (exact `pub`; `old_sig`: reshaped `fn`, absent `fn`/`const`/`.Note` type), `leading-dot`, syntax `.Pass`. `--to` overlays removed externals, isolates `.Replace`, holds pin if deferred, skipped, colliding, or unbound (`std`, present pkg, bare).
 - `.Rename` re-stages (blocked: exit 1); skips `x.method()` (blocks unpaired local moves; notes external/merge; paired ok).
 
 ## 5. `blood lint --fix` and verify

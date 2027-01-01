@@ -1,0 +1,1519 @@
+/// Same-name reshaped `pub fn` support for `.Replace { old_sig }`.
+///
+/// When a `.Replace` rule's `old_sig` names a live public `fn` of matching origin whose canonical
+/// caller-visible signature differs, `stubs.blood` stages the old signature under a fresh synthetic
+/// leaf (`__blood_rewrite_old_<k>`, shared per original leaf so `A.foo` and `B.foo` dispatch in one
+/// probe). Definitions that already pass `Stage.Check` against the live signature are untouched.
+/// Failing in-scope definitions with direct calls/refs to a reshaped `live_id` or open dot-calls to
+/// a reshaped leaf are probed in up to `MAX_RESHAPE_PROBE_ROUNDS` ephemeral, read-only
+/// `QuerySession.inspect_with_edits` evaluations that redirect only candidate expressions in the
+/// caller's IR. Only definitions reaching `CheckCore.Checked` with zero issues are redirected for
+/// `blood.find.plan`; any reshaped definition that later fails the stub-free final check has its
+/// reshape edits reverted before `--apply` can write.
+namespace blood.drive
+
+/// Hard cap on ephemeral `QuerySession.inspect_with_edits` rounds per `.Replace` pass.
+priv const MAX_RESHAPE_PROBE_ROUNDS: u64 = 4
+/// Prefix for synthetic fresh-leaf `pub fn` stubs staged alongside a live reshaped `pub fn`.
+priv const RESHAPE_PROBE_PREFIX: str = "__blood_rewrite_old_"
+/// Search bound when allocating a fresh synthetic leaf name.
+priv const MAX_PROBE_LEAF_TRIES: u64 = 4096
+
+/// Whether a `PlannedStub` fills an absent symbol or probes a live same-name reshaped `pub fn`.
+@derive(Eq)
+priv enum StubRole {
+    Absent
+    Reshape { probe_symbol: str, probe_leaf: str }
+}
+
+/// Metadata for one active same-name reshaped `pub fn` stub, derived from `StubPlan.stubs`.
+priv struct ReshapeStubInfo {
+    priv symbol: str
+    priv canon_key: str
+    priv leaf: str
+    priv probe_symbol: str
+    priv probe_key: str
+    priv probe_leaf: str
+}
+
+priv fn collect_reshape_stubs(stubs: [PlannedStub]) -> Vec<ReshapeStubInfo> {
+    let out: Vec<ReshapeStubInfo> = []
+    for s in stubs {
+        if s.role is .Reshape { probe_symbol, probe_leaf } {
+            out.push(ReshapeStubInfo {
+                symbol: s.symbol.clone(),
+                canon_key: s.canon_key.clone(),
+                leaf: s.leaf.clone(),
+                probe_key: canon_symbol_key(probe_symbol),
+                probe_symbol: probe_symbol.clone(),
+                probe_leaf: probe_leaf.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Lazy allocator giving each reshaped original leaf one shared fresh `probe_leaf` absent from
+/// staged items, private claims, service ops, reserved members, mounted `std`, and planned
+/// variants.
+priv struct ProbeLeafAllocator {
+    priv seeded: bool = false
+    priv taken: Set<str> = Set.new()
+    priv by_leaf: Map<str, str> = Map.new()
+    priv owners_by_leaf: Map<str, Vec<str>> = Map.new()
+    priv next_idx: u64 = 0
+}
+
+priv fn record_probe_leaf_if_prefixed(mut taken: Set<str>, name: str) {
+    if name.starts_with(RESHAPE_PROBE_PREFIX) {
+        let _ = taken.insert(name.clone())
+    }
+}
+
+priv fn seed_probe_leaf_owners(parsed: [ParsedStub]) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for item in parsed {
+        if !(item.source is .Replace) || !(item.sig.kind is .Fn) { continue }
+        let .Some(owner) = symbol_owner(item.sig.symbol) else { continue }
+        let leaf = item.sig.symbol[owner.len() + 1..item.sig.symbol.len()]
+        if leaf == "" { continue }
+        let idx = out.ensure_str(leaf, [])
+        out.push_at(idx, owner)
+    }
+    out
+}
+
+priv fn seed_probe_leaf_allocator(
+    mut alloc: ProbeLeafAllocator,
+    cand: blood.ingest.Candidate,
+    lib: QueryStd,
+    planned_variants: Set<str>,
+) {
+    if alloc.seeded { return }
+    alloc.seeded = true
+    for key in cand.index.entries.keys_view() {
+        if key is .Item { name, .. } {
+            record_probe_leaf_if_prefixed(mut alloc.taken, label_leaf(name))
+        }
+    }
+    for pk in cand.index.privs.keys_view() {
+        record_probe_leaf_if_prefixed(mut alloc.taken, label_leaf(pk.short))
+    }
+    for ops in cand.index.service_ops.values_view() {
+        for op in ops { record_probe_leaf_if_prefixed(mut alloc.taken, op) }
+    }
+    for res in cand.index.reserved_members.values_view() {
+        for m in res { record_probe_leaf_if_prefixed(mut alloc.taken, m) }
+    }
+    if lib.files is .Some(files) {
+        for f in files {
+            for row in f.rows {
+                record_probe_leaf_if_prefixed(mut alloc.taken, label_leaf(row.projection.label))
+            }
+        }
+    }
+    for v in planned_variants.items_view() {
+        record_probe_leaf_if_prefixed(mut alloc.taken, label_leaf(v))
+    }
+}
+
+priv fn probe_symbol_is_free(
+    cand: blood.ingest.Candidate,
+    planned_variants: Set<str>,
+    owner: str,
+    probe_leaf: str,
+) -> bool {
+    let full = "$owner.$probe_leaf"
+    if planned_variants.contains(canon_symbol_key(full)) { return false }
+    if cand.find_public(full) is .Some { return false }
+    check_public_owner_member_collision(cand, full) is .None
+}
+
+priv fn alloc_reshape_probe_leaf(
+    mut alloc: ProbeLeafAllocator,
+    cand: blood.ingest.Candidate,
+    lib: QueryStd,
+    planned_variants: Set<str>,
+    owner: str,
+    leaf: str,
+) -> Option<str> {
+    seed_probe_leaf_allocator(mut alloc, cand, lib, planned_variants)
+    if alloc.by_leaf.get_cloned(leaf) is .Some(existing)
+        && probe_symbol_is_free(cand, planned_variants, owner, existing)
+    {
+        return .Some(existing)
+    }
+    for _ in 0..MAX_PROBE_LEAF_TRIES {
+        let candidate = "$RESHAPE_PROBE_PREFIX${alloc.next_idx}"
+        alloc.next_idx += 1u64
+        if alloc.taken.contains(candidate) { continue }
+        if !probe_symbol_is_free(cand, planned_variants, owner, candidate) { continue }
+        let owners_free = match alloc.owners_by_leaf.get_view(leaf) {
+            .Some(owners) => for o in owners.view_of() {
+                if !probe_symbol_is_free(cand, planned_variants, o, candidate) { break false }
+            } else { true }
+            .None => true
+        }
+        if !owners_free { continue }
+        let _ = alloc.taken.insert(candidate.clone())
+        alloc.by_leaf.insert(leaf.clone(), candidate.clone())
+        return .Some(candidate)
+    }
+    .None
+}
+
+/// Resolve the owning package index for a live public symbol from its staged `owner_path`, falling
+/// back to the `std` package when `owner_path` is absent (mounted `std`).
+priv fn resolve_live_stub_pkg_index(
+    pkgs: Vec<blood.PkgMeta>,
+    pkg_names: Map<blood.PackageId, str>,
+    owner_path: Option<str>,
+    symbol: str,
+) -> Option<u64> {
+    let idx_opt: Option<u64> = match owner_path {
+        .Some(opath) if opath != "" => {
+            let pid = blood.ingest.pkg_id_of_path(pkgs, opath)
+            for i in 0..pkgs.len() {
+                if pkgs[i].id == pid { break .Some(i) }
+            } else { .None }
+        }
+        _ => find_std_pkg_index(pkgs.view_of(), pkg_names)
+    }
+    let .Some(idx) = idx_opt else { return .None }
+    if !pkg_can_declare_symbol(pkgs.view_of(), idx, symbol) { return .None }
+    .Some(idx)
+}
+
+@derive(Eq)
+priv struct CanonicalFnSig {
+    priv iface_stem: blood.Hash
+    priv iface_targets: Vec<blood.Hash>
+    priv has_default: Vec<bool>
+}
+
+/// Canonical caller-visible `fn` signature (normalized AST-level): strips body,
+/// contracts, budget, todo, overflow mode, inline/cold/export/intrinsic/interpolator/target
+/// attributes, parameter attributes, and default-argument values while keeping default presence,
+/// parameter binder modes and types, type parameters, return type, `from`, `fails`, and `needs`.
+/// Parameter names are already absent from the codec's canonical interface encoding.
+priv fn canonical_fn_sig(input: blood.query.MemberInput) -> Option<CanonicalFnSig> fails { blood.query.QueryFault } {
+    if !(blood.ingest.form_template_tag(input.form.canon) is .Some(.Fn)) { return .None }
+    let .Some(def) = hydrate_replace_def(input)? else { return .None }
+    let blood.DefKind.Fn { func } = def.kind else { return .None }
+    let has_default: Vec<bool> = Vec.with_capacity(func.params.len())
+    let norm_params: Vec<blood.Param> = Vec.with_capacity(func.params.len())
+    for p in func.params {
+        has_default.push(p.default is .Some)
+        norm_params.push(blood.Param { binder: p.binder, attrs: [], default: .None })
+    }
+    let body_idx = def.exprs.len()
+    def.exprs.push(std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit })
+    let norm_fn = blood.DefFn {
+        type_params: func.type_params.clone(),
+        budget: .None,
+        todo: .None,
+        params: norm_params,
+        ret: func.ret,
+        from_clause: func.from_clause,
+        errors: func.errors.clone(),
+        services: func.services.clone(),
+        pre: [],
+        post: [],
+        body: std.meta.Expr { id: body_idx },
+        overflow: std.meta.OverflowMode.Default,
+        always_inline: false,
+        inline_hint: false,
+        cold: false,
+        inline_never: false,
+        export_name: .None,
+        intrinsic: .None,
+        target_mask: 255u8,
+        signal_safe: false,
+        interpolator: false,
+        target_features: 0u16,
+    }
+    def.kind = blood.DefKind.Fn { func: norm_fn }
+    def.group = .None
+    def.init_orders = []
+    def.derived = .None
+    def.lang = ""
+    let sealed = try { blood.ingest.seal_bound_draft(blood.Draft { def, open: [], dots: [] })? } catch {
+        blood.Unsupported { .. } => return .None
+        blood.drive_core.Corrupt { .. } => return .None
+    }
+    let iface_targets: Vec<blood.Hash> = []
+    let n = sealed.slot_form.slots.len()
+    for i in 0..n {
+        if sealed.slot_form.slots[i].iface && i < sealed.targets.len() {
+            iface_targets.push(blood.ingest.slot_target_handle(sealed.targets[i]))
+        }
+    }
+    .Some(CanonicalFnSig {
+        iface_stem: sealed.slot_form.iface_stem,
+        iface_targets,
+        has_default,
+    })
+}
+
+/// Find the unique public non-stub `DefId` and decoded `MemberInput` among `candidates`.
+priv fn find_unique_public_member(
+    mut cs: blood.query.QuerySession,
+    candidates: [blood_core.DefId],
+) -> Option<(blood_core.DefId, blood.query.MemberInput)> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let found: Option<(blood_core.DefId, blood.query.MemberInput)> = .None
+    for id in candidates {
+        let .Some(input) = cs.member_at(id)? else { continue }
+        if !(input.visibility is .Public) { continue }
+        if found is .Some { return .None }
+        found = .Some((id, move input))
+    }
+    found
+}
+
+/// Validate a staged reshape stub against its live public definition: rejects non-`fn` (or
+/// missing/ambiguous) live symbols with `.LivePublic`, and rejects identical caller-visible
+/// signatures (including silent same-type parameter swaps and default-value-only changes) with
+/// `.IdenticalLiveSig`.
+priv fn check_reshape_live_sig(
+    mut cs: blood.query.QuerySession,
+    live_candidates: [blood_core.DefId],
+    stub_id: Option<blood_core.DefId>,
+) -> Option<StubSkipReason> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let .Some(sid) = stub_id else { return .Some(.LivePublic) }
+    let .Some((_, live_input)) = find_unique_public_member(mut cs, live_candidates)? else {
+        return .Some(.LivePublic)
+    }
+    let .Some(stub_input) = cs.member_at(sid)? else { return .Some(.LivePublic) }
+    let .Some(live_sig) = canonical_fn_sig(live_input)? else { return .Some(.LivePublic) }
+    let .Some(stub_sig) = canonical_fn_sig(stub_input)? else { return .Some(.LivePublic) }
+    if live_sig.iface_stem == stub_sig.iface_stem
+        && live_sig.iface_targets == stub_sig.iface_targets
+        && live_sig.has_default.len() == stub_sig.has_default.len()
+    {
+        // Reject identical signatures and default-only additions/value changes: every call accepted
+        // by `old_sig` already type-checks against the live `fn`, so probing could never tell them
+        // apart.
+        let subsumed = for i in 0..stub_sig.has_default.len() {
+            if stub_sig.has_default[i] && !live_sig.has_default[i] { break false }
+        } else { true }
+        if subsumed { return .Some(.IdenticalLiveSig) }
+    }
+    .None
+}
+
+/// Sound over-approximation of valid positional argument counts for a `fn` definition. A trailing
+/// `@caller` parameter always carries an attribute (enforced by `blood.check.sig`), and defaulted
+/// parameters may be omitted (including before a trailing closure), so any count outside
+/// `min..=max` is guaranteed to fail `Stage.Check`.
+@derive(Copy, Eq)
+priv struct ArityBounds {
+    priv min: u64
+    priv max: u64
+}
+
+priv fn fn_arity_bounds(input: blood.query.MemberInput) -> ArityBounds fails { blood.query.QueryFault } {
+    let any = ArityBounds { min: 0u64, max: std.u64.MAX }
+    let .Some(def) = hydrate_replace_def(input)? else { return any }
+    let blood.DefKind.Fn { func } = def.kind else { return any }
+    let n = func.params.len()
+    let min: u64 = 0
+    for i in 0..n {
+        let p = func.params[i]
+        let maybe_caller = i + 1u64 == n && p.attrs.len() != 0
+        if p.default is .None && !maybe_caller { min += 1u64 }
+    }
+    ArityBounds { min, max: n }
+}
+
+priv fn arity_allows(bounds: ArityBounds, got: u64) -> bool {
+    bounds.min <= got && got <= bounds.max
+}
+
+priv struct ReshapeBinding {
+    priv info: ReshapeStubInfo
+    priv live_id: blood_core.DefId
+    priv stub_id: blood_core.DefId
+    priv stub_stem: blood.Hash
+    priv live_arity: ArityBounds
+    priv stub_arity: ArityBounds
+}
+
+priv struct ReshapeTable {
+    priv bindings: Vec<ReshapeBinding> = []
+    priv by_key: Map<str, u64> = Map.new()
+    priv by_live_id: Map<blood_core.DefId, u64> = Map.new()
+    priv probe_leaf_by_leaf: Map<str, str> = Map.new()
+    priv leaf_by_probe_leaf: Map<str, str> = Map.new()
+}
+
+priv fn ReshapeTable.from_bindings(move bindings: Vec<ReshapeBinding>) -> ReshapeTable {
+    let table = ReshapeTable {}
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        table.by_key.insert(b.info.canon_key.clone(), i)
+        table.by_live_id.insert(b.live_id, i)
+        table.probe_leaf_by_leaf.insert(b.info.leaf.clone(), b.info.probe_leaf.clone())
+        table.leaf_by_probe_leaf.insert(b.info.probe_leaf.clone(), b.info.leaf.clone())
+    }
+    table.bindings = move bindings
+    table
+}
+
+priv fn build_reshape_table(
+    mut cs: blood.query.QuerySession,
+    entries: [blood_core.DefEntry],
+    stub_ids: Set<blood_core.DefId>,
+    stub_id_by_key: Map<str, blood_core.DefId>,
+    reshapes: [ReshapeStubInfo],
+) -> ReshapeTable needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if reshapes.len() == 0 { return ReshapeTable {} }
+    let want_keys = Set.new<str>()
+    for rs in reshapes { let _ = want_keys.insert(rs.canon_key.clone()) }
+    let cands_by_key: Map<str, Vec<blood_core.DefId>> = Map.new()
+    for e in entries {
+        if stub_ids.contains(e.id) || e.name.label == "" { continue }
+        let ck = canon_symbol_key(blood.declared_join(e.name.ns, e.name.label))
+        if !want_keys.contains(ck) { continue }
+        let idx = cands_by_key.ensure_str(ck, [])
+        cands_by_key.push_at(idx, e.id)
+    }
+    let bindings: Vec<ReshapeBinding> = []
+    for rs in reshapes {
+        let .Some(stub_id) = stub_id_by_key.get_cloned(rs.canon_key) else { continue }
+        let .Some(cands) = cands_by_key.get_view(rs.canon_key) else { continue }
+        let .Some((live_id, live_input)) = find_unique_public_member(mut cs, cands.view_of())? else { continue }
+        let .Some(stub_input) = cs.member_at(stub_id)? else { continue }
+        let live_arity = fn_arity_bounds(live_input)?
+        let stub_arity = fn_arity_bounds(stub_input)?
+        bindings.push(ReshapeBinding {
+            info: rs.clone(),
+            live_id,
+            stub_id,
+            stub_stem: stub_input.form.stem,
+            live_arity,
+            stub_arity,
+        })
+    }
+    ReshapeTable.from_bindings(move bindings)
+}
+
+priv fn filter_reshape_table(table: ReshapeTable, allowed_keys: Set<str>) -> ReshapeTable {
+    if table.bindings.len() == 0 { return ReshapeTable {} }
+    let kept: Vec<ReshapeBinding> = []
+    for b in table.bindings {
+        if allowed_keys.contains(b.info.canon_key) { kept.push(b.clone()) }
+    }
+    ReshapeTable.from_bindings(move kept)
+}
+
+/// Build an exact-binding `NameSpace` identical to `base` except every reshaped `live_id` `.Item`
+/// entry maps to its staged `old_sig` stub `(stub_id, stub_stem)`.
+priv fn build_reshape_namespace(
+    base: blood.find.NameSpace,
+    table: ReshapeTable,
+) -> blood.find.NameSpace {
+    let entries: Vec<blood.find.NameEntry> = Vec.with_capacity(base.entries.len())
+    for e in base.entries {
+        if e.kind is .Item && table.by_live_id.get_cloned(e.id) is .Some(bi) {
+            let b = table.bindings[bi]
+            entries.push(blood.find.NameEntry {
+                display: e.display.clone(),
+                id: b.stub_id,
+                stem: b.stub_stem,
+                kind: .Item,
+            })
+        } else {
+            entries.push(e.clone())
+        }
+    }
+    blood.find.NameSpace.of(entries, .Exact)
+}
+
+priv fn pattern_refs_reshaped_live(pat: blood.find.Pattern, table: ReshapeTable) -> bool {
+    if table.bindings.len() == 0 { return false }
+    for node in pat.nodes {
+        let targets: Option<[blood.find.RefTarget]> = match node {
+            .Call { targets, .. } | .Ref { targets } => .Some(targets.view_of())
+            _ => .None
+        }
+        let .Some(ts) = targets else { continue }
+        for t in ts {
+            if table.by_live_id.contains(t.id) { return true }
+        }
+    }
+    false
+}
+
+/// Which `NameSpace` `scope` carries when planning ordinary and reshape `.Replace` rules together.
+/// In the common case (no ordinary rule references a reshaped `live_id`), `scope.names` is already
+/// `reshape_ns` and one `blood.find.plan` call handles all rules. When an ordinary rule does
+/// reference a reshaped `live_id`, `scope.names` holds the live catalog and `reshape_ns` is swapped
+/// in solely for the reshape-rule call, checking cross-plan edit disjointness afterward.
+priv struct ReshapePlanNames {
+    priv reshape_rules: Set<u64> = Set.new()
+    priv split_reshape_ns: Option<blood.find.NameSpace> = .None
+}
+
+priv fn remap_plan_rules(mut dst: blood.find.Plan, move src: blood.find.Plan, idx_map: [u64]) {
+    dst.unmapped = std.u32.saturating_add(dst.unmapped, src.unmapped)
+    dst.candidates = std.u32.saturating_add(dst.candidates, src.candidates)
+    dst.skipped = std.u32.saturating_add(dst.skipped, src.skipped)
+    for e in move src.edits {
+        let item = move e
+        if item.rule < idx_map.len() { item.rule = idx_map[item.rule] }
+        dst.edits.push(move item)
+    }
+    for e in move src.comment_skipped {
+        let item = move e
+        if item.rule < idx_map.len() { item.rule = idx_map[item.rule] }
+        dst.comment_skipped.push(move item)
+    }
+    for e in move src.deferred {
+        let item = move e
+        if item.rule < idx_map.len() { item.rule = idx_map[item.rule] }
+        dst.deferred.push(move item)
+    }
+    for sk in move src.skipped_sites {
+        let item = move sk
+        if item.rule < idx_map.len() { item.rule = idx_map[item.rule] }
+        dst.skipped_sites.push(move item)
+    }
+}
+
+priv fn check_merged_edits_disjoint(edits: [blood.find.Edit]) fails { blood.find.RewriteFault } {
+    if edits.len() <= 1u64 { return }
+    let order: Vec<u64> = [i for i in 0..edits.len()]
+    order.sort_by { a, b => edits[a].lo.cmp(edits[b].lo).then(edits[a].hi.cmp(edits[b].hi)) }
+    let reach: Map<blood_core.DefId, u64> = Map.new()
+    for i in order {
+        let e = edits[i]
+        let prev = reach.get_cloned(e.id) ?? 0u64
+        if prev > e.lo {
+            fail blood.find.RewriteFault { why: .Overlap { symbol: e.symbol.clone() } }
+        }
+        reach.insert(e.id, e.hi)
+    }
+}
+
+priv fn plan_replace_rules(
+    mut scope: blood.find.Scope,
+    move rules: Vec<blood.find.Rule>,
+    raw_idx: [u64],
+    mut plan_names: ReshapePlanNames,
+    only: Option<Vec<u64>>,
+) -> blood.find.Plan fails { blood.find.RewriteFault } {
+    if plan_names.split_reshape_ns is .None {
+        return blood.find.plan(scope, rules, only)?
+    }
+    let ord_rules: Vec<blood.find.Rule> = []
+    let ord_map: Vec<u64> = []
+    let res_rules: Vec<blood.find.Rule> = []
+    let res_map: Vec<u64> = []
+    let i: u64 = 0
+    for r in move rules {
+        if i < raw_idx.len() && plan_names.reshape_rules.contains(raw_idx[i]) {
+            res_map.push(i)
+            res_rules.push(move r)
+        } else {
+            ord_map.push(i)
+            ord_rules.push(move r)
+        }
+        i += 1
+    }
+    let merged = blood.find.Plan {}
+    let has_ord = ord_rules.len() > 0
+    let has_res = res_rules.len() > 0
+    if has_ord {
+        let p_ord = blood.find.plan(scope, ord_rules, only)?
+        remap_plan_rules(mut merged, move p_ord, ord_map.view_of())
+    }
+    if has_res {
+        let .Some(alt) = std.mem.take(mut plan_names.split_reshape_ns) else { return merged }
+        std.mem.swap(mut scope.names, mut alt)
+        let res_out = try blood.find.plan(scope, res_rules, only)
+        std.mem.swap(mut scope.names, mut alt)
+        plan_names.split_reshape_ns = .Some(move alt)
+        let p_res = match move res_out {
+            .Ok(p) => p
+            .Err(fault) => fail fault
+        }
+        remap_plan_rules(mut merged, move p_res, res_map.view_of())
+    }
+    if has_ord && has_res {
+        check_merged_edits_disjoint(merged.edits.view_of())?
+    }
+    merged
+}
+
+@derive(Copy, Eq)
+priv enum DirectArity {
+    /// Argument count fits both live and `old_sig` bounds (or the site is a bare `Def` reference).
+    Both
+    /// Argument count cannot satisfy live, and fits `old_sig`.
+    OldOnly
+    /// Argument count cannot satisfy `old_sig`.
+    NotOld
+}
+
+@derive(Eq)
+priv enum ReshapeSiteKind {
+    Direct { stub_id: blood_core.DefId, canon_key: str, arity: DirectArity }
+    Dot { leaf: str, probe_leaf: str }
+}
+
+priv struct ReshapeCandidate {
+    priv expr: u32
+    priv from: u64
+    priv to: u64
+    priv has_span: bool
+    priv kind: ReshapeSiteKind
+}
+
+priv struct ReshapeIssueIndex {
+    priv check_sites: Map<blood_core.DefId, Vec<blood.Site>> = Map.new()
+    priv any_issue_defs: Set<blood_core.DefId> = Set.new()
+    priv has_group: bool = false
+}
+
+priv fn collect_reshape_issues(issues: [blood.query.QueryIssue]) -> ReshapeIssueIndex {
+    let out = ReshapeIssueIndex {}
+    for issue in issues {
+        if issue.group is .Some {
+            out.has_group = true
+            continue
+        }
+        let _ = out.any_issue_defs.insert(issue.root)
+        let .Some(mid) = issue.member_id() else { continue }
+        let _ = out.any_issue_defs.insert(mid)
+        if issue.blocked { continue }
+        let .Ok(fault) = (try blood.query.decode_answer<blood.drive_core.Fault>(issue.fault.view_of())) else {
+            continue
+        }
+        if !(fault.stage is .Check) { continue }
+        let idx = out.check_sites.ensure(mid, [])
+        if fault.why is .Rejected { diags } {
+            for d in diags { out.check_sites.push_at(idx, d.site) }
+        }
+    }
+    out
+}
+
+priv fn candidate_expr_span(spans: [blood.ingest.ExprSpan], eid: u64) -> (u64, u64, bool) {
+    if eid >= spans.len() { return (0u64, 0u64, false) }
+    let es = spans[eid]
+    if es.len == 0u32 { return (0u64, 0u64, false) }
+    let from = es.rel_lo.to_u64()
+    (from, from + es.len.to_u64(), true)
+}
+
+priv fn collect_reshape_candidates(
+    fd: blood.find.FindDef,
+    table: ReshapeTable,
+) -> Vec<ReshapeCandidate> {
+    if table.bindings.len() == 0 { return [] }
+    let out: Vec<ReshapeCandidate> = []
+    let seen = Set.new<u32>()
+    let n_exprs = fd.def.exprs.len()
+    let n_refs = fd.def.refs.len()
+    let has_direct_slot = for sid in fd.slots {
+        if table.by_live_id.contains(sid) { break true }
+    } else { false }
+    if has_direct_slot {
+        for ei in 0..n_exprs {
+            if ei > std.u32.MAX.to_u64() { break }
+            let (r, arg_count): (std.meta.Def, Option<u64>) = match fd.def.exprs[ei] {
+                .Call { callee, args, .. } => (callee, .Some(args.len()))
+                .Def { target, .. } => (target, .None)
+                _ => continue
+            }
+            if r.id >= n_refs { continue }
+            // Only `DefRef.External` callers; recursive `SelfRef` stays on the live definition.
+            let .External { slot } = fd.def.refs[r.id] else { continue }
+            let si = slot.to_u64()
+            if si >= fd.slots.len() { continue }
+            let .Some(bi) = table.by_live_id.get_cloned(fd.slots[si]) else { continue }
+            let b = table.bindings[bi]
+            let eid = ei.to_u32()
+            if !seen.insert(eid) { continue }
+            let arity: DirectArity = match arg_count {
+                .None => .Both
+                .Some(n) if !arity_allows(b.stub_arity, n) => .NotOld
+                .Some(n) if !arity_allows(b.live_arity, n) => .OldOnly
+                .Some(_) => .Both
+            }
+            let (from, to, has_span) = candidate_expr_span(fd.spans.view_of(), ei)
+            out.push(ReshapeCandidate {
+                expr: eid, from, to, has_span,
+                kind: .Direct { stub_id: b.stub_id, canon_key: b.info.canon_key.clone(), arity },
+            })
+        }
+    }
+    if fd.open.len() > 0 {
+        for o in fd.open {
+            let .DotCall { expr, member } = o else { continue }
+            let .Some(probe_leaf) = table.probe_leaf_by_leaf.get_cloned(member) else { continue }
+            let ei = expr.to_u64()
+            if ei >= n_exprs { continue }
+            let .Call { callee, .. } = fd.def.exprs[ei] else { continue }
+            if callee.id >= n_refs || !(fd.def.refs[callee.id] is .Open) { continue }
+            if !seen.insert(expr) { continue }
+            let (from, to, has_span) = candidate_expr_span(fd.spans.view_of(), ei)
+            out.push(ReshapeCandidate {
+                expr, from, to, has_span,
+                kind: .Dot { leaf: member.clone(), probe_leaf },
+            })
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum ProbeRoundKind {
+    Targeted
+    FinalWiden
+}
+
+@derive(Copy, Eq)
+priv enum ProbeState {
+    Active
+    Passed
+    Failed
+}
+
+priv struct ReshapeProbeTarget {
+    priv row: u64
+    priv id: blood_core.DefId
+    priv orig_input: blood.query.MemberInput
+    priv orig_buckets: Vec<blood_core.ContentDigest>
+    priv span_ctx: Option<blood.diag.StoreSpanContext>
+    priv candidates: Vec<ReshapeCandidate>
+    priv redirected: Set<u32> = Set.new()
+    /// Redirected candidates picked without an interior diagnostic or `OldOnly` arity (exact-span
+    /// match, Step 2, or Step 3). Each may be retracted once if redirecting it breaks its own
+    /// arguments (such as an already-migrated inner call in `wrap(wrap(.Some(1)))`) or remains
+    /// rejected at its exact span once no enclosing eligible candidate is left.
+    priv speculative: Set<u32> = Set.new()
+    /// Speculative candidates already retracted; never redirected again.
+    priv pinned_live: Set<u32> = Set.new()
+    priv last_sites: Vec<blood.Site>
+    priv state: ProbeState = .Active
+}
+
+priv fn candidate_can_redirect(c: ReshapeCandidate, target: ReshapeProbeTarget) -> bool {
+    if target.redirected.contains(c.expr) || target.pinned_live.contains(c.expr) { return false }
+    !(c.kind is .Direct { arity: .NotOld, .. })
+}
+
+priv fn innermost_containing_candidate(
+    target: ReshapeProbeTarget,
+    d_from: u64,
+    d_to: u64,
+) -> Option<u64> {
+    let best: Option<(u64, u32, u64)> = .None
+    for ci in 0..target.candidates.len() {
+        let c = target.candidates[ci]
+        if !c.has_span || !candidate_can_redirect(c, target) { continue }
+        if c.from <= d_from && d_to <= c.to {
+            let width = c.to - c.from
+            let better = match best {
+                .None => true
+                .Some((_, be, bw)) => width < bw || (width == bw && c.expr < be)
+            }
+            if better { best = .Some((ci, c.expr, width)) }
+        }
+    }
+    match best {
+        .Some((ci, _, _)) => .Some(ci)
+        .None => .None
+    }
+}
+
+/// Return a speculatively redirected candidate to retract for a diagnostic at `[d_from, d_to)`.
+/// Retracts the innermost redirected candidate strictly enclosing the diagnostic when it is
+/// speculative and no eligible candidate sits inside it (or inside the diagnostic span), or an
+/// exact-span speculative candidate once no eligible enclosing candidate remains.
+priv fn find_speculative_retraction(
+    target: ReshapeProbeTarget,
+    site: blood.Site,
+    d_from: u64,
+    d_to: u64,
+    best_eligible: Option<u64>,
+) -> Option<u32> {
+    if target.speculative.len() == 0 { return .None }
+    let inner_red: Option<(u32, u64)> = .None
+    let exact_spec: Option<u32> = .None
+    let has_eligible_inside_diag = false
+    for c in target.candidates {
+        if c.has_span && candidate_can_redirect(c, target) && d_from <= c.from && c.to <= d_to {
+            has_eligible_inside_diag = true
+        }
+        if !target.redirected.contains(c.expr) { continue }
+        let is_exact = (site is .Expr { id } && c.expr == id)
+            || (c.has_span && c.from == d_from && c.to == d_to)
+        if is_exact && target.speculative.contains(c.expr) {
+            exact_spec = .Some(c.expr)
+        }
+        if c.has_span && c.from <= d_from && d_to <= c.to && (c.from < d_from || d_to < c.to) {
+            let width = c.to - c.from
+            let better = match inner_red {
+                .None => true
+                .Some((re, rw)) => width < rw || (width == rw && c.expr < re)
+            }
+            if better { inner_red = .Some((c.expr, width)) }
+        }
+    }
+    if !has_eligible_inside_diag && inner_red is .Some((re, rw)) && target.speculative.contains(re) {
+        let eligible_narrower = match best_eligible {
+            .Some(bi) => {
+                let bc = target.candidates[bi]
+                bc.to - bc.from < rw
+            }
+            .None => false
+        }
+        if !eligible_narrower { return .Some(re) }
+    }
+    if best_eligible is .None && !has_eligible_inside_diag { return exact_spec }
+    .None
+}
+
+priv fn select_next_reshape_redirects(
+    mut target: ReshapeProbeTarget,
+    round_kind: ProbeRoundKind,
+) -> bool {
+    let added = Set.new<u32>()
+    let added_spec = Set.new<u32>()
+    let retracted = Set.new<u32>()
+    // Step 0: batch every direct call whose argument count cannot satisfy the live signature (and
+    // fits `old_sig`), since unannotated `let` chains stop at the first failing initializer.
+    for c in target.candidates {
+        if c.kind is .Direct { arity: .OldOnly, .. } && candidate_can_redirect(c, target) {
+            let _ = added.insert(c.expr)
+        }
+    }
+    let resolved_spans: Vec<(u64, u64, bool)> = []
+    for site in target.last_sites {
+        if site is .Expr { id } {
+            let exact_ci: Option<u64> = for ci in 0..target.candidates.len() {
+                let c = target.candidates[ci]
+                if c.expr == id && candidate_can_redirect(c, target) { break .Some(ci) }
+            } else { .None }
+            if exact_ci is .Some(ci) {
+                let _ = added.insert(id)
+                if !(target.candidates[ci].kind is .Direct { arity: .OldOnly, .. }) { let _ = added_spec.insert(id) }
+                continue
+            }
+        }
+        let .Some(ctx) = target.span_ctx else {
+            if site is .Expr { id } && target.speculative.contains(id) {
+                let _ = retracted.insert(id)
+            }
+            continue
+        }
+        let .Some(res) = blood.diag.resolve_store_site(ctx, site) else { continue }
+        let d_from = res.span.start
+        let d_to = res.span.end
+        let is_body_site = site is .Expr | .Text
+        resolved_spans.push((d_from, d_to, is_body_site))
+        // Step 1: innermost eligible candidate containing the diagnostic span, retracting any
+        // speculative redirect whose own interior now fails (or stays rejected at its exact span).
+        let best = innermost_containing_candidate(target, d_from, d_to)
+        if find_speculative_retraction(target, site, d_from, d_to, best) is .Some(re) {
+            let _ = retracted.insert(re)
+        }
+        if best is .Some(bi) {
+            let bc = target.candidates[bi]
+            let _ = added.insert(bc.expr)
+            if bc.from == d_from && bc.to == d_to && !(bc.kind is .Direct { arity: .OldOnly, .. }) {
+                let _ = added_spec.insert(bc.expr)
+            }
+        }
+    }
+    // Step 2: when no candidate contains a diagnostic (e.g. `f(x)?` when `fails` was dropped),
+    // pick the outermost eligible candidates contained inside each body diagnostic span.
+    if added.len() == 0 && retracted.len() == 0 {
+        for (d_from, d_to, is_body_site) in resolved_spans {
+            if !is_body_site { continue }
+            let inside: Vec<u64> = []
+            for ci in 0..target.candidates.len() {
+                let c = target.candidates[ci]
+                if c.has_span && candidate_can_redirect(c, target)
+                    && d_from <= c.from && c.to <= d_to
+                {
+                    inside.push(ci)
+                }
+            }
+            for ci in inside {
+                let c = target.candidates[ci]
+                let enclosed = for oi in inside {
+                    if oi == ci { continue }
+                    let o = target.candidates[oi]
+                    if o.from <= c.from && c.to <= o.to && (o.from < c.from || c.to < o.to) {
+                        break true
+                    }
+                } else { false }
+                if !enclosed {
+                    let _ = added.insert(c.expr)
+                    let _ = added_spec.insert(c.expr)
+                }
+            }
+        }
+    }
+    // Step 3: diagnostic fell elsewhere (e.g. return-type change at `use(x)`): try remaining direct
+    // candidates first, then remaining open dot-call candidates.
+    if added.len() == 0 && retracted.len() == 0 {
+        for c in target.candidates {
+            if candidate_can_redirect(c, target) && c.kind is .Direct {
+                let _ = added.insert(c.expr)
+                let _ = added_spec.insert(c.expr)
+            }
+        }
+        if added.len() == 0 {
+            for c in target.candidates {
+                if candidate_can_redirect(c, target) {
+                    let _ = added.insert(c.expr)
+                    let _ = added_spec.insert(c.expr)
+                }
+            }
+        }
+    }
+    for eid in retracted.items_view() {
+        let _ = target.redirected.remove(eid)
+        let _ = target.speculative.remove(eid)
+        let _ = target.pinned_live.insert(eid)
+    }
+    if added.len() == 0 && retracted.len() == 0 { return false }
+    // On the final round, widen to remaining eligible candidates of already-redirected symbols so
+    // many same-arity failing calls in one definition (such as `[f(1), ..., f(6)]`) settle within
+    // the cap.
+    if round_kind is .FinalWiden && added.len() > 0 {
+        let want_keys = Set.new<str>()
+        let want_leaves = Set.new<str>()
+        for c in target.candidates {
+            if !target.redirected.contains(c.expr) && !added.contains(c.expr) { continue }
+            match c.kind {
+                .Direct { canon_key, .. } => { let _ = want_keys.insert(canon_key.clone()) }
+                .Dot { leaf, .. } => { let _ = want_leaves.insert(leaf.clone()) }
+            }
+        }
+        for c in target.candidates {
+            if !candidate_can_redirect(c, target) || added.contains(c.expr) { continue }
+            let hit = match c.kind {
+                .Direct { canon_key, .. } => want_keys.contains(canon_key)
+                .Dot { leaf, .. } => want_leaves.contains(leaf)
+            }
+            if hit { let _ = added.insert(c.expr) }
+        }
+    }
+    for eid in added.items_view() { let _ = target.redirected.insert(eid) }
+    for eid in added_spec.items_view() { let _ = target.speculative.insert(eid) }
+    // Never re-probe the empty redirection set; the caller already failed `Stage.Check` as-is.
+    target.redirected.len() > 0
+}
+
+priv fn stub_slot_handle(id: blood_core.DefId) -> blood.Hash {
+    blood.ingest.slot_target_handle(.Follow { lineage: blood.query.as_lineage(id) })
+}
+
+priv fn intern_stub_ref(
+    mut def: blood.Def,
+    mut ref_by_stub: Map<blood_core.DefId, std.meta.Def>,
+    stub_id: blood_core.DefId,
+) -> Option<(std.meta.Def, bool)> {
+    if ref_by_stub.get_cloned(stub_id) is .Some(r) { return .Some((r, false)) }
+    let next_slot = def.slots.len()
+    if !blood.slot_index_fits(next_slot) { return .None }
+    def.slots.push(blood.Slot {
+        target: stub_slot_handle(stub_id),
+        iface: false,
+        body: true,
+        calls: true,
+    })
+    let r = std.meta.Def { id: def.refs.len() }
+    def.refs.push(blood.DefRef.External { slot: next_slot.to_u16() })
+    ref_by_stub.insert(stub_id, r)
+    .Some((r, true))
+}
+
+priv fn redirect_direct_expr(mut def: blood.Def, ei: u64, new_ref: std.meta.Def) {
+    if ei >= def.exprs.len() { return }
+    match def.exprs[ei] {
+        .Call { type_args, has_member, member, args, .. } => {
+            def.exprs[ei] = .Call {
+                callee: new_ref,
+                type_args: type_args.clone(),
+                has_member,
+                member: member.clone(),
+                args: args.clone(),
+            }
+        }
+        .Def { type_args, .. } => {
+            def.exprs[ei] = .Def { target: new_ref, type_args: type_args.clone() }
+        }
+        _ => ()
+    }
+}
+
+priv fn build_probe_edit(
+    target: ReshapeProbeTarget,
+) -> Option<blood_core.EditOp> fails { blood.query.QueryFault } {
+    let orig = target.orig_input
+    let draft = try { blood.ingest.hydrate_slot_draft_borrowed(orig.form, orig.targets)? } catch {
+        blood.Unsupported { .. } => return .None
+        blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+    }
+    let ref_by_stub = Map.new<blood_core.DefId, std.meta.Def>()
+    let dot_probe_by_expr = Map.new<u32, str>()
+    for c in target.candidates {
+        if !target.redirected.contains(c.expr) { continue }
+        match c.kind {
+            .Direct { stub_id, .. } => {
+                let .Some((new_ref, _)) = intern_stub_ref(mut draft.def, mut ref_by_stub, stub_id) else {
+                    return .None
+                }
+                redirect_direct_expr(mut draft.def, c.expr.to_u64(), new_ref)
+            }
+            .Dot { probe_leaf, .. } => {
+                dot_probe_by_expr.insert(c.expr, probe_leaf.clone())
+                let ei = c.expr.to_u64()
+                if ei < draft.def.exprs.len()
+                    && draft.def.exprs[ei] is .Call { callee, type_args, has_member, args, .. }
+                    && has_member
+                {
+                    draft.def.exprs[ei] = .Call {
+                        callee,
+                        type_args: type_args.clone(),
+                        has_member: true,
+                        member: probe_leaf.clone(),
+                        args: args.clone(),
+                    }
+                }
+            }
+        }
+    }
+    if dot_probe_by_expr.len() > 0 {
+        for oi in 0..draft.open.len() {
+            if draft.open[oi] is .DotCall { expr, .. }
+                && dot_probe_by_expr.get_cloned(expr) is .Some(pl)
+            {
+                draft.open[oi] = .DotCall { expr, member: pl }
+            }
+        }
+    }
+    let sealed = try { blood.ingest.seal_bound_draft(move draft)? } catch {
+        blood.Unsupported { .. } => return .None
+        blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+    }
+    let draft_targets: Vec<blood.query.DraftSlot> = Vec.with_capacity(sealed.targets.len())
+    for t in sealed.targets {
+        match t {
+            .Follow { lineage } => draft_targets.push(.Follow(.Bound(blood.query.as_id(lineage))))
+            .Pinned { def } => draft_targets.push(.Pinned(def))
+        }
+    }
+    let sem = blood.query.SemanticDraft {
+        form: sealed.slot_form,
+        visibility: orig.visibility,
+        trust: orig.trust,
+        batch: orig.batch,
+        owner: orig.sidecar.owner,
+        targets: draft_targets,
+        buckets: target.orig_buckets.clone(),
+        docs: orig.sidecar.docs.clone(),
+        member_docs: orig.sidecar.member_docs.clone(),
+        op_params: orig.sidecar.op_params.clone(),
+        locals: orig.sidecar.locals.clone(),
+        type_params: orig.sidecar.type_params.clone(),
+    }
+    let body = blood.query.draft_definition(move sem)?
+    .Some(blood_core.EditOp.UpdateDef { id: target.id, body })
+}
+
+/// Apply approved direct-call redirections and probe-resolved `dot_sites` onto `fd` so
+/// `blood.find.plan` matches only the expressions verified against `old_sig`. Returns `false` if
+/// slot-index capacity would overflow `u16`.
+priv fn apply_approved_reshape_to_find_def(
+    mut fd: blood.find.FindDef,
+    target: ReshapeProbeTarget,
+    table: ReshapeTable,
+    move dot_sites: Vec<blood.find.ExprDots>,
+) -> bool {
+    let needed_stubs = Set.new<blood_core.DefId>()
+    for c in target.candidates {
+        if target.redirected.contains(c.expr) && c.kind is .Direct { stub_id, .. } {
+            let _ = needed_stubs.insert(stub_id)
+        }
+    }
+    if needed_stubs.len() > 0 {
+        // `fd.slots` includes trailing dot-only targets beyond `fd.def.slots`; align both arrays
+        // before appending so `DefRef.External { slot }` indexes the same entry in each.
+        let base_len = if fd.slots.len() > fd.def.slots.len() { fd.slots.len() } else { fd.def.slots.len() }
+        if needed_stubs.len() > std.u64.MAX - base_len
+            || !blood.slot_index_fits(base_len + needed_stubs.len() - 1u64)
+        {
+            return false
+        }
+        while fd.def.slots.len() < base_len {
+            let j = fd.def.slots.len()
+            fd.def.slots.push(blood.Slot {
+                target: stub_slot_handle(fd.slots[j]),
+                iface: false,
+                body: false,
+                calls: false,
+            })
+        }
+        while fd.slots.len() < base_len {
+            let j = fd.slots.len()
+            let id = match blood.slot_lineage_words(fd.def.slots[j].target) {
+                .Some((hi, lo)) => blood_core.DefId { hi, lo }
+                .None => blood_core.DefId { hi: 0u64, lo: 0u64 }
+            }
+            fd.slots.push(id)
+        }
+        let ref_by_stub = Map.new<blood_core.DefId, std.meta.Def>()
+        for c in target.candidates {
+            if !target.redirected.contains(c.expr) { continue }
+            let .Direct { stub_id, .. } = c.kind else { continue }
+            let .Some((new_ref, inserted)) = intern_stub_ref(mut fd.def, mut ref_by_stub, stub_id) else {
+                return false
+            }
+            if inserted { fd.slots.push(stub_id) }
+            redirect_direct_expr(mut fd.def, c.expr.to_u64(), new_ref)
+        }
+    }
+    for di in 0..dot_sites.len() {
+        if !target.redirected.contains(dot_sites[di].expr) { continue }
+        for ci in 0..dot_sites[di].dots.len() {
+            let m = dot_sites[di].dots[ci].member
+            if table.leaf_by_probe_leaf.get_cloned(m) is .Some(orig_leaf) {
+                dot_sites[di].dots[ci].member = orig_leaf
+            }
+        }
+    }
+    fd.dot_sites = move dot_sites
+    true
+}
+
+priv fn build_probe_dot_want(
+    fd: blood.find.FindDef,
+    redirected: Set<u32>,
+    table: ReshapeTable,
+    dot_mode: FindDotMode,
+) -> Map<u32, str> {
+    let want = Map.new<u32, str>()
+    let .CheckedMembers { members, scan_all, .. } = dot_mode else { return want }
+    for o in fd.open {
+        let .DotCall { expr, member } = o else { continue }
+        if redirected.contains(expr) && table.probe_leaf_by_leaf.get_cloned(member) is .Some(pl) {
+            want.insert(expr, pl)
+        } else if scan_all || members.contains(member) {
+            want.insert(expr, member.clone())
+        }
+    }
+    want
+}
+
+priv fn load_reshape_probe_target(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    row: u64,
+    id: blood_core.DefId,
+    name: blood_core.DefName,
+    move candidates: Vec<ReshapeCandidate>,
+    move last_sites: Vec<blood.Site>,
+) -> Option<ReshapeProbeTarget> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let .Some(orig_input) = cs.member_at(id)? else { return .None }
+    let .Some(content) = cs.form_at(id)? else { return .None }
+    let orig_buckets = match (try blood.store_v2.form_buckets(content.form.view_of())) {
+        .Ok((_, bs)) => bs
+        .Err(conflict) => fail blood.query.QueryFault.Conflict(conflict)
+    }
+    let span_ctx = sites.context(name)
+    .Some(ReshapeProbeTarget {
+        row, id, orig_input, orig_buckets, span_ctx, candidates, last_sites,
+    })
+}
+
+priv fn record_reshape_probe_failure(
+    bd: BuiltReplaceDef,
+    display: str,
+    had_unchecked_dots: bool,
+    mut note_locs: Map<str, Vec<(u64, u64)>>,
+    mut summary: ReplaceSummary,
+) {
+    if summary.noted_reshape_failed.insert(bd.name.clone()) {
+        push_replace_note(
+            mut summary.notes, mut note_locs, bd.path, bd.base, display,
+            "skipped reshaped `old_sig` `.Replace` check: definition did not type-check against `old_sig`",
+        )
+    }
+    if had_unchecked_dots && summary.noted_unchecked.insert(bd.name.clone()) {
+        push_replace_note(
+            mut summary.notes, mut note_locs, bd.path, bd.base, display,
+            "skipped open dot-call `.Replace` check: definition did not type-check",
+        )
+    }
+}
+
+/// Shared read-only inputs for `probe_reshape_defs` within one `.Replace` pass.
+priv struct ReshapeProbeInput {
+    priv base_request: blood.query.QueryRequest
+    priv sites: ImportSites
+    priv entries: Vec<blood_core.DefEntry>
+    priv entry_at: Map<blood_core.DefId, u64>
+    priv table: ReshapeTable
+    priv initial_issues: ReshapeIssueIndex
+    priv dot_mode: FindDotMode
+    priv deferred_unchecked: Set<u64>
+}
+
+/// Probe failing in-scope definitions that reference a reshaped `pub fn` (or its leaf), updating
+/// `fdefs` in place for definitions that reach `CheckCore.Checked` with zero issues and recording
+/// fail-closed notes for the rest. Closes `cs` before returning an error.
+priv fn probe_reshape_defs(
+    move cs: blood.query.QuerySession,
+    input: ReshapeProbeInput,
+    built_defs: [BuiltReplaceDef],
+    move queued: Vec<(u64, Vec<ReshapeCandidate>)>,
+    mut fdefs: Vec<blood.find.FindDef>,
+    mut names: Map<blood_core.DefId, str>,
+    mut note_locs: Map<str, Vec<(u64, u64)>>,
+    mut summary: ReplaceSummary,
+) -> blood.query.QuerySession needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
+    if queued.len() == 0 { return cs }
+    let targets: Vec<ReshapeProbeTarget> = []
+    for (row, cands) in move queued {
+        let id = fdefs[row].id
+        let bd = built_defs[row]
+        let last_sites = input.initial_issues.check_sites.get_cloned(id) ?? []
+        let loaded = match (try load_reshape_probe_target(mut cs, input.sites, row, id, bd.name, move cands, move last_sites)) {
+            .Ok(v) => v
+            .Err(fault) => { cs.close(); fail fault }
+        }
+        match move loaded {
+            .Some(t) => targets.push(move t)
+            .None => record_reshape_probe_failure(
+                bd, fdefs[row].display, input.deferred_unchecked.contains(row), mut note_locs, mut summary,
+            )
+        }
+    }
+    if targets.len() == 0 { return cs }
+
+    let cur_cs = move cs
+    for round in 0..MAX_RESHAPE_PROBE_ROUNDS {
+        let round_kind: ProbeRoundKind = if round + 1u64 == MAX_RESHAPE_PROBE_ROUNDS {
+            .FinalWiden
+        } else {
+            .Targeted
+        }
+        let edits: Vec<blood_core.EditOp> = []
+        let roots: Vec<blood_core.Product> = []
+        let round_targets: Vec<u64> = []
+        for ti in 0..targets.len() {
+            if !(targets[ti].state is .Active) { continue }
+            if !select_next_reshape_redirects(mut targets[ti], round_kind) {
+                targets[ti].state = .Failed
+                continue
+            }
+            let edit_opt = match (try build_probe_edit(targets[ti])) {
+                .Ok(v) => v
+                .Err(fault) => { cur_cs.close(); fail fault }
+            }
+            match move edit_opt {
+                .Some(op) => {
+                    edits.push(move op)
+                    roots.push(blood.query.member_product(targets[ti].id, .Check))
+                    round_targets.push(ti)
+                }
+                .None => { targets[ti].state = .Failed }
+            }
+        }
+        if round_targets.len() == 0 { break }
+        let probe_req = blood.query.QueryRequest {
+            scope: .Roots(move roots),
+            checkout: .None,
+            catalog: .None,
+            staged_genesis: .None,
+            staged_from: .None,
+            backing_access: .ReadOnly,
+            ..input.base_request.clone()
+        }
+        cur_cs = blood.query.QuerySession.inspect_with_edits(move cur_cs, move edits, probe_req)?
+        let probe_issues = collect_reshape_issues(cur_cs.result.issues.view_of())
+        for ti in round_targets {
+            let id = targets[ti].id
+            let row = targets[ti].row
+            if probe_issues.has_group || probe_issues.any_issue_defs.contains(id) {
+                match probe_issues.check_sites.get_cloned(id) {
+                    .Some(next_sites) => { targets[ti].last_sites = move next_sites }
+                    .None => { targets[ti].state = .Failed }
+                }
+                continue
+            }
+            let core_opt = match (try lint_k2_core(mut cur_cs, id)) {
+                .Ok(v) => v
+                .Err(fault) => { cur_cs.close(); fail fault }
+            }
+            let .Some(core) = core_opt else {
+                targets[ti].state = .Failed
+                continue
+            }
+            let want = build_probe_dot_want(fdefs[row], targets[ti].redirected, input.table, input.dot_mode)
+            let acc = FindDotAcc {}
+            let checked = if want.len() > 0 {
+                find_scan_core_dots(
+                    core, id, fdefs[row].stem, input.entries.view_of(), input.entry_at,
+                    input.dot_mode, want, mut names, mut acc,
+                )
+            } else {
+                core.types is .Checked
+            }
+            if !checked {
+                targets[ti].state = .Failed
+                continue
+            }
+            let FindDotAcc { dot_sites, .. } = move acc
+            if apply_approved_reshape_to_find_def(mut fdefs[row], targets[ti], input.table, move dot_sites) {
+                targets[ti].state = .Passed
+                let _ = summary.stub_touched_paths.insert(built_defs[row].path.clone())
+                let _ = summary.stub_ref_defs.insert(built_defs[row].name.clone())
+            } else {
+                targets[ti].state = .Failed
+            }
+        }
+    }
+    for t in targets {
+        if !(t.state is .Passed) {
+            record_reshape_probe_failure(
+                built_defs[t.row], fdefs[t.row].display, input.deferred_unchecked.contains(t.row),
+                mut note_locs, mut summary,
+            )
+        }
+    }
+    cur_cs
+}
+
+/// Source location and display name for one definition that received a reshape `.Replace` edit.
+priv struct ReshapeEditedDef {
+    priv path: str
+    priv line: u64
+    priv col: u64
+    priv display: str
+}
+
+/// Per-file, per-pass ownership tags parallel to `PlannedFile.replace_passes`, identifying which
+/// edits came from a reshaped `old_sig` `.Replace` rule so failing definitions can be reverted.
+priv struct ReshapeEditLog {
+    priv pass_owners: Map<(str, u64), Vec<Option<blood_core.DefName>>> = Map.new()
+    priv files: Set<str> = Set.new()
+    priv defs: Map<blood_core.DefName, ReshapeEditedDef> = Map.new()
+}
+
+priv fn record_reshape_pass_owners(
+    mut log: ReshapeEditLog,
+    rel: str,
+    pass_idx: u64,
+    move owners: Vec<Option<blood_core.DefName>>,
+    text: str,
+    def_bases: Map<blood_core.DefName, (u64, str)>,
+) {
+    let any = false
+    for o in owners {
+        let .Some(dn) = o else { continue }
+        any = true
+        if !log.defs.contains(dn) {
+            let (base, display) = def_bases.get_cloned(dn) ?? (0u64, blood.declared_join(dn.ns, dn.label))
+            let lc = blood.drive_core.byte_to_line_col(text, base)
+            log.defs.insert(dn.clone(), ReshapeEditedDef {
+                path: rel.clone(), line: lc.line, col: lc.col, display,
+            })
+        }
+    }
+    if !any { return }
+    let _ = log.files.insert(rel.clone())
+    log.pass_owners.insert((rel.clone(), pass_idx), move owners)
+}
+
+priv enum ReshapeRevertScope {
+    All
+    Defs { names: Set<blood_core.DefName> }
+}
+
+priv fn should_drop_reshape_owner(
+    owner: Option<blood_core.DefName>,
+    scope: ReshapeRevertScope,
+) -> bool {
+    let .Some(dn) = owner else { return false }
+    match scope {
+        .All => true
+        .Defs { names } => names.contains(dn)
+    }
+}
+
+/// One interval `[from, to)` in the unfiltered pass-`k` text that corresponds to `orig_len` bytes
+/// in the filtered pass-`k` text (after reverting earlier dropped edits).
+@derive(Copy)
+priv struct UndoSpan {
+    priv from: u64
+    priv to: u64
+    priv orig_len: u64
+}
+
+/// Filter `passes` by dropping every edit matched by `scope` (plus any later-pass edit overlapping
+/// or enclosing an already-dropped edit, since its replacement text already embeds the dropped
+/// change) and shifting surviving later-pass offsets back into the filtered text.
+priv fn filter_file_replace_passes(
+    rel: str,
+    move passes: Vec<Vec<blood.rewrite.SpanEdit>>,
+    pass_owners: Map<(str, u64), Vec<Option<blood_core.DefName>>>,
+    scope: ReshapeRevertScope,
+    mut reverted_defs: Set<blood_core.DefName>,
+) -> Vec<Vec<blood.rewrite.SpanEdit>> {
+    let undos: Vec<UndoSpan> = []
+    let out: Vec<Vec<blood.rewrite.SpanEdit>> = []
+    let pi: u64 = 0
+    for edits in move passes {
+        let owners_opt = pass_owners.get_view((rel.clone(), pi))
+        pi += 1
+        if undos.len() == 0 && owners_opt is .None {
+            if edits.len() > 0 { out.push(move edits) }
+            continue
+        }
+        let order: Vec<u64> = [i for i in 0..edits.len()]
+        order.sort_by { a, b => edits[a].lo.cmp(edits[b].lo).then(edits[a].hi.cmp(edits[b].hi)) }
+        let kept: Vec<blood.rewrite.SpanEdit> = []
+        let next_undos: Vec<UndoSpan> = []
+        let ui: u64 = 0
+        let ei: u64 = 0
+        let prev_u_cur: u64 = 0
+        let prev_u_orig: u64 = 0
+        let prev_e_old: u64 = 0
+        let prev_e_new: u64 = 0
+        while ui < undos.len() || ei < order.len() {
+            // Check whether the next edit comes strictly before (or does not overlap) the next undo
+            // and is itself kept.
+            if ei < order.len() {
+                let idx = order[ei]
+                let e = edits[idx]
+                let owner: Option<blood_core.DefName> = match owners_opt {
+                    .Some(os) if idx < os.len() => os[idx].clone()
+                    _ => .None
+                }
+                let undo_before = ui < undos.len() && undos[ui].to <= e.lo
+                let undo_overlaps = ui < undos.len() && undos[ui].from < e.hi && e.lo < undos[ui].to
+                if !undo_before && !undo_overlaps && !should_drop_reshape_owner(owner, scope) {
+                    let lo = (e.lo - prev_u_cur) + prev_u_orig
+                    let hi = (e.hi - prev_u_cur) + prev_u_orig
+                    kept.push(blood.rewrite.SpanEdit { lo, hi, after: e.after.clone() })
+                    prev_e_old += e.hi - e.lo
+                    prev_e_new += e.after.len()
+                    ei += 1
+                    continue
+                }
+            }
+            // Start a merged undo region from whichever of `undos[ui]` or `edits[order[ei]]` comes
+            // first, then absorb every overlapping undo or edit (dropping any absorbed edit).
+            let take_undo = ui < undos.len()
+                && (ei >= order.len() || undos[ui].from < edits[order[ei]].lo
+                    || (undos[ui].from == edits[order[ei]].lo && undos[ui].to == undos[ui].from))
+            let (m_from, m_to, u_cur, u_orig, e_old, e_new) = if take_undo {
+                let u = undos[ui]
+                ui += 1
+                (u.from, u.to, u.to - u.from, u.orig_len, 0u64, 0u64)
+            } else {
+                let idx = order[ei]
+                let e = edits[idx]
+                if owners_opt is .Some(os) && idx < os.len() && os[idx] is .Some(dn) {
+                    let _ = reverted_defs.insert(dn.clone())
+                }
+                ei += 1
+                (e.lo, e.hi, 0u64, 0u64, e.hi - e.lo, e.after.len())
+            }
+            loop {
+                if ui < undos.len() && undos[ui].from < m_to && m_from < undos[ui].to {
+                    let u = undos[ui]
+                    if u.to > m_to { m_to = u.to }
+                    u_cur += u.to - u.from
+                    u_orig += u.orig_len
+                    ui += 1
+                    continue
+                }
+                if ei < order.len() {
+                    let idx = order[ei]
+                    let e = edits[idx]
+                    if e.lo < m_to && m_from < e.hi {
+                        if e.hi > m_to { m_to = e.hi }
+                        e_old += e.hi - e.lo
+                        e_new += e.after.len()
+                        if owners_opt is .Some(os) && idx < os.len() && os[idx] is .Some(dn) {
+                            let _ = reverted_defs.insert(dn.clone())
+                        }
+                        ei += 1
+                        continue
+                    }
+                }
+                break
+            }
+            let span_len = m_to - m_from
+            let next_from = (m_from - prev_e_old) + prev_e_new
+            let next_len = (span_len - e_old) + e_new
+            let orig_len = (span_len - u_cur) + u_orig
+            next_undos.push(UndoSpan { from: next_from, to: next_from + next_len, orig_len })
+            prev_u_cur += u_cur
+            prev_u_orig += u_orig
+            prev_e_old += e_old
+            prev_e_new += e_new
+        }
+        if kept.len() > 0 { out.push(move kept) }
+        undos = move next_undos
+    }
+    out
+}
+
+priv fn planned_file_is_empty(pf: PlannedFile) -> bool {
+    pf.edits.len() == 0 && pf.bytes_to_vec_edits.len() == 0 && pf.replace_passes.len() == 0
+        && pf.leading_dot_edits.len() == 0 && pf.notes.len() == 0
+}
+
+/// Drop reshape `.Replace` edits matching `scope` from `rp.files` and append one deterministic note
+/// per reverted definition so `--apply` never writes an unverified or failing reshape.
+priv fn revert_reshape_edits(
+    mut rp: RewritePlan,
+    mut summary: ReplaceSummary,
+    scope: ReshapeRevertScope,
+) {
+    if summary.reshape_edits.files.len() == 0 { return }
+    if scope is .Defs { names } && names.len() == 0 { return }
+    let reverted = Set.new<blood_core.DefName>()
+    let paths: Vec<str> = [p.clone() for p in summary.reshape_edits.files.items_view()]
+    paths.sort()
+    for rel in move paths {
+        let .Some(pf) = rp.files.remove(rel) else { continue }
+        let old_passes = std.mem.take(mut pf.replace_passes)
+        pf.replace_passes = filter_file_replace_passes(
+            rel, move old_passes, summary.reshape_edits.pass_owners, scope, mut reverted,
+        )
+        if !planned_file_is_empty(pf) {
+            rp.files.insert(move rel, move pf)
+        }
+    }
+    if reverted.len() == 0 { return }
+    let rows: Vec<ReshapeEditedDef> = []
+    for dn in reverted.items_view() {
+        let info = summary.reshape_edits.defs.get_cloned(dn) ?? ReshapeEditedDef {
+            path: "", line: 1, col: 1, display: blood.declared_join(dn.ns, dn.label),
+        }
+        rows.push(move info)
+    }
+    rows.sort_by { a, b =>
+        a.path.cmp(b.path).then(a.line.cmp(b.line)).then(a.col.cmp(b.col)).then(a.display.cmp(b.display))
+    }
+    for r in move rows {
+        summary.notes.push(RewriteNoteJson {
+            path: r.path,
+            line: r.line,
+            col: r.col,
+            symbol: r.display.clone(),
+            message: "reverted reshaped `.Replace` edit(s) in `${r.display}`: rewritten definition did not pass check without `old_sig` stubs",
+        })
+    }
+}
