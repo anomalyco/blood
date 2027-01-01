@@ -3,7 +3,7 @@ import { bindEditor } from './editor.js'
 import { bindVisualViewport } from './viewport.js'
 import { createTouchScroller } from './touch.js'
 import { isWasmSource, openWindow } from './window.js'
-import { isUrlObject, load, normalizeRendererOpts, renderer } from './render.js'
+import { isUrlObject, load, normalizeRendererOptions, renderer } from './render.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
 export const MAX_TIMEOUT_MS = 2_147_483_647
@@ -966,7 +966,7 @@ export async function start(opts = {}) {
   if (!isWasmUrl && !isWasmSource(wasmOpt)) {
     throw TypeError('start opts.wasm must be a URL, string, BufferSource, or WebAssembly.Module')
   }
-  const rendererOpts = normalizeRendererOpts(opts)
+  const rendererOpts = normalizeRendererOptions(opts)
   const fixedHeight = surface.dataset.height && surface.dataset.height !== 'auto'
     ? posFinite(Number(surface.dataset.height)) : 0
   if (fixedHeight > 0) surface.style.height = `${fixedHeight}px`

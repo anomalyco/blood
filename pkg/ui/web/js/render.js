@@ -22,7 +22,7 @@ export const isUrlObject = v => {
 }
 
 // Validates renderer options before DOM mutation (in `start`) or WebGPU init (in `renderer`).
-export function normalizeRendererOpts(opts = {}) {
+export function normalizeRendererOptions(opts = {}) {
   const backend = opts?.backend !== undefined ? opts.backend : 'auto'
   if (backend !== 'auto' && backend !== 'canvas2d') {
     throw RangeError(`Invalid renderer backend: ${String(backend)}`)
@@ -909,8 +909,53 @@ function buildStrokeBuckets(data, count, clipCount, part) {
   return { order, baseFirst, ovFirst }
 }
 
+// One `.then` reaction per `device.lost` promise so repeated mount/destroy on a
+// shared caller-owned GPUDevice does not accumulate pending promise reactions.
+const deviceLostSubs = new WeakMap()
+function subscribeDeviceLost(device, listener) {
+  const lost = device?.lost
+  if (typeof lost?.then !== 'function') return () => {}
+  let entry = deviceLostSubs.get(device)
+  if (!entry || entry.lost !== lost) {
+    const next = { lost, subs: new Set([listener]) }
+    deviceLostSubs.set(device, next)
+    const clear = () => {
+      if (deviceLostSubs.get(device) === next) deviceLostSubs.delete(device)
+    }
+    try {
+      lost.then(
+        () => {
+          clear()
+          let firstErr
+          let hasErr = false
+          for (const fn of [...next.subs]) {
+            if (!next.subs.delete(fn)) continue
+            try { fn() } catch (err) {
+              if (!hasErr) { hasErr = true; firstErr = err }
+            }
+          }
+          if (hasErr) throw firstErr
+        },
+        err => {
+          clear()
+          next.subs.clear()
+          throw err
+        },
+      )
+    } catch (err) {
+      clear()
+      next.subs.clear()
+      throw err
+    }
+    entry = next
+  } else {
+    entry.subs.add(listener)
+  }
+  return () => { entry.subs.delete(listener) }
+}
+
 export async function renderer(back, fail, overlay = null, opts = {}) {
-  const { backend, wgslUrl, device: borrowedDevice } = normalizeRendererOpts(opts)
+  const { backend, wgslUrl, device: borrowedDevice } = normalizeRendererOptions(opts)
   if (backend === 'auto' && typeof navigator !== 'undefined' && navigator.gpu) {
     const ownsDevice = borrowedDevice === undefined
     let device = null
@@ -920,12 +965,13 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
     let gpuConfigured = false
     let overlayConfigured = false
     let destroyed = false
-    // Drop the caller callback on teardown so a long-lived shared `device.lost` does not retain it.
-    let onLost = fail
+    let unsubscribeLost = null
     const destroy = () => {
       if (destroyed) return
       destroyed = true
-      onLost = null
+      const unsub = unsubscribeLost
+      unsubscribeLost = null
+      unsub?.()
       if (overlayConfigured) { try { overlayGpu?.unconfigure?.() } catch {} }
       if (gpuConfigured) { try { gpu?.unconfigure?.() } catch {} }
       try { passApi?.destroy?.() } catch {}
@@ -966,8 +1012,8 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
         if (!(Number.isFinite(tw) && tw >= 1 && Number.isFinite(th) && th >= 1)) return null
         return { view: tex.createView(), width: Math.floor(tw), height: Math.floor(th) }
       }
-      device.lost?.then?.(() => {
-        if (!destroyed) onLost?.(Error('Graphics device lost. Reload to reconnect.'))
+      unsubscribeLost = subscribeDeviceLost(device, () => {
+        if (!destroyed) fail?.(Error('Graphics device lost. Reload to reconnect.'))
       })
       let overlayDirty = false
       const draw = (frame, w, h, scale, targets = null) => {

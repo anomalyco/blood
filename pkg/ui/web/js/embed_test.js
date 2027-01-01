@@ -6,7 +6,7 @@ import vm from 'node:vm'
 import { EV } from './abi.js'
 import { isWasmSource, openWindow } from './window.js'
 import { ensureLiveRegions, start } from './host.js'
-import { isUrlObject, normalizeRendererOpts, renderer } from './render.js'
+import { isUrlObject, normalizeRendererOptions, renderer } from './render.js'
 import { emitEvent, makeFakeWasm, makeMockDom } from './test_fixtures.js'
 
 const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
@@ -201,6 +201,37 @@ function makeDemoWasm(overrides = {}) {
   }
 }
 
+function mountSurface(dataset = {}, docOpts) {
+  const { doc, body, makeEl } = makeDoc(docOpts)
+  const surface = makeEl('div', 'surface')
+  surface.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 120 })
+  Object.assign(surface.dataset, dataset)
+  const access = makeEl('div', 'access')
+  const btn = makeEl('button')
+  access.appendChild(btn)
+  surface.appendChild(makeEl('canvas', 'back'))
+  surface.appendChild(makeEl('canvas', 'labels'))
+  surface.appendChild(access)
+  body.appendChild(surface)
+  return { doc, body, makeEl, surface, btn }
+}
+
+function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
+  const env = mountSurface(dataset, docOpts)
+  const demo = makeDemoWasm()
+  setG('document', env.doc)
+  setG('window', env.makeEl('window'))
+  setG('devicePixelRatio', 1)
+  setG('matchMedia', () => ({ matches: false }))
+  setG('requestAnimationFrame', () => 1)
+  setG('cancelAnimationFrame', () => {})
+  setG('ResizeObserver', class { observe() {} disconnect() {} })
+  WebAssembly.instantiate = instantiate
+    ? src => instantiate(src, demo)
+    : async () => ({ exports: demo.fake.exports })
+  return { ...env, ...demo }
+}
+
 // 3. start() validates options before mutating DOM, forwards wasm (incl. foreign-realm Module,
 //    foreign-realm ArrayBuffer, and URL string) and open, and honors wheel modes & data-wheel.
 {
@@ -212,45 +243,23 @@ function makeDemoWasm(overrides = {}) {
   const origInst = WebAssembly.instantiate
   const setG = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true })
 
-  function mountSurface(dataset = {}) {
-    const { doc, body, makeEl } = makeDoc()
-    const surface = makeEl('div', 'surface')
-    surface.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 120 })
-    Object.assign(surface.dataset, dataset)
-    const access = makeEl('div', 'access')
-    const btn = makeEl('button')
-    access.appendChild(btn)
-    surface.appendChild(makeEl('canvas', 'back'))
-    surface.appendChild(makeEl('canvas', 'labels'))
-    surface.appendChild(access)
-    body.appendChild(surface)
-    return { doc, body, makeEl, surface, btn }
-  }
-
   async function withHost(dataset, opts, fn) {
-    const env = mountSurface(dataset)
     const fetches = []
-    const demo = makeDemoWasm()
-    setG('document', env.doc)
-    setG('window', env.makeEl('window'))
+    const env = installHostEnv(setG, dataset, {
+      instantiate: async (src, demo) => (
+        src === mod || src === fMod
+          ? { exports: demo.fake.exports }
+          : { module: mod, instance: { exports: demo.fake.exports } }
+      ),
+    })
     setG('navigator', {})
-    setG('devicePixelRatio', 1)
-    setG('matchMedia', () => ({ matches: false }))
-    setG('requestAnimationFrame', () => 1)
-    setG('cancelAnimationFrame', () => {})
-    setG('ResizeObserver', class { observe() {} disconnect() {} })
     setG('fetch', async url => {
       fetches.push(String(url))
       return { ok: true, arrayBuffer: async () => EMPTY_WASM.buffer.slice(0) }
     })
-    WebAssembly.instantiate = async src => (
-      src === mod || src === fMod
-        ? { exports: demo.fake.exports }
-        : { module: mod, instance: { exports: demo.fake.exports } }
-    )
     const stop = await start(opts)
     try {
-      await fn({ ...env, fetches, ...demo })
+      await fn({ ...env, fetches })
     } finally {
       stop()
     }
@@ -326,7 +335,11 @@ function makeDemoWasm(overrides = {}) {
   const setG = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true })
 
   function makeMockDevice({ failBindGroup = false } = {}) {
-    const state = { destroyed: 0, buffersCreated: 0, buffersDestroyed: 0, resolveLost: null }
+    const state = {
+      destroyed: 0, buffersCreated: 0, buffersDestroyed: 0,
+      lostThenCalls: 0, lostReactions: [], resolveLost: null,
+    }
+    const lostPromise = new Promise(r => { state.resolveLost = r })
     const device = {
       createShaderModule() { return {} },
       async createRenderPipelineAsync() { return { getBindGroupLayout() { return {} } } },
@@ -341,7 +354,14 @@ function makeDemoWasm(overrides = {}) {
       },
       queue: { writeBuffer() {}, submit() {} },
       destroy() { state.destroyed++ },
-      lost: new Promise(r => { state.resolveLost = r }),
+      lost: {
+        then(onFulfilled, onRejected) {
+          state.lostThenCalls++
+          const p = lostPromise.then(onFulfilled, onRejected)
+          state.lostReactions.push(p)
+          return p
+        },
+      },
     }
     return { device, state }
   }
@@ -396,7 +416,7 @@ function makeDemoWasm(overrides = {}) {
     reset()
     assert.equal(isUrlObject(new URL('https://example.test/ui.wgsl')), true)
     assert.equal(isUrlObject({ href: 'https://example.test/ui.wgsl' }), false)
-    assert.deepEqual(normalizeRendererOpts(), { backend: 'auto', wgslUrl: undefined, device: undefined })
+    assert.deepEqual(normalizeRendererOptions(), { backend: 'auto', wgslUrl: undefined, device: undefined })
     for (const bad of ['webgpu', '', null, 123, Symbol('b')]) {
       await assert.rejects(() => renderer(makeCanvas(), () => {}, null, { backend: bad }), RangeError)
     }
@@ -444,36 +464,73 @@ function makeDemoWasm(overrides = {}) {
     assert.equal(fetches.length, 1)
     assert.ok(fetches[0].endsWith('/ui.wgsl'))
 
-    // 4d. Borrowed device is shared without requestAdapter and never destroyed on teardown.
+    // 4d. Borrowed device is shared without requestAdapter, attaches one pending `lost.then`
+    //     reaction across repeated mount/stop cycles, and is never destroyed on teardown.
     reset()
     const shared = makeMockDevice()
-    let unconf1 = 0, unconf2 = 0, fail1 = 0, fail2 = 0
+    let staleFails = 0
+    for (let i = 0; i < 5; i++) {
+      const [k, , stop] = await renderer(makeCanvas(), () => { staleFails++ }, null, { device: shared.device })
+      assert.equal(k, 'WebGPU')
+      stop()
+    }
+    assert.equal(shared.state.lostThenCalls, 1)
+    assert.equal(shared.state.buffersCreated, 20)
+    assert.equal(shared.state.buffersDestroyed, 20)
+    let unconf1 = 0, unconf2 = 0, fail1 = 0, fail2 = 0, fail3 = 0
+    let stop3 = () => {}
     const [ks1, , stop1] = await renderer(
       makeCanvas({ onUnconfigure: () => unconf1++ }), () => { fail1++ },
       makeCanvas({ onUnconfigure: () => unconf1++ }), { device: shared.device },
     )
     const [ks2, , stop2] = await renderer(
-      makeCanvas({ onUnconfigure: () => unconf2++ }), () => { fail2++ },
+      makeCanvas({ onUnconfigure: () => unconf2++ }), () => { fail2++; stop3() },
       makeCanvas({ onUnconfigure: () => unconf2++ }), { device: shared.device },
     )
+    const [, , s3] = await renderer(makeCanvas(), () => { fail3++ }, null, { device: shared.device })
+    stop3 = s3
     assert.equal(ks1, 'WebGPU')
     assert.equal(ks2, 'WebGPU')
     assert.equal(adapterCalls, 0)
-    assert.equal(shared.state.buffersCreated, 8)
+    assert.equal(shared.state.lostThenCalls, 1)
+    assert.equal(shared.state.buffersCreated, 32)
     stop1()
     stop1()
     assert.equal(unconf1, 2)
     assert.equal(unconf2, 0)
-    assert.equal(shared.state.buffersDestroyed, 4)
+    assert.equal(shared.state.buffersDestroyed, 24)
     assert.equal(shared.state.destroyed, 0)
     shared.state.resolveLost({ reason: 'unknown' })
     await flushMicrotasks()
+    assert.equal(staleFails, 0)
     assert.equal(fail1, 0)
     assert.equal(fail2, 1)
+    assert.equal(fail3, 0)
     stop2()
     assert.equal(unconf2, 2)
-    assert.equal(shared.state.buffersDestroyed, 8)
+    assert.equal(shared.state.buffersDestroyed, 32)
     assert.equal(shared.state.destroyed, 0)
+
+    // Mounting on an already-lost shared device still notifies the new subscriber;
+    // a throwing subscriber does not suppress later active subscribers.
+    let failAfter = 0
+    const [, , stopAfter] = await renderer(makeCanvas(), () => { failAfter++ }, null, { device: shared.device })
+    await flushMicrotasks()
+    assert.equal(shared.state.lostThenCalls, 2)
+    assert.equal(failAfter, 1)
+    stopAfter()
+
+    const errDev = makeMockDevice()
+    let failB = 0
+    const [, , stopA] = await renderer(makeCanvas(), () => { throw Error('sub A boom') }, null, { device: errDev.device })
+    const [, , stopB] = await renderer(makeCanvas(), () => { failB++ }, null, { device: errDev.device })
+    assert.equal(errDev.state.lostThenCalls, 1)
+    const reaction = assert.rejects(errDev.state.lostReactions[0], /sub A boom/)
+    errDev.state.resolveLost({ reason: 'unknown' })
+    await reaction
+    assert.equal(failB, 1)
+    stopA()
+    stopB()
 
     // 4e. Missing navigator.gpu falls back to Canvas 2D without fetching or destroying device.
     reset()
@@ -498,6 +555,7 @@ function makeDemoWasm(overrides = {}) {
     assert.equal(fbDev.state.buffersCreated, 4)
     assert.equal(fbDev.state.buffersDestroyed, 4)
     assert.equal(fbDev.state.destroyed, 0)
+    assert.equal(fbDev.state.lostThenCalls, 0)
     assert.equal(warns.length, 1)
     fbDev.state.resolveLost({ reason: 'unknown' })
     await flushMicrotasks()
@@ -525,39 +583,21 @@ function makeDemoWasm(overrides = {}) {
 
     // 4h. start() validates before DOM mutation/fetch and forwards backend, wgslUrl, and device.
     const mod = new WebAssembly.Module(EMPTY_WASM)
-    const mountGpuHost = (dataset = {}) => {
-      const ctx2d = { setTransform() {}, clearRect() {}, save() {}, restore() {}, fillRect() {}, beginPath() {}, rect() {}, clip() {}, fillText() {} }
-      const { doc, body, makeEl } = makeDoc({
-        getContext(kind) {
-          if (kind === '2d') return ctx2d
-          if (kind === 'webgpu') {
-            return {
-              configure() {},
-              unconfigure() {},
-              getCurrentTexture() { return { createView() { return {} } } },
-            }
+    const gpuCtx2d = { setTransform() {}, clearRect() {}, save() {}, restore() {}, fillRect() {}, beginPath() {}, rect() {}, clip() {}, fillText() {} }
+    const gpuDocOpts = {
+      getContext(kind) {
+        if (kind === '2d') return gpuCtx2d
+        if (kind === 'webgpu') {
+          return {
+            configure() {},
+            unconfigure() {},
+            getCurrentTexture() { return { createView() { return {} } } },
           }
-          return null
-        },
-      })
-      const surface = makeEl('div', 'surface')
-      surface.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 120 })
-      Object.assign(surface.dataset, dataset)
-      surface.appendChild(makeEl('canvas', 'back'))
-      surface.appendChild(makeEl('canvas', 'labels'))
-      surface.appendChild(makeEl('div', 'access'))
-      body.appendChild(surface)
-      setG('document', doc)
-      setG('window', makeEl('window'))
-      setG('devicePixelRatio', 1)
-      setG('matchMedia', () => ({ matches: false }))
-      setG('requestAnimationFrame', () => 1)
-      setG('cancelAnimationFrame', () => {})
-      setG('ResizeObserver', class { observe() {} disconnect() {} })
-      const demo = makeDemoWasm()
-      WebAssembly.instantiate = async () => ({ exports: demo.fake.exports })
-      return { doc, surface }
+        }
+        return null
+      },
     }
+    const mountGpuHost = (dataset = {}) => installHostEnv(setG, dataset, { docOpts: gpuDocOpts })
 
     reset()
     const badEnv = mountGpuHost({ height: '240' })
