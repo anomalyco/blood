@@ -3732,6 +3732,109 @@ if [ -f "$ci_yml" ]; then
     assert_ok "ci.yml api-diff keeps --strict without pending .upgrade.md" grep -qxF -- '--strict' "$last_out"
 fi
 
+# --- release-tool.yml / lib.sh tag_and_release_checksums retry & fail-closed checks -----------
+rel_lib=$root/.github/release/lib.sh
+rel_yml=$root/.github/workflows/release-tool.yml
+if [ -f "$rel_lib" ] && command -v bash >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    tr_dir=$work/tag-release-checksums
+    mkdir -p "$tr_dir/bin" || exit 2
+    cat > "$tr_dir/bin/gh" <<'GHSTUB'
+#!/usr/bin/env bash
+set -eu
+printf 'CALL: %s\n' "$*" >> "$GH_LOG"
+case "$1 $2" in
+  "api repos/example/repo/git/ref/tags/bsed-v0.1.0")
+    case "$TAG_MODE" in
+      missing) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+      err500) echo "gh: Internal Server Error (HTTP 500)" >&2; exit 1 ;;
+      light_ok) printf '{"object":{"type":"commit","sha":"%s"}}\n' "$GOOD_SHA" ;;
+      light_bad) printf '{"object":{"type":"commit","sha":"%s"}}\n' "$BAD_SHA" ;;
+      annot_ok|annot_bad) printf '{"object":{"type":"tag","sha":"%s"}}\n' "$TAG_OBJ" ;;
+    esac ;;
+  "api repos/example/repo/git/tags/"*)
+    if [ "$TAG_MODE" = annot_ok ]; then
+      printf '{"object":{"type":"commit","sha":"%s"}}\n' "$GOOD_SHA"
+    else
+      printf '{"object":{"type":"commit","sha":"%s"}}\n' "$BAD_SHA"
+    fi ;;
+  "api repos/example/repo/git/refs") echo '{}' ;;
+  "release view")
+    case "$REL_MODE" in
+      missing) echo "release not found" >&2; exit 1 ;;
+      err500) echo "gh: HTTP 502" >&2; exit 1 ;;
+      draft) echo '{"isDraft":true,"assets":[{"name":"SHA256SUMS.txt","state":"uploaded"}]}' ;;
+      no_asset) echo '{"isDraft":false,"assets":[]}' ;;
+      starter) echo '{"isDraft":false,"assets":[{"name":"SHA256SUMS.txt","state":"starter"}]}' ;;
+      dup) echo '{"isDraft":false,"assets":[{"name":"SHA256SUMS.txt","state":"uploaded"},{"name":"SHA256SUMS.txt","state":"uploaded"}]}' ;;
+      ok|bad_bytes) echo '{"isDraft":false,"assets":[{"name":"SHA256SUMS.txt","state":"uploaded"}]}' ;;
+    esac ;;
+  "release download")
+    dir=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--dir" ]; then dir="$2"; shift 2; else shift; fi
+    done
+    if [ "$REL_MODE" = ok ]; then cp "$GOOD_SUMS" "$dir/SHA256SUMS.txt"; else printf 'stale\n' > "$dir/SHA256SUMS.txt"; fi ;;
+  "release create") echo "https://example.invalid/release" ;;
+  *) echo "unexpected gh call: $*" >&2; exit 99 ;;
+esac
+GHSTUB
+    chmod +x "$tr_dir/bin/gh" || exit 2
+    cat > "$tr_dir/run.sh" <<'TRRUN'
+set -euo pipefail
+lib=$1 dir=$2
+. "$lib"
+export GOOD_SHA=1111111111111111111111111111111111111111
+export BAD_SHA=2222222222222222222222222222222222222222
+export TAG_OBJ=3333333333333333333333333333333333333333
+export GOOD_SUMS="$dir/SHA256SUMS.txt"
+printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  bsed-0.1.0-linux-x64.tar.gz\n' > "$GOOD_SUMS"
+good_digest=$(sha256_of "$GOOD_SUMS")
+bad_digest=0000000000000000000000000000000000000000000000000000000000000000
+export PATH="$dir/bin:$PATH"
+cases=(
+  "fresh:missing:missing:ok:create"
+  "retry_light:light_ok:ok:ok:nocreate"
+  "retry_annot:annot_ok:ok:ok:nocreate"
+  "tag_ok_new_rel:light_ok:missing:ok:create"
+  "tag_mismatch:light_bad:missing:fail:nocreate"
+  "annot_mismatch:annot_bad:missing:fail:nocreate"
+  "tag_err500:err500:missing:fail:noref"
+  "rel_err500:light_ok:err500:fail:nocreate"
+  "rel_draft:light_ok:draft:fail:nocreate"
+  "rel_no_asset:light_ok:no_asset:fail:nocreate"
+  "rel_starter:light_ok:starter:fail:nocreate"
+  "rel_dup:light_ok:dup:fail:nocreate"
+  "rel_bad_bytes:light_ok:bad_bytes:fail:nocreate"
+)
+for row in "${cases[@]}"; do
+  IFS=: read -r name tm rm want check <<< "$row"
+  log="$dir/log-$name"; : > "$log"
+  rc=0
+  GH_LOG="$log" TAG_MODE="$tm" REL_MODE="$rm" \
+    tag_and_release_checksums example/repo bsed 0.1.0 "$GOOD_SHA" "$GOOD_SUMS" "$good_digest" \
+    >"$dir/out-$name" 2>&1 || rc=$?
+  if [ "$want" = ok ] && [ "$rc" -ne 0 ]; then cat "$dir/out-$name" >&2; echo "FAIL $name rc=$rc" >&2; exit 1; fi
+  if [ "$want" = fail ] && [ "$rc" -eq 0 ]; then echo "FAIL $name expected non-zero" >&2; exit 1; fi
+  case "$check" in
+    create) grep -q 'release create bsed-v0.1.0' "$log" && grep -q -- '--verify-tag' "$log" && grep -q -- '--latest=false' "$log" ;;
+    nocreate) ! grep -q 'release create' "$log" ;;
+    noref) ! grep -q 'git/refs' "$log" && ! grep -q 'release create' "$log" ;;
+  esac
+done
+# Local artifact digest mismatch must fail closed before calling gh.
+: > "$dir/log-badlocal"
+if GH_LOG="$dir/log-badlocal" TAG_MODE=missing REL_MODE=missing \
+    tag_and_release_checksums example/repo bsed 0.1.0 "$GOOD_SHA" "$GOOD_SUMS" "$bad_digest" >/dev/null 2>&1; then
+  echo "FAIL bad_local expected non-zero" >&2; exit 1
+fi
+[ ! -s "$dir/log-badlocal" ]
+TRRUN
+    run_ok "tag_and_release_checksums handles fresh, retry, and fail-closed cases (14/14)" bash "$tr_dir/run.sh" "$rel_lib" "$tr_dir"
+    if [ -f "$rel_yml" ]; then
+        assert_ok "release-tool.yml delegates tag/release checksums to tag_and_release_checksums" grep -q 'tag_and_release_checksums ' "$rel_yml"
+    fi
+fi
+
 printf '\n'
 if [ "$fail" -gt 0 ]; then
     printf 'stage-compiler-share-test: FAILED: %s of %s check(s) failed\n' "$fail" "$total"
