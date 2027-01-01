@@ -1,0 +1,471 @@
+/// `discarded_verdict`: warns when a `verify.Proof`, `verify.BreakVerdict`, or `std.sim.CutSweep`
+/// value is discarded in statement position or with `let _ =`.
+///
+/// Unlike `unused_pure_result`, this rule is default-on at `Warning` severity, runs inside `test`
+/// and `prop` definitions, and fires regardless of `needs`, `fails`, `mut`, `@interior_mut`, or
+/// callable arguments. Types match strictly by canonical definition path in `subject.env.names`.
+namespace blood.lint
+
+@derive(Copy, Eq)
+priv enum VerdictKind { Proof, BreakVerdict, CutSweep }
+
+@derive(Copy, Eq)
+priv enum VerdictSite { Call, CallClosure, Make, Unwrap, Place, Const }
+
+@derive(Copy, Eq)
+priv enum SiteRank { Fallback, Primary }
+
+@derive(Copy, Eq)
+priv struct ResolvedSite {
+    priv rank: SiteRank
+    priv verdict: Option<VerdictKind>
+}
+
+priv const VERDICT_PEEL_LIMIT: u64 = 16
+priv const VERDICT_ALLOW_HINT: str = "or allow `discarded_verdict` in blood-lint.json"
+
+/// Canonical path lookup for the three verdict types. Exact matching rejects unrelated short names
+/// and `~priv:`-scoped entries without allocating.
+priv fn verdict_name_kind(name: str) -> Option<VerdictKind> {
+    if name == "verify.Proof" { .Some(.Proof) }
+    else if name == "verify.BreakVerdict" { .Some(.BreakVerdict) }
+    else if name == "std.sim.CutSweep" { .Some(.CutSweep) }
+    else { .None }
+}
+
+/// Zero-allocation prefilter: a checked body can only name a verdict type when its transitive
+/// `env.names` carries one of the three canonical paths.
+priv fn env_has_verdict_type(env: blood.Sigs) -> bool {
+    if env.sig_count() == 0 { return false }
+    for name in env.names {
+        if verdict_name_kind(name) is .Some { break true }
+    } else { false }
+}
+
+/// Resolves `ty` in `types` through `env` to its `VerdictKind` when it directly names one of the
+/// three nominal verdict types (including generic instantiations such as `verify.Proof<A>`).
+priv fn verdict_ty_kind(
+    env: blood.Sigs,
+    types: blood.Types,
+    ty: blood.TyId,
+) -> Option<VerdictKind> {
+    let .Some(r) = dv_named_row(env, types, ty) else { return .None }
+    if r >= env.names.len() { return .None }
+    let .Some(kind) = verdict_name_kind(env.names[r]) else { return .None }
+    if env.sig_view(r).node is blood.SigNode.Struct | blood.SigNode.Enum {
+        .Some(kind)
+    } else {
+        .None
+    }
+}
+
+priv fn dv_named_row(env: blood.Sigs, types: blood.Types, ty: blood.TyId) -> Option<u64> {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return .None }
+    let blood.TyNode.Named { slot, .. } = types.nodes[idx] else { return .None }
+    let .Some(row) = blood.row_at(env, slot) else { return .None }
+    let r = row.to_u64()
+    if r < env.sig_count() { .Some(r) } else { .None }
+}
+
+priv fn verdict_type_name(kind: VerdictKind) -> str {
+    match kind {
+        .Proof => "verify.Proof"
+        .BreakVerdict => "verify.BreakVerdict"
+        .CutSweep => "std.sim.CutSweep"
+    }
+}
+
+priv fn verdict_suggestion(kind: VerdictKind) -> str {
+    let action = match kind {
+        .Proof =>
+            "call `.assert_ok()`, `.assert_proved()`, or `.assert_violated()`, match or return it, "
+        .BreakVerdict => "call `.assert_caught()`, match or return it, "
+        .CutSweep => "check `.passed()`, inspect or return it, "
+    }
+    "$action$VERDICT_ALLOW_HINT"
+}
+
+priv fn dv_ty_is_std_option(env: blood.Sigs, types: blood.Types, ty: blood.TyId) -> bool {
+    let .Some(r) = dv_named_row(env, types, ty) else { return false }
+    if env.sig_view(r).node is blood.SigNode.Enum { origin, .. }
+        && origin == blood.STD_OPTION_ORIGIN
+    {
+        return true
+    }
+    r < env.names.len() && env.names[r] == "std.Option"
+}
+
+priv fn dv_temp_ty(g: blood.cfg.Cfg, dst: blood.cfg.TempId) -> Option<blood.TyId> {
+    let idx = blood.Ordinal.index(dst)
+    if idx < g.temps.rows.len() { .Some(g.temps.rows[idx]) } else { .None }
+}
+
+priv fn dv_use_is_copy(g: blood.cfg.Cfg, site: blood.cfg.UseId) -> bool {
+    let idx = blood.Ordinal.index(site)
+    idx < g.uses.rows.len() && g.uses.rows[idx].how is blood.cfg.Use.Copy
+}
+
+priv fn dv_peel_value(def: blood.Def, start: std.meta.Expr) -> std.meta.Expr {
+    let cur = start
+    let n = def.exprs.len()
+    loop (steps: u64 = 0) {
+        if steps >= VERDICT_PEEL_LIMIT || cur.id >= n { break cur }
+        if def.exprs[cur.id] is std.meta.ExprNode.Move { value } {
+            cur = value
+            continue(steps + 1)
+        }
+        if def.exprs[cur.id] is std.meta.ExprNode.Block { has_tail: true, tail, .. } {
+            cur = tail
+            continue(steps + 1)
+        }
+        break cur
+    }
+}
+
+priv fn dv_wraps_try_result(def: blood.Def, value: std.meta.Expr) -> bool {
+    let inner = dv_peel_value(def, value)
+    inner.id < def.exprs.len()
+        && def.exprs[inner.id] is std.meta.ExprNode.FailValue {
+            on_fail: std.meta.OnFail.Result,
+            ..
+        }
+}
+
+/// Classifies a discarded AST node that can directly produce a verdict value. Control-flow
+/// wrappers (`If`, `Match`, `Block`, `Try`, `ProvideItems`, loops, `Race`, `All`) return `.None`
+/// because `push_discard_children` propagates discard context to their value-producing leaves.
+/// `Propagate` and `??` skip a direct `try` operand so `(try f())?` reports `f()` once.
+priv fn dv_site_of(def: blood.Def, node: std.meta.ExprNode) -> Option<VerdictSite> {
+    if node is std.meta.ExprNode.Call { return .Some(.Call) }
+    if node is std.meta.ExprNode.CallClosure { return .Some(.CallClosure) }
+    if node is std.meta.ExprNode.StructInit
+        | std.meta.ExprNode.EnumInit
+        | std.meta.ExprNode.StructUpdate
+    {
+        return .Some(.Make)
+    }
+    if node is std.meta.ExprNode.Propagate { value } {
+        return if dv_wraps_try_result(def, value) { .None } else { .Some(.Unwrap) }
+    }
+    if node is std.meta.ExprNode.FailValue { value, on_fail: std.meta.OnFail.Default } {
+        return if dv_wraps_try_result(def, value) { .None } else { .Some(.Unwrap) }
+    }
+    if node is std.meta.ExprNode.Local
+        | std.meta.ExprNode.Param
+        | std.meta.ExprNode.Field
+        | std.meta.ExprNode.Index
+    {
+        return .Some(.Place)
+    }
+    if node is std.meta.ExprNode.Def { return .Some(.Const) }
+    .None
+}
+
+priv fn dv_collect_discarded(
+    def: blood.Def,
+    root: std.meta.Expr,
+    root_ctx: DiscardContext,
+    mut budget: u64,
+    mut kids: Vec<u32>,
+    mut out: Map<u32, VerdictSite>,
+) {
+    let en = def.exprs.len()
+    if root.id >= en || root.id > std.u32.MAX.to_u64() { return }
+    let stack: Vec<(u32, DiscardContext)> = [(root.id.to_u32(), root_ctx)]
+    loop {
+        if budget == 0 { break }
+        let (eid, ctx) = stack.pop() ?? break
+        budget -= 1
+        let idx = eid.to_u64()
+        if idx >= en { continue }
+        if ctx.value && dv_site_of(def, def.exprs[idx]) is .Some(site) {
+            out.insert(eid, site)
+        }
+        push_discard_children(mut stack, mut kids, def, idx, ctx, DiscardPolicy.AllocatingCall)
+    }
+}
+
+priv fn dv_collect_fn(
+    def: blood.Def,
+    func: blood.DefFn,
+    mut budget: u64,
+    mut kids: Vec<u32>,
+    mut out: Map<u32, VerdictSite>,
+) {
+    if func.intrinsic is .Some { return }
+    for pre in func.pre {
+        dv_collect_discarded(def, pre, DISCARD_USED, mut budget, mut kids, mut out)
+    }
+    for post in func.post {
+        dv_collect_discarded(def, post, DISCARD_USED, mut budget, mut kids, mut out)
+    }
+    dv_collect_discarded(def, func.body, DISCARD_USED, mut budget, mut kids, mut out)
+}
+
+priv fn dv_collect_def(def: blood.Def, mut out: Map<u32, VerdictSite>) {
+    let budget = lint_walk_budget(def.exprs.len(), def.pats.len())
+    let kids: Vec<u32> = []
+    match def.kind {
+        .Fn { func } => dv_collect_fn(def, func, mut budget, mut kids, mut out)
+        .Test { body, guard, .. } => {
+            dv_collect_discarded(def, body, DISCARD_USED, mut budget, mut kids, mut out)
+            if guard is .Some(g) {
+                dv_collect_discarded(def, g, DISCARD_USED, mut budget, mut kids, mut out)
+            }
+        }
+        .Const { value, .. } => {
+            dv_collect_discarded(def, value, DISCARD_USED, mut budget, mut kids, mut out)
+        }
+        .Impl { ops, derive_site, .. } => {
+            if derive_site is .Some { return }
+            for op in ops { dv_collect_fn(def, op.func, mut budget, mut kids, mut out) }
+        }
+        .Layer { steps, ops, .. } => {
+            for step in steps {
+                match step {
+                    .Let { state } => dv_collect_discarded(
+                        def, state.value, DISCARD_USED, mut budget, mut kids, mut out,
+                    )
+                    .Cleanup { action, .. } => dv_collect_discarded(
+                        def, action, DISCARD_STMT, mut budget, mut kids, mut out,
+                    )
+                }
+            }
+            for op in ops { dv_collect_fn(def, op.func, mut budget, mut kids, mut out) }
+        }
+        .Service { ops, defaults, .. } | .Trait { ops, defaults, .. } => {
+            if defaults is .Some(methods) {
+                for i in 0..ops.len() {
+                    if methods.body(i) is .Some(body) {
+                        dv_collect_discarded(def, body, DISCARD_USED, mut budget, mut kids, mut out)
+                    }
+                }
+            }
+        }
+        .Refined { rule, .. } => {
+            dv_collect_discarded(def, rule, DISCARD_USED, mut budget, mut kids, mut out)
+        }
+        .Struct | .Enum | .Bundle | .Unsupported => ()
+    }
+}
+
+priv fn dv_is_fork_intrinsic(row: blood.intrinsics.IntrinsicId) -> bool {
+    row is .ForkOpen | .ForkSeal | .ForkReadToken | .ForkPublish | .ForkDropBox
+}
+
+priv fn dv_make_ty(
+    env: blood.Sigs,
+    g: blood.cfg.Cfg,
+    dst: blood.cfg.TempId,
+) -> Option<blood.TyId> {
+    let .Some(ty) = dv_temp_ty(g, dst) else { return .None }
+    // Skip `std.Option` wrappers emitted for concurrency arms and callback-failure recovery.
+    // `std.Option` is never a verdict and has no defaulted fields that could hide one.
+    if dv_ty_is_std_option(env, g.types, ty) { .None } else { .Some(ty) }
+}
+
+/// Extracts `op`'s result type when it matches `site`'s lowering. For `Call`, `Op.Call` outranks
+/// fallback ops (`.clone()`/`.to_owned()` `Use.Copy` reads, variant `Op.Make`, and `@intrinsic`
+/// ops) so callback-failure recovery and default-argument ops sharing `sp` cannot shadow the call,
+/// whether `sealed` is sealed or an unsealed draft.
+priv fn dv_op_match(
+    env: blood.Sigs,
+    sealed: blood.Def,
+    g: blood.cfg.Cfg,
+    sp: u32,
+    site: VerdictSite,
+    op: blood.cfg.Op,
+) -> Option<(SiteRank, blood.TyId)> {
+    match site {
+        .Call => {
+            if op is .Call { dst, .. } {
+                if upr_is_synthetic_tasks_call(env, sealed, sp, op) { return .None }
+                let .Some(ty) = dv_temp_ty(g, dst) else { return .None }
+                return .Some((.Primary, ty))
+            }
+            if op is .Read { dst, site: use_id } && dv_use_is_copy(g, use_id) {
+                let .Some(ty) = dv_temp_ty(g, dst) else { return .None }
+                return .Some((.Fallback, ty))
+            }
+            if op is .Make { dst, .. } {
+                let .Some(ty) = dv_make_ty(env, g, dst) else { return .None }
+                return .Some((.Fallback, ty))
+            }
+            if op is .Intrinsic { dst, row, .. } && !dv_is_fork_intrinsic(row) {
+                let .Some(ty) = dv_temp_ty(g, dst) else { return .None }
+                return .Some((.Fallback, ty))
+            }
+            .None
+        }
+        .CallClosure => {
+            let .Call { dst, callee: .Local, .. } = op else { return .None }
+            let .Some(ty) = dv_temp_ty(g, dst) else { return .None }
+            .Some((.Primary, ty))
+        }
+        .Make => {
+            let .Make { dst, .. } = op else { return .None }
+            let .Some(ty) = dv_make_ty(env, g, dst) else { return .None }
+            .Some((.Primary, ty))
+        }
+        .Unwrap => {
+            // Shaped `?` and `Option` `??` bind the unwrapped payload with `Op.Bind` at the
+            // operator span (after any `Err` bind); fallible `f()?` and `f() ?? d` emit none.
+            let .Bind { local, .. } = op else { return .None }
+            let li = blood.Ordinal.index(local)
+            if li < g.locals.rows.len() { .Some((.Primary, g.locals.rows[li].ty)) } else { .None }
+        }
+        .Place => {
+            if op is .Read { dst, .. } {
+                let .Some(ty) = dv_temp_ty(g, dst) else { return .None }
+                return .Some((.Primary, ty))
+            }
+            if op is .Intrinsic { dst, row, .. } && !dv_is_fork_intrinsic(row) {
+                let .Some(ty) = dv_temp_ty(g, dst) else { return .None }
+                return .Some((.Primary, ty))
+            }
+            if op is .Make { dst, .. } {
+                let .Some(ty) = dv_make_ty(env, g, dst) else { return .None }
+                return .Some((.Fallback, ty))
+            }
+            .None
+        }
+        .Const => {
+            let .Pure { dst, scalar: .Const, .. } = op else { return .None }
+            let .Some(ty) = dv_temp_ty(g, dst) else { return .None }
+            .Some((.Primary, ty))
+        }
+    }
+}
+
+/// Scans closures before their enclosing graph so task-arm bodies outrank outer concurrency wrapper
+/// ops stamped with the same arm span, and walks `g.ops` backwards so the last-emitted op at a
+/// shared span (outermost call, constructor, or `Ok`/`Some` payload bind) wins within each rank.
+priv fn dv_scan_cfg(
+    env: blood.Sigs,
+    sealed: blood.Def,
+    g: blood.cfg.Cfg,
+    discarded: Map<u32, VerdictSite>,
+    depth: u64,
+    mut resolved: Map<u32, ResolvedSite>,
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    for ci in 0..g.closures.rows.len() {
+        dv_scan_cfg(env, sealed, g.closures.rows[ci].body, discarded, depth + 1, mut resolved)
+    }
+    let oi = g.ops.rows.len()
+    while oi > 0 {
+        oi -= 1
+        let .Some(sp) = perf_op_span(g, oi) else { continue }
+        let .Some(site) = discarded.get_cloned(sp) else { continue }
+        let had_fallback = if resolved.get_view(sp) is .Some(prev) {
+            if prev.rank is .Primary { continue }
+            true
+        } else {
+            false
+        }
+        let .Some((rank, ty)) = dv_op_match(env, sealed, g, sp, site, g.ops.rows[oi]) else {
+            continue
+        }
+        if had_fallback && rank is .Fallback { continue }
+        resolved.insert(sp, ResolvedSite { rank, verdict: verdict_ty_kind(env, g.types, ty) })
+    }
+}
+
+/// Suppresses an outer `Propagate`/`??` finding when its operand already resolved to a verdict
+/// (for example, the outer concurrency-arm unwrap bind stamped onto `race { f()?, g()? }`).
+priv fn dv_unwrap_covered(
+    def: blood.Def,
+    sp: u32,
+    resolved: Map<u32, ResolvedSite>,
+) -> bool {
+    let idx = sp.to_u64()
+    if idx >= def.exprs.len() { return false }
+    let operand: Option<std.meta.Expr> = if def.exprs[idx] is .Propagate { value } {
+        .Some(value)
+    } else if def.exprs[idx] is .FailValue { value, on_fail: .Default } {
+        .Some(value)
+    } else {
+        .None
+    }
+    let .Some(value) = operand else { return false }
+    let inner = dv_peel_value(def, value)
+    if inner.id > std.u32.MAX.to_u64() { return false }
+    resolved.get_view(inner.id.to_u32()) is .Some(hit) && hit.verdict is .Some
+}
+
+/// Rule: `DiscardedVerdict` - warn when a `verify.Proof`, `verify.BreakVerdict`, or
+/// `std.sim.CutSweep` value is discarded in statement position or via `let _ =`.
+priv fn check_discarded_verdict(
+    subject: LintSubject,
+    checked: blood.Checked,
+    mut out: LintReport,
+) {
+    if subject.def.exprs.is_empty() || !env_has_verdict_type(subject.env) { return }
+    let discarded = Map.new<u32, VerdictSite>()
+    dv_collect_def(subject.def, mut discarded)
+    if discarded.is_empty() { return }
+    let resolved = Map.new<u32, ResolvedSite>()
+    if !checked.cfg.blocks.rows.is_empty() {
+        dv_scan_cfg(subject.env, checked.def, checked.cfg, discarded, 0, mut resolved)
+    }
+    for op in checked.ops {
+        if !op.blocks.rows.is_empty() {
+            dv_scan_cfg(subject.env, checked.def, op, discarded, 0, mut resolved)
+        }
+    }
+    // `state_finish_steps` clears `step_cfg.blocks` while keeping `ops`, `uses`, and `closures`,
+    // so scan it without gating on `blocks`.
+    if checked.step_cfg is .Some(sc) {
+        dv_scan_cfg(subject.env, checked.def, sc, discarded, 0, mut resolved)
+    }
+    for sp in discarded.keys_view() {
+        let .Some(hit) = resolved.get_view(sp) else { continue }
+        let .Some(kind) = hit.verdict else { continue }
+        if dv_unwrap_covered(subject.def, sp, resolved) { continue }
+        let name = verdict_type_name(kind)
+        flag_finding(
+            mut out,
+            .DiscardedVerdict,
+            subject.def_name,
+            .Expr { id: sp },
+            "discarded `$name` verdict",
+            verdict_suggestion(kind),
+        )
+    }
+}
+
+priv fn dv_has_finding_at(findings: Vec<LintFinding>, from: u64, to: u64, want: u32) -> bool {
+    for j in from..to {
+        if findings[j].rule is .DiscardedVerdict
+            && findings[j].site is .Expr { id }
+            && id == want
+        {
+            break true
+        }
+    } else { false }
+}
+
+/// Removes `UnusedPureResult` advice in `out.findings[0..verdict_start]` sharing an expression
+/// site with a `DiscardedVerdict` warning pushed at or after `verdict_start`, so the warning is
+/// not paired with contradictory `let _ =` advice.
+priv fn drop_shadowed_pure_results(mut out: LintReport, verdict_start: u64) {
+    let n = out.findings.len()
+    if verdict_start == 0 || verdict_start >= n { return }
+    let has_shadow = for i in 0..verdict_start {
+        if out.findings[i].rule is .UnusedPureResult
+            && out.findings[i].site is .Expr { id }
+            && dv_has_finding_at(out.findings, verdict_start, n, id)
+        {
+            break true
+        }
+    } else { false }
+    if !has_shadow { return }
+    let sites: Vec<u32> = [
+        id for j in verdict_start..n
+        if out.findings[j].rule is .DiscardedVerdict && out.findings[j].site is .Expr { id }
+    ]
+    out.findings.retain(|f| {
+        !(f.rule is .UnusedPureResult && f.site is .Expr { id } && sites.contains(id))
+    })
+}
