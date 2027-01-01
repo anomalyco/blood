@@ -92,12 +92,9 @@ static inline uint32_t ui_inbox_evict_rank(HostEvent ev) {
 }
 
 // Evicts one slot from a saturated ring [head, *tail_io): the oldest event with the lowest
-// non-zero rank (rank 1 wins immediately, else first rank 2, 3, or 4), copies the victim into
-// *evicted_out when non-null (so hosts that latch evicted terminal scrolls can inspect it), then
-// shifts the remaining entries left by one modulo cap to preserve exact FIFO order.
-static inline bool ui_inbox_evict_one_out(
-    HostEvent *ring, uint32_t cap, uint32_t head, uint32_t *tail_io, HostEvent *evicted_out
-) {
+// non-zero rank (rank 1 wins immediately, else first rank 2, 3, or 4), then shifts
+// the remaining entries left by one modulo cap to preserve exact FIFO order.
+static inline bool ui_inbox_evict_one(HostEvent *ring, uint32_t cap, uint32_t head, uint32_t *tail_io) {
     if (!ring || !tail_io || cap < 2u || head >= cap || *tail_io >= cap || head == *tail_io) return false;
     uint32_t tail_slot = *tail_io;
     uint32_t scan = head;
@@ -113,7 +110,6 @@ static inline bool ui_inbox_evict_one_out(
         scan = (scan + 1u) % cap;
     }
     if (victim == cap) return false;
-    if (evicted_out) *evicted_out = ring[victim];
     uint32_t dst = victim;
     uint32_t src = (victim + 1u) % cap;
     while (src != tail_slot) {
@@ -123,10 +119,6 @@ static inline bool ui_inbox_evict_one_out(
     }
     *tail_io = tail_slot == 0u ? cap - 1u : tail_slot - 1u;
     return true;
-}
-
-static inline bool ui_inbox_evict_one(HostEvent *ring, uint32_t cap, uint32_t head, uint32_t *tail_io) {
-    return ui_inbox_evict_one_out(ring, cap, head, tail_io, (HostEvent *)0);
 }
 
 // Latches a quit request without touching the event ring, OR-ing mods so window-close (0u) never
