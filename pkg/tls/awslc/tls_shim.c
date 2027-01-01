@@ -1442,12 +1442,12 @@ int32_t blood_tls_conn_client_finished(blood_tls_conn *c,
         rc = STATUS_ERR_TLS;
         goto done;
     }
+    *out_len = (uint64_t)n;
     if (out_cap < n) {
         rc = STATUS_ERR_BUF_TOO_SMALL;
         goto done;
     }
     memcpy(out, tmp, n);
-    *out_len = (uint64_t)n;
 
 done:
     OPENSSL_cleanse(tmp, sizeof(tmp));
