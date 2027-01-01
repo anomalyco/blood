@@ -44,18 +44,18 @@
 #                      build parallelism does not amplify shared LLVM profile-counter contention while
 #                      still exercising multi-threaded paths (2 lanes x 2 threads = 4 at BLOOD_JOBS>=4).
 #   BLOOD_KEEP_WORK    1 keeps the work directory and prints its path.
-#   BLOOD_PREV_SIGS_DIR  previous API signature directory passed to stage-compiler-share.sh as --prev-dir.
-#   BLOOD_REQUIRE_UPGRADE  '0' (default) or '1'; passes --require-upgrade to stage-compiler-share.sh.
+#   BLOOD_PREV_SIGS_DIR  previous API signature directory passed to blood-dev stage-compiler-share as --prev-dir.
+#   BLOOD_REQUIRE_UPGRADE  '0' (default) or '1'; passes --require-upgrade to blood-dev stage-compiler-share.
 #   BLOOD_META_OUT     directory for UPGRADE.md, api-diff.txt and api-sigs.tar.gz (optional; omitted when empty).
 #   BLOOD_AARCH64_RUN_SYSROOT  aarch64 glibc 2.29+ sysroot for qemu-aarch64 during linux-arm64
 #                      std-store sealing (default: /usr/aarch64-linux-gnu from libc6-arm64-cross;
 #                      needs addchdir_np for llvm-ar cwd and must not shadow host /bin/sh or clang).
 #   BLOOD_HOST_BLOOD   optional same-version host x86_64 blood binary used to cross-compile
 #                      blood-dev natively for linux-arm64 instead of running under qemu-aarch64.
-#   BLOOD_HOST_BDEV    optional host x86_64 blood-dev binary passed to stage-compiler-share.sh
+#   BLOOD_HOST_BDEV    optional host x86_64 blood-dev binary invoked for stage-compiler-share
 #                      for linux-arm64 instead of running the aarch64 blood-dev under qemu-aarch64.
 #   SOURCE_DATE_EPOCH  mtime of every file: canonical decimal integer in 0..8589934591
-#                      (ustar mtime limit enforced by stage-compiler-share.sh; default: 0).
+#                      (ustar mtime limit enforced by blood-dev stage-compiler-share; default: 0).
 #
 # Zero Python. POSIX sh.
 set -eu
@@ -272,7 +272,7 @@ case $epoch in
     0) ;;
     '' | 0* | *[!0-9]*) die "SOURCE_DATE_EPOCH must be a canonical non-negative integer (no leading zeros): '$epoch'" ;;
 esac
-# Cap at 8589934591 (2^33 - 1, ustar's 11-octal-digit mtime limit), matching stage-compiler-share.sh.
+# Cap at 8589934591 (2^33 - 1, ustar's 11-octal-digit mtime limit), matching blood-dev stage-compiler-share.
 if [ "${#epoch}" -gt 10 ] || ! awk -v e="$epoch" 'BEGIN { exit (e + 0 <= 8589934591) ? 0 : 1 }'; then
     die "SOURCE_DATE_EPOCH must be at most 8589934591 (ustar mtime limit): '$epoch'"
 fi
@@ -401,7 +401,7 @@ version_file=$root/compiler/ir/version.blood
 for f in compiler/ir/version.blood apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
     [ -f "$root/$f" ] || die "missing $f"
 done
-for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh tools/release-tarball-lib.sh; do
+for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/release-tarball-lib.sh; do
     [ -f "$root/$f" ] || die "missing $f"
 done
 rt_prog=build-linux-compiler-release
@@ -1291,7 +1291,7 @@ RUN_BDEV
         share_bdev=$gate_bdev
     fi
 fi
-set -- --stage --root "$root" --version "$version" --bdev "$share_bdev" \
+set -- stage-compiler-share --stage --root "$root" --version "$version" \
     --share-out "$stage/share" --readme-out "$stage/README.md" --epoch "$epoch"
 if [ -n "$prev_sigs_dir" ]; then
     set -- "$@" --prev-dir "$prev_sigs_dir"
@@ -1304,10 +1304,10 @@ if [ -n "$meta_out" ]; then
     set -- "$@" --upgrade-out "$meta_out/UPGRADE.md" --diff-out "$meta_out/api-diff.txt" \
         --sigs-tar-out "$meta_out/api-sigs.tar.gz"
 fi
-phase share 'tools/stage-compiler-share.sh --stage'
+phase share 'blood-dev stage-compiler-share --stage'
 if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
     BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
-    sh "$root/tools/stage-compiler-share.sh" "$@" > "$work/logs/share.log" 2>&1; then
+    "$share_bdev" "$@" > "$work/logs/share.log" 2>&1; then
     tail -n 40 "$work/logs/share.log" >&2
     die "stage-compiler-share failed (log: $work/logs/share.log)"
 fi
