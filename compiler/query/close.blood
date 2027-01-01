@@ -2480,11 +2480,21 @@ fn linked_vm_flags<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summarie
 /// `std.rt.pool_block_hint` do not inherit the allocator's internal `BLOOD_*` sanitizer probe.
 fn close_test_process(graph: Vec<ClosedNodeEntry>, proc_ids: Set<blood.link.UnitId>, lins: Vec<blood.ingest.Lineage>) -> Vec<bool> {
     if proc_ids.is_empty() || graph.len() == 0 { return Vec.filled(lins.len(), false) }
-    close_test_reaches(graph, lins, |s: UnitSummary| -> TestReach {
-        if is_rt_process_boundary(s.id) { .Boundary }
-        else if proc_ids.contains(s.id) { .Source }
-        else { .Follow }
-    })
+    close_test_reaches(graph, lins, { s => process_reach(s, proc_ids) })
+}
+
+priv fn process_reach(s: UnitSummary, proc_ids: Set<blood.link.UnitId>) -> TestReach {
+    if is_rt_process_boundary(s.id) { .Boundary }
+    else if proc_ids.contains(s.id) { .Source }
+    else { .Follow }
+}
+
+priv fn callee_close_node(e: CalleeEdge) -> Option<CloseNode> {
+    match e {
+        .Concrete { def } => .Some(.Member { def })
+        .Inst { req } => .Some(.Inst { memo: req.memo })
+        .Runtime => .None
+    }
 }
 
 /// Per-test `engine_bound` bit over `graph`: true when a test reaches any
@@ -2556,15 +2566,8 @@ priv fn close_test_reaches_edges(
         let s = graph[i].summary
         if boundary[i] { continue }
         for e in s.callees {
-            let tn: Option<CloseNode> = match e {
-                .Concrete { def } => .Some(.Member { def })
-                .Inst { req } => .Some(.Inst { memo: req.memo })
-                .Runtime { .. } => .None
-            }
-            if tn is .Some(node) {
-                if by_node.get_cloned(node) is .Some(j) {
-                    if !skip_edge(s, graph[j].summary) { rev[j].push(i) }
-                }
+            if callee_close_node(e) is .Some(node) && by_node.get_cloned(node) is .Some(j) {
+                if !skip_edge(s, graph[j].summary) { rev[j].push(i) }
             }
         }
         for c in s.consts {
@@ -2592,6 +2595,225 @@ pub fn link_reads_process(link: LinkInputs) -> bool {
     for row in link.units { if row.process { let _ = proc_ids.insert(row.id) } }
     for hit in close_test_process(link.graph, proc_ids, tests) { if hit { return true } }
     false
+}
+
+/// Highest-priority, shallowest reachable unit and reason explaining why a test requires native
+/// execution.
+@derive(Eq)
+pub struct HostEffectBlocker {
+    pub callee: str
+    pub reason: str
+}
+
+@derive(Copy)
+priv enum BlockerEdges { All, VmCalls }
+
+/// Per-node step for `find_host_blocker`: `Hard` (rank 1) stops at the end of the current BFS
+/// depth; `Boundary` (rank 2) clears `vm_safe` without descending into its body; `Soft` (rank 3)
+/// records a fallback while still descending so a wrapper does not mask a deeper definite blocker.
+priv enum BlockerStep { Skip, Follow, Hard(str), Boundary(str), Soft(str) }
+
+priv struct RankedBlocker {
+    priv rank: u8
+    priv depth: u64
+    priv blocker: HostEffectBlocker
+}
+
+priv fn blocker_label_before(a: HostEffectBlocker, b: HostEffectBlocker) -> bool {
+    if a.callee.is_empty() != b.callee.is_empty() { return !a.callee.is_empty() }
+    a.callee.cmp(b.callee).then(a.reason.cmp(b.reason)) is .Less
+}
+
+priv fn link_unit_label(
+    link: LinkInputs,
+    row_by_id: Map<blood.link.UnitId, u64>,
+    id: blood.link.UnitId,
+) -> str {
+    let .Some(ri) = row_by_id.get_cloned(id) else { return "" }
+    let row = link.units[ri]
+    let leaf = blood.ingest.vis_label(row.name.label)
+    if !leaf.is_empty() { blood.declared_join(row.name.ns, leaf) } else { row.owner.clone() }
+}
+
+/// Whether `id` is a trusted unconditional `blood.link.RT_HELPERS` entry (excluding conditional
+/// needs such as `RtNeed.TaskBox`, which are not bound in `CloseTarget.runtime`). Callers must
+/// have already filtered out `is_vm_safe_boundary` via `classify_vm_symbol`.
+priv fn is_host_runtime_helper(
+    link: LinkInputs,
+    row_by_id: Map<blood.link.UnitId, u64>,
+    id: blood.link.UnitId,
+) -> bool {
+    let .Symbol { sym } = id else { return false }
+    let .Some(ri) = row_by_id.get_cloned(id) else { return false }
+    let name = link.units[ri].name
+    if name.pkg != "std" || name.ns != "std.rt" { return false }
+    let full = display_name(name)
+    blood.link.rt_need_of(full) is .Some(need)
+        && !blood.link.rt_is_conditional_need(need)
+        && compiler.symbol_hash(compiler.public_symbol(full)) == sym
+}
+
+priv fn record_blocker(
+    mut best: Option<RankedBlocker>,
+    rank: u8,
+    depth: u64,
+    move reason: str,
+    link: LinkInputs,
+    row_by_id: Map<blood.link.UnitId, u64>,
+    id: blood.link.UnitId,
+) {
+    if best is .Some(cur) && (rank > cur.rank || (rank == cur.rank && depth > cur.depth)) { return }
+    let cand = HostEffectBlocker { callee: link_unit_label(link, row_by_id, id), reason }
+    if best is .Some(cur) && rank == cur.rank && depth == cur.depth
+        && !blocker_label_before(cand, cur.blocker)
+    {
+        return
+    }
+    best = .Some(RankedBlocker { rank, depth, blocker: move cand })
+}
+
+priv fn find_host_blocker(
+    link: LinkInputs,
+    by_node: Map<CloseNode, u64>,
+    row_by_id: Map<blood.link.UnitId, u64>,
+    root: u64,
+    edges: BlockerEdges,
+    classify: UnitSummary -> BlockerStep,
+) -> Option<HostEffectBlocker> {
+    let seen = Vec.filled(link.graph.len(), false)
+    let queue: Vec<u64> = [root]
+    seen[root] = true
+    let best: Option<RankedBlocker> = .None
+    let head: u64 = 0
+    let depth: u64 = 0
+    while head < queue.len() {
+        let level_end = queue.len()
+        while head < level_end {
+            let s = link.graph[queue[head]].summary
+            head += 1
+            let (hit, descend): (Option<(u8, str)>, bool) = match classify(s) {
+                .Skip => (.None, false)
+                .Follow => (.None, true)
+                .Hard(reason) => (.Some((1, reason)), false)
+                .Boundary(reason) => (.Some((2, reason)), false)
+                .Soft(reason) => (.Some((3, reason)), true)
+            }
+            if move hit is .Some((rank, reason)) {
+                record_blocker(mut best, rank, depth, move reason, link, row_by_id, s.id)
+            }
+            if !descend { continue }
+            for e in s.callees {
+                let .Some(node) = callee_close_node(e) else { continue }
+                let .Some(j) = by_node.get_cloned(node) else { continue }
+                if seen[j] { continue }
+                let child_id = link.graph[j].summary.id
+                if edges is .VmCalls && is_guarded_park_timeout_ids(s.id, child_id) { continue }
+                seen[j] = true
+                queue.push(j)
+            }
+            if edges is .All {
+                for c in s.consts {
+                    if by_node.get_cloned(.Member { def: c }) is .Some(j) && !seen[j] {
+                        seen[j] = true
+                        queue.push(j)
+                    }
+                }
+            }
+        }
+        if best is .Some(cur) && cur.rank == 1 { break }
+        depth += 1
+    }
+    match move best { .Some(cur) => .Some(move cur.blocker), .None => .None }
+}
+
+priv fn taped_blocker_step(
+    link: LinkInputs,
+    row_by_id: Map<blood.link.UnitId, u64>,
+    s: UnitSummary,
+) -> BlockerStep {
+    if is_vm_string_alloc_boundary(s) { return .Skip }
+    // `linked_vm_flags_many` skips ABI-verified `std.rt.diag_write` (`dbg` and `std.test.expect`).
+    // Skip the symbol here so its native stderr `ccall` does not mask the real blocker.
+    if s.id is .Symbol { sym } && blood.eval.is_vm_diag_write_symbol(sym) { return .Skip }
+    match classify_vm_symbol(s.id) {
+        .Skip => return .Skip
+        .FiberOnly => return .Boundary("fiber-only runtime boundary")
+        .NativeTask => return .Hard("native task pool")
+        .Follow => ()
+    }
+    // Bound runtime roots omit UNIT_FLAG_CCALL in prepare_unit, so checking it first keeps
+    // unbound units ranked as hard ccalls while bound RT_HELPERS stop at the boundary.
+    if (s.flags.bits & UNIT_FLAG_CCALL) != 0 { return .Hard("ccall") }
+    if is_host_runtime_helper(link, row_by_id, s.id) { return .Boundary("host runtime call") }
+    for e in s.callees { if e is .Runtime { return .Soft("host runtime call") } }
+    if (s.flags.bits & UNIT_FLAG_PROCESS) != 0
+        && !(s.id is .Symbol { sym } && is_audited_vm_host_op_helper(sym))
+    {
+        return .Soft("possible host op")
+    }
+    .Follow
+}
+
+/// Finds the highest-priority, shallowest reachable unit in `link.graph` explaining why `test_def`
+/// cannot run on the BIR VM, returning `.None` when `test_def` is absent, VM-eligible, or has no
+/// matching node. Checks ambient process state first (when `process` is `.Used` and
+/// `plan.uses_fibers` is false), then ranks hard blockers (`ccall`, native task pool) ahead of
+/// `vm_safe`-only boundaries (fiber-only boundary, unconditional `RT_HELPERS` host runtime helper,
+/// excluding conditional needs such as `RtNeed.TaskBox`) and fallback
+/// `UNIT_FLAG_PROCESS`/runtime-edge nodes, breaking equal-rank, equal-depth ties by non-empty
+/// callee name then reason. Because `LinkInputs` carries summaries without `CheckedUnit` bodies or
+/// `CloseTarget.runtime`, taped `UNIT_FLAG_PROCESS` nodes are reported conservatively as
+/// `"possible host op"` without re-running `unit_has_vm_host_op`, and `std.rt.diag_write` is
+/// skipped by symbol without re-running `unit_is_vm_diag_write` (an ABI-mismatched
+/// `std.rt.diag_write` returns `.None` when it is the sole blocker, or lets another reachable
+/// blocker be reported instead).
+pub fn link_host_effect_reason(
+    link: LinkInputs,
+    test_def: blood.ingest.Lineage,
+    plan: TestCasePlan,
+    tier: TestTier,
+    process: blood.link.ProcessUse,
+) -> Option<HostEffectBlocker> {
+    let want_proc = process is .Used && !plan.uses_fibers
+    let want_host = tier is .HostEffectful && !plan.runs_in_vm()
+    let n = link.graph.len()
+    if n == 0 || (!want_proc && !want_host) { return .None }
+    let by_node = Map.with_capacity<CloseNode, u64>(n)
+    for i in 0..n { by_node.insert(link.graph[i].node, i) }
+    let root = by_node.get_cloned(.Member { def: test_def }) ?? return .None
+    let row_by_id = Map.with_capacity<blood.link.UnitId, u64>(link.units.len())
+    let proc_ids = Set.new<blood.link.UnitId>()
+    for ri in 0..link.units.len() {
+        let row = link.units[ri]
+        if !row_by_id.contains(row.id) { row_by_id.insert(row.id, ri) }
+        if want_proc && row.process { let _ = proc_ids.insert(row.id) }
+    }
+    if want_proc && !proc_ids.is_empty() {
+        let hit = find_host_blocker(link, by_node, row_by_id, root, .All, { s =>
+            match process_reach(s, proc_ids) {
+                .Boundary => .Skip
+                .Source => .Hard("ambient process state")
+                .Follow => .Follow
+            }
+        })
+        if hit is .Some { return hit }
+    }
+    if !want_host { return .None }
+    if plan.has_tape {
+        find_host_blocker(link, by_node, row_by_id, root, .VmCalls, { s =>
+            taped_blocker_step(link, row_by_id, s)
+        })
+    } else {
+        find_host_blocker(link, by_node, row_by_id, root, .All, { s =>
+            match native_effect_reach(s) {
+                .Boundary => .Skip
+                .Follow => .Follow
+                .Source => if (s.flags.bits & UNIT_FLAG_CCALL) != 0 { .Hard("ccall") }
+                    else if TestTier.from_flags(s.flags.bits) is .HostEffectful { .Soft("host op") }
+                    else { .Soft("runtime call") }
+            }
+        })
+    }
 }
 
 fn cohort_sort_units(mut units: Vec<DevRow>) {

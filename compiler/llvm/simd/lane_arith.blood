@@ -23,7 +23,7 @@ priv fn lane_vec_kind(kind: LaneOpKind) -> bool {
         | LaneOpKind.Alignr | LaneOpKind.Fma | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.PopCount
         | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8 | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress | LaneOpKind.FromBitmask | LaneOpKind.Bitcast
         | LaneOpKind.MulQ15 | LaneOpKind.WrappingMulQ15 | LaneOpKind.MulQ15Add
-        | LaneOpKind.MulQ15Sub | LaneOpKind.SatUsMadd => true
+        | LaneOpKind.MulQ15Sub | LaneOpKind.SatUsMadd | LaneOpKind.Permute | LaneOpKind.AesRound => true
         _ => false
     }
 }
@@ -363,6 +363,85 @@ priv fn lane_shift_inst(op: BirBinOp, scalar: BirScalar) -> str {
     }
 }
 
+/// Whether `fe` targets WebAssembly with SIMD128 enabled on an unsigned sub-32-bit lane
+/// (`u8`/`u16`), where LLVM's `unrollVectorShift` omits zero-extension for non-splat `ISD::SRL`
+/// (llvm/llvm-project#236748). Remove once the minimum supported Clang/LLVM includes that fix.
+priv fn needs_wasm_srl_barrier(fe: FnEmitter, sc: BirScalar) -> bool {
+    target_is_wasm(fe.target)
+        && fe.simd_isa is .WasmSimd128
+        && (sc is .U8 | .U16)
+        && target_crypto_state(fe.target, fe.target_attrs).wasm_simd128
+}
+
+/// Forces one 128-bit WebAssembly vector through an empty `v128` register barrier so SelectionDAG
+/// cannot peek through `BUILD_VECTOR` into an unmasked `i32.shl` when unrolling a non-splat
+/// `u8`/`u16` `lshr` (or a `udiv` folded to `lshr`).
+priv fn emit_wasm_v128_barrier(mut out: str, mut fe: FnEmitter, cvt: str, val: str) -> str {
+    let n = fresh_tmp(mut fe)
+    emit_ir2(
+        mut out, fe,
+        "  %lnb_wb_~n = call ~0 asm \"\", \"=r,0\"(~0 ~1) nounwind willreturn memory(none)\n",
+        n, cvt, val,
+    )
+    "%lnb_wb_$n"
+}
+
+/// Materializes `lv` (`<W x i8>` or `<W x i16>`) through 128-bit `v128` register barriers when
+/// [[needs_wasm_srl_barrier]] holds; returns `lv` unchanged elsewhere. Widths other than 128 bits
+/// (including non-power-of-two `1..=64`) are zero-padded to the smallest power-of-two multiple of
+/// one 128-bit chunk, barriered per live chunk, concatenated, and sliced back to `W`.
+priv fn emit_wasm_srl_barrier(
+    mut out: str, mut fe: FnEmitter, parts: LaneEmit, lv: str,
+) -> str {
+    let w = parts.width.to_u64()
+    if w == 0 || !needs_wasm_srl_barrier(fe, parts.scalar) { return lv.clone() }
+    let t = parts.lane_text
+    let chunk_w: u64 = if parts.scalar is .U8 { 16 } else { 8 }
+    let cvt = "<$chunk_w x $t>"
+    if w == chunk_w { return emit_wasm_v128_barrier(mut out, mut fe, cvt, lv) }
+    let pw = chunk_w
+    while pw < w { pw = pw * 2 }
+    let pvt = "<$pw x $t>"
+    let padded = if w < pw {
+        let vt = "<$w x $t>"
+        let mask: str = "<"
+        for i in 0..pw {
+            if i > 0 { mask.push(", ") }
+            mask.push("i32 ")
+            mask.push_u64(if i < w { i } else { w })
+        }
+        mask.push(">")
+        let n = fresh_tmp(mut fe)
+        emit_ir3(
+            mut out, fe,
+            "  %lnb_wp_~n = shufflevector ~0 ~1, ~0 zeroinitializer, <~2 x i32> ",
+            n, vt, lv, "$pw",
+        )
+        out.push(mask)
+        push_inst_end(mut out, fe)
+        "%lnb_wp_$n"
+    } else {
+        lv.clone()
+    }
+    let joined = if pw == chunk_w {
+        emit_wasm_v128_barrier(mut out, mut fe, cvt, padded)
+    } else {
+        let chunks: Vec<str> = []
+        let off: u64 = 0
+        while off < pw {
+            if off < w {
+                let sl = emit_lane_slice_chunk(mut out, mut fe, pvt, padded, off, chunk_w)
+                chunks.push(emit_wasm_v128_barrier(mut out, mut fe, cvt, sl))
+            } else {
+                chunks.push("zeroinitializer")
+            }
+            off = off + chunk_w
+        }
+        emit_lane_concat_chunks(mut out, mut fe, t, chunk_w, move chunks)
+    }
+    if w < pw { emit_lane_slice_chunk(mut out, mut fe, pvt, joined, 0, w) } else { joined }
+}
+
 /// Lowers a wrapping or checked integer vector shift whose count is a same-block `BirOp.LaneSplat`
 /// of `sh_reg`. Masks (wrap) or range-checks (checked) the scalar count before splatting in the
 /// shift's own block, avoiding vector `icmp` + `@llvm.vector.reduce.or` and keeping the splat in
@@ -493,8 +572,11 @@ pub fn emit_lane_binary_full(mut out: str, mut fe: FnEmitter, parts: LaneEmit, o
                 trap_guard(mut out, mut fe, TrapGuard { cond: "%lnb_doa_$n", bad: "lnb_dot_$n", ok: "lnb_dook_$n" }, "integer_overflow")
             }
             let pref = if sign { "s" } else { "u" }
-            let kind = if op is BirBinOp.IntDivChecked || op is BirBinOp.IntDivNonZero { "div" } else { "rem" }
-            emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, "${pref}${kind}", vt, lv, rv)
+            let is_div = op is BirBinOp.IntDivChecked || op is BirBinOp.IntDivNonZero
+            let kind = if is_div { "div" } else { "rem" }
+            // LLVM folds udiv by power-of-two vectors (1 << s or constants) into non-splat lshr.
+            let dlv = if !sign && is_div { emit_wasm_srl_barrier(mut out, mut fe, parts, lv) } else { lv }
+            emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, "${pref}${kind}", vt, dlv, rv)
             bind_lane_vec(mut out, fe, dst, vt, "%lnb_c_$n", al)
         }
         BirBinOp.ShlWrap | BirBinOp.ShrWrap => {
@@ -502,7 +584,8 @@ pub fn emit_lane_binary_full(mut out: str, mut fe: FnEmitter, parts: LaneEmit, o
             let m1 = lane_splat_const(t, w, "${bit_width(parts.scalar) - 1}")
             emit_ir3(mut out, fe, "  %lnb_shm_~n = and ~0 ~1, ~2\n", n, vt, rv, m1)
             let inst = lane_shift_inst(op, parts.scalar)
-            emit_ir3(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, %lnb_shm_~n\n", n, inst, vt, lv)
+            let slv = if inst == "lshr" { emit_wasm_srl_barrier(mut out, mut fe, parts, lv) } else { lv }
+            emit_ir3(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, %lnb_shm_~n\n", n, inst, vt, slv)
             bind_lane_vec(mut out, fe, dst, vt, "%lnb_c_$n", al)
         }
         BirBinOp.ShlChecked | BirBinOp.ShrChecked | BirBinOp.ShlInRange | BirBinOp.ShrInRange => {
@@ -513,7 +596,8 @@ pub fn emit_lane_binary_full(mut out: str, mut fe: FnEmitter, parts: LaneEmit, o
                 trap_guard(mut out, mut fe, TrapGuard { cond: "%lnb_sha_$n", bad: "lnb_sht_$n", ok: "lnb_shok_$n" }, "shift_out_of_bounds")
             }
             let inst = lane_shift_inst(op, parts.scalar)
-            emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, inst, vt, lv, rv)
+            let slv = if inst == "lshr" { emit_wasm_srl_barrier(mut out, mut fe, parts, lv) } else { lv }
+            emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, inst, vt, slv, rv)
             bind_lane_vec(mut out, fe, dst, vt, "%lnb_c_$n", al)
         }
         BirBinOp.IntAddNoWrap | BirBinOp.IntSubNoWrap | BirBinOp.IntMulNoWrap => {
