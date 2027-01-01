@@ -52,8 +52,6 @@
 #                      needs addchdir_np for llvm-ar cwd and must not shadow host /bin/sh or clang).
 #   BLOOD_HOST_BLOOD   optional same-version host x86_64 blood binary used to cross-compile
 #                      blood-dev natively for linux-arm64 instead of running under qemu-aarch64.
-#   BLOOD_HOST_BDEV    optional host x86_64 blood-dev binary invoked for stage-compiler-share
-#                      for linux-arm64 instead of running the aarch64 blood-dev under qemu-aarch64.
 #   SOURCE_DATE_EPOCH  mtime of every file: canonical decimal integer in 0..8589934591
 #                      (ustar mtime limit enforced by blood-dev stage-compiler-share; default: 0).
 #
@@ -517,27 +515,12 @@ if [ "$cross" = 1 ]; then
             *) die "BLOOD_HOST_BLOOD printed '$hb_ver', expected blood $version ..." ;;
         esac
     fi
-    host_bdev=${BLOOD_HOST_BDEV:-}
-    if [ -n "$host_bdev" ]; then
-        [ -f "$host_bdev" ] && [ ! -L "$host_bdev" ] && [ -x "$host_bdev" ] || die "BLOOD_HOST_BDEV is not an executable regular file: $host_bdev"
-        case $host_bdev in
-            /*) ;;
-            *) host_bdev=$(CDPATH='' cd "$(dirname "$host_bdev")" && pwd)/$(basename "$host_bdev") || die "cannot resolve BLOOD_HOST_BDEV" ;;
-        esac
-        hd_raw=$("$host_bdev" --version 2>&1) || die "BLOOD_HOST_BDEV --version failed"
-        hd_ver=$(printf '%s\n' "$hd_raw" | head -n 1)
-        case $hd_ver in
-            'bdev '* | 'blood-dev '*) ;;
-            *) die "BLOOD_HOST_BDEV printed '$hd_ver', expected bdev ... or blood-dev ..." ;;
-        esac
-    fi
 else
     need strip "install binutils"
     strip_cmd=strip
     qemu_arm=
     run_sysroot=
     host_blood=
-    host_bdev=
 fi
 need strings "install binutils"
 need file "install file"
@@ -591,7 +574,7 @@ resolve_pgo_train_jobs() {
         esac
         _rtj_val=${_rtj_raw#"${_rtj_raw%%[!0]*}"}
         [ -n "$_rtj_val" ] || die "BLOOD_PGO_TRAIN_JOBS must be a positive integer: '$_rtj_raw'"
-        # PoolTasks ignores BLOOD_THREADS above POOL_MAX_SLOTS (4096) and falls back to cpu_count.
+        # Tasks.Live ignores BLOOD_THREADS above POOL_MAX_SLOTS (4096) and falls back to cpu_count.
         if [ "${#_rtj_val}" -gt 4 ] || [ "$_rtj_val" -gt 4096 ]; then
             die "BLOOD_PGO_TRAIN_JOBS must be at most 4096: '$_rtj_raw'"
         fi
@@ -772,7 +755,7 @@ fi
 
 unset BLOOD_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU BLOOD_STD_STORE BLOOD_OBJ_CACHE BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS 2>/dev/null || true
 unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
-unset BLOOD_HOST_BLOOD BLOOD_HOST_BDEV BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
+unset BLOOD_HOST_BLOOD BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
 unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
 export HOME="$work/home" TMPDIR="$work/tmp"
 export BLOOD_CALLS=off BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
@@ -1263,10 +1246,9 @@ printf '  blood-dev  %s\n' "$bdev_first"
 cp "$root/LICENSE" "$root/UNICODE-LICENSE.txt" "$root/THIRD-PARTY-NOTICES.md" "$stage/" || die "cannot stage release docs"
 chmod 0644 "$stage/LICENSE" "$stage/UNICODE-LICENSE.txt" "$stage/THIRD-PARTY-NOTICES.md"
 
-# gate_bdev is always built from this checkout's apps/bdev (never an externally supplied
-# BLOOD_HOST_BDEV, whose version is only prefix-checked and could omit newer gate checks).
+# gate_bdev is always built from this checkout's apps/bdev so share staging and release-check
+# never run an older externally supplied binary.
 gate_bdev=$stage/blood-dev
-share_bdev=$stage/blood-dev
 if [ "$cross" = 1 ]; then
     if [ -n "$host_blood" ]; then
         phase blood-dev 'host compiler builds native host blood-dev for share staging and release-check'
@@ -1285,11 +1267,6 @@ exec "$BLOOD_RELEASE_QEMU" -L "$BLOOD_RELEASE_RUN_SYSROOT" "$BLOOD_RELEASE_STAGE
 RUN_BDEV
         chmod 0755 "$gate_bdev"
     fi
-    if [ -n "$host_bdev" ]; then
-        share_bdev=$host_bdev
-    else
-        share_bdev=$gate_bdev
-    fi
 fi
 set -- stage-compiler-share --stage --root "$root" --version "$version" \
     --share-out "$stage/share" --readme-out "$stage/README.md" --epoch "$epoch"
@@ -1307,7 +1284,7 @@ fi
 phase share 'blood-dev stage-compiler-share --stage'
 if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
     BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
-    "$share_bdev" "$@" > "$work/logs/share.log" 2>&1; then
+    "$gate_bdev" "$@" > "$work/logs/share.log" 2>&1; then
     tail -n 40 "$work/logs/share.log" >&2
     die "stage-compiler-share failed (log: $work/logs/share.log)"
 fi

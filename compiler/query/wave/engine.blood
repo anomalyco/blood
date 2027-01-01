@@ -27,7 +27,7 @@ pub fn PinnedQuery.close(mut r: PinnedQuery) {
 /// after closing active pack mappings, keeping only `r.owner`'s on-disk fence identity.
 /// When any retained table reaches `RELEASE_PAR_MIN` on a multi-worker pool, nested entry
 /// payloads clear in place across the pool and the remaining `Portable` containers drop
-/// concurrently inside one `PoolTasks` scope (leaving non-`Portable` closed `ReadView`
+/// concurrently inside one `Tasks.Live` scope (leaving non-`Portable` closed `ReadView`
 /// maps in `r.cache` to drop on the caller).
 pub fn PinnedQuery.release_heap(mut r: PinnedQuery) {
     r.cache.close()
@@ -37,7 +37,7 @@ pub fn PinnedQuery.release_heap(mut r: PinnedQuery) {
     let big = release_is_big(r)
     let width = if big { dag_pool_width() } else { 1u64 }
     if width >= 2 {
-        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
             release_entries_par(mut r, width)
             release_bulk_par(mut r, domains)
         }
@@ -524,41 +524,13 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
             else { run_wave_seeded(mut cache, mut owner, stage, request, request.scope, request.durable.view_of(), publication, move view, library_checked)? }
         } catch {
             QueryFault.Cache(fault) => {
-                let _ = owner.swap_table([])
-                // Nothing is published yet. Retry independently without any K1 data.
-                let was_seed = cache.seed is .Some(_)
-                let repair = (cache.parent is .Some(_) || was_seed) && publication is .WhenClean
-                let damaged_local_prefix = repair && (fault is .Damaged) && !was_seed &&
-                    !borrowed && !cache.foreign && !cache.read_only &&
-                    (cache.parent is .Some(seal) && seal.image.prefix is .Some(_) &&
-                        opened == .Some(seal))
-                // Never unlink shared toolchain proof packs on damage; reseed or rebuild cold.
-                reset_to_fresh(mut cache, pin, request, mut borrowed, mut reused_cache)
+                let borrow: CacheBorrow = if borrowed { .Borrowed } else { .Local }
+                borrowed = false
+                reused_cache = false
                 seed_parent = false
-                if repair { cache.opened = opened } else { cache.mode = .Cold }
-                let reseeded: Option<QueryRequest> = if damaged_local_prefix {
-                    seed_std(mut cache, mut owner, request)
-                } else { .None }
-                let retry_view = pin_delta(mut owner, .None)?
-                if reseeded is .Some(q) {
-                    try {
-                        run_wave_seeded(
-                            mut cache, mut owner, stage, q, request.scope,
-                            request.durable.view_of(), publication, move retry_view,
-                        )?
-                    } catch {
-                        QueryFault.Cache(_) => {
-                            let _ = owner.swap_table([])
-                            reset_to_fresh(mut cache, pin, request, mut borrowed, mut reused_cache)
-                            cache.opened = opened
-                            let cold = pin_delta(mut owner, .None)?
-                            run_wave(mut cache, mut owner, stage, request, publication, move cold)?
-                        }
-                        _ => ?
-                    }
-                } else {
-                    run_wave(mut cache, mut owner, stage, request, publication, move retry_view)?
-                }
+                recover_cache_wave(
+                    mut cache, mut owner, stage, request, publication, pin, opened, fault, borrow,
+                )?
             }
             _ => ?
         }
@@ -735,6 +707,159 @@ priv fn reset_to_fresh(
     cache.stats.library_changed = lib_changed
     borrowed = false
     reused = false
+}
+
+@derive(Copy, Eq)
+priv enum CacheBorrow { Local, Borrowed }
+
+/// Retry a wave independently after a `QueryFault.Cache`, shared by [[run_query_resident]] and
+/// [[repair_trusted_session]]. `.WhenClean` with a parent or seed retains `opened` so
+/// `engine_install` can replace the damaged seal (reseeding a damaged local `StdPrefix` cache
+/// once without unlinking shared toolchain proof packs); `.ReadOnly` and parentless waves fall
+/// back to `.Cold`.
+priv fn recover_cache_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(
+    mut cache: Cache,
+    mut owner: blood.store_v2.Session,
+    stage: S,
+    request: QueryRequest,
+    publication: Publication,
+    pin: CacheStamp,
+    opened: Option<QueryIndex>,
+    fault: CacheFault,
+    borrow: CacheBorrow,
+) -> Wave needs { std.sys.Fs } fails { QueryFault } {
+    let _ = owner.swap_table([])
+    let was_seed = cache.seed is .Some(_)
+    let repair = (cache.parent is .Some(_) || was_seed) && publication is .WhenClean
+    let damaged_local_prefix = repair && (fault is .Damaged) && !was_seed &&
+        borrow is .Local && !cache.foreign && !cache.read_only &&
+        (cache.parent is .Some(seal) && seal.image.prefix is .Some(_) &&
+            opened == .Some(seal))
+    let dropped_borrow = false
+    let dropped_reuse = false
+    // Never unlink shared toolchain proof packs on damage; reseed or rebuild cold.
+    reset_to_fresh(mut cache, pin, request, mut dropped_borrow, mut dropped_reuse)
+    if repair { cache.opened = opened } else { cache.mode = .Cold }
+    let reseeded: Option<QueryRequest> = if damaged_local_prefix {
+        seed_std(mut cache, mut owner, request)
+    } else { .None }
+    let retry_view = pin_delta(mut owner, .None)?
+    if reseeded is .Some(q) {
+        try {
+            run_wave_seeded(
+                mut cache, mut owner, stage, q, request.scope,
+                request.durable.view_of(), publication, move retry_view,
+            )?
+        } catch {
+            QueryFault.Cache(_) => {
+                let _ = owner.swap_table([])
+                reset_to_fresh(mut cache, pin, request, mut dropped_borrow, mut dropped_reuse)
+                cache.opened = opened
+                let cold = pin_delta(mut owner, .None)?
+                run_wave(mut cache, mut owner, stage, request, publication, move cold)?
+            }
+            _ => ?
+        }
+    } else {
+        run_wave(mut cache, mut owner, stage, request, publication, move retry_view)?
+    }
+}
+
+/// Copy `request` metadata without cloning `request.scope` (which `QuerySession.reader.scope`
+/// already retains) so a session that trusted sealed roots can rebuild once if a later required
+/// evidence read hits a damaged memo leaf or block.
+priv fn repair_request_template(request: QueryRequest) -> QueryRequest {
+    QueryRequest {
+        proofs: request.proofs.clone(),
+        index: request.index,
+        durable: request.durable.clone(),
+        upstream: request.upstream,
+        collect_dependencies: request.collect_dependencies,
+        profile: request.profile,
+        copy_answers: request.copy_answers,
+        access_units: .Retain,
+        workers: request.workers,
+        cache_dir: request.cache_dir.clone(),
+        borrow_dir: request.borrow_dir.clone(),
+        std_proof_dir: request.std_proof_dir.clone(),
+        staged_genesis: .None,
+        staged_from: request.staged_from,
+        checkout: request.checkout,
+        catalog: request.catalog,
+        mode: request.mode,
+        backing_access: request.backing_access,
+        sync: request.sync,
+        domains: request.domains,
+        ban: request.ban,
+        scope: .Roots([]),
+        parameters: request.parameters.clone(),
+    }
+}
+
+/// Rebuild `cs` once through [[recover_cache_wave]] when a required evidence read hits
+/// `QueryFault.Cache` on a session that skipped root leaf reads via `wave.trusted_roots`.
+/// Committed clean `.WhenClean` sessions reinstall the repaired seal via [[engine_install]]
+/// without advancing the store head; `.ReadOnly` sessions rebuild `.Cold` with zero disk writes.
+priv fn repair_trusted_session(
+    mut cs: QuerySession, fault: CacheFault,
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if cs.released is .Some(_) || cs.reader.wave.trusted_root_count == 0 { return false }
+    let .Some(req) = std.mem.replace<Option<QueryRequest>>(mut cs.repair_request, .None) else {
+        return false
+    }
+    let pin = cs.result.evaluated
+    if CacheStamp.of(cs.reader.owner) != pin || cs.reader.owner.owner() != cs.result.owner {
+        fail QueryFault.Source(.Superseded)
+    }
+    req.scope = cs.reader.scope.clone()
+    let publication = cs.reader.wave.publication
+    let opened = cs.reader.cache.opened
+    let borrow: CacheBorrow = if cs.reader.cache.foreign { .Borrowed } else { .Local }
+    cs.reader.cache_reusable = false
+    cs.close_cache_writable = false
+    let t_wave = std.rt.monotonic_ns()
+    let wave = try {
+        recover_cache_wave(
+            mut cs.reader.cache, mut cs.reader.owner, QueryStage<WaveRecorder> {},
+            req, publication, pin, opened, fault, borrow,
+        )?
+    } catch {
+        err => { release_invalid_session(mut cs); fail err }
+    }
+    let _ = cs.reader.owner.swap_table([])
+    if wave.pending.len() != 0 { release_invalid_session(mut cs); fail QueryFault.Unsettled }
+    let clean = wave.issues.len() == 0
+    let sealed = clean && wave.gap is .None
+    let t_wave_end = std.rt.monotonic_ns()
+    cs.reader.cache.stats.seal_hit = false
+    let t_install = std.rt.monotonic_ns()
+    let committed = cs.result.owner == pin.fence && cs.reader.owner.owner() == pin.fence
+    let did_install = false
+    if publication is .WhenClean && sealed && committed && cs.reader.cache.mode is .Incremental {
+        engine_install(mut cs.reader.cache, req, pin.fence, mut wave)
+        did_install = true
+    }
+    cache_clear_anchor_pages(mut cs.reader.cache)
+    let install_ok = cs.reader.cache.stats.install_fault is .None &&
+        cs.reader.cache.stats.install_failures == 0
+    cs.reader.cache_reusable = did_install && install_ok
+    cs.reader.links = Map.new()
+    cs.reader.members = Map.new()
+    cs.closed_full = Map.new()
+    cs.closed_batch = Map.new()
+    let stats = cs.reader.cache.stats
+    stats.wave_ns = t_wave_end - t_wave
+    stats.install_ns = std.rt.monotonic_ns() - t_install
+    stats.work = stats.work.with_reads(cs.reader.owner.reads())
+    cs.result.issues = std.mem.replace(mut wave.issues, [])
+    cs.result.stats = stats
+    cs.result.replayed_from = .None
+    cs.reader.wave = move wave
+    cs.close_cache_writable =
+        owns_writable_local_seal(cs.reader, publication, cs.result, cs.cache_dir) &&
+        install_ok && cs.reader.cache.dirty.len() == 0
+    if cs.result.issues.len() != 0 { enrich_undeclared_dot_issues(mut cs) }
+    true
 }
 
 priv fn access_only_roots(scope: QueryScope) -> bool {

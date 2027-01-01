@@ -463,47 +463,12 @@ priv fn cse_build_child_mem(m: backend.ir.Module, f: backend.ir.Func, cfg: backe
     out
 }
 
-priv fn cse_term_targets(f: backend.ir.Func, blk: backend.ir.BlockId, target: backend.ir.BlockId) -> bool {
-    let .Some(tid) = f.block_term(blk) else { return false }
-    if tid.idx() >= f.insts.len() { return false }
-    let ti = f.insts[tid.idx()]
-    let ne = f.edges.len()
-    match ti.op {
-        .Jump => {
-            let ei = ti.a.to_u64()
-            ei < ne && f.edges[ei].target.id == target.id
-        }
-        .BrIf => {
-            let eb = ti.b.to_u64()
-            let ec = ti.c.to_u64()
-            (eb < ne && f.edges[eb].target.id == target.id) ||
-                (ec < ne && f.edges[ec].target.id == target.id)
-        }
-        .Switch => {
-            let swi = ti.b.to_u64()
-            if swi >= f.switches.len() { return false }
-            let de = f.switches[swi].default_edge.idx()
-            if de < ne && f.edges[de].target.id == target.id { return true }
-            let nc = f.switches[swi].cases.len()
-            for ci in 0..nc {
-                let ei = f.switches[swi].cases[ci].edge.idx()
-                if ei < ne && f.edges[ei].target.id == target.id { return true }
-            }
-            false
-        }
-        _ => false,
+priv fn cse_ensure_unreach_scrubbed(mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, mut js: CseJoinState) {
+    if js.scrubbed_unreach { return }
+    js.scrubbed_unreach = true
+    if cfg.rpo.len() < f.blocks.len() {
+        let _ = opt_scrub_unreachable(mut f, cfg)
     }
-}
-
-priv fn cse_has_unreach_pred(f: backend.ir.Func, cfg: backend.ir.FlowGraph, target: backend.ir.BlockId) -> bool {
-    let nb = f.blocks.len()
-    if cfg.rpo.len() >= nb { return false }
-    for bi in 0..nb {
-        let b = backend.ir.BlockId.from_idx(bi)
-        if cfg.is_reachable(b) { continue }
-        if cse_term_targets(f, b, target) { return true }
-    }
-    false
 }
 
 priv fn cse_row_find_join_entry(arena: CseMemArena, rid: u32, loc: MemLoc, h: u32, ty: backend.ir.Ty) -> Option<CseMemEntry> {
@@ -530,7 +495,6 @@ priv fn cse_collect_join_cands(f: backend.ir.Func, cfg: backend.ir.FlowGraph, li
     js.pred_blks.clear()
     js.pred_rids.clear()
     js.vals.clear()
-    js.unreach_state = 0
     if child.id == f.entry.id { return }
     let chi = child.idx()
     // Join candidates are cleared when leaving `child`, so only blocks that
@@ -614,6 +578,7 @@ priv fn cse_collect_join_cands(f: backend.ir.Func, cfg: backend.ir.FlowGraph, li
         js.vals.push(backend.ir.Val { id: v0 })
         let same_val = true
         let any_lost = e0.src_tbaa_lost
+        let any_lc = (e0.flags & CSE_ENT_LOOP_CARRIED) != 0
         let fl_mask: u8 = if (e0.flags & CSE_ENT_FROM_LOAD) != 0 { 1 } else { 0 }
         let ok = for pi in 1..nup {
             let .Some(o) = cse_row_find_join_entry(arena, js.pred_rids[pi], e0.loc, e0.hash, e0.ty) else {
@@ -627,6 +592,7 @@ priv fn cse_collect_join_cands(f: backend.ir.Func, cfg: backend.ir.FlowGraph, li
             if vi != v0 { same_val = false }
             if !cse_tbaa_meet(mut tm, o.loc.tbaa, (o.flags & CSE_ENT_TBAA_FILTERED) != 0) { break false }
             if (o.flags & CSE_ENT_FROM_LOAD) != 0 { fl_mask = fl_mask | (one << pi).to_u8() }
+            if (o.flags & CSE_ENT_LOOP_CARRIED) != 0 { any_lc = true }
             if o.src_tbaa_lost { any_lost = true }
             js.vals.push(backend.ir.Val { id: vi })
         } else {
@@ -637,10 +603,11 @@ priv fn cse_collect_join_cands(f: backend.ir.Func, cfg: backend.ir.FlowGraph, li
             continue
         }
         let cloc = e0.loc
-        if tm == .Mixed { cloc.tbaa = 0 }
+        if tm == .Mixed || any_lost { cloc.tbaa = 0 }
         let cfl: u8 = (if tm is .Filtered(_) { CSE_JC_TBAA_FILTERED } else { 0 }) |
             (if tm == .Mixed || any_lost { CSE_JC_MIXED_TBAA } else { 0 }) |
-            (if same_val { CSE_JC_SAME_VAL } else { 0 })
+            (if same_val { CSE_JC_SAME_VAL } else { 0 }) |
+            (if any_lc { CSE_JC_LOOP_CARRIED } else { 0 })
         js.cands.push(CseJoinCand {
             loc: cloc,
             hash: e0.hash,
@@ -650,6 +617,52 @@ priv fn cse_collect_join_cands(f: backend.ir.Func, cfg: backend.ir.FlowGraph, li
             from_load_mask: fl_mask,
             flags: cfl,
         })
+    }
+}
+
+// Builds the row entry for a join candidate value (either a seeded same-value
+// candidate or a materialized join-load hit), preserving TBAA, FROM_LOAD, and
+// loop-carried flags. Returns `.None` if a TBAA-filtered candidate lost its tag.
+priv fn cse_join_cand_entry(m: backend.ir.Module, c: CseJoinCand, val: backend.ir.Val) -> Option<CseMemEntry> {
+    let mixed = (c.flags & CSE_JC_MIXED_TBAA) != 0
+    let lost = mixed && c.from_load_mask != 0
+    let loc = c.loc
+    if mixed { loc.tbaa = 0 }
+    let filtered = (c.flags & CSE_JC_TBAA_FILTERED) != 0
+    if filtered && loc.tbaa == 0 { return .None }
+    let tbaa_const = loc.tbaa != 0 && m.has_tbaa() && m.tbaa_is_const(loc.tbaa)
+    let efl: u8 = (if c.from_load_mask != 0 { CSE_ENT_FROM_LOAD } else { 0 }) |
+        (if filtered { CSE_ENT_TBAA_FILTERED } else { 0 }) |
+        (if (c.flags & CSE_JC_LOOP_CARRIED) != 0 { CSE_ENT_LOOP_CARRIED } else { 0 }) |
+        (if tbaa_const { CSE_ENT_TBAA_CONST } else { 0 })
+    .Some(CseMemEntry {
+        loc,
+        val,
+        hash: c.hash,
+        ty: c.ty,
+        flags: efl,
+        next: CSE_IDX_NONE,
+        fill_byte: 0,
+        src_tbaa_lost: lost,
+    })
+}
+
+// Seeds `CSE_JC_SAME_VAL` candidates (which need no new block param) into
+// `crid` so dominated blocks and downstream joins can reuse them.
+priv fn cse_seed_same_val_cands(m: backend.ir.Module, f: backend.ir.Func, js: CseJoinState, mut arena: CseMemArena, mut crid: u32) {
+    let nc = js.cands.len()
+    for ci in 0..nc {
+        let c = js.cands[ci]
+        if (c.flags & CSE_JC_SAME_VAL) == 0 { continue }
+        let vs = c.vals_start.to_u64()
+        if vs >= js.vals.len() { continue }
+        let v0 = cse_res_id(f, js.vals[vs].id)
+        if v0 == backend.ir.NONE { continue }
+        let .Some(ent) = cse_join_cand_entry(m, c, backend.ir.Val { id: v0 }) else { continue }
+        if crid != backend.ir.NONE && cse_row_match_join(f, arena, crid, ent, v0) != .Miss {
+            continue
+        }
+        cse_row_push(mut arena, mut crid, ent)
     }
 }
 
@@ -709,7 +722,49 @@ priv fn cse_invalidate_join_cands(m: backend.ir.Module, f: backend.ir.Func, ai: 
     if w < nc { js.cands.truncate(w) }
 }
 
-priv fn cse_lookup_join_load(mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, blk: backend.ir.BlockId, iid: backend.ir.InstId, inst: backend.ir.Inst, loc: MemLoc, h: u32, mut js: CseJoinState) -> bool {
+// Clears TBAA on join candidates referencing `cleared_vid` after an ordinary
+// row-load hit clears that source load's tag. Filtered candidates keep
+// `CSE_JC_TBAA_FILTERED` with `tbaa = 0` so later lookups reject them;
+// unfiltered candidates with another `FROM_LOAD` arm become `CSE_JC_MIXED_TBAA`
+// so a later hit also clears the remaining arm tags.
+priv fn cse_join_clear_val_tbaa(f: backend.ir.Func, mut js: CseJoinState, cleared_vid: u32) {
+    if cleared_vid == backend.ir.NONE { return }
+    let nc = js.cands.len()
+    let nup = js.pred_blks.len()
+    let nvals = js.vals.len()
+    let one: u64 = 1
+    for ci in 0..nc {
+        let c = js.cands[ci]
+        if c.loc.tbaa == 0 { continue }
+        let hit = c.mat_val.is_some() && cse_res_id(f, c.mat_val.id) == cleared_vid
+        let has_other_fl = false
+        if c.from_load_mask != 0 {
+            let vs = c.vals_start.to_u64()
+            for pi in 0..nup {
+                if (c.from_load_mask & (one << pi).to_u8()) != 0 {
+                    if vs + pi < nvals && cse_res_id(f, js.vals[vs + pi].id) == cleared_vid {
+                        hit = true
+                    } else {
+                        has_other_fl = true
+                    }
+                }
+            }
+        }
+        if !hit { continue }
+        js.cands[ci].loc.tbaa = 0
+        if has_other_fl && (c.flags & CSE_JC_TBAA_FILTERED) == 0 {
+            js.cands[ci].flags = c.flags | CSE_JC_MIXED_TBAA
+        }
+    }
+}
+
+@derive(Copy)
+priv enum CseJoinHit {
+    Miss,
+    Hit { cand_idx: u64, val: backend.ir.Val, push: bool, cleared_tbaa: bool },
+}
+
+priv fn cse_lookup_join_load(mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, blk: backend.ir.BlockId, iid: backend.ir.InstId, inst: backend.ir.Inst, loc: MemLoc, h: u32, mut js: CseJoinState) -> CseJoinHit {
     let nc = js.cands.len()
     let hit: u64 = for ci in 0..nc {
         let c = js.cands[ci]
@@ -721,7 +776,7 @@ priv fn cse_lookup_join_load(mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, 
     } else {
         nc
     }
-    if hit >= nc { return false }
+    if hit >= nc { return .Miss }
     let cand = js.cands[hit]
     let res = backend.ir.Val { id: inst.res }
     let nup = js.pred_blks.len()
@@ -734,17 +789,19 @@ priv fn cse_lookup_join_load(mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, 
             same_v = cand.mat_val
         } else if (cand.flags & CSE_JC_SAME_VAL) != 0 {
             let sv = f.resolve(js.vals[vs])
-            if sv.is_none() || sv.id == inst.res { return false }
+            if sv.is_none() || sv.id == inst.res { return .Miss }
             same_v = sv
         } else {
-            if js.joins_done >= CSE_JOIN_CAP { return false }
-            if f.blocks[blk.idx()].params.len() >= 60000 { return false }
-            if js.unreach_state == 0 {
-                js.unreach_state = if cse_has_unreach_pred(f, cfg, blk) { 2 } else { 1 }
-            }
-            if js.unreach_state == 2 { return false }
+            if js.joins_done >= CSE_JOIN_CAP { return .Miss }
+            if f.blocks[blk.idx()].params.len() >= 60000 { return .Miss }
             need_mat = true
         }
+    }
+    // Fail closed before mutating TBAA or IR when a non-droppable load cannot
+    // clear MEM_DROPPABLE on every FROM_LOAD arm (for example, a block param).
+    if !inst.is_mem_droppable() && cand.from_load_mask != 0 &&
+        !cse_join_can_clear_droppable(f, js.vals, vs, nup, cand.from_load_mask, inst.res) {
+        return .Miss
     }
     // Resolve and clear FROM_LOAD source tags atomically after all bail-outs
     // and before materializing a block param or calling `replace_val`.
@@ -752,11 +809,12 @@ priv fn cse_lookup_join_load(mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, 
         ((cand.flags & CSE_JC_MIXED_TBAA) != 0 || (cand.loc.tbaa != 0 && cand.loc.tbaa != loc.tbaa))
     if need_clear_tbaa && cand.from_load_mask != 0 {
         if !cse_clear_join_load_tbaa(mut f, js.vals, vs, nup, cand.from_load_mask, inst.res) {
-            return false
+            return .Miss
         }
     }
-    if owns {
-        let out_v = if need_mat {
+    let out_v = if owns {
+        let v = if need_mat {
+            cse_ensure_unreach_scrubbed(mut f, cfg, mut js)
             let pv = f.add_param(blk, cand.ty)
             for pi in 0..nup {
                 let pr = js.pred_blks[pi]
@@ -770,7 +828,14 @@ priv fn cse_lookup_join_load(mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, 
         } else {
             same_v
         }
-        f.replace_val(res, out_v)
+        f.replace_val(res, v)
+        v
+    } else if cand.mat_val.is_some() {
+        cand.mat_val
+    } else if (cand.flags & CSE_JC_SAME_VAL) != 0 && vs < js.vals.len() {
+        f.resolve(js.vals[vs])
+    } else {
+        backend.ir.Val.none()
     }
     if need_clear_tbaa {
         let all: u8 = 0xFF
@@ -787,7 +852,7 @@ priv fn cse_lookup_join_load(mut f: backend.ir.Func, cfg: backend.ir.FlowGraph, 
         }
     }
     f.kill_inst(iid)
-    true
+    .Hit { cand_idx: hit, val: out_v, push: owns, cleared_tbaa: need_clear_tbaa }
 }
 
 priv const CSE_PRE_MAX_PREDS: u64 = 4
@@ -853,7 +918,6 @@ priv fn cse_pre_collect_preds(f: backend.ir.Func, flow: backend.ir.FlowGraph, li
     let npc = ps.len()
     js.pred_blks.clear()
     js.pred_rids.clear()
-    js.unreach_state = 0
     let one: u64 = 1
     let no_mp_mask: u8 = 0
     let exit_mask: u8 = 0
@@ -957,21 +1021,16 @@ priv fn cse_pre_hoist_load(mut f: backend.ir.Func, flow: backend.ir.FlowGraph, d
     let mp = js.pred_blks[miss_pi]
     let .Some(mp_edge) = cse_pre_sole_jump_edge(f, mp, blk) else { return false }
     let clear_drop = !inst.is_mem_droppable()
-    if clear_drop {
-        for pi in 0..nup {
-            if pi == miss_pi || (fl_mask & (one << pi).to_u8()) == 0 { continue }
-            let vid = js.vals[pi].id
-            if vid == inst.res { continue }
-            // Skip if an earlier join/PRE redirected this source load to a block param.
-            if cse_direct_load_id(f, vid).is_none() { return false }
+    if clear_drop && fl_mask != 0 {
+        let all: u8 = 0xFF
+        let check_mask = fl_mask & (all ^ (one << miss_pi).to_u8())
+        // Skip if an earlier join/PRE redirected a source load to a block param.
+        if !cse_join_can_clear_droppable(f, js.vals, 0, nup, check_mask, inst.res) {
+            return false
         }
     }
     let mp_ptr = cse_pre_ptr_in_pred(f, dt, join, mp, mp_edge, inst.a, load_idx)
     if mp_ptr.is_none() { return false }
-    if js.unreach_state == 0 {
-        js.unreach_state = if cse_has_unreach_pred(f, flow, blk) { 2 } else { 1 }
-    }
-    if js.unreach_state == 2 { return false }
     if clear_tbaa && fl_mask != 0 {
         if !cse_clear_join_load_tbaa(mut f, js.vals, 0, nup, fl_mask, inst.res) {
             return false
@@ -986,6 +1045,7 @@ priv fn cse_pre_hoist_load(mut f: backend.ir.Func, flow: backend.ir.FlowGraph, d
         f.set_tbaa(new_iid, loc.tbaa)
     }
     f.insert_before_term(mp, new_iid)
+    cse_ensure_unreach_scrubbed(mut f, flow, mut js)
     let pv = f.add_param(blk, inst.ty)
     for pi in 0..nup {
         let pr = js.pred_blks[pi]
@@ -1057,7 +1117,7 @@ priv fn cse_run_load_pre(mut f: backend.ir.Func, flow: backend.ir.FlowGraph, dt:
             if inst.op == .Load {
                 if (inst.flags & backend.ir.MEM_VOLATILE) != 0 { break }
                 let hoisted = cse_pre_hoist_load(mut f, flow, dt, ai, arena, join, iid, inst, idx, mut js)
-                if js.joins_done >= CSE_JOIN_CAP || js.unreach_state == 2 { break }
+                if js.joins_done >= CSE_JOIN_CAP { break }
                 if !hoisted && inst.may_trap() { break }
                 continue
             }
@@ -1067,5 +1127,4 @@ priv fn cse_run_load_pre(mut f: backend.ir.Func, flow: backend.ir.FlowGraph, dt:
     js.pred_blks.clear()
     js.pred_rids.clear()
     js.vals.clear()
-    js.unreach_state = 0
 }

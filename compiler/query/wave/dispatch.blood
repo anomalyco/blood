@@ -29,7 +29,7 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
     while f.at[band] < f.bands[band].len() && tasks.len() < tile {
         let i = f.bands[band][f.at[band]]
         let p = f.index.keys_view()[i]
-        if wave.remat_units.contains(p) {
+        if wave.remat_units.len() != 0 && wave.remat_units.contains(p) {
             f.at[band] += 1
             if !wave.dropped_units.contains(p) {
                 f.finish_remat_waiters(mut wave, p)?
@@ -38,7 +38,10 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
             }
             continue
         }
-        if wave.computed.contains(p) || f.todo[i].kind is .Dropped { f.at[band] += 1; continue }
+        if f.todo[i].kind is .Dropped || frontier_claim_settled(f, wave, i) {
+            f.at[band] += 1
+            continue
+        }
         // A mounted std prefix answers before any worker claim. Replay is
         // cold-only and the task still runs through the same admission path.
         if !f.todo[i].started && replay_std(mut cache, mut wave, p)? { f.at[band] += 1; continue }
@@ -451,7 +454,7 @@ priv fn frontier_wait(mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.s
                         f.drop_speculative(wave, i)?
                         return
                     }
-                    f.enqueue_remat(mut wave, dep, i, depth)
+                    frontier_enqueue_remat(mut f, mut wave, dep, i, depth)
                     continue
                 }
                 if dep.subject is .Member(id) && wave.removed.contains(id) { fail QueryFault.Read(.Inconsistent) }
@@ -488,11 +491,11 @@ priv fn frontier_wait(mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.s
 
 priv fn frontier_ticket<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut scope: blood.store_v2.Session.ReadScope, mut wave: Wave, stage: S, p: blood_core.Product, move t: Ticket) needs { std.sys.Fs } fails { QueryFault } {
     let i = f.index.get_cloned(p) ?? fail QueryFault.Invalid
-    if wave.remat_units.contains(p) {
+    if wave.remat_units.len() != 0 && wave.remat_units.contains(p) {
         frontier_remat_ticket(mut f, mut cache, mut owner, mut scope, mut wave, i, p, move t)?
         return
     }
-    if wave.computed.contains(p) { fail QueryFault.Invalid }
+    if frontier_claim_settled(f, wave, i) { fail QueryFault.Invalid }
     let spec = !(f.todo[i].kind is .Demanded)
     if spec {
         if t.gap is .Some(_) {
@@ -525,14 +528,16 @@ priv fn frontier_ticket<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier,
             let unit_drop = if wave.access_units is .OnDemand && p.phase is .Access &&
                 f.has_instance_reader(i)
             { UnitDrop.Keep } else { UnitDrop.Allow }
+            let comp_before = wave.computed.len()
             accept_ticket(
                 mut cache, mut wave, p, move proposal, move pre, mut f.saved, saved_mode,
                 unit_drop,
             )?
+            let settled = frontier_note_settled(mut f, wave, i, p, comp_before)
             cache.stats.work.pool_ready += 1
             let band = frontier_band(p.phase)
             cache.stats.phases[band].ready += 1
-            if wave.computed.contains(p) && hints.len() != 0 {
+            if settled && hints.len() != 0 {
                 let at = frontier_fence(owner, wave).head
                 let t0 = cache.stats.prof.now()
                 if cache.parent is .Some(_) {
@@ -627,10 +632,10 @@ priv fn frontier_work(mut stats: QueryStats, phase: blood_core.Phase, t: Ticket)
 /// is already inside `replay_ns` on every path reachable from admission).
 @derive(Copy)
 priv struct AcceptSpan {
-    start_ns: u64
-    replay_ns: u64
-    reader_ns: u64
-    producer_ns: u64
+    priv start_ns: u64
+    priv replay_ns: u64
+    priv reader_ns: u64
+    priv producer_ns: u64
 }
 
 priv fn accept_span_start(stats: QueryStats, start_ns: u64) -> AcceptSpan {
@@ -713,36 +718,105 @@ priv fn trace_round(mut t: ProfileTrace, stall: bool, band: u64, tasks: u64, gro
     t.top[j] = FrontierSpan { idx, stall, band, tasks, groups: groups.len(), ns, ring }
 }
 
+/// Dense-or-sparse map from `ReadyFrontier.todo` index to position in `frontier_ready_sinks`'s
+/// `live` slice (`u32.MAX` marks absent in the dense array).
+priv enum LiveClaimIndex {
+    Dense { base: u64, slots: Vec<u32> }
+    Sparse(Map<u64, u64>)
+}
+
+@inline
+priv fn live_claim_pos(idx: LiveClaimIndex, claim: u64) -> Option<u64> {
+    match idx {
+        .Dense { base, slots } => {
+            if claim < base { return .None }
+            let off = claim - base
+            if off >= slots.len() { return .None }
+            let pos = slots[off]
+            if pos == std.u32.MAX { .None } else { .Some(pos.to_u64()) }
+        }
+        .Sparse(map) => map.get_cloned(claim)
+    }
+}
+
 /// Sink components of the *actual* wait graph: every member waits only on
 /// another member, so no other claim can settle one and only the fixed-point
 /// solver can. Never a merely blocked root or a tentative peer site.
 priv fn frontier_ready_sinks(f: ReadyFrontier, wave: Wave) -> Vec<QueryGroup> fails { QueryFault } {
+    let total = f.todo.len()
+    let base = f.first
+    if base >= total { return [] }
     let keys = f.index.keys_view()
     // Dropped and isolated (`needs == 0 && readers.len() == 0`) claims carry no
-    // incident wait edges; discard them before probing `wave.computed` without
-    // changing `deps`, Tarjan emission order, or returned sinks.
+    // incident wait edges; discard them before checking settlement without
+    // changing the CSR, Tarjan emission order, or returned sinks.
     let live = [
-        i for i in f.first..f.todo.len()
+        i for i in base..total
         if (f.todo[i].needs != 0 || f.todo[i].readers.len() != 0) &&
             !(f.todo[i].kind is .Dropped) &&
-            !wave.computed.contains(keys[i])
+            !frontier_claim_settled(f, wave, i)
     ]
-    let deps = Map.new<u64, Vec<u64>>()
-    for n in live { for i in f.todo[n].readers { deps.push_entry(i, n) } }
-    let groups = components(deps, live)
+    let n = live.len()
+    if n < 2 { return [] }
+    let span = total - base
+    let idx: LiveClaimIndex = if n < std.u32.MAX.to_u64() && span <= n * 16 + 4096 {
+        let slots: Vec<u32> = Vec.filled(span, std.u32.MAX)
+        for v in 0..n { slots[live[v] - base] = v.to_u32() }
+        .Dense { base, slots }
+    } else {
+        let map: Map<u64, u64> = Map.with_capacity(n)
+        for v in 0..n { map.insert(live[v], v) }
+        .Sparse(move map)
+    }
+    // Build the `reader -> provider` CSR directly in ascending `live` provider order, matching
+    // `components(deps, live)` without per-claim `Vec`s, a `Map<u64, Vec<u64>>`, or singleton SCCs.
+    let deg: Vec<u64> = Vec.filled(n, 0u64)
+    for v in 0..n {
+        for r in f.todo[live[v]].readers.view_of() {
+            if live_claim_pos(idx, r) is .Some(u) { deg[u] += 1 }
+        }
+    }
+    let edge_start: Vec<u64> = Vec.with_capacity(n + 1)
+    let cursor: Vec<u64> = Vec.with_capacity(n)
+    let edges: u64 = 0
+    for u in 0..n {
+        edge_start.push(edges)
+        cursor.push(edges)
+        edges += deg[u]
+    }
+    edge_start.push(edges)
+    let edge_targets: Vec<u64> = Vec.filled(edges, 0u64)
+    for v in 0..n {
+        for r in f.todo[live[v]].readers.view_of() {
+            if live_claim_pos(idx, r) is .Some(u) {
+                edge_targets[cursor[u]] = v
+                cursor[u] += 1
+            }
+        }
+    }
+    let sccs = compiler.csr_sccs(edge_start.view_of(), edge_targets.view_of())
+    let count = sccs.at.len() - 1
     let sinks: Vec<QueryGroup> = []
-    for ids in groups {
-        if ids.len() < 2 { continue }
-        let inside = Set.new<u64>()
-        for i in ids { let _ = inside.insert(i) }
+    for c in 0..count {
+        let lo = sccs.at[c]
+        let hi = sccs.at[c + 1]
+        if hi - lo < 2 { continue }
         let ready = true
-        for i in ids {
-            if wave.computed.contains(f.index.keys_view()[i]) { ready = false; break }
-            let .Some(sites) = deps.get_view(i) else { fail QueryFault.Invalid }
-            for j in sites.view_of() { if !inside.contains(j) { ready = false; break } }
+        for k in lo..hi {
+            let u = sccs.members[k]
+            let es = edge_start[u]
+            let ee = edge_start[u + 1]
+            if es == ee { fail QueryFault.Invalid }
+            for e in es..ee {
+                if sccs.comp[edge_targets[e]] != c { ready = false; break }
+            }
+            if !ready { break }
         }
         if !ready { continue }
-        let members = [f.index.keys_view()[i] for i in ids]
+        let ids: Vec<u64> = Vec.with_capacity(hi - lo)
+        for k in lo..hi { ids.push(live[sccs.members[k]]) }
+        ids.sort()
+        let members = [keys[i] for i in ids]
         sinks.push(QueryGroup { members })
     }
     sinks
@@ -1085,10 +1159,19 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
             frontier_stall(mut f, mut cache, mut owner, mut wave, stage)?
             if wave.bake.mode is .Workspace && wave.deferred.len() != 0 { woken_bakes_dirty = true }
         } else if questions.len() != 0 {
-            let explicit_sealed = wave.sealed_bakes is .ExplicitRoots && cache.dirty.len() == 0
+            let explicit_sealed = wave.sealed_bakes is .ExplicitRoots &&
+                ancestor_trust_dirty_ok(cache, wave)
             let ws_clean = wave.ws_access is .Some(_) && !wave_is_dirty(wave) && wave.gap is .None
+            // On `.WhenClean` `ExplicitRoots` waves, `subset_roots` defers woken non-`.Access`
+            // phases into `wave.deferred` right after inserting them into `wave.invalidated`
+            // (`wake_task` is the sole writer; `invalidated` is append-only when `!selection`).
+            // `drain_explicit_invalidated` returns `.Settled` only once every invalidated (and thus
+            // every deferred) entry is in `wave.computed`; `retire_deferred_batch` then skips them.
+            let deferred_ok = wave.deferred.len() == 0 ||
+                (explicit_sealed && wave.publication is .WhenClean)
             if (ws_clean || explicit_sealed) && clean_prefix_allowed(wave) &&
-                wave.invalidated.len() != 0 && wave.deferred.len() == 0 && wave.removed.len() == 0
+                (wave.invalidated.len() != 0 || explicit_sealed) &&
+                deferred_ok && wave.removed.len() == 0
             {
                 let inv_settled = false
                 if explicit_sealed {
@@ -1232,14 +1315,16 @@ priv fn ReadyFrontier.has_instance_reader(f: ReadyFrontier, i: u64) -> bool {
     false
 }
 
-priv fn ReadyFrontier.enqueue_remat(
+priv fn frontier_enqueue_remat(
     mut f: ReadyFrontier, mut wave: Wave, dep: blood_core.Product, waiter: u64, depth: u64,
 ) {
     let (n, had) = if f.index.get_cloned(dep) is .Some(idx) {
         f.todo[idx].kind = .Demanded
         (idx, true)
     } else {
-        (f.enqueue_as(dep, depth, false), false)
+        let idx = f.enqueue_as(dep, depth, false)
+        if wave.computed.contains(dep) { f.todo[idx].settled = true }
+        (idx, false)
     }
     if wave.remat_units.insert(dep) {
         let _ = f.remat_queued.insert(dep)

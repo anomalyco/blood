@@ -144,7 +144,7 @@ inside a single `provide { ... }`, always provide `std.Log.Null` and `http.Clien
 logging `http.Client` cannot wire to `LogSink` and recurse:
 
 ```blood
-provide { std.sys.Host, std.Log.Null, tls.Disabled, http.DnsLookup, http.ClientFetch(config.client_fetch_config()), std.tasks.PoolTasks } {
+provide { std.sys.Host, std.Log.Null, tls.Disabled, http.DnsLookup, http.ClientFetch(config.client_fetch_config()), std.tasks.Tasks.Live } {
     otel.http.with_worker<u64>(queue, config, { =>
         provide { otel.http.LogSink(queue, config.min_level) } {
             std.Log.info("hello")
