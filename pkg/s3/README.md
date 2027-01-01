@@ -63,6 +63,9 @@ let obj = client.get("example-bucket", "notes/hello.txt")?
   ETags and inspects the XML root even on HTTP `200 OK` to surface embedded `<Error>` responses.
   `put_multipart` requires `part_bytes >= 5_242_880` (5 MiB) and at most `10_000` parts, and
   best-effort aborts the upload on failure.
+- **Streaming helpers:** `ObjectMeta.from_headers` extracts metadata and `x-amz-meta-*` entries
+  from `get_stream` response headers, and `ContentRange.parse` parses satisfied HTTP `206`
+  `bytes <lo>-<hi>/<total|*>` headers into `ContentRange { lo, hi, total }`.
 - **Secrets:** `Config` redacts secrets via `std.Redacted`. Client-constructed `Error.message`
   values use only trusted local descriptions (never raw server `<Message>` text, request URLs,
   presigned query strings, credentials, session tokens, or signatures). Server-supplied `code` and

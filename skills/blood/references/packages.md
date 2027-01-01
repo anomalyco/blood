@@ -104,6 +104,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
 | `s3` (early) | S3-compatible object storage client | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `s3.sigv4` (early) | AWS SigV4 request signing | pure |
+| `s3.transfer` (early) | concurrent streaming S3 file transfers | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `tls` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | `Fs` |
 | `tls.io` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | `Fs`, `Net` |
 | `tls.awslc` (early) | AWS-LC `tls.Tls` | `Fs`, `Random`, `ffi` |
