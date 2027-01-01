@@ -868,7 +868,7 @@ if env | grep -q '^a-b='; then
 fi
 [ "${BLOOD_JOBS:-}" = "4" ] || { echo "lost BLOOD_JOBS" >&2; exit 1; }
 [ "${BLOOD_PGO_TRAIN_JOBS:-}" = "2" ] || { echo "lost BLOOD_PGO_TRAIN_JOBS" >&2; exit 1; }
-[ "${BLOOD_CLANG:-}" = "clang with space" ] || { echo "lost BLOOD_CLANG" >&2; exit 1; }
+[ "${BLOOD_CLANG:-}" = 'clang $(echo bad) * "q"' ] || { echo "lost BLOOD_CLANG" >&2; exit 1; }
 [ -n "${BLOOD_META_OUT+set}" ] && [ -z "$BLOOD_META_OUT" ] || { echo "lost empty BLOOD_META_OUT" >&2; exit 1; }
 [ -z "${BLOOD_HOST_BLOOD+set}" ] || { echo "invented BLOOD_HOST_BLOOD" >&2; exit 1; }
 [ "${SOURCE_DATE_EPOCH:-}" = "123" ] || { echo "lost SOURCE_DATE_EPOCH" >&2; exit 1; }
@@ -888,7 +888,7 @@ SCRUB_EOF
 } > "$blcr_dir/scrub.sh" || exit 2
 run_ok "reexec_clean_env and clear_release_input_env isolate full env and preserve documented inputs" \
     env -i PATH="$PATH" TMPDIR=/tmp SOURCE_DATE_EPOCH=123 \
-    BLOOD_JOBS=4 BLOOD_PGO_TRAIN_JOBS=2 BLOOD_CLANG="clang with space" BLOOD_META_OUT="" \
+    BLOOD_JOBS=4 BLOOD_PGO_TRAIN_JOBS=2 BLOOD_CLANG='clang $(echo bad) * "q"' BLOOD_META_OUT="" \
     BLOOD_TOOLCHAIN_AUTO=1 BLOOD_NATIVE_TARGET=wasm32-wasi BLOOD_LD=/bin/false \
     BLOOD_EMIT_RELOCS=1 BLOOD_THREADS=9 BLOOD_CC=/bin/false BLOOD_VERIFY=1 \
     BLOOD_TOOLCHAIN=0.0.1 LLVM_PROFILE_FILE=/tmp/x XDG_CACHE_HOME=/tmp/x XDG_STATE_HOME=/tmp/x \
@@ -910,8 +910,10 @@ chmod +x "$blcr_dir/bin/stub-seed" || exit 2
 env -i PATH="$PATH" CPATH=/tmp/bad BLOOD_EMIT_RELOCS=1 BLOOD_TOOLCHAIN_AUTO=1 \
     BLOOD_NATIVE_TARGET=wasm32-wasi BLOOD_LD=/bin/false MixedCase=1 a-b=1 \
     sh "$blcr" "$blcr_dir/bin/stub-seed" "$blcr_dir/no-such-sysroot" "$blcr_dir/out" >"$last_out" 2>"$last_err" || true
-assert_ok "build-linux-compiler-release.sh strips ambient env before invoking seed --version" \
-    sh -c '[ -s "$1" ] && ! grep -qE "^(CPATH|BLOOD_EMIT_RELOCS|BLOOD_TOOLCHAIN_AUTO|BLOOD_NATIVE_TARGET|BLOOD_LD|MixedCase|a-b)=" "$1"' _ "$blcr_dir/bin/stub-seed.env"
+assert_ok "build-linux-compiler-release.sh strips ambient env and sets BLOOD_TOOLCHAIN=local for seed --version" \
+    sh -c '[ -s "$1" ] && grep -qx "BLOOD_TOOLCHAIN=local" "$1" && ! grep -qE "^(CPATH|BLOOD_EMIT_RELOCS|BLOOD_TOOLCHAIN_AUTO|BLOOD_NATIVE_TARGET|BLOOD_LD|MixedCase|a-b)=" "$1"' _ "$blcr_dir/bin/stub-seed.env"
+assert_ok "build-linux-compiler-release.sh sets BLOOD_TOOLCHAIN=local on BLOOD_HOST_BLOOD --version" \
+    grep -qF 'hb_raw=$(BLOOD_TOOLCHAIN=local "$host_blood" --version 2>&1)' "$blcr"
 assert_ok "build-linux-compiler-release.sh binds and defers INT trap (130)" \
     sh -c 'grep -qF "trap '\''trap \"\" HUP INT TERM; exit 130'\'' INT" "$1" && grep -qF "pgo_pending_sig=130'\'' INT" "$1"' _ "$blcr"
 

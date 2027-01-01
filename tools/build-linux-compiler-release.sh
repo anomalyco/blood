@@ -85,27 +85,21 @@ reexec_clean_env() {
             printf 'build-linux-compiler-release: unexpected environment variable remained after env -i\n' >&2
             exit 2
         fi
+        set -- /bin/sh -- "$0" "$@"
+        # shellcheck disable=SC2086
+        for _v in TMPDIR SOURCE_DATE_EPOCH $release_input_vars; do
+            if eval "[ -n \"\${${_v}+x}\" ]"; then
+                _val=
+                eval "_val=\$${_v}"
+                set -- "${_v}=${_val}" "$@"
+            fi
+        done
         exec env -i \
             _BLOOD_RELEASE_REEXEC=1 \
             PATH="${PATH:-/usr/bin:/bin}" \
             LC_ALL=C \
             TZ=UTC \
-            ${TMPDIR+"TMPDIR=$TMPDIR"} \
-            ${SOURCE_DATE_EPOCH+"SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"} \
-            ${BLOOD_CLANG+"BLOOD_CLANG=$BLOOD_CLANG"} \
-            ${BLOOD_RELEASE_LTO+"BLOOD_RELEASE_LTO=$BLOOD_RELEASE_LTO"} \
-            ${BLOOD_RELEASE_PGO+"BLOOD_RELEASE_PGO=$BLOOD_RELEASE_PGO"} \
-            ${BLOOD_RELEASE_PROFDATA+"BLOOD_RELEASE_PROFDATA=$BLOOD_RELEASE_PROFDATA"} \
-            ${BLOOD_RELEASE_PROFDATA_OUT+"BLOOD_RELEASE_PROFDATA_OUT=$BLOOD_RELEASE_PROFDATA_OUT"} \
-            ${BLOOD_JOBS+"BLOOD_JOBS=$BLOOD_JOBS"} \
-            ${BLOOD_PGO_TRAIN_JOBS+"BLOOD_PGO_TRAIN_JOBS=$BLOOD_PGO_TRAIN_JOBS"} \
-            ${BLOOD_KEEP_WORK+"BLOOD_KEEP_WORK=$BLOOD_KEEP_WORK"} \
-            ${BLOOD_PREV_SIGS_DIR+"BLOOD_PREV_SIGS_DIR=$BLOOD_PREV_SIGS_DIR"} \
-            ${BLOOD_REQUIRE_UPGRADE+"BLOOD_REQUIRE_UPGRADE=$BLOOD_REQUIRE_UPGRADE"} \
-            ${BLOOD_META_OUT+"BLOOD_META_OUT=$BLOOD_META_OUT"} \
-            ${BLOOD_AARCH64_RUN_SYSROOT+"BLOOD_AARCH64_RUN_SYSROOT=$BLOOD_AARCH64_RUN_SYSROOT"} \
-            ${BLOOD_HOST_BLOOD+"BLOOD_HOST_BLOOD=$BLOOD_HOST_BLOOD"} \
-            /bin/sh -- "$0" "$@"
+            "$@"
     fi
     unset _BLOOD_RELEASE_REEXEC
 }
@@ -484,7 +478,7 @@ case $seed in
     /*) ;;
     *) seed=$(CDPATH='' cd "$(dirname "$seed")" && pwd)/$(basename "$seed") || die "cannot resolve seed path" ;;
 esac
-seed_version=$("$seed" --version 2>&1 | head -n 1) ||
+seed_version=$(BLOOD_TOOLCHAIN=local "$seed" --version 2>&1 | head -n 1) ||
     die "the seed compiler cannot run on this host"
 case $seed_version in
     'blood '*) ;;
@@ -557,7 +551,7 @@ if [ "$cross" = 1 ]; then
             /*) ;;
             *) host_blood=$(CDPATH='' cd "$(dirname "$host_blood")" && pwd)/$(basename "$host_blood") || die "cannot resolve BLOOD_HOST_BLOOD" ;;
         esac
-        hb_raw=$("$host_blood" --version 2>&1) || die "BLOOD_HOST_BLOOD --version failed"
+        hb_raw=$(BLOOD_TOOLCHAIN=local "$host_blood" --version 2>&1) || die "BLOOD_HOST_BLOOD --version failed"
         hb_ver=$(printf '%s\n' "$hb_raw" | head -n 1)
         case $hb_ver in
             "blood $version "* | "blood $version") ;;
