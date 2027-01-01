@@ -28,12 +28,24 @@ priv struct StdIndex {
     priv stamp: std.sys.Stat
 }
 
-/// Whether a mounted genesis `backing.pack` is read on demand or verified against its paired
-/// `StdIndex` via [[std_index_verify]] in memory. Every production `Resident` constructor runs
-/// [[std_index_verify]] before storing the buffer.
+/// Residency and verification state of a mounted genesis `backing.pack`.
+/// - `Lazy`: frames are read from disk and checked with `blob_id` on demand.
+/// - `Buffered`: read against `StdIndex.stamp` with metadata, `BACKING_DOMAIN` digest, and
+///   part/frame tiling verified; each read checks `blob_id` on demand so `Forest`/`Session` stay
+///   free of `@interior_mut` and remain structurally `std.Clone`.
+/// - `Resident`: fully verified against its paired `StdIndex` via [[std_index_verify]] at every
+///   production constructor.
 priv enum StdPack {
     Lazy
+    Buffered(Vec<u8>)
     Resident(Vec<u8>)
+}
+
+priv fn std_pack_bytes(pack: StdPack) -> Option<[u8]> from { pack } {
+    match pack {
+        .Lazy => .None
+        .Buffered(raw) | .Resident(raw) => .Some(raw.view_of())
+    }
 }
 
 pub struct StdGenesis {
@@ -386,15 +398,25 @@ priv fn read_verified_std_pack(
     move raw
 }
 
-priv fn admit_std_prefix_full(
+/// Read a mounted lazy `std_prefix` into `StdPack.Buffered`, verifying its stamp, metadata,
+/// `BACKING_DOMAIN` digest, and part/frame tiling while deferring per-slot `blob_id` checks to
+/// reads in [[std_buffered_range]] (and full [[std_index_verify]] to audit, compaction, and
+/// private-copy publish).
+priv fn admit_std_prefix_buffered(
     mut pages: Forest,
 ) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    if pages.std_raw is .Resident(_) { return }
+    if !(pages.std_raw is .Lazy) { return }
     let raw = match pages.std_prefix {
-        .Some(g) => read_verified_std_pack(g)?
+        .Some(g) => {
+            let bytes = read_stamped_std_pack(g)?
+            if bytes.len() != g.stamp.len { fail DiskFault.Corrupt }
+            let none: Option<Map<blood_core.ContentDigest, (u64, u64)>> = .None
+            verify_backing_pack(bytes.view_of(), .Some(g), mut none, .Tiling)?
+            move bytes
+        }
         .None => return
     }
-    pages.std_raw = .Resident(move raw)
+    pages.std_raw = .Buffered(move raw)
     pages.resident_gen += 1
 }
 
@@ -439,8 +461,9 @@ pub fn StdGenesis.open(
 /// against the same `stamp` and verified with `blob_id` before admission. Undemanded
 /// corrupt frames are caught on demand or via full [[std_index_verify]] during
 /// private-copy [[Session.publish]], [[Session.audit]] (including `BackingVerify.Audit`
-/// opens), compaction, and [[Session.admit_image]] while the lazy prefix is still
-/// mounted (before publish drops it at `generation >= 1`; after a shared `backing.seal`
+/// opens), and compaction; [[Session.admit_image]] checks the `BACKING_DOMAIN` digest and
+/// frame tiling while the lazy prefix is still mounted and verifies each slot's `blob_id`
+/// on read (before publish drops it at `generation >= 1`; after a shared `backing.seal`
 /// publish, [[Session.admit_image]] verifies via `blob_id` only the subset documented
 /// there: `head.indexes`, the `definitions`/`bindings`/`names`/`candidates` radix trees,
 /// the `ix.members` and `head.image.assets` root pages only (not their descendant pages,
@@ -545,6 +568,16 @@ priv fn std_index_range(
     .Some((lo, lo + len))
 }
 
+/// Locate `h`'s payload in a `StdPack.Buffered` buffer and verify `blob_id` before returning it.
+/// Fails closed (`damaged: true`) on any mismatch.
+priv fn std_buffered_range(
+    g: StdIndex, raw: [u8], h: blood_core.ContentDigest,
+) -> Option<(u64, u64)> fails { Demand } {
+    let .Some((lo, hi)) = std_index_range(g, raw, h)? else { return .None }
+    if blood_core.blob_id(raw[lo..hi]) != h { fail Demand { address: h, damaged: true } }
+    .Some((lo, hi))
+}
+
 priv fn ensure_std_prefix_fd(
     path: str, stamp: std.sys.Stat, mut bfd: Option<std.os.Fd>,
 ) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
@@ -612,6 +645,10 @@ priv fn load_std_prefix_page(
 ) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if h.is_zero() || pages.objects.contains(h) || pages.ranges.contains(h) { return true }
     if pages.std_raw is .Resident(_) { return pages.has(h) }
+    if pages.std_raw is .Buffered(raw) {
+        let .Some(g) = pages.std_prefix else { return false }
+        return (std_buffered_range(g, raw.view_of(), h) ?? fail DiskFault.Corrupt) is .Some(_)
+    }
     let .Some(g) = std.mem.replace<Option<StdIndex>>(mut pages.std_prefix, .None) else {
         return false
     }
@@ -815,8 +852,8 @@ priv fn mounted_backing_matches(
         // A `.Local` pin may be a copied file with a distinct inode or mtime; `.Sealed` opens the
         // shared toolchain pack directly.
         if source is .Sealed && !same_stat_stamp(g.stamp, bst) { return false }
-        if pages.std_raw is .Resident(raw)
-            && !raw_backing_matches_meta(raw.view_of(), bst.len, meta)
+        if std_pack_bytes(pages.std_raw) is .Some(raw)
+            && !raw_backing_matches_meta(raw, bst.len, meta)
         {
             return false
         }
@@ -1024,8 +1061,8 @@ priv enum GenesisPin { Unchanged, Private, SharedSeal }
 
 /// Write a digest-only `$dir/backing.seal` referencing `g` after confirming `g.path` still
 /// matches `g.stamp` and `g.directory`'s header/footer and slot-table metadata. For
-/// `StdPack.Resident` (already verified by [[std_index_verify]] at construction), checks length
-/// and header/footer metadata via [[raw_backing_matches_meta]] instead of re-hashing every frame.
+/// in-memory `StdPack.Buffered` and `StdPack.Resident` packs, checks length and header/footer
+/// metadata via [[raw_backing_matches_meta]] without re-hashing every frame (matching `.Lazy`).
 priv fn pin_genesis_seal(
     dir: str,
     g: StdIndex,
@@ -1035,7 +1072,7 @@ priv fn pin_genesis_seal(
     if g.path == "" || !(g.stamp.kind is .File) { fail DiskFault.Corrupt }
     let meta = read_std_pack_meta(g.path, g.stamp)?
     check_std_meta(g.directory, meta, g.directory.head.key)?
-    if pack is .Resident(raw) && !raw_backing_matches_meta(raw.view_of(), g.stamp.len, meta) {
+    if std_pack_bytes(pack) is .Some(raw) && !raw_backing_matches_meta(raw, g.stamp.len, meta) {
         fail DiskFault.Corrupt
     }
     let rec = BackingSeal {
@@ -1055,7 +1092,8 @@ priv fn pin_genesis_seal(
 /// matches `g.path`, writes a digest-only `$dir/backing.seal` (zero paths or links) and returns
 /// `.SharedSeal`. Otherwise stages a private-inode `$dir/backing` copy (never a hard link to
 /// the shared `std-store` or cache pack) through [[stage_private_pack_copy]] and returns
-/// `.Private`: for `StdPack.Resident`, [[identical_private_pack]] verifies exact bytes and
+/// `.Private`: for `StdPack.Buffered`, runs [[std_index_verify]] first; then for both
+/// `Buffered` and `Resident`, [[identical_private_pack]] verifies exact bytes and
 /// single-link ownership; for `StdPack.Lazy`, [[read_private_pack]] reads the landed pin once
 /// and [[std_index_verify]] checks `BACKING_DOMAIN`, frame tiling, and every slot-to-`blob_id`
 /// bijection before committing or writing `backing.idx`. No failure leaves `$dir/backing` or
@@ -1079,6 +1117,11 @@ priv fn pin_genesis(
             if g.path == "" || !(g.stamp.kind is .File) { fail DiskFault.Corrupt }
             true
         }
+        .Buffered(raw) => {
+            if g.stamp.len != raw.len() { fail DiskFault.Corrupt }
+            std_index_verify(g, raw.view_of())?
+            true
+        }
         .Resident(raw) => g.stamp.len == raw.len()
     }
     let can_copy = g.path != "" && g.stamp.kind is .File && size_ok &&
@@ -1100,8 +1143,8 @@ priv fn pin_genesis(
             copied = true
         }
     }
-    let idx_bytes: Option<Vec<u8>> = match pack {
-        .Lazy => {
+    let idx_bytes: Option<Vec<u8>> = match std_pack_bytes(pack) {
+        .None => {
             let verified = if copied {
                 let .Some(pinned) = read_private_pack(pin, g.stamp.len)? else {
                     fail DiskFault.Corrupt
@@ -1116,14 +1159,14 @@ priv fn pin_genesis(
             }
             backing_index_from_std(g, verified.view_of())
         }
-        .Resident(raw) => {
+        .Some(raw) => {
             if copied {
-                if !identical_private_pack(pin, raw.view_of())? { fail DiskFault.Corrupt }
+                if !identical_private_pack(pin, raw)? { fail DiskFault.Corrupt }
                 std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
             } else {
-                write_genesis_pin_fallback(pin, raw.view_of(), g.stamp.mode, mode)?
+                write_genesis_pin_fallback(pin, raw, g.stamp.mode, mode)?
             }
-            backing_index_from_std(g, raw.view_of())
+            backing_index_from_std(g, raw)
         }
     }
     if idx_bytes is .Some(encoded) {
