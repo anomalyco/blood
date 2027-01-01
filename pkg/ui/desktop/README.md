@@ -9,7 +9,7 @@ Optional desktop integration sibling package (`namespace ui.desktop`; `caps: []`
 - `system.blood` — native `Host.Live` layer over `desktop_abi.h` (short-circuits to `Unsupported` on WebAssembly)
 - `memory.blood` — deterministic in-memory `Host.Memory` test double and `MemoryDesktopCtrl`
 - `cred.blood` — pure-Blood `CredentialHost` service and deterministic in-memory `CredentialHost.Memory` / `MemoryCredentialCtrl` test double
-- `cred_abi.h`, `cred_live.blood` — shared native credential C ABI and `CredentialHost.Live` layer over `CredentialSys` (Darwin Keychain and Windows Credential Manager; fails `CredentialError.Unsupported` on other targets)
+- `cred_abi.h`, `cred_live.blood` — shared native credential C ABI and `CredentialHost.Live` layer over `CredentialSys` (linked backends on macOS via Keychain and Windows via Credential Manager; other Darwin targets such as iOS, simulators, and Catalyst match `@target(os: "macos")` but `package.blood` omits `keychain_darwin.m` outside `macos: Link`; non-Darwin, non-Windows targets fail `CredentialError.Unsupported`)
 - `darwin/` — Darwin Keychain shim (`keychain_darwin.m`; linked on macOS with `Foundation` and `Security`)
 - `desktop_abi.h`, `desktop_url.h`, `desktop_stub.c` — C ABI header, shared internal URL syntax validator, and `Unsupported` stub linked on Linux
 - `mac/` — macOS implementation (`desktop_mac.m`) and native test files (`desktop_mac_test_hooks.h`, `desktop_mac_tests.m`)
@@ -42,6 +42,7 @@ try {
   blood build --dev ui.desktop.main -o "$ws/windows-cred.exe"
   if ($LASTEXITCODE -ne 0) { throw "windows-cred build failed ($LASTEXITCODE)" }
   & "$ws/windows-cred.exe"
+  if ($LASTEXITCODE -ne 0) { throw "windows-cred check failed ($LASTEXITCODE)" }
 } finally {
   Pop-Location
   Remove-Item -LiteralPath $ws -Recurse -Force
