@@ -1,5 +1,6 @@
 import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
 import { bindEditor } from './editor.js'
+import { bindVisualViewport } from './viewport.js'
 import { openWindow } from './window.js'
 import { load, renderer } from './render.js'
 
@@ -50,11 +51,15 @@ export function ensureOverlayCanvases(surface, access) {
 const HOST_STYLE_ID = 'blood-ui-host-style'
 const HOST_STYLE_CSS = `@layer blood-ui-host {
   #surface { position: relative; }
+  #surface[data-capture-scroll="true"] { overscroll-behavior: contain; }
   #surface > :is(canvas, #access, #access-overlay),
   :is(#access, #access-overlay) button { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   :is(#access, #access-overlay) button { margin: 0; background: none; border: 0; padding: 0; color: transparent; border-radius: 6px; }
   :is(#access, #access-overlay) button:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: -5px; border-radius: 12px; }
   :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 10px; font: 13px system-ui; color: #efeff1; caret-color: #b9d5ff; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
+  @media (pointer: coarse) {
+    :is(#access, #access-overlay) input { font-size: 16px; }
+  }
   :is(#access, #access-overlay):not(.blood-focus) input:focus-visible,
   :is(#access, #access-overlay).no-shapes input:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: 2px; }
   @media (forced-colors: none) {
@@ -1249,6 +1254,7 @@ export async function start(opts = {}) {
       surface.setAttribute('tabindex', '-1')
       cleanups.push(() => surface.removeAttribute?.('tabindex'))
     }
+    if (captureScroll) addAttrOnce(surface, 'data-capture-scroll', 'true')
     addAttrOnce(back, 'aria-hidden', 'true')
     addAttrOnce(labelsEl, 'aria-hidden', 'true')
     for (const c of [access, accessOverlay]) {
@@ -1434,6 +1440,10 @@ export async function start(opts = {}) {
     observer = new ResizeObserver(resize)
     observer.observe(surface)
     listen(window, 'resize', resize)
+    bindVisualViewport(surface, {
+      listen, cleanups, isActive: () => !tornDown && !ui.dead,
+      inSurface, isEditable: isEditableTarget, onResize: resize,
+    })
     // Canvas 2D context restoration clears the backing bitmap without firing resize.
     const onContextRestored = () => {
       if (tornDown || ui.dead) return
