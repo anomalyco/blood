@@ -974,10 +974,10 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 
 - (void)updateLinkPaused {
     BOOL canDispatch = _callbacks.event && (_handle || _callbacks.open);
-    BOOL pendingMeta = (_pendingEnv || _pendingInsets) && _renderer && _handle && self.window &&
-                       hasSurfaceSize(_size);
-    _link.paused = _suspended || !canDispatch ||
-        (!_retry && !_pendingResize && !pendingMeta && !_flingActive && !_wantsFrame);
+    BOOL ready = _renderer && _handle && self.window && hasSurfaceSize(_size);
+    BOOL pendingWork = ready && (_pendingEnv || _pendingInsets || _retry ||
+                                 _flingActive || _wantsFrame);
+    _link.paused = _suspended || !canDispatch || (!_pendingResize && !pendingWork);
 }
 
 // Returns NO when a pending terminal Scroll could not be sent (suspended or send: returned NO).
@@ -1021,6 +1021,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     [self updateLinkFrameRate];
     _pendingEnv = YES;
     if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
+    [self updateLinkPaused];
     [self setNeedsLayout];
 }
 
@@ -1138,6 +1139,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         if (!_renderer) {
             NSLog(@"Cannot initialize Metal");
             _flushingResize = wasFlushing;
+            [self updateLinkPaused];
             return;
         }
     } else {
@@ -1159,9 +1161,8 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     if (!wasFlushing) {
         if (!_suspended && !lastTrapCode(&_callbacks) && (_pendingEnv || _pendingInsets)) {
             [self flushPendingEnvAndInsets];
-        } else {
-            [self updateLinkPaused];
         }
+        [self updateLinkPaused];
         [self resumeDeferredPosts];
     }
 }
@@ -1271,6 +1272,11 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     }
     if (_pendingResize) {
         [self flushPendingResize];
+        [self updateLinkPaused];
+        return;
+    }
+    if (_suspended || !_renderer || !_handle || !self.window || !hasSurfaceSize(_size)) {
+        [self updateLinkPaused];
         return;
     }
     if (_pendingEnv || _pendingInsets) {
@@ -1280,7 +1286,9 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     }
     if (_retry) {
         uint32_t mods = _finger ? ResizeKeepTouch : 0;
-        [self send:Resize mods:mods a:fixed(_size.width) b:fixed(_size.height) text:nil];
+        if (![self send:Resize mods:mods a:fixed(_size.width) b:fixed(_size.height) text:nil]) {
+            [self updateLinkPaused];
+        }
         return;
     }
     if (_flingActive) {
@@ -1293,7 +1301,9 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         [self stepFlingAt:now];
         return;
     }
-    [self send:Tick mods:0 a:fixed(_size.width) b:fixed(_size.height) text:nil];
+    if (![self send:Tick mods:0 a:fixed(_size.width) b:fixed(_size.height) text:nil]) {
+        [self updateLinkPaused];
+    }
 }
 
 - (NSRange)selection {
