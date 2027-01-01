@@ -40,13 +40,23 @@ public). It sits alongside complementary checks:
   closed if any x86-64 probe, dispatcher, or non-`alwaysinline` feature-gated helper is present,
   including `.llvm.<digits>` or `.<digits>` LTO suffixes, without its matching latch:
   `__blood_sha256_dispatch`/`__blood_sha256_shani`/`__blood_sha1_x86_dispatch`/`__blood_sha1_shani`
-  for `__blood_cpuid_shani`; `__blood_has_aesni`/`__blood_try_aes_ctr`/`__blood_aes_ctr_x86` for
-  `__blood_cpuid_aesni`; or `__blood_has_pclmul`/`__blood_probe_pclmul`/`__blood_try_ghash`/
-  `__blood_try_ghash_pows`/`__blood_ghash_x86`/`__blood_ghash_pows_x86`/`__blood_clmul_u64_x86`/
-  `__blood_clmul_u64_pclmul`/`__blood_crc32_ieee_dispatch`/`__blood_crc32_ieee_x86` for
-  `__blood_cpuid_pclmul`) and latches them
+  for `__blood_cpuid_shani`; `__blood_has_aesni`/`__blood_try_aes_ctr`/`__blood_aes_ctr_x86`/
+  `__blood_aes_ctr_x86_run` for `__blood_cpuid_aesni`; `__blood_probe_vaes`/`__blood_aes_ctr_vaes`/
+  `__blood_aes_ctr_x86_probe_run` for `__blood_cpuid_vaes`; `__blood_has_pclmul`/
+  `__blood_probe_pclmul`/`__blood_try_ghash`/`__blood_try_ghash_pows`/`__blood_ghash_x86`/
+  `__blood_ghash_pows_x86`/`__blood_ghash_x86_run`/`__blood_ghash_pows_x86_run`/
+  `__blood_clmul_u64_x86`/`__blood_clmul_u64_pclmul`/`__blood_crc32_ieee_dispatch`/
+  `__blood_crc32_ieee_x86` for `__blood_cpuid_pclmul`; or `__blood_probe_vpclmulqdq`/
+  `__blood_ghash_vpclmul`/`__blood_ghash_pows_vpclmul`/`__blood_ghash_x86_probe_run`/
+  `__blood_ghash_pows_x86_probe_run` for `__blood_cpuid_vpclmulqdq`) and latches them
   to `1` (software path), verifying the pure-Blood/scalar compressors without executing `cpuid`,
-  SHA-NI, AES-NI, or PCLMULQDQ opcodes.
+  `xgetbv`, SHA-NI, AES-NI, VAES, PCLMULQDQ, or VPCLMULQDQ opcodes. Baseline `BLOOD_CPU=x86-64`
+  (`SimdIsa.Generic`) builds do not emit the 256-bit VAES/VPCLMULQDQ helpers (`#7`/`#8`) or wide
+  latches at all; the `vaes`/`vpclmulqdq` latch rules cover `x86-64-v3`+/AVX2 builds. The
+  `noinline` `*_x86_run` routers map to their 128-bit latch so IPSCCP/LTO can drop the wide branch
+  and wide latch when all callers have `len < 128` or `nblocks < 8`; whenever the wide branch
+  survives, the `noinline` `*_x86_probe_run`, `__blood_probe_*`, and 256-bit helper symbols remain
+  and still require the matching wide latch.
 - **Exported entry points:** built with `blood build --release --symbols --export-rt`, keeping
   every `@export("ct_*")` C-ABI wrapper and runtime symbol without `--cdylib`'s `_setjmp`
   firewall. BINSEC loads the PIE ELF at fixed base `0x0`, matching `nm`/`objdump` addresses.
