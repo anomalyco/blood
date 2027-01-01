@@ -167,7 +167,7 @@ stdin, the file name is left off unless you pass `-H`, so `-c` prints `N` instea
 | `--unicode`, `--pcre2-unicode` | Unicode `\w`, `\d`, `\s`, `\b` and case folding (default) |
 | `-i`, `--ignore-case` | Case-insensitive (Unicode simple case folding) |
 | `-s`, `--case-sensitive` | Case-sensitive (default) |
-| `-S`, `--smart-case` | Case-insensitive unless the pattern has an uppercase letter |
+| `-S`, `--smart-case` | Case-insensitive with a literal and no uppercase (under `-P`, no unescaped uppercase) |
 | `-v`, `--invert-match` | Select lines that don't match |
 | `-w`, `--word-regexp` | Whole words only (Unicode word boundaries) |
 | `-x`, `--line-regexp` | Whole lines only |
