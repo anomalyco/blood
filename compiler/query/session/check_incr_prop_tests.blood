@@ -1,10 +1,11 @@
 /// Deterministic warm-versus-cold incremental `QuerySession.check` property tests.
 /// Runs seeded multi-file edit sequences against one persistent warm store/cache and compares
 /// every step against (1) a same-store `CacheMode.Cold` check in a fresh cache dir (checking
-/// cleanliness, sorted decoded issues, every warm answer (allowing only drained empty bucket
-/// `.Members` recomputations), and byte-exact `QuerySession.output` for every cold facet including
-/// replayed/cached memos), and (2) a brand-new cold store/cache (for
-/// import faults, cleanliness, sorted decoded issues, and live catalog names).
+/// cleanliness, sorted packed `QueryIssue` bytes, every warm answer (allowing only drained empty
+/// bucket `.Members` recomputations), and byte-exact `QuerySession.output` for every cold facet
+/// including replayed/cached memos), and (2) a brand-new cold store/cache (for import faults,
+/// cleanliness, sorted decoded issues with stage, and live catalog names plus `SlotForm.canon`
+/// digests).
 namespace blood.query
 
 @derive(Copy, Eq)
@@ -28,6 +29,9 @@ priv enum CipFileLoc { InA, InB, Removed }
 @derive(Copy, Eq)
 priv enum CipReq { Loose, Tight }
 
+@derive(Copy, Eq)
+priv enum CipCopy { Eager, Lazy }
+
 @derive(Copy)
 priv struct CipWorld {
     priv extra_method: CipToggle = .Absent
@@ -46,11 +50,17 @@ priv struct CipStep {
     priv clean: bool
     priv replayed: bool
     priv saved: bool
+    priv facets_only: bool = false
+    priv warm: Option<QuerySession> = .None
 }
 
 priv enum CipApply {
     Ok(QuerySession)
     ImportErr(str)
+}
+
+priv fn cip_digest_tag(d: blood_core.ContentDigest) -> str {
+    "${d.a}:${d.b}:${d.c}:${d.d}"
 }
 
 priv fn cip_why_tag(why: blood.drive.Why) -> str {
@@ -64,20 +74,41 @@ priv fn cip_why_tag(why: blood.drive.Why) -> str {
             out.push(")")
             out
         }
-        .Unsupported => "unsup"
+        .Unsupported { gap } => "unsup:${cip_digest_tag(blood_core.input_digest(blood_core.packed(gap)))}"
         .UnknownIntrinsic { op } => "intr:$op"
-        .MissingDef => "missing"
-        .NeedsCallee => "needs_callee"
+        .MissingDef { id } => "missing:${id.symbol}"
+        .NeedsCallee { callee, .. } => "needs_callee:${callee.symbol}"
         .Malformed { at } => "mal:$at"
         .Cycle => "cycle"
     }
 }
 
-priv fn cip_import_tag(f: blood.drive.ImportFault) -> str {
-    match f {
-        .Rejected(faults) => "rej:${faults.len()}"
+/// Propagate internal `ImportFault.Query` failures instead of treating them as matching rejections.
+priv fn cip_import_tag(move f: blood.drive.ImportFault) -> str fails { QueryFault } {
+    match move f {
+        .Rejected(faults) => {
+            let parts: Vec<str> = []
+            for lf in faults {
+                let wf = if lf.whole_file { "1" } else { "0" }
+                let row = "${lf.path}:${lf.span.lo}..${lf.span.hi}:$wf("
+                for d in lf.diags {
+                    row.push(blood.code_name(d.code))
+                    row.push(",")
+                }
+                row.push(")")
+                parts.push(move row)
+            }
+            parts.sort()
+            let out = "rej["
+            for p in parts {
+                out.push(p)
+                out.push(";")
+            }
+            out.push("]")
+            out
+        }
         .Duplicate(name) => "dup:${display_name(name)}"
-        .Query => "query"
+        .Query(qf) => fail qf
         .Malformed(msg) => "mal:$msg"
     }
 }
@@ -87,20 +118,36 @@ priv fn cip_issues(cs: QuerySession) -> Vec<str> fails { blood_core.ReadFault } 
     for issue in cs.result.issues {
         let fault = decode_answer<blood.drive_core.Fault>(issue.fault.view_of())?
         let blk = if issue.blocked { "1" } else { "0" }
-        out.push("$blk|${fault.item}|${cip_why_tag(fault.why)}")
+        let st = blood.Name.name(fault.stage)
+        out.push("$blk|$st|${fault.item}|${cip_why_tag(fault.why)}")
     }
     out.sort()
     out
 }
 
-priv fn cip_catalog_names(store_dir: str) -> Vec<str>
+priv fn cip_raw_issues(cs: QuerySession) -> Vec<str> {
+    let out: Vec<str> = [std.text.to_hex(blood_core.packed(issue)) for issue in cs.result.issues]
+    out.sort()
+    out
+}
+
+/// Live catalog names paired with `SlotForm.canon` digests (slot-indexed, `DefId`-independent) so
+/// a dropped body-only update on the warm store fails against the brand-new cold store.
+priv fn cip_catalog_entries(store_dir: str, mut cs: QuerySession) -> Vec<str>
     needs { std.sys.Fs }
-    fails { blood.store_v2.DiskFault, std.sys.IoError }
+    fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError }
 {
     let s = blood.store_v2.recover_tip(store_dir)?
-    let names: Vec<str> = ["${e.name.pkg}:${display_name(e.name)}" for e in s.admit_catalog()?]
-    names.sort()
-    names
+    let rows: Vec<str> = []
+    for e in s.admit_catalog()? {
+        let canon = match cs.member_at(e.id)? {
+            .Some(inp) => cip_digest_tag(blood_core.input_digest(inp.form.canon.view_of()))
+            .None => "missing"
+        }
+        rows.push("${e.name.pkg}:${display_name(e.name)}@$canon")
+    }
+    rows.sort()
+    rows
 }
 
 priv fn cip_vec_diff(tag: str, what: str, a: [str], b: [str]) -> str {
@@ -130,31 +177,33 @@ priv fn cip_compare_outputs(tag: str, mut warm: QuerySession, cold: QuerySession
     needs { std.sys.Fs }
     fails { QueryFault, blood_core.ReadFault }
 {
-    let cold_at = Map.new<blood_core.Product, u64>()
-    for ci in 0..cold.result.answers.len() {
-        cold_at.insert(cold.result.answers[ci].product, ci)
-    }
-    for pa in warm.result.answers {
-        let ph = phase_code(pa.product.phase)
-        match cold_at.get_cloned(pa.product) {
-            .None => {
-                if !cip_is_drained_bucket(pa)? {
-                    let sk = match pa.product.subject {
-                        .Member(id) => "M(${id.lo})"
-                        .Bucket => "B"
-                        .Group => "G"
-                        .Root => "R"
-                        .Asset => "A"
+    if warm.result.answers.len() != 0 {
+        let cold_at = Map.new<blood_core.Product, u64>()
+        for ci in 0..cold.result.answers.len() {
+            cold_at.insert(cold.result.answers[ci].product, ci)
+        }
+        for pa in warm.result.answers {
+            let ph = phase_code(pa.product.phase)
+            match cold_at.get_cloned(pa.product) {
+                .None => {
+                    if !cip_is_drained_bucket(pa)? {
+                        let sk = match pa.product.subject {
+                            .Member(id) => "M(${id.lo})"
+                            .Bucket => "B"
+                            .Group => "G"
+                            .Root => "R"
+                            .Asset => "A"
+                        }
+                        let f0 = if pa.outputs.len() > 0 {
+                            "f${pa.outputs[0].facet.tag()}:${answer_len(pa.outputs[0].answer)}B"
+                        } else { "empty" }
+                        return "$tag warm-only $sk p$ph outs=${pa.outputs.len()} ($f0)"
                     }
-                    let f0 = if pa.outputs.len() > 0 {
-                        "f${pa.outputs[0].facet.tag()}:${answer_len(pa.outputs[0].answer)}B"
-                    } else { "empty" }
-                    return "$tag warm-only $sk p$ph outs=${pa.outputs.len()} ($f0)"
                 }
-            }
-            .Some(ci) => {
-                if pa.outputs != cold.result.answers[ci].outputs {
-                    return "$tag warm!=cold p$ph (outs ${pa.outputs.len()} vs ${cold.result.answers[ci].outputs.len()})"
+                .Some(ci) => {
+                    if pa.outputs != cold.result.answers[ci].outputs {
+                        return "$tag warm!=cold p$ph (outs ${pa.outputs.len()} vs ${cold.result.answers[ci].outputs.len()})"
+                    }
                 }
             }
         }
@@ -242,41 +291,35 @@ priv fn cip_render_world(w: CipWorld) -> Vec<(str, str, str)> {
     units
 }
 
-priv fn cip_mutate_world(w: CipWorld, mut rng: std.rand.Rng) -> CipWorld {
+priv const CIP_OP_COUNT: u64 = 14
+
+priv fn cip_apply_op(w: CipWorld, op: u64, mut rng: std.rand.Rng) -> CipWorld {
     let next = w
-    match rng.below(9) {
+    match op {
         0 => next.extra_method = if w.extra_method is .Absent { .Present } else { .Absent }
         1 => next.dot_call = if w.dot_call is .Ping { .Alt } else { .Ping }
         2 => next.vis = if w.vis is .Public { .Private } else { .Public }
         3 => next.reach_head = if w.reach_head is .Absent { .Present } else { .Absent }
-        4 => next.impl_mode = match rng.below(4) {
-            0 => .Empty
-            1 => .Concrete
-            2 => .Generic
-            _ => .Both
-        }
-        5 => next.layout = match rng.below(4) {
-            0 => .Two
-            1 => .Three
-            2 => .Swapped
-            _ => .BadType
-        }
-        6 => next.file_loc = match rng.below(3) {
-            0 => .InA
-            1 => .InB
-            _ => .Removed
-        }
-        7 => next.leaf_body = (w.leaf_body + 1 + rng.below(3)) % 5
+        4 => next.impl_mode = .Empty
+        5 => next.impl_mode = .Generic
+        6 => next.impl_mode = .Both
+        7 => next.layout = .Three
+        8 => next.layout = .Swapped
+        9 => next.layout = .BadType
+        10 => next.file_loc = .InB
+        11 => next.file_loc = .Removed
+        12 => next.leaf_body = (w.leaf_body + 1 + rng.below(3)) % 5
         _ => next.leaf_req = if w.leaf_req is .Loose { .Tight } else { .Loose }
     }
     next
 }
 
-priv fn cip_req(cache_dir: str, mode: CacheMode, workers: u64) -> QueryRequest {
+priv fn cip_req(cache_dir: str, mode: CacheMode, workers: u64, copy: CipCopy) -> QueryRequest {
     let req = cutoff_request()
     req.cache_dir = cache_dir.clone()
     req.mode = mode
     req.workers = workers
+    req.copy_answers = copy is .Eager
     req
 }
 
@@ -302,7 +345,7 @@ priv fn cip_apply(
     let owner = blood.store_v2.recover_tip(store_dir)?
     let edits = match try import_test_edits(mut owner, [], units) {
         .Ok(ops) => ops
-        .Err(fault) => return .ImportErr(cip_import_tag(fault))
+        .Err(fault) => return .ImportErr(cip_import_tag(move fault)?)
     }
     let _ = ingest_k2(mut owner, move edits)?
     .Ok(QuerySession.check(move owner, req)?)
@@ -312,6 +355,7 @@ priv fn cip_step_compare(
     tag: str,
     warm_workers: u64,
     cold_workers: u64,
+    warm_copy: CipCopy,
     units: [(str, str, str)],
 ) -> CipStep
     needs { std.sys.Fs, std.sys.Process }
@@ -324,8 +368,8 @@ priv fn cip_step_compare(
     let fs_dir = "/fresh-s-$tag"
     let fc_dir = "/fresh-c-$tag"
     cip_init(fs_dir, fc_dir)?
-    let fresh_res = cip_apply(fs_dir, units, cip_req(fc_dir, .Cold, 1))?
-    let warm_res = cip_apply(ws, units, cip_req(wc, .Incremental, warm_workers))?
+    let fresh_res = cip_apply(fs_dir, units, cip_req(fc_dir, .Cold, 1, .Eager))?
+    let warm_res = cip_apply(ws, units, cip_req(wc, .Incremental, warm_workers, warm_copy))?
 
     let (warm, fresh) = match (move warm_res, move fresh_res) {
         (.ImportErr(wk), .ImportErr(fk)) => {
@@ -346,42 +390,44 @@ priv fn cip_step_compare(
 
     let clean = warm.is_clean()
     let replayed = warm.result.replayed_from is .Some
+    let facets_only = warm.reader.wave.facets_only
     let after_warm = blood.store_v2.recover_tip(ws)?.owner()
     if !clean && (warm.result.owner != prev_owner || after_warm != prev_owner) {
-        return CipStep { diff: "$tag rejected check moved owner", clean, replayed, saved: false }
+        return CipStep { diff: "$tag rejected check moved owner", clean, replayed, saved: false, facets_only }
     }
     if clean != fresh.is_clean() {
-        return CipStep { diff: "$tag clean: warm=$clean fresh=${fresh.is_clean()}", clean, replayed, saved: false }
+        return CipStep { diff: "$tag clean: warm=$clean fresh=${fresh.is_clean()}", clean, replayed, saved: false, facets_only }
     }
     let wi = cip_issues(warm)?
     let fi = cip_issues(fresh)?
     let fid = cip_vec_diff(tag, "fresh-issues", wi.view_of(), fi.view_of())
-    if fid != "" { return CipStep { diff: fid, clean, replayed, saved: false } }
+    if fid != "" { return CipStep { diff: fid, clean, replayed, saved: false, facets_only } }
     if clean {
-        let wn = cip_catalog_names(ws)?
-        let fn_ = cip_catalog_names(fs_dir)?
+        let wn = cip_catalog_entries(ws, mut warm)?
+        let fn_ = cip_catalog_entries(fs_dir, mut fresh)?
         let cd = cip_vec_diff(tag, "catalog", wn.view_of(), fn_.view_of())
-        if cd != "" { return CipStep { diff: cd, clean, replayed, saved: false } }
+        if cd != "" { return CipStep { diff: cd, clean, replayed, saved: false, facets_only } }
     }
 
     // Same-store cold check in a brand-new cache dir shares DefIds for byte-exact facet parity.
     let cc_dir = "/cold-c-$tag"
     std.sys.Fs.make_dir_all(cc_dir)?
-    let .Ok(cold) = cip_apply(ws, units, cip_req(cc_dir, .Cold, cold_workers))? else {
-        return CipStep { diff: "$tag same-store cold failed import", clean, replayed, saved: false }
+    let .Ok(cold) = cip_apply(ws, units, cip_req(cc_dir, .Cold, cold_workers, .Eager))? else {
+        return CipStep { diff: "$tag same-store cold failed import", clean, replayed, saved: false, facets_only }
     }
     let saved = warm.result.stats.checks < cold.result.stats.checks
     if clean != cold.is_clean() {
-        return CipStep { diff: "$tag clean: warm=$clean cold=${cold.is_clean()}", clean, replayed, saved }
+        return CipStep { diff: "$tag clean: warm=$clean cold=${cold.is_clean()}", clean, replayed, saved, facets_only }
     }
     if blood.store_v2.recover_tip(ws)?.owner() != after_warm {
-        return CipStep { diff: "$tag same-store cold moved owner", clean, replayed, saved }
+        return CipStep { diff: "$tag same-store cold moved owner", clean, replayed, saved, facets_only }
     }
-    let ci = cip_issues(cold)?
-    let cid = cip_vec_diff(tag, "cold-issues", wi.view_of(), ci.view_of())
-    if cid != "" { return CipStep { diff: cid, clean, replayed, saved } }
+    let wr = cip_raw_issues(warm)
+    let cr = cip_raw_issues(cold)
+    let cid = cip_vec_diff(tag, "cold-issues", wr.view_of(), cr.view_of())
+    if cid != "" { return CipStep { diff: cid, clean, replayed, saved, facets_only } }
     let od = cip_compare_outputs(tag, mut warm, cold)?
-    CipStep { diff: od, clean, replayed, saved }
+    CipStep { diff: od, clean, replayed, saved, facets_only, warm: .Some(move warm) }
 }
 
 test "prop: warm incremental check matches fresh cold check across seeded edit sequences" {
@@ -390,39 +436,54 @@ test "prop: warm incremental check matches fresh cold check across seeded edit s
     let total_rej: u64 = 0
     let total_replayed: u64 = 0
     let total_saved: u64 = 0
+    let lazy_hits: u64 = 0
 
     for si in 0..seeds.len() {
+        // Seed 0 checks eager `copy_answers`; seed 1 exercises the CLI's lazy `facets_only` path.
+        let copy: CipCopy = if si == 0 { .Eager } else { .Lazy }
         provide { std.sim.SimDisk } {
             provide { std.sys.SimFs, std.sys.Process.Test } {
                 cip_init("/warm-s", "/warm-c")?
                 let rng = std.rand.seeded(seeds[si])
+                let deck: Vec<u64> = [op for op in 0..CIP_OP_COUNT]
+                rng.shuffle(mut deck)
+                let di: u64 = 0
+                let seen_mask: u64 = 0
                 let world = CipWorld {}
 
-                for step in 0..14u64 {
+                // 18 steps = 1 initial + 3 clean resets (5, 10, 15) + all 14 shuffled edit ops.
+                for step in 0..18u64 {
                     if step > 0 {
-                        // Reset every 4th step to a clean baseline to test repair.
-                        world = if step % 4 == 0 {
-                            CipWorld { leaf_body: step % 5, file_loc: if step % 8 == 0 { .InB } else { .InA } }
+                        world = if step % 5 == 0 {
+                            CipWorld { leaf_body: step / 5, file_loc: if step == 10 { .InB } else { .InA } }
                         } else {
-                            cip_mutate_world(world, mut rng)
+                            let op = deck[di]
+                            di += 1
+                            seen_mask = seen_mask | (1u64 << op)
+                            cip_apply_op(world, op, mut rng)
                         }
                     }
                     let units = cip_render_world(world)
-                    let r = cip_step_compare("$si-$step", 1, 1, units.view_of())?
+                    let r = cip_step_compare("$si-$step", 1, 1, copy, units.view_of())?
                     assert r.diff == ""
                     if r.clean { total_clean += 1 } else { total_rej += 1 }
                     if r.replayed { total_replayed += 1 }
                     if r.saved { total_saved += 1 }
+                    if r.facets_only { lazy_hits += 1 }
                 }
+                assert seen_mask == (1u64 << CIP_OP_COUNT) - 1
             }
         }
     }
-    assert total_clean > 0 && total_rej > 0 && total_replayed > 0 && total_saved > 0
+    assert total_clean > 0 && total_rej > 0 && total_replayed > 0 && total_saved > 0 && lazy_hits > 0
 }
 
 priv fn cip_render_heads(count: u64, extra_on_h0: CipToggle, call_extra: CipToggle) -> Vec<(str, str, str)> {
     let src = "namespace app;\n"
     for i in 0..count {
+        // Each trait op enters `CandidateBucket.OpenDot { op: "ping" }`; each nominal companion
+        // enters its receiver-specific `Method` bucket.
+        src.push("pub trait T$i { fn ping(x: Self) -> u64 }\n")
         src.push("pub struct H$i { pub v: u64 }\n")
         src.push("pub fn H$i.ping(x: H$i) -> u64 { x.v + $i }\n")
     }
@@ -438,27 +499,84 @@ priv fn cip_render_heads(count: u64, extra_on_h0: CipToggle, call_extra: CipTogg
     if count > 16 {
         caller.push("pub fn use_h16(x: H16) -> u64 { x.ping() }\n")
     }
-    [("heads.blood", "app", move src), ("caller.blood", "app", move caller)]
+    // Kept byte-identical across every step; its generic receiver forces an `OpenDot("ping")` read.
+    let open_caller = "namespace app;\npub fn use_open<T: T0>(x: T) -> u64 { x.ping() }\n"
+    [
+        ("heads.blood", "app", move src),
+        ("caller.blood", "app", move caller),
+        ("open_caller.blood", "app", open_caller),
+    ]
+}
+
+priv fn cip_find_def(store_dir: str, want: str) -> Option<blood_core.DefId>
+    needs { std.sys.Fs }
+    fails { blood.store_v2.DiskFault, std.sys.IoError }
+{
+    let s = blood.store_v2.recover_tip(store_dir)?
+    for e in s.admit_catalog()? {
+        if display_name(e.name) == want { return .Some(e.id) }
+    }
+    .None
+}
+
+priv fn cip_open_dot_ids(mut cs: QuerySession, key: blood_core.InputKey) -> Vec<blood_core.DefId>
+    needs { std.sys.Fs }
+    fails { QueryFault, blood_core.ReadFault }
+{
+    let raw = fetch_input(mut cs.reader.owner, cs.result.evaluated.fence, key)?
+    let .Some(bytes) = raw.bytes else { return [] }
+    decode_answer<Vec<blood_core.DefId>>(bytes)?
+}
+
+priv fn cip_reads_input(mut cs: QuerySession, key: blood_core.InputKey, want: blood_core.Product) -> bool
+    needs { std.sys.Fs }
+    fails { CacheFault }
+{
+    for word in readers(mut cs.reader.cache, .Input(key))? {
+        if task_product(mut cs.reader.cache, word)? == want { return true }
+    }
+    false
 }
 
 test "prop: warm incremental check matches cold across 14..18 open-dot heads and J=4 vs J=1" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             cip_init("/warm-s", "/warm-c")?
-            let counts: Vec<u64> = [14, 15, 16, 17, 18, 16, 15, 17, 14]
+            let counts: Vec<u64> = [14, 15, 16, 17, 18, 18, 16, 15, 17, 14]
+            let open_key = CandidateBucket.OpenDot { op: "ping" }.key()
+            let prev_ids: Option<Vec<blood_core.DefId>> = .None
+            let caller_id: Option<blood_core.DefId> = .None
             let replayed_hits: u64 = 0
             let rej_hits: u64 = 0
+            let transitions: u64 = 0
 
             for i in 0..counts.len() {
-                let extra: CipToggle = if i % 2 == 1 { .Present } else { .Absent }
-                let call_ex: CipToggle = if i == 3 || i == 4 { .Present } else { .Absent }
+                let extra: CipToggle = if i == 1 || i == 3 || i == 7 { .Present } else { .Absent }
+                let call_ex: CipToggle = if i == 3 || i == 5 { .Present } else { .Absent }
                 let units = cip_render_heads(counts[i], extra, call_ex)
-                let r = cip_step_compare("h-$i", 4, 1, units.view_of())?
+                let r = cip_step_compare("h-$i", 4, 1, .Eager, units.view_of())?
                 assert r.diff == ""
                 if r.replayed { replayed_hits += 1 }
-                if !r.clean { rej_hits += 1 }
+                if !r.clean {
+                    rej_hits += 1
+                    continue
+                }
+                let .Some(warm) = std.mem.take(mut r.warm) else { fail QueryFault.Invalid }
+                let ids = cip_open_dot_ids(mut warm, open_key)?
+                assert ids.len() == counts[i]
+                let uid = cip_find_def("/warm-s", "app.use_open")? ?? fail QueryFault.Invalid
+                let check_p = member_product(uid, .Check)
+                assert cip_reads_input(mut warm, open_key, check_p)?
+                if caller_id is .Some(prev_uid) { assert uid == prev_uid }
+                caller_id = .Some(uid)
+                if prev_ids is .Some(old) {
+                    assert ids != old
+                    assert warm.reader.wave.invalidated.contains(check_p)
+                    transitions += 1
+                }
+                prev_ids = .Some(move ids)
             }
-            assert replayed_hits > 0 && rej_hits > 0
+            assert replayed_hits > 0 && rej_hits == 1 && transitions == 8
         }
     }
 }
@@ -494,7 +612,7 @@ test "prop: warm incremental check invalidates open-dot caller across inherent-v
             let rej_hits: u64 = 0
             for i in 0..stages.len() {
                 let units = cip_render_inherent_flip(stages[i])
-                let r = cip_step_compare("inh-$i", 2, 1, units.view_of())?
+                let r = cip_step_compare("inh-$i", 2, 1, .Eager, units.view_of())?
                 assert r.diff == ""
                 if r.clean { clean_hits += 1 } else { rej_hits += 1 }
             }
