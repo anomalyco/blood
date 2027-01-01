@@ -206,6 +206,7 @@ static void relatch_scroll_end_locked(LinuxShell *s, HostEvent evicted) {
 }
 
 static bool flush_scroll_end_locked(LinuxShell *s);
+static bool flush_scroll_end_move_locked(LinuxShell *s);
 
 static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev,
                              HostEvent *evicted_out) {
@@ -259,7 +260,10 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
 static bool push_locked(LinuxShell *s, HostEvent ev) {
 #if UI_LINUX_HAS_SHELL
     // Guarded like push_core_locked so standalone slice tests compile without scroll-latch fields.
-    if (s->scroll_end_pending || s->scroll_end_move_pending) (void)flush_scroll_end_locked(s);
+    if (s->scroll_end_pending) (void)flush_scroll_end_locked(s);
+    // Keep a deferred move replaceable until delivery (even across modifier changes); flush it
+    // into the ring only when a non-move event arrives and must stay ordered behind it.
+    if (ev.kind != EV_MOVE && s->scroll_end_move_pending) (void)flush_scroll_end_move_locked(s);
 #endif
     if (ev.kind == EV_QUIT) {
         if (!s->quit_pending && push_core_locked(s, ev)) return true;
@@ -306,18 +310,21 @@ static bool flush_quit_locked(LinuxShell *s) {
 }
 
 static bool flush_scroll_end_locked(LinuxShell *s) {
-    if (s->scroll_end_pending) {
-        HostEvent ev = { .kind = EV_SCROLL, .mods = s->scroll_end_mods, .t_ns = s->scroll_end_ns };
-        if (!push_core_locked(s, ev)) return false;
-        s->scroll_end_pending = false;
-        s->scroll_end_mods = 0u;
-        s->scroll_end_ns = 0uLL;
-    }
-    if (s->scroll_end_move_pending) {
-        if (!push_core_locked(s, s->scroll_end_move)) return false;
-        s->scroll_end_move_pending = false;
-        s->scroll_end_move = (HostEvent){ 0 };
-    }
+    if (!s->scroll_end_pending) return true;
+    HostEvent ev = { .kind = EV_SCROLL, .mods = s->scroll_end_mods, .t_ns = s->scroll_end_ns };
+    if (!push_core_locked(s, ev)) return false;
+    s->scroll_end_pending = false;
+    s->scroll_end_mods = 0u;
+    s->scroll_end_ns = 0uLL;
+    return true;
+}
+
+static bool flush_scroll_end_move_locked(LinuxShell *s) {
+    if (s->scroll_end_pending) return false;
+    if (!s->scroll_end_move_pending) return true;
+    if (!push_core_locked(s, s->scroll_end_move)) return false;
+    s->scroll_end_move_pending = false;
+    s->scroll_end_move = (HostEvent){ 0 };
     return true;
 }
 
@@ -1524,10 +1531,13 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
     (void)flush_scroll_end_locked(s);
-    flush_hidden_locked(s);
-    (void)flush_quit_locked(s);
+    if (!s->scroll_end_pending && !s->scroll_end_move_pending) {
+        flush_hidden_locked(s);
+        (void)flush_quit_locked(s);
+    }
     while (written < ev_cap) {
-        bool shell_event = s->head != s->tail;
+        bool deferred_move = !s->scroll_end_pending && s->scroll_end_move_pending;
+        bool shell_event = s->head != s->tail || deferred_move;
         bool post = s->posts.head != s->posts.tail;
         HostEvent popped;
         if (post && (s->posts.lead > 0u || !(shell_event || repaint_due_locked(s)))) {
@@ -1539,11 +1549,17 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             s->posts.lead = 1u;
             continue;
         } else if (shell_event) {
-            popped = s->inbox[s->head];
-            s->head = (s->head + 1u) % INBOX_CAP;
+            if (s->head != s->tail) {
+                popped = s->inbox[s->head];
+                s->head = (s->head + 1u) % INBOX_CAP;
+                if (s->scroll_end_pending) (void)flush_scroll_end_locked(s);
+            } else {
+                popped = s->scroll_end_move;
+                s->scroll_end_move_pending = false;
+                s->scroll_end_move = (HostEvent){ 0 };
+            }
             s->posts.lead = 1u;
             if (s->repaint_turn > 1u) s->repaint_turn--;
-            if (s->scroll_end_pending || s->scroll_end_move_pending) (void)flush_scroll_end_locked(s);
         } else {
             break;
         }
@@ -1553,25 +1569,29 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
         }
         ev_buf[written++] = popped;
     }
-    if (s->ev_hidden_pending && s->head == s->tail && written < ev_cap) {
+    bool scroll_clear = !s->scroll_end_pending && !s->scroll_end_move_pending;
+    if (s->ev_hidden_pending && s->head == s->tail && scroll_clear && written < ev_cap) {
         ev_buf[written++] = (HostEvent){ .kind = UI_EV_HIDDEN, .t_ns = s->ev_hidden_pending_ns };
         s->ev_hidden_pending = false;
         s->ev_hidden_pending_ns = 0uLL;
-    } else {
+    } else if (scroll_clear) {
         flush_hidden_locked(s);
     }
-    written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
-    if (s->quit_pending) (void)flush_quit_locked(s);
+    if (scroll_clear) {
+        written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
+        if (s->quit_pending) (void)flush_quit_locked(s);
+    }
     if (s->repaint_pending && !(repaint_live_locked(s) && resize_queued_locked(s))) {
         written = linux_finish_drain_repaint(
             &s->repaint_pending,
             atomic_load_explicit(&s->dead, memory_order_acquire),
             ui_shell_core_is_visible(&s->core),
-            s->w_pt, s->h_pt, s->head == s->tail,
+            s->w_pt, s->h_pt, s->head == s->tail && scroll_clear,
             ev_buf, written, ev_cap, mono_ns()
         );
     }
-    uint32_t turn = 1u + (s->tail + INBOX_CAP - s->head) % INBOX_CAP;
+    uint32_t turn = 1u + (s->tail + INBOX_CAP - s->head) % INBOX_CAP
+        + (s->scroll_end_pending ? 1u : 0u) + (s->scroll_end_move_pending ? 1u : 0u);
     if (!s->repaint_pending) s->repaint_turn = 0u;
     else if (s->repaint_turn == 0u || s->repaint_turn > turn) s->repaint_turn = turn;
     sync_post_lead_locked(s);
