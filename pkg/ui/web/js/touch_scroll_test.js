@@ -148,6 +148,7 @@ withScroller({}, ({ scroller, events, rafs }) => {
   assert.deepEqual(events, [
     ['cancel'], ['scroll', D_BEGAN, 0, -60 * 16], ['scroll', D_CANCELLED, 0, 0], ['leave'],
   ])
+  assert.equal(rafs.size, 0)
   events.length = 0
 
   // blur() during direct scroll emits direct CANCELLED without redundant leave/cancel.
@@ -184,12 +185,12 @@ withScroller({}, api => {
   assert.equal(api.rafs.size, 0)
   assert.ok(steps > 5 && steps < 400)
   const scrolls = api.events.filter(e => e[0] === 'scroll')
-  assert.equal(scrolls[0][1], M_BEGAN)
-  for (const s of scrolls.slice(1, -1)) {
-    assert.equal(s[1], M_CHANGED)
+  assert.ok(scrolls.length >= 3)
+  scrolls.slice(0, -1).forEach((s, i) => {
+    assert.equal(s[1], i === 0 ? M_BEGAN : M_CHANGED)
     assert.ok(s[3] < 0 && Math.abs(s[3]) <= prevMag + 1)
     prevMag = Math.abs(s[3])
-  }
+  })
   assert.deepEqual(scrolls.at(-1), ['scroll', M_ENDED, 0, 0])
   assert.deepEqual(api.events.at(-1), ['leave'])
 })
@@ -210,17 +211,31 @@ withScroller({}, api => {
   assert.deepEqual(api.events, [['scroll', M_CANCELLED, 0, 0, 142.5]])
   assert.equal(api.rafs.size, 0)
 
+  // New pointerdown via begin() stops fling immediately (before and after momentum BEGAN).
+  for (const started of [false, true]) {
+    startFling(api)
+    assert.equal(api.rafs.size, 1)
+    if (started) api.stepRaf(136)
+    api.events.length = 0
+    assert.equal(api.scroller.begin(te({ pointerId: 3, timeStamp: 140 }), pt(50, 160)), true)
+    assert.deepEqual(api.events, started ? [['scroll', M_CANCELLED, 0, 0]] : [])
+    assert.equal(api.rafs.size, 0)
+    api.scroller.reset()
+  }
+
   // Wheel / non-touch move passes ENDED; blur() also emits momentum ENDED.
   startFling(api)
   api.stepRaf(136)
   api.events.length = 0
   api.scroller.stopFling(WHEEL_PHASE.ended)
   assert.deepEqual(api.events, [['scroll', M_ENDED, 0, 0]])
+  assert.equal(api.rafs.size, 0)
   startFling(api)
   api.stepRaf(136)
   api.events.length = 0
   api.scroller.blur()
   assert.deepEqual(api.events, [['scroll', M_ENDED, 0, 0]])
+  assert.equal(api.rafs.size, 0)
 
   // Teardown reset() and inactive stopFling() emit nothing and leak 0 rAFs.
   startFling(api)
