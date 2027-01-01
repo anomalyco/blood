@@ -1,8 +1,6 @@
-// Tracks `window.visualViewport` soft-keyboard occlusion and keeps a focused
-// editable overlay control inside `#surface` visible without hijacking page
-// scrolling or pinch-zoom panning.
-const KEYBOARD_INSET_VAR = '--blood-ui-keyboard-inset'
-
+// Keeps a focused editable overlay control inside `#surface` visible when a
+// soft keyboard shrinks or shifts `window.visualViewport`, without hijacking
+// full-height resizes, desktop scrollbars, or pinch-zoom panning.
 export function bindVisualViewport(surface, { listen, cleanups, isActive, inSurface, isEditable, onResize }) {
   const vv = typeof window !== 'undefined' && window.visualViewport
     && typeof window.visualViewport.addEventListener === 'function'
@@ -10,35 +8,30 @@ export function bindVisualViewport(surface, { listen, cleanups, isActive, inSurf
     : null
   if (!vv) return
 
-  let lastInset = 0
-  let wroteInset = false
   let revealing = false
   let lastRevealEl = null
   let lastRevealKey = ''
 
   const isPinchZoomed = () => typeof vv.scale === 'number' && (!Number.isFinite(vv.scale) || vv.scale > 1)
-  const layoutHeight = () => (typeof window !== 'undefined' ? window.innerHeight : 0)
   const offsetTop = () => (Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0)
-
-  const updateKeyboardInset = () => {
+  // Prefer documentElement.clientHeight so a classic desktop horizontal
+  // scrollbar (included in innerHeight, excluded from visualViewport.height)
+  // is not mistaken for a soft keyboard.
+  const layoutHeight = () => {
+    const ch = typeof document !== 'undefined' ? document.documentElement?.clientHeight : 0
+    if (Number.isFinite(ch) && ch > 0) return ch
+    return typeof window !== 'undefined' ? window.innerHeight : 0
+  }
+  const isShrunkOrShifted = () => {
     const layoutH = layoutHeight()
     const vvH = vv.height
-    let next = 0
-    if (Number.isFinite(layoutH) && layoutH > 0 && Number.isFinite(vvH) && vvH > 0 && !isPinchZoomed()) {
-      const raw = layoutH - (vvH + offsetTop())
-      if (raw > 0) next = Math.round(raw)
-    }
-    if (next === lastInset) return false
-    lastInset = next
-    wroteInset = true
-    surface.style?.setProperty?.(KEYBOARD_INSET_VAR, `${next}px`)
-    return true
+    if (!Number.isFinite(layoutH) || layoutH <= 0 || !Number.isFinite(vvH) || vvH <= 0) return false
+    // Allow 1px for fractional-DPR rounding between integer clientHeight and float vv.height.
+    return (layoutH - vvH) > 1 || offsetTop() > 1
   }
 
   const revealFocusedInput = () => {
-    if (!isActive() || revealing || isPinchZoomed()) return
-    const vvH = vv.height
-    if (!Number.isFinite(vvH) || vvH <= 0) return
+    if (!isActive() || revealing || isPinchZoomed() || !isShrunkOrShifted()) return
     const active = typeof document !== 'undefined' ? document.activeElement : null
     if (!isEditable(active) || active.disabled || active.readOnly
         || active.dataset?.offscreen === '1' || !inSurface(active)) {
@@ -50,7 +43,7 @@ export function bindVisualViewport(surface, { listen, cleanups, isActive, inSurf
     const rect = active.getBoundingClientRect()
     if (!rect || !Number.isFinite(rect.top) || !Number.isFinite(rect.bottom) || rect.bottom <= rect.top) return
     const vvTop = offsetTop()
-    const vvBottom = vvTop + vvH
+    const vvBottom = vvTop + vv.height
     const occluded = (rect.bottom > vvBottom || rect.top < vvTop)
       && !(rect.top <= vvTop && rect.bottom >= vvBottom)
     if (!occluded) {
@@ -73,37 +66,23 @@ export function bindVisualViewport(surface, { listen, cleanups, isActive, inSurf
   cleanups.push(() => {
     lastRevealEl = null
     lastRevealKey = ''
-    if (wroteInset) surface.style?.removeProperty?.(KEYBOARD_INSET_VAR)
   })
 
   listen(vv, 'resize', () => {
     if (!isActive()) return
-    updateKeyboardInset()
     onResize()
     revealFocusedInput()
   })
 
-  // Keep the keyboard inset current on visual-viewport scroll without calling
-  // scrollIntoView, so manual panning while a keyboard is open never snaps back.
-  listen(vv, 'scroll', () => {
-    if (!isActive() || !updateKeyboardInset()) return
-    onResize()
-  })
-
   listen(surface, 'focusin', () => {
-    if (!isActive() || isPinchZoomed()) return
-    const layoutH = layoutHeight()
-    const vvH = vv.height
-    updateKeyboardInset()
-    // Preserve preventScroll focus behavior unless the visual viewport is
-    // already shrunk or shifted (e.g. soft keyboard already open).
-    if (Number.isFinite(layoutH) && layoutH > 0 && Number.isFinite(vvH) && vvH > 0
-        && (vvH < layoutH || offsetTop() > 0)) {
+    if (!isActive()) return
+    // Keep the dedupe key when the same input is refocused at the same geometry
+    // (e.g. insertPreservingFocus without moveBefore); reset only on a new target.
+    const active = typeof document !== 'undefined' ? document.activeElement : null
+    if (active !== lastRevealEl) {
       lastRevealEl = null
       lastRevealKey = ''
-      revealFocusedInput()
     }
+    revealFocusedInput()
   })
-
-  updateKeyboardInset()
 }

@@ -51,7 +51,6 @@ export function ensureOverlayCanvases(surface, access) {
 const HOST_STYLE_ID = 'blood-ui-host-style'
 const HOST_STYLE_CSS = `@layer blood-ui-host {
   #surface { position: relative; }
-  #surface[data-capture-scroll="true"] { overscroll-behavior: contain; }
   #surface > :is(canvas, #access, #access-overlay),
   :is(#access, #access-overlay) button { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   :is(#access, #access-overlay) button { margin: 0; background: none; border: 0; padding: 0; color: transparent; border-radius: 6px; }
@@ -1254,7 +1253,6 @@ export async function start(opts = {}) {
       surface.setAttribute('tabindex', '-1')
       cleanups.push(() => surface.removeAttribute?.('tabindex'))
     }
-    if (captureScroll) addAttrOnce(surface, 'data-capture-scroll', 'true')
     addAttrOnce(back, 'aria-hidden', 'true')
     addAttrOnce(labelsEl, 'aria-hidden', 'true')
     for (const c of [access, accessOverlay]) {
