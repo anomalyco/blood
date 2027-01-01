@@ -57,6 +57,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
 - `s3` (early): S3-compatible object storage client
 - `s3.sigv4` (early): AWS SigV4 request signing
+- `s3.transfer` (early): concurrent streaming S3 file transfers
 - `tls`, `tls.io`: TLS 1.3 service and certificate checks; only `tls.io` uses sockets
 - `tls.awslc` (early): AWS-LC `tls.Tls`
 
