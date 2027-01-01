@@ -81,6 +81,45 @@ priv fn emit_direct_tier2_sites(
     (sites, loop_sites)
 }
 
+/// Add scanned `(total_sites, loop_sites)` targeting `t2_set` from hot, uncounted depth-1 wrappers
+/// in `parents` (distinct `all` indices of wrappers guaranteed to stay in the final leaf pool). A
+/// wrapper in `loop_called` promotes each of its direct calls into a loop
+/// site once inlined. Same-shard edges from unmarked non-loop-called wrappers are skipped so
+/// [[emit_direct_is_split_loop_wrapper]] leaves those wrappers and callees in their owning shard
+/// with `internal` linkage.
+priv fn emit_direct_add_depth2_tier2_sites(
+    parents: [u64], all: [DirectFnUnit], unit_by_id: Map<blood.link.UnitId, u64>,
+    sel: LeafSelect, lab: LeafLabels, loop_called: Set<blood.link.UnitId>,
+    t2_set: Set<blood.link.UnitId>,
+    by_unit: Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>,
+    mut sites: Map<blood.link.UnitId, u64>,
+    mut loop_sites: Map<blood.link.UnitId, u64>,
+) {
+    let nb = sel.bucket_of_at.len()
+    for pi in parents {
+        if lab.cold[pi] || all[pi].counted { continue }
+        let pid = all[pi].id
+        let .Some(counts) = by_unit.get_view(pid) else { continue }
+        let p_loop = loop_called.contains(pid)
+        let split_b = emit_direct_loop_split_bucket(sel, unit_by_id, loop_called, pid)
+        for k in 0..counts.len() {
+            let (cid, csc, clc) = counts[k]
+            if csc == 0u64 || !t2_set.contains(cid) { continue }
+            if split_b is .Some(pb)
+                && unit_by_id.get_cloned(cid) is .Some(si)
+                && si < nb && sel.bucket_of_at[si] == pb
+            {
+                continue
+            }
+            sites.insert(cid, (sites.get_cloned(cid) ?? 0u64) + csc)
+            let eff_lc = if p_loop { csc } else { clc }
+            if eff_lc > 0u64 {
+                loop_sites.insert(cid, (loop_sites.get_cloned(cid) ?? 0u64) + eff_lc)
+            }
+        }
+    }
+}
+
 /// Fewest `FnShard` buckets whose leaf selection runs across `Tasks.Live`.
 priv const DIRECT_LEAF_PAR_MIN_BUCKETS: u64 = 4u64
 
@@ -179,6 +218,11 @@ priv struct LeafSelect {
     /// Each `all` index's owning bucket (`SHARD_BUCKET_NONE` when foreign or unplaced); empty when
     /// a caller does not supply shard ownership.
     priv bucket_of_at: Vec<u16> = []
+    /// When `Some`, buckets outside `inspect_buckets` restrict candidate reachability and admission
+    /// to this subset of `acyclic` (used for optimized Release LTO `@inline(always)` mirroring).
+    priv always_acyclic: Option<Set<blood.link.UnitId>> = .None
+    /// Buckets that still select against the full `acyclic` set when `always_acyclic` is `Some`.
+    priv inspect_buckets: Set<ShardBucket> = Set.new()
 }
 
 priv fn emit_direct_leaf_ids_range(
@@ -188,8 +232,9 @@ priv fn emit_direct_leaf_ids_range(
 ) -> Result<Vec<Vec<blood.link.UnitId>>, EmitFault> {
     let out: Vec<Vec<blood.link.UnitId>> = Vec.with_capacity(span.end.to_u64() - span.start.to_u64())
     for pos in span.start.to_u64()..span.end.to_u64() {
-        let ids: Vec<blood.link.UnitId> = match bucket_units.get_view(fn_buckets[pos]) {
-            .Some(list) => match (try emit_direct_bucket_leaf_ids(list, all, unit_by_id, sel, lab, rt_by_name, held)) {
+        let b = fn_buckets[pos]
+        let ids: Vec<blood.link.UnitId> = match bucket_units.get_view(b) {
+            .Some(list) => match (try emit_direct_bucket_leaf_ids_for(b, list, all, unit_by_id, sel, lab, rt_by_name, held)) {
                 Result.Ok(value) => value
                 Result.Err(error) => return Result.Err(error)
             }
@@ -233,11 +278,11 @@ priv fn emit_direct_admit_marked(
 
 /// Record `rid` as a depth-1 leaf seed when it is an unowned, unseen acyclic candidate.
 priv fn emit_direct_seed_reached(
-    rid: blood.link.UnitId, sel: LeafSelect, own_set: Set<blood.link.UnitId>,
+    rid: blood.link.UnitId, allowed: Set<blood.link.UnitId>, own_set: Set<blood.link.UnitId>,
     unit_by_id: Map<blood.link.UnitId, u64>,
     mut reached: Map<blood.link.UnitId, (u64, u64)>, mut bfs: Vec<u64>,
 ) {
-    if sel.acyclic.contains(rid) && !own_set.contains(rid) && !reached.contains(rid)
+    if allowed.contains(rid) && !own_set.contains(rid) && !reached.contains(rid)
         && unit_by_id.get_cloned(rid) is .Some(ri)
     {
         reached.insert(rid, (1u64, ri))
@@ -264,13 +309,40 @@ priv fn emit_direct_seed_reached(
 /// into its shard. When `held` is `Some`, each hot member seeds only its scanned direct
 /// `BirOp.Call` targets (`sc > 0`), matching `direct_fn_call_targets` in `prepare_direct` so
 /// address-taken-only refs (`MakeFn`, `MakeStackFn`, `Fork`) never enter `leaf_pool` and force
-/// their callees to stay `hidden`; `None` falls back to `all[at].refs`. When `held` is `Some` and
-/// `sel.bucket_of_at` is populated, unmarked non-loop-called leaves that loop-call an unadmitted,
-/// non-cold, same-shard callee are also dropped ([[emit_direct_is_split_loop_wrapper]]). Reads only
-/// shared facts, so buckets select in parallel.
+/// their callees to stay `hidden`; `None` falls back to `all[at].refs`. When `held` is `Some`,
+/// Tier-2 site counts also include calls from hot, uncounted depth-1 wrappers guaranteed to survive
+/// in the final pool ([[emit_direct_keep_reachable]] over admitted marked leaves plus the raw first
+/// `DIRECT_SHARD_FAST_MAX_LEAVES` fast candidates) into candidates whose required same-shard loop
+/// callees also lie in that fixpoint ([[emit_direct_add_depth2_tier2_sites]]); when
+/// `sel.bucket_of_at` is also
+/// populated, unmarked non-loop-called leaves that loop-call an unadmitted, non-cold, same-shard
+/// callee are dropped ([[emit_direct_is_split_loop_wrapper]]). Reads only shared facts, so buckets
+/// select in parallel.
 priv fn emit_direct_bucket_leaf_ids(
     list: Vec<u64>, all: [DirectFnUnit], unit_by_id: Map<blood.link.UnitId, u64>, sel: LeafSelect,
     lab: LeafLabels, rt_by_name: Map<str, blood.link.UnitId>,
+    held: Option<Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>>,
+) -> Vec<blood.link.UnitId> fails { EmitFault } {
+    emit_direct_bucket_leaf_ids_in(list, all, unit_by_id, sel, sel.acyclic, lab, rt_by_name, held)?
+}
+
+/// [[emit_direct_bucket_leaf_ids]] selecting against `sel.always_acyclic` for non-inspect buckets.
+priv fn emit_direct_bucket_leaf_ids_for(
+    bucket: ShardBucket, list: Vec<u64>, all: [DirectFnUnit],
+    unit_by_id: Map<blood.link.UnitId, u64>, sel: LeafSelect, lab: LeafLabels,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    held: Option<Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>>,
+) -> Vec<blood.link.UnitId> fails { EmitFault } {
+    if sel.always_acyclic is .Some(ai) && !sel.inspect_buckets.contains(bucket) {
+        emit_direct_bucket_leaf_ids_in(list, all, unit_by_id, sel, ai, lab, rt_by_name, held)?
+    } else {
+        emit_direct_bucket_leaf_ids(list, all, unit_by_id, sel, lab, rt_by_name, held)?
+    }
+}
+
+priv fn emit_direct_bucket_leaf_ids_in(
+    list: Vec<u64>, all: [DirectFnUnit], unit_by_id: Map<blood.link.UnitId, u64>, sel: LeafSelect,
+    allowed: Set<blood.link.UnitId>, lab: LeafLabels, rt_by_name: Map<str, blood.link.UnitId>,
     held: Option<Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>>,
 ) -> Vec<blood.link.UnitId> fails { EmitFault } {
     let own_set = Set.with_capacity<blood.link.UnitId>(list.len())
@@ -278,7 +350,6 @@ priv fn emit_direct_bucket_leaf_ids(
     // Each reached leaf's `(depth, unit index)` in first-reach order. Every acyclic leaf is a
     // shard member, so its unit index is always found.
     let reached = Map.with_capacity<blood.link.UnitId, (u64, u64)>(list.len()); let bfs: Vec<u64> = Vec.with_capacity(list.len())
-    let track_loop = sel.bucket_of_at.len() > 0u64 && held is .Some(_)
     let loop_called = Set.new<blood.link.UnitId>()
     let has_hot_caller = false
     for li in 0..list.len() {
@@ -291,8 +362,8 @@ priv fn emit_direct_bucket_leaf_ids(
                     for k in 0..counts.len() {
                         let (rid, sc, lc) = counts[k]
                         if sc > 0u64 {
-                            emit_direct_seed_reached(rid, sel, own_set, unit_by_id, mut reached, mut bfs)
-                            if track_loop && lc > 0u64 && reached.contains(rid) {
+                            emit_direct_seed_reached(rid, allowed, own_set, unit_by_id, mut reached, mut bfs)
+                            if lc > 0u64 && reached.contains(rid) {
                                 let _ = loop_called.insert(rid)
                             }
                         }
@@ -302,7 +373,7 @@ priv fn emit_direct_bucket_leaf_ids(
             .None => {
                 for r in all[at].refs {
                     if r is .Some(blood.link.DefRef.Unit { id: rid }) {
-                        emit_direct_seed_reached(rid, sel, own_set, unit_by_id, mut reached, mut bfs)
+                        emit_direct_seed_reached(rid, allowed, own_set, unit_by_id, mut reached, mut bfs)
                     }
                 }
             }
@@ -310,7 +381,7 @@ priv fn emit_direct_bucket_leaf_ids(
     }
     if has_hot_caller {
         for rid in sel.rt_leaf_ids {
-            emit_direct_seed_reached(rid, sel, own_set, unit_by_id, mut reached, mut bfs)
+            emit_direct_seed_reached(rid, allowed, own_set, unit_by_id, mut reached, mut bfs)
         }
     }
     let free_marked = sel.policy is .StdArchive
@@ -327,12 +398,12 @@ priv fn emit_direct_bucket_leaf_ids(
             if lab.cold[ci] { continue }
             let .Some(cs) = sel.calls.get_view(all[ci].id) else { continue }
             for sub in cs.view_of() {
-                if sel.acyclic.contains(sub) && !own_set.contains(sub) && !reached.contains(sub) && unit_by_id.get_cloned(sub) is .Some(si) { reached.insert(sub, (d + 1u64, si)); nxt.push(si) }
+                if allowed.contains(sub) && !own_set.contains(sub) && !reached.contains(sub) && unit_by_id.get_cloned(sub) is .Some(si) { reached.insert(sub, (d + 1u64, si)); nxt.push(si) }
             }
         }
         bfs = nxt; d = d + 1u64
     }
-    if track_loop && held is .Some(by_unit) {
+    if held is .Some(by_unit) {
         emit_direct_close_loop_called(sel, lab, reached, by_unit, mut loop_called)
     }
     let ai_chain_depth = Map.new<blood.link.UnitId, (u64, u64)>()
@@ -353,7 +424,7 @@ priv fn emit_direct_bucket_leaf_ids(
             for ci in ai_bfs {
                 let .Some(cs) = sel.calls.get_view(all[ci].id) else { continue }
                 for sub in cs.view_of() {
-                    if sel.acyclic.contains(sub) && !own_set.contains(sub) && !ai_chain_depth.contains(sub) && emit_direct_is_always(sel, sub) && unit_by_id.get_cloned(sub) is .Some(si) && !lab.cold[si] {
+                    if allowed.contains(sub) && !own_set.contains(sub) && !ai_chain_depth.contains(sub) && emit_direct_is_always(sel, sub) && unit_by_id.get_cloned(sub) is .Some(si) && !lab.cold[si] {
                         ai_chain_depth.insert(sub, (ad + 1u64, si)); ai_nxt.push(si)
                     }
                 }
@@ -493,6 +564,23 @@ priv fn emit_direct_bucket_leaf_ids(
         }
     }
 
+    let tail: Vec<blood.link.UnitId> =
+        Vec.with_capacity(always_out.len() + marked_out.len() + t2_cands.len())
+    for id in move always_out { tail.push(id) }
+    for id in move marked_out { tail.push(id) }
+    let t0_live = emit_direct_drop_split_pri(move t0_pri, sel, own_set, admitted_always, all)
+    let t1_live = emit_direct_drop_split_pri(move t1_pri, sel, own_set, admitted_always, all)
+    emit_direct_pri_sort(mut t0_live, all)
+    emit_direct_pri_sort(mut t1_live, all)
+    let fast_cands: Vec<blood.link.UnitId> = Vec.with_capacity(t0_live.len() + t1_live.len())
+    for (_key, ri) in t0_live { fast_cands.push(all[ri].id) }
+    for (_key, ri) in t1_live { fast_cands.push(all[ri].id) }
+    let pool_set = Set.new<blood.link.UnitId>()
+    if t2_cands.len() > 0 && sel.bucket_of_at.len() > 0u64 && held is .Some(_) {
+        for id in tail { let _ = pool_set.insert(id) }
+        for id in fast_cands { let _ = pool_set.insert(id) }
+        for (ri, _, _, _) in t2_cands { let _ = pool_set.insert(all[ri].id) }
+    }
     let live_t2: Vec<(u64, u64, bool, LeafMeta)> = Vec.with_capacity(t2_cands.len())
     let t2_set = Set.with_capacity<blood.link.UnitId>(t2_cands.len())
     for cand in move t2_cands {
@@ -501,16 +589,12 @@ priv fn emit_direct_bucket_leaf_ids(
             sel, own_set, rid, { sub => admitted_always.contains(sub) },
         ) && !emit_direct_is_split_loop_wrapper(
             sel, lab, unit_by_id, own_set, held, loop_called, rid,
-            { sub => sel.acyclic.contains(sub) && reached.contains(sub) },
+            { sub => pool_set.contains(sub) },
         ) {
             let _ = t2_set.insert(rid)
             live_t2.push(cand)
         }
     }
-    let tail: Vec<blood.link.UnitId> =
-        Vec.with_capacity(always_out.len() + marked_out.len() + live_t2.len())
-    for id in move always_out { tail.push(id) }
-    for id in move marked_out { tail.push(id) }
     if live_t2.len() > 0 {
         let t2_budget = LeafPoolBudget {
             max_wops: emit_direct_wop_budget(
@@ -518,6 +602,54 @@ priv fn emit_direct_bucket_leaf_ids(
             ),
         }
         let (sites, loop_sites) = emit_direct_tier2_sites(list, all, lab.cold, t2_set, rt_by_name, held)?
+        if held is .Some(by_unit) {
+            // `tail` and `fast_cands` partition distinct `reached` entries. Credit only depth-1
+            // wrappers in `emit_direct_keep_reachable` over `tail` plus the raw first
+            // `DIRECT_SHARD_FAST_MAX_LEAVES` of `fast_cands`: every surviving fast member (and
+            // every callee it requires) stays at index `< DIRECT_SHARD_FAST_MAX_LEAVES` after
+            // Tier-2, so it survives split-loop filtering, fast-pool admission, and final
+            // reachability even if Tier-2 restores higher-ranked split wrappers or unlocks
+            // higher-ranked children.
+            let pre_n = if fast_cands.len() < DIRECT_SHARD_FAST_MAX_LEAVES {
+                fast_cands.len()
+            } else {
+                DIRECT_SHARD_FAST_MAX_LEAVES
+            }
+            let pre_out: Vec<blood.link.UnitId> = Vec.with_capacity(pre_n + tail.len())
+            for i in 0..pre_n { pre_out.push(fast_cands[i]) }
+            for id in tail { pre_out.push(id) }
+            let pre_live = emit_direct_keep_reachable(
+                sel, lab, unit_by_id, own_set, held, loop_called, reached, move pre_out,
+            )
+            let pre_live_set = Set.with_capacity<blood.link.UnitId>(pre_live.len())
+            let d1_parents: Vec<u64> = []
+            for id in pre_live {
+                let _ = pre_live_set.insert(id)
+                if reached.get_cloned(id) is .Some((dep, pi)) && dep == 1u64 {
+                    d1_parents.push(pi)
+                }
+            }
+            if d1_parents.len() > 0u64 {
+                // Credit only candidates whose required same-shard loop callees already survive in
+                // `pre_live_set`, so wrapper credit cannot promote a leaf pruned at the end.
+                let credit_t2 = Set.with_capacity<blood.link.UnitId>(live_t2.len())
+                for (ri, _, _, _) in live_t2 {
+                    let cid = all[ri].id
+                    if !emit_direct_is_split_loop_wrapper(
+                        sel, lab, unit_by_id, own_set, held, loop_called, cid,
+                        { sub => pre_live_set.contains(sub) },
+                    ) {
+                        let _ = credit_t2.insert(cid)
+                    }
+                }
+                if credit_t2.len() > 0u64 {
+                    emit_direct_add_depth2_tier2_sites(
+                        d1_parents.view_of(), all, unit_by_id, sel, lab, loop_called,
+                        credit_t2, by_unit, mut sites, mut loop_sites,
+                    )
+                }
+            }
+        }
         let t2_pri: Vec<(u64, u64)> = Vec.with_capacity(live_t2.len())
         for (ri, rdep, same_clique, m) in live_t2 {
             let rid = all[ri].id
@@ -552,13 +684,6 @@ priv fn emit_direct_bucket_leaf_ids(
     }
     // Admit Tier 0 then Tier 1 after Tier 2 is final so children of dropped or budget-evicted
     // parents never consume `DIRECT_SHARD_FAST_MAX_LEAVES` slots, keeping output order unchanged.
-    let t0_live = emit_direct_drop_split_pri(move t0_pri, sel, own_set, admitted_always, all)
-    let t1_live = emit_direct_drop_split_pri(move t1_pri, sel, own_set, admitted_always, all)
-    emit_direct_pri_sort(mut t0_live, all)
-    emit_direct_pri_sort(mut t1_live, all)
-    let fast_cands: Vec<blood.link.UnitId> = Vec.with_capacity(t0_live.len() + t1_live.len())
-    for (_key, ri) in t0_live { fast_cands.push(all[ri].id) }
-    for (_key, ri) in t1_live { fast_cands.push(all[ri].id) }
     let fast_cands = emit_direct_drop_split_loop_fast(
         move fast_cands, tail.view_of(), sel, lab, unit_by_id, own_set, held, loop_called,
     )
@@ -1033,7 +1158,7 @@ priv fn emit_direct_leaf_pools(
     if nb < DIRECT_LEAF_PAR_MIN_BUCKETS || w_n <= 1u64 {
         for b in fn_buckets {
             let ids: Vec<blood.link.UnitId> = match bucket_units.get_view(b) {
-                .Some(list) => emit_direct_bucket_leaf_ids(list, all, unit_by_id, sel, lab, rt_by_name, inp.call_sites)?
+                .Some(list) => emit_direct_bucket_leaf_ids_for(b, list, all, unit_by_id, sel, lab, rt_by_name, inp.call_sites)?
                 .None => []
             }
             ids_by_pos.push(ids)

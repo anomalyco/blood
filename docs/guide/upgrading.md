@@ -60,6 +60,7 @@ Idempotent passes:
 | `attribute-syntax` | `=`-keyed attr args to `:`; drops empty `@attr()` parens |
 | `drop-batches` | Drops default-equivalent `batches:` + `.Leaf`-only on canonical test files (to `.Test`, notes `blood build`); else refuses (batch) |
 | `ffi-links` | `Ffi` OS keys to `links` (batch) |
+| `default-ffi-symbol` | Drops matching FFI `= "sym"`/`("sym")` |
 
 `strip-priv`: disabled (reserved, idempotent; not in `--list`, exits 2).
 
