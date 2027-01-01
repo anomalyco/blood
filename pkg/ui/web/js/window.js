@@ -37,9 +37,24 @@ function toBasisU64(basis, fallback) {
 // The control names, ordering, values and clipped positions all come from Blood.
 // Every plane buffer grows lazily on demand via `blood_alloc` / `blood_free` so no
 // fixed item cap exists and unused planes allocate nothing.
-export async function openWindow(bytes, width, height, reduced) {
-  const { module, instance: { exports: e } } = await WebAssembly.instantiate(bytes, {})
-  if (WebAssembly.Module.imports(module).length) throw Error('Unexpected imports')
+// `source` may be a `BufferSource` or a precompiled `WebAssembly.Module` (checked for zero
+// imports before instantiation so callers can compile once across multiple surfaces).
+// `opts.open(exports, width, height, reducedFlag)` overrides `exports.open_surface`.
+export async function openWindow(source, width, height, reduced, opts = {}) {
+  const openFn = opts?.open
+  if (openFn !== undefined && typeof openFn !== 'function') {
+    throw TypeError('openWindow opts.open must be a function')
+  }
+  let instance
+  if (source instanceof WebAssembly.Module) {
+    if (WebAssembly.Module.imports(source).length) throw Error('Unexpected imports')
+    instance = await WebAssembly.instantiate(source, {})
+  } else {
+    const res = await WebAssembly.instantiate(source, {})
+    if (WebAssembly.Module.imports(res.module).length) throw Error('Unexpected imports')
+    instance = res.instance
+  }
+  const e = instance.exports
   let dead = false
   let lastFocus = 0n
   let lastFocusRev = 0n
@@ -118,7 +133,8 @@ export async function openWindow(bytes, width, height, reduced) {
   }
 
   if (typeof e.__wasm_call_ctors === 'function') callExport(() => e.__wasm_call_ctors())
-  const handle = callExport(() => e.open_surface(width, height, reduced ? 1 : 0))
+  const reducedFlag = reduced ? 1 : 0
+  const handle = callExport(() => openFn ? openFn(e, width, height, reducedFlag) : e.open_surface(width, height, reducedFlag))
   if (!handle) throw Error('Failed to open window')
 
   let headerPtr

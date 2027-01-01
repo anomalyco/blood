@@ -6581,8 +6581,8 @@ await withGpuTextureUsage(async () => {
     assert.equal(doc.getElementById('blood-ui-host-style'), null)
 
     // Pre-mounted live regions sit before #surface (outside #surface.children and #access).
-    const { polite, assertive, createdIds } = ensureLiveRegions(surface)
-    assert.deepEqual(createdIds, ['blood-ui-live-polite', 'blood-ui-live-assertive'])
+    const { polite, assertive, release: releaseLive } = ensureLiveRegions(surface)
+    assert.deepEqual([polite.id, assertive.id], ['blood-ui-live-polite', 'blood-ui-live-assertive'])
     assert.equal(surface.children.includes(polite), false)
     assert.equal(polite.getAttribute('aria-live'), 'polite')
     assert.equal(assertive.getAttribute('aria-live'), 'assertive')
@@ -6608,8 +6608,8 @@ await withGpuTextureUsage(async () => {
     ann.destroy()
     await new Promise(r => setTimeout(r, 15))
     assert.equal(assertive.textContent, '')
-    polite.remove()
-    assertive.remove()
+    releaseLive()
+    assert.equal(doc.getElementById('blood-ui-live-polite'), null)
 
     // semantics(): ARIA attrs, 2-way focus sync, modal inert + restore.
     const sent = []
