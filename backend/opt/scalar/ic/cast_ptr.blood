@@ -205,7 +205,7 @@ priv fn ic_narrow_trunc_param(mut f: backend.ir.Func, id: backend.ir.InstId, blk
     if d.kind != .Param || d.owner == f.entry.id { return .Drop }
     let tw = ic_ty_of(f, p)
     if !tw.is_int64_or_less() || tn.bits() >= tw.bits() { return .Drop }
-    if pu >= orig_nv || !ic_is_single_use(p, sc.uses) { return .Retry }
+    if pu >= orig_nv || !ic_is_single_use(p, sc.uses.counts) { return .Retry }
     let nb = f.blocks.len()
     let bi = d.owner.to_u64()
     let pidx = d.idx.to_u64()
@@ -256,21 +256,21 @@ priv fn ic_narrow_trunc_param(mut f: backend.ir.Func, id: backend.ir.InstId, blk
             let c = ic_const_before(mut f, pe.pred, term, tn, cv)
             f.pool[slot] = c.id
         }
-        sc.changed_blks.push(pe.pred.id)
+        sc.dirty.changed_blks.push(pe.pred.id)
     }
     ic_replace(mut f, id, p_new)
-    sc.changed_blks.push(d.owner)
-    if blk != d.owner { sc.changed_blks.push(blk) }
+    sc.dirty.changed_blks.push(d.owner)
+    if blk != d.owner { sc.dirty.changed_blks.push(blk) }
     let nv = f.val_def.len()
-    ic_mark_val_dirty(mut sc.val_dirty, mut sc.dirty_vals, inst.res, IC_DIRTY_DEPTH, nv)
-    ic_mark_val_dirty(mut sc.val_dirty, mut sc.dirty_vals, p_new.id, IC_DIRTY_DEPTH, nv)
+    ic_mark_val_dirty(mut sc.dirty.val_dirty, mut sc.dirty.dirty_vals, inst.res, IC_DIRTY_DEPTH, nv)
+    ic_mark_val_dirty(mut sc.dirty.val_dirty, mut sc.dirty.dirty_vals, p_new.id, IC_DIRTY_DEPTH, nv)
     .Narrowed
 }
 
 priv fn ic_narrow_trunc_params(mut f: backend.ir.Func, mut sc: IcScratch) -> bool {
     let nb = f.blocks.len()
     let orig_nv = f.val_def.len()
-    if f.entry.is_none() || !sc.memo.preds_valid || nb != sc.memo.preds_nb || f.edges.len() != sc.memo.preds_ne || f.cfg_epoch != sc.memo.preds_flow_epoch || orig_nv > sc.uses.len() {
+    if f.entry.is_none() || !sc.memo.preds_valid || nb != sc.memo.preds_nb || f.edges.len() != sc.memo.preds_ne || f.cfg_epoch != sc.memo.preds_flow_epoch || orig_nv > sc.uses.counts.len() {
         sc.trunc_cands.clear()
         return false
     }
@@ -292,7 +292,191 @@ priv fn ic_narrow_trunc_params(mut f: backend.ir.Func, mut sc: IcScratch) -> boo
     changed
 }
 
-priv fn ic_try_trunc(mut f: backend.ir.Func, blk: backend.ir.BlockId, id: backend.ir.InstId, uses: Vec<u32>) -> bool {
+// True when every bit in `dem` (a subset of `smask`) is provably zero in `v`.
+// Inspects at most `depth` defining-instruction hops starting at `v` (including
+// the leaf `ic_known_bits` query) so callers stay bounded by `IC_DIRTY_DEPTH`,
+// and bounds total leaf checks by `budget` so DAGs stay strictly O(1).
+@overflow(wrap)
+priv fn ic_is_known_zero_in(
+    f: backend.ir.Func,
+    v: backend.ir.Val,
+    sty: backend.ir.Ty,
+    dem: u64,
+    smask: u64,
+    depth: u32,
+    mut budget: u32,
+    mut memo: IcMemo,
+) -> bool {
+    let cur = f.resolve(v)
+    let dm = dem
+    let d = depth
+    loop {
+        if cur.is_none() || budget == 0 || d == 0 { return false }
+        if f.as_iconst(cur) is .Some(cv) {
+            budget -= 1
+            return (cv & dm) == 0
+        }
+        if d > 1 {
+            if ic_def_inst(f, cur) is .Some(di) {
+                if di.op == .Copy && di.a != backend.ir.NONE {
+                    cur = f.resolve(backend.ir.Val { id: di.a })
+                    d -= 1
+                    continue
+                }
+                if di.op == .And && di.ty == sty {
+                    if ic_match_and_const(f, cur, sty) is .Some(am) {
+                        let (xv, m) = am
+                        if (dm & m) == 0 {
+                            budget -= 1
+                            return true
+                        }
+                        dm = dm & m
+                        cur = xv
+                        d -= 1
+                        continue
+                    }
+                }
+                if (di.op == .Or || di.op == .Xor) && di.ty == sty && di.a != backend.ir.NONE && di.b != backend.ir.NONE {
+                    // Check RHS first: left-nested SROA packs place the shifted field on `b`.
+                    if !ic_is_known_zero_in(f, backend.ir.Val { id: di.b }, sty, dm, smask, d - 1, mut budget, mut memo) {
+                        return false
+                    }
+                    cur = f.resolve(backend.ir.Val { id: di.a })
+                    d -= 1
+                    continue
+                }
+            }
+        }
+        budget -= 1
+        let kb_d: u32 = if d < 3 { d } else { 3 }
+        let (z, _o) = ic_known_bits(f, cur, kb_d, mut memo)
+        return (dm & (smask ^ z)) == 0
+    }
+}
+
+// Fold `Trunc(root, ty)` (`k == 0`) or `Trunc(LShr(root, k), ty)` (`k > 0`)
+// by walking `Copy`/`And`/`Or`/`Xor` using only the demanded bit window
+// `dem = (ty.mask64() << k) & sty.mask64()`. Safe on multi-use `root` because
+// it never mutates `root` and never emits a new `LShr`. Combined walk depth
+// from `id` stays within `IC_DIRTY_DEPTH` so incremental dirty propagation
+// always reaches `id`.
+@overflow(wrap)
+priv fn ic_fold_trunc_demanded_or(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    id: backend.ir.InstId,
+    ty: backend.ir.Ty,
+    sty: backend.ir.Ty,
+    root: backend.ir.Val,
+    k: u64,
+    mut memo: IcMemo,
+) -> bool {
+    let wd = ty.bits().to_u64()
+    let ws = sty.bits().to_u64()
+    if k >= ws || wd >= ws { return false }
+    let smask = sty.mask64()
+    let md = ty.mask64()
+    let dem = (md << k) & smask
+    if dem == 0 { return ic_replace_const(mut f, blk, id, ty, 0) }
+    let inst = f.insts[id.idx()]
+    let res_id = inst.res
+    let max_d = IC_DIRTY_DEPTH.to_u32()
+    // `root` is 1 hop from `Trunc(root)` and 2 hops from `Trunc(LShr(root, k))`
+    // (including masked-to-zero over-width shifts where `k == 0`).
+    let hop: u32 = if k > 0 || f.resolve(backend.ir.Val { id: inst.a }).id != root.id { 2 } else { 1 }
+    let cur = root
+    let budget: u32 = 16
+    while hop <= max_d {
+        if cur.is_none() { return false }
+        if f.as_iconst(cur) is .Some(cv) {
+            return ic_replace_const(mut f, blk, id, ty, ((cv & smask) >> k) & md)
+        }
+        let .Some(di) = ic_def_inst(f, cur) else { break }
+        if di.op == .Copy && di.a != backend.ir.NONE {
+            cur = f.resolve(backend.ir.Val { id: di.a })
+            hop += 1
+            continue
+        }
+        if di.ty != sty { break }
+        let rem = max_d - hop
+        if di.op == .And {
+            if rem == 0 { break }
+            let .Some(am) = ic_match_and_const(f, cur, sty) else { break }
+            let (xv, m) = am
+            if (dem & m) == 0 {
+                return ic_replace_const(mut f, blk, id, ty, 0)
+            }
+            if (dem & (smask ^ m)) == 0 {
+                cur = xv
+                hop += 1
+                continue
+            }
+            break
+        }
+        if (di.op == .Or || di.op == .Xor) && di.a != backend.ir.NONE && di.b != backend.ir.NONE {
+            if rem == 0 { break }
+            let oa = f.resolve(backend.ir.Val { id: di.a })
+            let ob = f.resolve(backend.ir.Val { id: di.b })
+            if oa.is_none() || ob.is_none() { break }
+            if ic_is_known_zero_in(f, ob, sty, dem, smask, rem, mut budget, mut memo) {
+                cur = oa
+                hop += 1
+                continue
+            }
+            if ic_is_known_zero_in(f, oa, sty, dem, smask, rem, mut budget, mut memo) {
+                cur = ob
+                hop += 1
+                continue
+            }
+            break
+        }
+        if di.op == .Shl && di.a != backend.ir.NONE && di.b != backend.ir.NONE {
+            if rem == 0 { break }
+            let .Some(sraw) = f.as_iconst(backend.ir.Val { id: di.b }) else { break }
+            let s = sraw & (ws - 1)
+            if s > k && s - k >= wd {
+                return ic_replace_const(mut f, blk, id, ty, 0)
+            }
+            // Require `k + wd <= ws` so zero-filled top bits of `LShr` are not
+            // replaced by arbitrary high bits of `y`.
+            if s == k && k + wd <= ws {
+                let y = f.resolve(backend.ir.Val { id: di.a })
+                if y.is_some() && y.id != res_id && ic_ty_of(f, y) == sty {
+                    f.insts[id.idx()].a = y.id
+                    f.insts[id.idx()].flags = 0
+                    return true
+                }
+            }
+            break
+        }
+        break
+    }
+    if cur.is_some() {
+        if hop <= max_d {
+            if f.as_iconst(cur) is .Some(cv) {
+                return ic_replace_const(mut f, blk, id, ty, ((cv & smask) >> k) & md)
+            }
+        }
+        if cur.id != root.id {
+            if hop <= max_d && budget > 0 {
+                let rem_cur = max_d - hop + 1
+                let kb_d: u32 = if rem_cur < 3 { rem_cur } else { 3 }
+                let (z, _o) = ic_known_bits(f, cur, kb_d, mut memo)
+                if (dem & (smask ^ z)) == 0 {
+                    return ic_replace_const(mut f, blk, id, ty, 0)
+                }
+            }
+            if k == 0 && cur.id != res_id && ic_ty_of(f, cur) == sty {
+                f.insts[id.idx()].a = cur.id
+                f.insts[id.idx()].flags = 0
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ic_try_trunc(mut f: backend.ir.Func, blk: backend.ir.BlockId, id: backend.ir.InstId, uses: Vec<u32>, mut memo: IcMemo) -> bool {
     let inst = f.insts[id.idx()]
     let ty = inst.ty
     let av = f.resolve(backend.ir.Val { id: inst.a })
@@ -379,6 +563,25 @@ priv fn ic_try_trunc(mut f: backend.ir.Func, blk: backend.ir.BlockId, id: backen
                             f.insts[id.idx()].a = xv.id
                             f.insts[id.idx()].flags = 0
                             return true
+                        }
+                    }
+                }
+            }
+            if inner.op == .Or || inner.op == .Xor {
+                if ic_fold_trunc_demanded_or(mut f, blk, id, ty, sty, av, 0, mut memo) {
+                    return true
+                }
+            } else if inner.op == .LShr && inner.a != backend.ir.NONE && inner.b != backend.ir.NONE {
+                if f.as_iconst(backend.ir.Val { id: inner.b }) is .Some(kraw) {
+                    let root = f.resolve(backend.ir.Val { id: inner.a })
+                    if root.is_some() {
+                        if ic_def_inst(f, root) is .Some(ri) {
+                            if ri.op == .Or || ri.op == .Xor || ri.op == .And {
+                                let k = kraw & (sty.bits().to_u64() - 1)
+                                if ic_fold_trunc_demanded_or(mut f, blk, id, ty, sty, root, k, mut memo) {
+                                    return true
+                                }
+                            }
                         }
                     }
                 }

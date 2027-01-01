@@ -2964,6 +2964,65 @@ static bool test_cleartype_shader_reload(bool prefer_warp) {
     return ok;
 }
 
+static TriInst make_white_tri(float ax, float ay, float bx, float by,
+                              float cx, float cy, uint32_t fl) {
+    TriInst t;
+    memset(&t, 0, sizeof(t));
+    t.a = (blood_f32x2){ ax, ay };
+    t.b = (blood_f32x2){ bx, by };
+    t.c = (blood_f32x2){ cx, cy };
+    t.ink_a = ui_f16x4(1.0f, 1.0f, 1.0f, 1.0f);
+    t.ink_b = t.ink_a;
+    t.ink_c = t.ink_a;
+    t.meta = (blood_u32x4){ UI_NO_CLIP, fl, 0u, 0u };
+    return t;
+}
+
+static bool test_thin_tri_aa(bool prefer_warp) {
+    const uint32_t W = 64u, H = 440u;
+    const size_t nb = (size_t)W * H * 4u;
+    UiWinSurface surf = {
+        .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = prefer_warp,
+    };
+    UiGpu *g = ui_gpu_create(&surf, W, H, 1.0f);
+    if (!g) { fprintf(stderr, "smoke_win[thin_tri_aa]: ui_gpu_create failed\n"); return false; }
+    // Two 4x420 fractional-x quads (both windings, sharp shared diagonal) + all-AA acute needle.
+    const float x1 = 16.6626f, x2 = 33.3251f, top_y = 10.0f, bot_y = 430.0f;
+    TriInst tris[5] = {
+        make_white_tri(x1, top_y, x1 + 4.0f, top_y, x1 + 4.0f, bot_y, 32u), // TRI_SHARP_CA
+        make_white_tri(x1, top_y, x1 + 4.0f, bot_y, x1, bot_y, 8u),         // TRI_SHARP_AB
+        make_white_tri(x2, top_y, x2 + 4.0f, bot_y, x2 + 4.0f, top_y, 8u),  // TRI_SHARP_AB
+        make_white_tri(x2, top_y, x2, bot_y, x2 + 4.0f, bot_y, 32u),        // TRI_SHARP_CA
+        make_white_tri(50.5f, top_y, 52.5f, bot_y, 48.5f, bot_y, 0u),
+    };
+    uint8_t *px = (uint8_t *)calloc(1u, nb);
+    (void)ui_gpu_render(g, NULL, 0u, tris, 5u, NULL, 0u, NULL, 0u,
+                        NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    bool rd = px && (ui_gpu_read_pixels(g, px, nb) == nb);
+    bool ok1 = false;
+    if (rd) {
+        const uint8_t *bg = px_at(px, W, 0u, 0u);
+        uint32_t bg_r = bg[2];
+        ok1 = memcmp(px_at(px, W, 16u, 8u), bg, 4u) == 0 &&
+              memcmp(px_at(px, W, 16u, 9u), bg, 4u) == 0 &&
+              (uint32_t)px_at(px, W, 16u, 10u)[2] >= bg_r + 40u &&
+              memcmp(px_at(px, W, 37u, 430u), bg, 4u) == 0 &&
+              memcmp(px_at(px, W, 37u, 431u), bg, 4u) == 0 &&
+              (uint32_t)px_at(px, W, 37u, 429u)[2] >= bg_r + 40u &&
+              memcmp(px_at(px, W, 50u, 8u), bg, 4u) == 0 &&
+              memcmp(px_at(px, W, 50u, 9u), bg, 4u) == 0 &&
+              (uint32_t)px_at(px, W, 50u, 10u)[2] >= bg_r + 60u &&
+              px_at(px, W, 18u, 220u)[2] > 250u && px_at(px, W, 35u, 220u)[2] > 250u;
+    }
+    uint64_t errs = ui_gpu_debug_error_count(g);
+    free(px);
+    ui_gpu_destroy(g);
+    bool ok = ok1 && (errs == 0uLL);
+    printf("smoke_win[thin_tri_aa,%s]: ok=%d d3d12_errs=%llu -> %s\n",
+           prefer_warp ? "WARP" : "HW", ok1, (unsigned long long)errs, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 int main(int argc, char **argv) {
     bool headless_render = false;
     bool run_warp = true;
@@ -3025,6 +3084,7 @@ int main(int argc, char **argv) {
         all_ok = test_live_readback_dcomp_alpha_and_png(true) && all_ok;
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(true) && all_ok;
         all_ok = test_cleartype_render(true) && all_ok;
+        all_ok = test_thin_tri_aa(true) && all_ok;
     }
     if (run_hw) {
         all_ok = test_odd_width_257x193(false) && all_ok;
@@ -3037,6 +3097,7 @@ int main(int argc, char **argv) {
         all_ok = test_live_readback_dcomp_alpha_and_png(false) && all_ok;
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(false) && all_ok;
         all_ok = test_cleartype_render(false) && all_ok;
+        all_ok = test_thin_tri_aa(false) && all_ok;
     } else if (skip_hw_render) {
         // Default selection (prefer_warp = false) still uses shared generation slot 0 even when
         // it falls back to WARP (forced WARP uses slot 1), so keep two-window migration covered.
