@@ -44,7 +44,14 @@ priv fn tp_pass0_record_call(mut ctx: X64TpdeState, m: backend.ir.Module, f: bac
     }
 }
 
-priv fn tp_pass0(mut ctx: X64TpdeState, m: backend.ir.Module, f: backend.ir.Func, fn_abi_idx: u64) fails { backend.codegen.Error } {
+// Returns true to keep compiling in TPDE, or false to delegate to standard lowering.
+priv fn tp_pass0(
+    mut ctx: X64TpdeState,
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    fn_abi_idx: u64,
+    musttail: backend.codegen.TpdeMusttail = .Reject,
+) -> bool fails { backend.codegen.Error } {
     ctx.plan.build_canon(f, 0xFFFF_FFFF)
 
     let fn_variadic = ctx.abi.sigs[fn_abi_idx].variadic
@@ -58,22 +65,30 @@ priv fn tp_pass0(mut ctx: X64TpdeState, m: backend.ir.Module, f: backend.ir.Func
         va_policy,
     }
     let facts = ctx.plan.sweep(f, ctx.func.slot_offs.view_of(), spec)?
+    if musttail == .Reject && facts.has_musttail {
+        fail .Unsupported { item: "x64.tpde", what: "x64: musttail call cannot be lowered as a tail call" }
+    }
     if facts.uses_vec32 { ctx.func.uses_ymm = true }
     if facts.has_va_start { ctx.func.has_va_start = true }
     if facts.has_dyn_alloca { ctx.func.has_dyn_alloca = true }
 
+    // Always validate `returns_twice` on every reachable call before delegating
+    // a `CALL_MUSTTAIL` function to standard lowering.
+    let delegate = musttail == .Delegate && !ctx.spec.wants_tpde_facts(facts)
     let n_calls = ctx.plan.calls.len()
     for ci in 0..n_calls {
         let inst = f.insts[ctx.plan.calls[ci].idx()]
         if backend.codegen.tpde_call_returns_twice(m, inst) {
             fail .Internal { item: f.name.clone(), what: "x64 tpde: returns_twice call requires has_returns_twice" }
         }
+        if delegate { continue }
         // Crypto and `xgetbv` intrinsics lower strictly inline with no callee frame.
         if inst.op == .Call && ((x64_lo_match_crypto(m, inst) is .Some(_)) || x64_lo_is_xgetbv(m, inst)) {
             continue
         }
         tp_pass0_record_call(mut ctx, m, f, inst)?
     }
+    if delegate { return false }
 
     // Preserve sret pointer across the whole function.
     if fn_has_sret && !f.entry.is_none() && !f.blocks[f.entry.idx()].params.is_empty() {
@@ -83,6 +98,7 @@ priv fn tp_pass0(mut ctx: X64TpdeState, m: backend.ir.Module, f: backend.ir.Func
     }
 
     ctx.plan.finalize(f)
+    true
 }
 
 priv fn tp_slot_align(s: backend.ir.StackSlot) -> u64 fails { backend.codegen.Error } {
@@ -441,16 +457,10 @@ priv fn tp_emit_tail(
         fail .Unsupported { item: "x64.tpde", what: "tpde: stack frame exceeds 2 GiB" }
     }
     if rem_sub >= backend.codegen.STACK_PROBE_PAGE {
-        let slot_start = patch.sub_rsp_off - 3
-        let probe_pos = ctx.asm.pos()
-        let delta = probe_pos.to_i64() - (slot_start + 5).to_i64()
-        if !fits_i32(delta) {
+        let ok = x64_enc_redirect_sub_rsp_to_here(mut ctx.asm, patch.sub_rsp_off)?
+        if !ok {
             fail .Unsupported { item: "x64.tpde", what: "tpde: stack probe jump exceeds rel32 range" }
         }
-        ctx.asm.bytes[slot_start] = 0xE9
-        ctx.asm.patch_u32(slot_start + 1, delta.to_i32().to_u32())
-        ctx.asm.bytes[slot_start + 5] = 0x66
-        ctx.asm.bytes[slot_start + 6] = 0x90
         let extra_pages = rem_sub / backend.codegen.STACK_PROBE_PAGE
         let tail = rem_sub % backend.codegen.STACK_PROBE_PAGE
         x64_em_stack_probe_pages(mut ctx.asm, extra_pages)
@@ -470,7 +480,6 @@ priv fn tp_check_var_call_cursor(cursor: u64, count: u64) fails { backend.codege
     }
 }
 
-@overflow(wrap)
 priv fn x64_tp_compile_func_with_state(
     m: backend.ir.Module,
     mut mctx: backend.codegen.ModuleState,
@@ -478,6 +487,21 @@ priv fn x64_tp_compile_func_with_state(
     f: backend.ir.Func,
     spec: backend.codegen.TargetSpec,
 ) -> TpdeResult fails { backend.codegen.Error } {
+    let .Some(res) = x64_tp_compile_func_or_delegate(m, mut mctx, mut ctx, f, spec, .Reject)? else {
+        fail .Internal { item: "x64.tpde", what: "tpde: unexpected musttail delegation under Reject" }
+    }
+    res
+}
+
+@overflow(wrap)
+priv fn x64_tp_compile_func_or_delegate(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut ctx: X64TpdeState,
+    f: backend.ir.Func,
+    spec: backend.codegen.TargetSpec,
+    musttail: backend.codegen.TpdeMusttail,
+) -> Option<TpdeResult> fails { backend.codegen.Error } {
     if f.has_returns_twice {
         fail .Unsupported { item: "x64.tpde", what: "tpde: returns_twice functions must use normal lowering" }
     }
@@ -491,7 +515,13 @@ priv fn x64_tp_compile_func_with_state(
     tp_reset_func_tables(mut ctx, f, spec, fn_abi_idx, slot_align, fixed_bytes)
 
     // Single pass-0 sweep collects defs, remats, uses, backedges, fusion candidates, and call ABIs.
-    tp_pass0(mut ctx, m, f, fn_abi_idx)?
+    // `mctx` is untouched through pass 0, so delegating here leaves module state clean;
+    // `ctx.abi` stays in sync and `tp_reset_func_tables` resets per-function state on the next call.
+    let keep = tp_pass0(mut ctx, m, f, fn_abi_idx, musttail)?
+    if !keep {
+        ctx.asm = Asm.new()
+        return .None
+    }
 
     let max_align = ctx.func.stack_align
     if !backend.ir.is_valid_align(max_align) {
@@ -564,11 +594,11 @@ priv fn x64_tp_compile_func_with_state(
     let out_lines: Vec<backend.obj.LineRow> = std.mem.replace(mut ctx.debug.lines, [])
     let has_frame_base = spec.emit_debug_line && ctx.debug.emit_cfi && !realign && !ctx.func.has_dyn_alloca
     let slot_cfa_offs = backend.codegen.tpde_slot_cfa_offs(f, ctx.func.slot_offs.view_of(), has_frame_base)
-    TpdeResult {
+    .Some(TpdeResult {
         emitted: EmittedFunc { asm: move out_asm, cfi: move out_cfi, jts: [], lines: move out_lines, cold: .None, has_frame_base, slot_cfa_offs: move slot_cfa_offs },
         spills: st.spills,
         reloads: st.reloads,
         moves: st.moves,
         remats: st.remats,
-    }
+    })
 }

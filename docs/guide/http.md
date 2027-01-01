@@ -63,7 +63,7 @@ Separate sibling packages need their own `Dep` entry: `pkg/http/h3` (`http.h3`, 
   `.with_added_header`, `.with_content_type`, `.with_headers(move r, move buf)`.
 - `@derive(http.Api)`: annotate with `@http.get/post/put/patch/delete/head/options/mount` and
   operation-level binding attributes on the `fn` (`@http.query_params`, `query_struct`, `headers`, `cookies`, `body`, `form`,
-  `raw_body`, `request`) to generate `{T}.Http.Client`, `.Routes`, `.Route`, `.Url`,
+  `raw_body`, `request`) to generate `{T}.Http.Client`, `.request_<op>`, `.decode_<op>`, `.Routes`, `.Route`, `.Url`,
   `.contract() -> ApiContract`, and `layer {T}.Http.App: http.App`.
 - Helpers: `CorsConfig`, `ProblemDetails`/`ProblemPolicy`, `serve_file`, `http.Form`, `http.Cookie`.
 

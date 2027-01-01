@@ -595,17 +595,130 @@ priv fn emit_outer_loaded(mut p: Pager, mut q: Query, t: TableRef, schema: Schem
     }
 }
 
+/// Ordered streaming mode when the driving base table (`steps[0]`) is walked in
+/// strict rowid order and `ORDER BY outer.rowid [ASC|DESC] LIMIT n [OFFSET m]`
+/// lets execution stop once `cap = offset + limit` rows or groups are produced.
+@derive(Copy, Eq)
+priv enum OuterRowidStream {
+    Off,
+    Rows { reverse: bool, cap: u64 },
+    Groups { reverse: bool, cap: u64 },
+}
+
+priv fn is_src_rowid_expr(q: Query, table: Table, start: u64, e: ExprId) -> bool {
+    if table.without_rowid { return false }
+    let sub_mask: u8 = EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN
+    if q.exprs[e.raw].from_outer || (q.exprs[e.raw].hint & sub_mask) != 0 { return false }
+    if !(expr_coll(q, e) is .Binary) || find_sub_by_target(q, e) is .Some { return false }
+    let target: ExprId = gs_target(q, e)
+    let node = q.exprs[target.raw]
+    if node.from_outer || (node.hint & sub_mask) != 0 { return false }
+    if target.raw != e.raw && find_sub_by_target(q, target) is .Some { return false }
+    let .Col(ci) = node.kind else { return false }
+    if ci == ROWID_COL { return false }
+    let c: u64 = ci.to_u64()
+    c >= start && is_src_rowid_local(table, c - start)
+}
+
+priv fn outer_rowid_stream(q: Query, table: Table, start: u64) -> OuterRowidStream {
+    if table.without_rowid { return .Off }
+    if q.distinct || q.stream || has_win(q) || has_win_syntax(q) || q.has_ordered_agg { return .Off }
+    if q.defer_key_err || q.defer_filter is .Some || q.bad_limit is .Some || q.has_per_row_sub { return .Off }
+    if q.arms.len() > 0 || q.value_rows.len() > 0 || q.row_order is .Some { return .Off }
+    if q.order.len() != 1 { return .Off }
+    let .Some(lim) = q.limit else { return .Off }
+    if lim == 0 { return .Off }
+    let o = q.order[0]
+    // A driving rowid-table column is never NULL and never null-extended, so
+    // NULLS FIRST/LAST cannot alter the order.
+    if !is_src_rowid_expr(q, table, start, o.expr) { return .Off }
+    let cap: u64 = q.offset.saturating_add(lim)
+    if q.has_agg {
+        if q.group_by.len() != 1 || !is_src_rowid_expr(q, table, start, q.group_by[0]) { return .Off }
+        return .Groups { reverse: o.desc, cap }
+    }
+    if q.group_by.len() != 0 || q.having is .Some { return .Off }
+    .Rows { reverse: o.desc, cap }
+}
+
+priv const OUTER_GROUP_FLUSH_ROWS: u64 = 64
+priv const OUTER_GROUP_FLUSH_BYTES: u64 = 1_048_576
+
+/// Finalize the current `.Groups` batch, recording the simultaneous peak of
+/// retained groups plus admitted output rows before clearing `acc.buckets` or
+/// dropping leading `OFFSET` rows. Callers keep `ng <= q.offset - skipped` and
+/// `acc.results.rows` empty while `skipped < q.offset`, so every row emitted in
+/// a skipping batch falls inside `OFFSET`.
+priv fn flush_outer_groups(q: Query, t: TableRef, mut acc: Acc) fails { Error } {
+    let ng: u64 = acc.buckets.groups.len()
+    if ng == 0 { return }
+    let skipping: bool = acc.results.skipped < q.offset
+    let hk = acc.buckets.index.hash_key
+    finish_groups(q, t, mut acc.buckets, mut acc.results)?
+    // `finish_groups` keeps all `ng` groups alive while admitting passing rows
+    // into `acc.results.rows` (`cap == 0`, so `rows.len()` only grows).
+    let live: u64 = ng.saturating_add(acc.results.rows.len())
+    if live > acc.results.peak { acc.results.peak = live }
+    acc.buckets = new_buckets_with_key(hk)
+    if skipping {
+        while (try acc.results.rows.pop()).ok() is .Some(dropped) {
+            acc.results.retained -= dropped.bytes
+            acc.results.skipped += 1
+        }
+    }
+}
+
+/// Finalize completed outer rowids after all of a rowid's joined rows are
+/// emitted. Because each outer rowid is strictly unique and visited in final
+/// `ORDER BY` order, `.Groups` flushes in bounded batches (never larger than
+/// the remaining `OFFSET` or `LIMIT`, so no extra outer row is read and
+/// leading `OFFSET` rows can be discarded whole) and whenever retained group
+/// bytes reach 1 MiB, freeing `HAVING`-rejected and skipped payloads early.
+priv fn finish_outer_rowid_step(q: Query, t: TableRef, stream: OuterRowidStream, mut acc: Acc) fails { Error } {
+    match stream {
+        .Off => (),
+        .Rows { cap, .. } => {
+            if acc.results.rows.len().saturating_add(acc.results.skipped) >= cap {
+                acc.stopped = true
+            }
+        }
+        .Groups { cap, .. } => {
+            let ng: u64 = acc.buckets.groups.len()
+            if ng == 0 { return }
+            let done: u64 = acc.results.rows.len().saturating_add(acc.results.skipped)
+            if done >= cap { acc.stopped = true; return }
+            let need: u64 = if acc.results.skipped < q.offset { q.offset - acc.results.skipped } else { cap - done }
+            let batch: u64 = std.num.min(OUTER_GROUP_FLUSH_ROWS, need)
+            if ng < batch && acc.buckets.retained < OUTER_GROUP_FLUSH_BYTES { return }
+            flush_outer_groups(q, t, mut acc)?
+            if acc.results.rows.len().saturating_add(acc.results.skipped) >= cap {
+                acc.stopped = true
+            }
+        }
+    }
+}
+
 priv fn scan_rowid_outer(
     mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan,
     split: Option<FilterSplit>, range: RowRange, emit_lo: i64, init_last: Option<i64>,
+    stream: OuterRowidStream,
     start: u64, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan],
     mut walk: TableCursor, mut b: ScanBuffers, mut cell_tmp: std.bytes.Bytes,
     mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output,
 ) needs { std.sys.Fs } fails { Error } {
+    let reverse: bool = match stream {
+        .Rows { reverse, .. } | .Groups { reverse, .. } => reverse,
+        .Off => false,
+    }
+    // Grouped outer-rowid batches arrive in strict final ORDER BY order and are
+    // already bounded by `cap`, so skip `admit`'s max-heap sift-up (which
+    // otherwise swaps every already-sorted row to the root and breaks the
+    // already-sorted check in `sort_results`).
+    if stream is .Groups { acc.results.cap = 0 }
     walk.pending.clear()
     walk.pending.push(PgNode { pgno: table.root, depth: 0 })
     walk.remaining = reachable_pages(p)
-    walk.reverse = false
+    walk.reverse = reverse
     walk.range = range
     walk.last = init_last
     b.page.clear()
@@ -617,7 +730,7 @@ priv fn scan_rowid_outer(
     let on_f = sp0.on_filters.view_of()
     let post_f = sp0.post_filters.view_of()
     let fast_paths = p.fast_paths
-    if fast_paths && !bounded && split is .None && on_f.len == 0 && post_f.len == 0 &&
+    if fast_paths && stream is .Off && !bounded && split is .None && on_f.len == 0 && post_f.len == 0 &&
         steps.len == 2 && tuple.tvf_guard_end == 0 && tuple.pending_inner_res is .None {
         let sp1: StepPlan = steps[1]
         if sp1.on_filters.len() == 0 && sp1.post_filters.len() == 0 &&
@@ -632,15 +745,22 @@ priv fn scan_rowid_outer(
             return
         }
     }
-    while !acc.stopped {
+    let past_range: bool = false
+    while !acc.stopped && !past_range {
         let .Some(h) = walk.next(mut p, mut b.page)? else { break }
         let page: [u8] = b.page.view_range(0, u)
         for i in 0..h.count {
             if acc.stopped { break }
-            let cell: TableCell = walk.cell(page, h, i)?
+            let idx: u64 = if reverse { h.count - i - 1 } else { i }
+            let cell: TableCell = walk.cell(page, h, idx)?
             if bounded {
-                if cell.rowid < range.lo || cell.rowid < emit_lo { continue }
-                if cell.rowid > range.hi { return }
+                if reverse {
+                    if cell.rowid > range.hi { continue }
+                    if cell.rowid < range.lo || cell.rowid < emit_lo { past_range = true; break }
+                } else {
+                    if cell.rowid < range.lo || cell.rowid < emit_lo { continue }
+                    if cell.rowid > range.hi { past_range = true; break }
+                }
             }
             tuple.bytes.clear()
             let loaded = if cell.local == cell.total {
@@ -660,8 +780,16 @@ priv fn scan_rowid_outer(
                     mut p, mut q, t, schema, env, ids, scans, steps,
                     mut tuple, mut probes, mut acc, mut out,
                 )?
+                if !(stream is .Off) {
+                    finish_outer_rowid_step(q, t, stream, mut acc)?
+                }
             }
         }
+    }
+    // Flush any trailing partial batch so `acc.buckets.groups` is empty on
+    // return and `finish` does not add the tail onto an earlier batch's peak.
+    if stream is .Groups && acc.buckets.groups.len() > 0 {
+        flush_outer_groups(q, t, mut acc)?
     }
 }
 
@@ -956,6 +1084,11 @@ priv fn join_outer(
     let start: u64 = sp0.start
     let on_f = sp0.on_filters.view_of()
     let post_f = sp0.post_filters.view_of()
+    let stream: OuterRowidStream = if cur_access is .RowidRange | .FullTable {
+        outer_rowid_stream(q, table, start)
+    } else {
+        .Off
+    }
     // `join_next` indexes `probes` starting at `k = 1`, so slot 0 holds reusable outer cursor scratch.
     let has_ps0: bool = probes.len() > 0
     if has_ps0 && p.fast_paths {
@@ -967,7 +1100,7 @@ priv fn join_outer(
                 }
                 return
             }
-            .RowidRange(range) if sscan.fast_load && !table.without_rowid && range.lo <= range.hi &&
+            .RowidRange(range) if stream is .Off && sscan.fast_load && !table.without_rowid && range.lo <= range.hi &&
                 (range.lo != std.i64.MIN || range.hi != std.i64.MAX) => {
                 match scan_rowid_outer_fast(mut p, mut q, t, schema, table, sscan, range, start, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)? {
                     .Done => return
@@ -1044,7 +1177,7 @@ priv fn join_outer(
             ps0.cpage.pgno = 0
             scan_rowid_outer(
                 mut p, mut q, t, schema, table, sscan, split, range, resume_emit, resume_last,
-                start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp,
+                stream, start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp,
                 mut tuple, mut probes, mut acc, mut out,
             )?
         }
@@ -1069,7 +1202,7 @@ priv fn join_outer(
                 ps0.cpage.pgno = 0
                 scan_rowid_outer(
                     mut p, mut q, t, schema, table, sscan, split, RowRange {}, std.i64.MIN,
-                    .None, start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp,
+                    .None, stream, start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp,
                     mut tuple, mut probes, mut acc, mut out,
                 )?
             }

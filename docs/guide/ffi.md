@@ -25,7 +25,7 @@
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
 - Signal handlers: `@c_fn` with `signal_safe: true`.
-- `NULL` `CStr`/`Ptr`/`MutPtr`/struct traps on entry (wasm32 too); nullable: `Option<Ptr<T>>` (`MutPtr`, `CStr`). Entry traps on `bool`>1 or bad enum tags in structs/arrays/slices (padding ignored; scalar `mut bool` normalizes), incl. `mut S`/`mut [S]`/`mut E` even if overwritten (zero-init, or return `S`). Native `staticlib`/`cdylib` (not `signal_safe`) return 0 on trap; check `blood_last_trap_code()` at once, same thread (0=ok).
+- `NULL` `CStr`/`Ptr`/`MutPtr`/struct traps on entry (wasm32 too); nullable: `Option<Ptr<T>>` (`MutPtr`, `CStr`). Entry traps on `bool`>1 (scalar, `mut bool`, structs/arrays/slices; wasm32 unpadded 1-leaf record: bare `i1`) or bad enum tags (padding ignored), incl. `mut bool`/`mut S`/`mut [S]`/`mut E` even if overwritten (zero-init, return `S`). Native `staticlib`/`cdylib` (not `signal_safe`) return 0 on trap under `--trap blame`/`brief`; check `blood_last_trap_code()` at once, same thread (0=ok). Release `--trap abort` traps immediately in the host (no stderr); trap-query hooks return `0`/`""`.
 - No mutable globals: pass caller `mut s: S` (flat `@repr(C)`)/`mut [u8]`, or store `std.Storable` in `std.hot` behind opaque `u64` (no `std.Unsafe`): `try_box_new` (thread-pinned)/`try_box_new_shared` (`std.Portable`, cross-thread exclusive) -> `Result<u64, T>`; `try_with_box`/`try_with_box_mut`, or `try_box_take`/`try_box_put` for services (`try_box_claim` splits `Busy`/`Invalid`); free: `try_box_drop` (`try_box_into_inner` for `linear` `T`).
 
 ## `abi.C`, `bind.Pack`
@@ -59,7 +59,7 @@ pub struct Quad {
 - Imports: `extern service` + `ffi.symbols`; `common: Link { ld_flags: ["--allow-undefined"] }` (own pkg).
 - Buffers: `[T]`/`mut [T]`, `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` `x >>> 0`, `u64` `BigInt`; refresh views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0=fail; unzeroed on reuse), `e.blood_free(p, n)`; run `__wasm_call_ctors()` once if exported.
-- Host `bool`: `0`/`1` (`@export`/`@c_fn`, by-val unpadded 1-leaf record: bit 0; import/cb/scalar `mut bool`: low byte != 0; struct/array/slice in memory: `0`/`1` or trap); narrow ints/tags cut to width.
+- Host `bool`: `0/1`; `>1` traps `assertion_failed` (scalar/mem low byte; wider int full width; unpadded 1-leaf `bool` record is bare `i1`); narrow ints/tags masked.
 - Traps: after a trap, framed exports, `main`, `blood_alloc`/`blood_free` reject re-entry. Discard instance on escaping trap/exception (no Wasm EH: outer host-import throw stays unlatched).
 
 See also: `blood guide std`, `blood map --sig 'abi.*'`.
