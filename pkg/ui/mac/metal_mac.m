@@ -8901,7 +8901,8 @@ static uint64_t ui_metal_render_frame_impl(
 #if TARGET_OS_OSX
         if (persist_present_failed) return 0uLL;
 #endif
-        return (t_sub1 - t_sub0) / 1000uLL;
+        uint64_t us = (t_sub1 - t_sub0) / 1000uLL;
+        return us == 0uLL ? 1uLL : us;
     }
 }
 
