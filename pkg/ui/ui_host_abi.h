@@ -37,7 +37,7 @@
 #define UI_WINDOW_LEVEL_POPUP        3u
 #define UI_WINDOW_LEVEL_SCREEN_SAVER 4u
 
-// Pointer cursor shapes for blood_ui_set_cursor (pkg/ui/host_abi.blood's PointerCursor.raw()).
+// Pointer cursor shapes for blood_ui_set_cursor (pkg/ui/tokens/cursor.blood PointerCursor.raw()).
 #define UI_CURSOR_DEFAULT   0u
 #define UI_CURSOR_POINTER   1u
 #define UI_CURSOR_TEXT      2u

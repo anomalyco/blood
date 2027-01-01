@@ -131,18 +131,50 @@ priv fn obj_sec_len(sec: Section) -> u64 {
 
 priv fn obj_record_error(mut img: Image, what: str) {
     if img.pending_error is .None {
-        img.pending_error = .Some(what.clone())
+        img.pending_error = .Some(.Unsupported { item: "", what: what.clone() })
     }
 }
 
 priv fn obj_check_pending_error(img: Image, item: str) fails { Error } {
-    if img.pending_error is .Some(msg) {
-        fail .Unsupported { item: item.clone(), what: msg.clone() }
+    if img.pending_error is .Some(err) {
+        match err {
+            .Unsupported { item: _, what } => {
+                fail .Unsupported { item: item.clone(), what: what.clone() }
+            }
+            .Internal { item: _, what } => {
+                fail .Internal { item: item.clone(), what: what.clone() }
+            }
+        }
     }
+}
+
+priv fn obj_valid_sec_idx(mut img: Image, sec: SecId) -> Option<u64> {
+    let si = sec.idx()
+    if sec.is_none() || si >= img.sections.len() {
+        if img.pending_error is .None {
+            img.pending_error = .Some(.Internal { item: "", what: "invalid section id" })
+        }
+        return .None
+    }
+    .Some(si)
 }
 
 priv fn obj_check_sections(img: Image, item: str) fails { Error } {
     for i in 0..img.sections.len() {
+        if obj_has_nul(img.sections[i].name) {
+            fail .Unsupported {
+                item: item.clone(),
+                what: "section name contains interior NUL byte",
+            }
+        }
+        if img.sections[i].comdat is .Some(group) {
+            if obj_has_nul(group) {
+                fail .Unsupported {
+                    item: item.clone(),
+                    what: "COMDAT group name contains interior NUL byte",
+                }
+            }
+        }
         let kind = img.sections[i].kind
         if obj_is_nobits(kind) && !img.sections[i].data.is_empty() {
             fail .Internal { item: item.clone(), what: "nobits section has non-empty data" }
@@ -153,9 +185,13 @@ priv fn obj_check_sections(img: Image, item: str) fails { Error } {
     }
 }
 
+// Also rejects interior NUL in undefined symbol names before checking defined sections.
 priv fn obj_check_defined_syms(img: Image, item: str) fails { Error } {
     let n_sec = img.sections.len()
     for i in 0..img.symbols.len() {
+        if obj_has_nul(img.symbols[i].name) {
+            fail .Unsupported { item: item.clone(), what: "symbol name contains interior NUL byte" }
+        }
         let ssec = img.symbols[i].section
         if ssec.is_none() { continue }
         let si = ssec.idx()
@@ -251,6 +287,9 @@ pub fn normalize_cg_profile(mut edges: Vec<CallGraphEdge>) {
 }
 
 /// Mergeable C-string (`SHF_MERGE|SHF_STRINGS`) eligibility state for a section.
+/// `Eligible` reflects `append_merge_cstr` and O(1) `add_symbol` span and bind
+/// checks only; interior-NUL symbol validation runs in `obj_check_cstr_ranges`
+/// at finalization.
 @derive(Copy, Eq)
 pub enum MergeCstr {
     Pristine,
@@ -376,9 +415,34 @@ priv fn obj_push_uleb(mut v: Vec<u8>, x: u64) {
     }
 }
 
+priv fn obj_has_nul(s: str) -> bool {
+    let n = s.len()
+    std.text.find_byte_in(s, 0, n, 0u8) < n
+}
+
 priv fn obj_push_cstr_from(mut v: Vec<u8>, s: str, start: u64) {
     for bi in start..s.len() { v.push(s.byte(bi)) }
     v.push(0)
+}
+
+priv fn obj_push_cstr_checked(mut v: Vec<u8>, s: str, item: str) fails { Error } {
+    if obj_has_nul(s) {
+        fail .Unsupported { item: item.clone(), what: "string contains interior NUL byte" }
+    }
+    obj_push_cstr_from(mut v, s, 0)
+}
+
+priv fn obj_add_section_sym(mut img: Image, sec: SecId) -> SymId {
+    img.add_symbol(Symbol {
+        name: "",
+        bind: .Local,
+        vis: .Default,
+        kind: .Section,
+        section: sec,
+        value: 0,
+        size: 0,
+        addr_sig: false,
+    })
 }
 
 @overflow(wrap)
@@ -433,7 +497,7 @@ pub struct Image {
     pub sym_by_name: Map<str, SymId>,
     pub emit_addrsig: bool,
     pub cg_profile: Vec<CallGraphEdge>,
-    priv pending_error: Option<str>,
+    priv pending_error: Option<Error>,
 }
 
 pub fn Image.new(arch: Arch, format: Format) -> Image {
@@ -483,27 +547,141 @@ pub fn Image.add_section(mut img: Image, name: str, kind: SectionKind, align: u6
     id
 }
 
+@derive(Copy, Eq)
+priv enum CstrSpan {
+    Empty,
+    NonEmpty(u64),
+    Invalid,
+}
+
+@derive(Copy, Eq)
+priv struct CstrRange {
+    priv sec: u64,
+    priv offset: u64,
+    priv nul: u64,
+}
+
+@derive(Copy, Eq)
+priv struct CstrCheckStats {
+    priv ranges_queued: u64,
+    priv bytes_scanned: u64,
+    priv cache_hits: u64,
+}
+
+// Single owner for O(1) C-string symbol bounds, zero-size, overflow, and
+// trailing-NUL validation. Returns the terminator index for nonempty spans.
+priv fn obj_sym_cstr_span(data: [u8], value: u64, size: u64) -> CstrSpan {
+    let n = data.len()
+    // Zero-size labels at or past the end sit outside every NUL-terminated entry.
+    if size == 0 {
+        return if value < n { .Empty } else { .Invalid }
+    }
+    if value > n || size > n - value { return .Invalid }
+    let nul = value + size - 1
+    if data[nul] != 0 { return .Invalid }
+    .NonEmpty(nul)
+}
+
 priv fn obj_is_single_cstr(bytes: [u8]) -> bool {
     !bytes.is_empty() && obj_sym_cstr_ok(bytes, 0, bytes.len())
 }
 
 priv fn obj_sym_cstr_ok(data: [u8], value: u64, size: u64) -> bool {
-    let n = data.len()
-    // Zero-size labels at or past the end sit outside every NUL-terminated entry.
-    if size == 0 { return value < n }
-    if value > n || size > n - value { return false }
-    let end = value + size
-    if data[end - 1] != 0 { return false }
-    for i in value..(end - 1) {
-        if data[i] == 0 { return false }
+    match obj_sym_cstr_span(data, value, size) {
+        .Empty => true,
+        .Invalid => false,
+        .NonEmpty(nul) => std.bytes.find_byte(data, value, nul, 0) == nul,
     }
-    true
+}
+
+// Validate a symbol's O(1) C-string span and queue nonempty spans for the
+// ordered interior-NUL sweep in `obj_check_cstr_ranges`.
+priv fn obj_queue_cstr_range(
+    data: [u8],
+    sec: u64,
+    value: u64,
+    size: u64,
+    mut ranges: Vec<CstrRange>,
+) -> bool {
+    match obj_sym_cstr_span(data, value, size) {
+        .Empty => true,
+        .Invalid => false,
+        .NonEmpty(nul) => {
+            ranges.push(CstrRange { sec, offset: value, nul })
+            true
+        }
+    }
+}
+
+priv fn obj_cstr_range_cmp(a: CstrRange, b: CstrRange) -> std.Ordering {
+    if a.sec < b.sec {
+        .Less
+    } else if a.sec > b.sec {
+        .Greater
+    } else if a.offset < b.offset {
+        .Less
+    } else if a.offset > b.offset {
+        .Greater
+    } else if a.nul < b.nul {
+        .Less
+    } else if a.nul > b.nul {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// Sweep queued nonempty C-string ranges in (sec, offset, nul) order, reusing
+// each verified terminator across overlapping suffixes and clearing `ok[sec]`
+// on any interior NUL. Sorts in place with zero heap allocations.
+priv fn obj_check_cstr_ranges(
+    img: Image,
+    mut ranges: Vec<CstrRange>,
+    mut ok: Vec<bool>,
+) -> CstrCheckStats {
+    let n = ranges.len()
+    let stats = CstrCheckStats {
+        ranges_queued: n,
+        bytes_scanned: 0,
+        cache_hits: 0,
+    }
+    if n == 0 { return stats }
+    ranges.sort_unstable_by { a, b => obj_cstr_range_cmp(a, b) }
+    let cur_sec: u64 = OBJ_U64_MAX
+    let cached_nul: Option<u64> = .None
+    for i in 0..n {
+        let r = ranges[i]
+        if !ok[r.sec] { continue }
+        if r.sec != cur_sec {
+            cur_sec = r.sec
+            cached_nul = .None
+        }
+        if cached_nul is .Some(cn) {
+            if r.offset <= cn {
+                stats.cache_hits += 1
+                if cn != r.nul { ok[r.sec] = false }
+                continue
+            }
+        }
+        let data = img.sections[r.sec].data.view_of()
+        let hit = std.bytes.find_byte(data, r.offset, r.nul, 0)
+        if hit < r.nul {
+            stats.bytes_scanned += hit - r.offset + 1
+            ok[r.sec] = false
+        } else {
+            stats.bytes_scanned += r.nul - r.offset
+            cached_nul = .Some(r.nul)
+        }
+    }
+    stats
 }
 
 priv fn obj_sym_merge_bind_ok(sym: Symbol) -> bool {
     !sym.addr_sig && (sym.bind == .Local || ((sym.bind == .Global || sym.bind == .Weak) && sym.vis == .Hidden))
 }
 
+// Reflects `append_merge_cstr` and O(1) `add_symbol` span/bind checks only;
+// interior-NUL symbol validation is deferred to `obj_check_cstr_ranges`.
 priv fn obj_sec_merge_cstr(sec: Section) -> bool {
     sec.merge_cstr == .Eligible
 }
@@ -521,7 +699,7 @@ priv fn obj_is_priv_local_data(sym: Symbol, sk: SectionKind) -> bool {
 /// Permanently disable section merging (`SHF_MERGE` on ELF64, literal/cstring
 /// section promotion on Mach-O64) for `sec`.
 pub fn Image.mark_section_non_mergeable(mut img: Image, sec: SecId) {
-    let si = sec.idx()
+    let .Some(si) = obj_valid_sec_idx(mut img, sec) else { return }
     img.sections[si].merge_blocked = true
     img.sections[si].merge_cstr = .Blocked
 }
@@ -530,7 +708,8 @@ pub fn Image.mark_section_non_mergeable(mut img: Image, sec: SecId) {
 /// on ELF64, `S_ATTR_NO_DEAD_STRIP` on Mach-O64) and permanently disable
 /// section merging for it.
 pub fn Image.mark_section_retained(mut img: Image, sec: SecId) {
-    img.sections[sec.idx()].retained = true
+    let .Some(si) = obj_valid_sec_idx(mut img, sec) else { return }
+    img.sections[si].retained = true
     img.mark_section_non_mergeable(sec)
 }
 
@@ -538,9 +717,12 @@ pub fn Image.add_symbol(mut img: Image, move sym: Symbol) -> SymId {
     if !sym.section.is_none() {
         let si = sym.section.idx()
         if si < img.sections.len() && img.sections[si].merge_cstr != .Blocked {
+            // Defer interior-NUL scanning to obj_check_cstr_ranges at finalization.
             let bad_cstr = sym.kind != .Section &&
                 img.sections[si].merge_cstr == .Eligible &&
-                !obj_sym_cstr_ok(img.sections[si].data.view_of(), sym.value, sym.size)
+                (obj_sym_cstr_span(
+                    img.sections[si].data.view_of(), sym.value, sym.size,
+                ) is .Invalid)
             if !obj_sym_merge_bind_ok(sym) || bad_cstr {
                 img.sections[si].merge_cstr = .Blocked
             }
@@ -557,7 +739,7 @@ pub fn Image.add_symbol(mut img: Image, move sym: Symbol) -> SymId {
 }
 
 pub fn Image.add_reloc(mut img: Image, sec: SecId, offset: u64, sym: SymId, kind: RelocKind, addend: i64) {
-    let si = sec.idx()
+    let .Some(si) = obj_valid_sec_idx(mut img, sec) else { return }
     img.sections[si].merge_cstr = .Blocked
     img.sections[si].relocs.push(Reloc { offset, sym, kind, addend })
 }
@@ -567,7 +749,7 @@ pub fn Image.add_reloc(mut img: Image, sec: SecId, offset: u64, sym: SymId, kind
 /// `pad` is the number of file-backed padding bytes the caller must append
 /// (`0` for nobits, already-aligned sections, or recorded errors).
 priv fn obj_align_section_target(mut img: Image, sec: SecId, align: u64) -> (u64, u64) {
-    let si = sec.idx()
+    let .Some(si) = obj_valid_sec_idx(mut img, sec) else { return (0, 0) }
     let kind = img.sections[si].kind
     let is_nobits = obj_is_nobits(kind)
     let cur = obj_sec_len(img.sections[si])
@@ -604,8 +786,7 @@ pub fn Image.align_section(mut img: Image, sec: SecId, align: u64, fill: u8) -> 
     let (aligned, pad) = obj_align_section_target(mut img, sec, align)
     if pad > 0 {
         let si = sec.idx()
-        img.sections[si].data.reserve(pad)
-        for _ in 0..pad { img.sections[si].data.push(fill) }
+        img.sections[si].data.resize_u8(aligned, fill)
     }
     aligned
 }
@@ -626,7 +807,7 @@ pub fn Image.align_section_word(mut img: Image, sec: SecId, align: u64, word_le:
 }
 
 pub fn Image.append_bytes(mut img: Image, sec: SecId, bytes: [u8]) -> u64 {
-    let si = sec.idx()
+    let .Some(si) = obj_valid_sec_idx(mut img, sec) else { return 0 }
     img.sections[si].merge_cstr = .Blocked
     let d: Vec<u8> = std.mem.replace(mut img.sections[si].data, [])
     let off = d.len()
@@ -639,7 +820,7 @@ pub fn Image.append_bytes(mut img: Image, sec: SecId, bytes: [u8]) -> u64 {
 /// (or enabling on a pristine empty align-1 reloc-free section) `SHF_MERGE|SHF_STRINGS`
 /// eligibility; permanently blocks eligibility if any precondition fails.
 pub fn Image.append_merge_cstr(mut img: Image, sec: SecId, bytes: [u8]) -> u64 {
-    let si = sec.idx()
+    let .Some(si) = obj_valid_sec_idx(mut img, sec) else { return 0 }
     let ok = obj_is_single_cstr(bytes) &&
         img.sections[si].align <= 1 &&
         img.sections[si].relocs.is_empty() &&

@@ -43,12 +43,12 @@ workers), `http.files` (static files, `caps: [.Fs]`), `http.h3` (HTTP/3 over `pk
 
 ## Server, routing and `@derive(http.Api)`
 
-- `http.App` service: `fn routes(mut b: RouterBuilder) fails { RouteConflict }` and
-  `fn handle(mut req: Request) -> Response`. `compile_app()` builds an immutable `Router`;
-  `dispatch(router, mut req)` runs one request.
-- `http.server` entrypoints (need `http.App, std.sys.{Net, Poll, Clock}`;
-  `fails { std.sys.IoError, RouteConflict }`): `serve(port)`, `serve_with(port, options, on_tick)`,
-  `serve_on(listener, options, on_tick)`, and `serve_on_signals(...)` (also needs
+- `http.Routes<R>`: `.get/.post/.put/.patch/.delete/.head/.options/.route/.map/.mount`,
+  `.compile() -> Routes.Compiled<R>` (`fails { RouteConflict }`), `.dispatch(mut req, handle)`,
+  `.router()`; `dispatch(router, mut req, handle)` runs one request.
+- `http.server` (`std.sys.{Net, Poll, Clock}`): `serve(port, router, options, handle)`,
+  `serve_routes(port, move routes, options, handle)`, `serve_with`, `serve_on`,
+  `serve_on_signals` (take `router`; last needs
   `std.sys.Signals`). Lower-level `serve_exchange` and
   `BoundServer.bind(move config: Config) -> (BoundServer, Handle)` run over `Exchange`, `Ticker`,
   `SseHub`, `WorkerLane`, and `PipeLane` (`.run`, `.run_on_signals`, `.run_unix`, `.run_tls`;
@@ -62,7 +62,7 @@ workers), `http.files` (static files, `caps: [.Fs]`), `http.h3` (HTTP/3 over `pk
 - `@derive(http.Api)`: annotate with `@http.get/post/put/patch/delete/head/options/mount` and
   binding attributes on the `fn` (`@http.query_params`, `query_struct`, `headers`,
   `cookies`, `body`, `form`, `raw_body`, `request`) to generate `{T}.Http.{Client, request_<op>, decode_<op>,
-  Routes, Route, Url}`, `{T}.Http.contract() -> ApiContract`, and `layer {T}.Http.App: http.App`.
+  Routes, Route, Url, router, answer, contract}`, and `layer {T}.Http.Loopback: http.Call`.
 - Helpers: `CorsConfig`, `ProblemDetails`/`ProblemPolicy`, `http.files.serve_file`, `http.Form`,
   `http.Cookie`.
 
@@ -74,7 +74,7 @@ workers), `http.files` (static files, `caps: [.Fs]`), `http.h3` (HTTP/3 over `pk
   `http.WsFrame`.
 - HTTP/2 & HTTP/3: `http.H2Conn.open`, `http.client.H2Socket.{connect, accept}`;
   `http.h3.Client.{connect, request}` and `http.h3.Server.{bind, send_response}`.
-- Testing without sockets: `http.Client.Stub` for callers, `http.call` for `App`, and
+- Zero-socket tests: `Client.Stub`, `http.call`, `Loopback.Memory` + `{T}.Http.Loopback`, and
   `http.server.TestServer.{new, call, get, post_json}` with `TestReq`/`TestRes` for `Exchange`.
 
 See also: `blood guide effects`, `blood guide resilience`, `blood guide telemetry`.
