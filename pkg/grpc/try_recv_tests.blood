@@ -1,0 +1,117 @@
+/// `Channel.try_recv` and `Channel.raw_fd` driven the way an event loop does, over loopback h2c. The
+/// client and its peer share one thread, so a receive that waited for the peer would hang the test.
+namespace grpc;
+
+priv const TR_WAIT_NS: u64 = 5_000_000_000
+
+/// Accepts streams until `count` requests have ended, then returns the socket to answer them on.
+priv fn tr_peer(listener: std.os.Fd, count: u64) -> http.H2Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, http.FetchError, http.H2Error } {
+    let peer = http.H2Socket.accept(std.sys.Net.accept(listener)?, http.H2Config.streaming())?
+    errdefer peer.close()
+    let ended: u64 = 0
+    while ended < count {
+        let event = peer.next_stream(std.sys.Clock.now() + TR_WAIT_NS)?
+        if event is .Some(.Data { end_stream: true, .. }) { ended += 1 }
+    }
+    peer
+}
+
+/// Refuses the first of three calls and leaves the others open.
+priv fn tr_refusing_peer(listener: std.os.Fd) -> http.H2Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, http.FetchError, http.H2Error } {
+    let peer = tr_peer(listener, 3)?
+    errdefer peer.close()
+    peer.send_headers(1, tr_head(), false)?
+    peer.send_trailers(1, [http.H2Field.new("grpc-status", "7")])?
+    peer.flush(std.sys.Clock.now() + TR_WAIT_NS)?
+    peer
+}
+
+priv fn tr_head() -> Vec<http.H2Field> {
+    [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "application/grpc+proto")]
+}
+
+/// Whether the channel's descriptor became readable within `timeout_ns`.
+priv fn tr_readable(ch: Channel, timeout_ns: u64) -> bool
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, ch.raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))? == 1
+}
+
+/// Waits for the channel's descriptor to be readable, then calls `try_recv`, until it has an answer.
+priv fn tr_next(mut ch: Channel, rx: CallReceiver) -> Result<TryRecv, Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError } {
+    loop {
+        assert tr_readable(ch, TR_WAIT_NS)?
+        let got = try ch.try_recv(rx)
+        if !(got is .Ok(.Pending)) { break got }
+    }
+}
+
+priv fn tr_is(got: Result<TryRecv, Status>, want: [u8]) -> bool {
+    got is .Ok(.Message(m)) && std.bytes.eq(m.view_of(), want)
+}
+
+test "try_recv returns Pending between messages, drains what arrived and ends Done" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, tls.Disabled } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let ch = Channel.open(ChannelConfig.cleartext("127.0.0.1", std.sys.Net.local_port(listener)?)?.with_private_ips())?
+        defer ch.close()
+        let rx = ch.server_stream("/test/stream", b"req", CallOptions.default())?
+        let peer = tr_peer(listener, 1)?
+        defer peer.close()
+        let limits = EnvelopeLimits.default()
+        assert ch.try_recv(rx)? is .Pending
+
+        // Half a message is still nothing to return.
+        let one = frame_message(b"one", .Identity, limits)?
+        peer.send_headers(1, tr_head(), false)?
+        peer.send_data(1, one.view_of()[0..6], false)?
+        peer.flush(std.sys.Clock.now() + TR_WAIT_NS)?
+        assert ch.try_recv(rx)? is .Pending
+        peer.send_data(1, one.view_of()[6..one.len()], false)?
+        peer.flush(std.sys.Clock.now() + TR_WAIT_NS)?
+        assert tr_is(tr_next(mut ch, rx)?, b"one")
+        assert ch.try_recv(rx)? is .Pending
+
+        // Both messages come from one wakeup: the descriptor stays quiet for the second.
+        let both = frame_message(b"two", .Identity, limits)?
+        both.push_bytes(frame_message(b"three", .Identity, limits)?.view_of())
+        peer.send_data(1, both.view_of(), false)?
+        peer.flush(std.sys.Clock.now() + TR_WAIT_NS)?
+        assert tr_is(tr_next(mut ch, rx)?, b"two")
+        assert tr_is(try ch.try_recv(rx), b"three")
+
+        peer.send_trailers(1, [http.H2Field.new("grpc-status", "0")])?
+        peer.flush(std.sys.Clock.now() + TR_WAIT_NS)?
+        assert tr_next(mut ch, rx)? is .Ok(.Done)
+        ch.release(rx)
+    }
+}
+
+test "try_recv fails with the peer's status, an elapsed deadline and a lost connection" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, tls.Disabled } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let ch = Channel.open(ChannelConfig.cleartext("127.0.0.1", std.sys.Net.local_port(listener)?)?.with_private_ips().without_default_timeout())?
+        defer ch.close()
+        let refused = ch.server_stream("/test/refused", b"req", CallOptions.default())?
+        let late = ch.server_stream("/test/late", b"req", CallOptions.default().with_timeout_ms(50))?
+        let cut = ch.server_stream("/test/cut", b"req", CallOptions.default())?
+        let peer = tr_refusing_peer(listener)?
+        assert (try tr_next(mut ch, refused)) is .Ok(.Err(st)) && st.code is .PermissionDenied
+
+        assert (try ch.try_recv(cut)) is .Ok(.Pending)
+        assert (try tr_readable(ch, 60_000_000)) is .Ok(false)
+        assert (try ch.try_recv(late)) is .Err(st) && st.code is .DeadlineExceeded
+        assert (try ch.try_recv(cut)) is .Ok(.Pending)
+
+        peer.close()
+        assert tr_next(mut ch, cut)? is .Err(st) && st.code is .Unavailable
+    }
+}
