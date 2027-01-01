@@ -25,7 +25,7 @@
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
 - Signal handlers: `@c_fn` with `signal_safe: true`.
-- `NULL` `CStr`/`Ptr`/`MutPtr`/struct traps on entry (wasm32 too); nullable: `Option<Ptr<T>>` (`MutPtr`, `CStr`). Entry traps on `bool`>1 (scalar, `mut bool`, structs/arrays/slices; wasm32 unpadded 1-leaf record: bare `i1`) or bad enum tags (padding ignored), incl. `mut bool`/`mut S`/`mut [S]`/`mut E` even if overwritten (zero-init, return `S`). Native `staticlib`/`cdylib` (not `signal_safe`) return 0 on trap; check `blood_last_trap_code()` at once, same thread (0=ok).
+- `NULL` `CStr`/`Ptr`/`MutPtr`/struct traps on entry (wasm32 too); nullable: `Option<Ptr<T>>` (`MutPtr`, `CStr`). Entry traps on `bool`>1 (scalar, `mut bool`, structs/arrays/slices; wasm32 unpadded 1-leaf record: bare `i1`) or bad enum tags (padding ignored), incl. `mut bool`/`mut S`/`mut [S]`/`mut E` even if overwritten (zero-init, return `S`). Native `staticlib`/`cdylib` (not `signal_safe`) return 0 on trap under `--trap blame`/`brief`; check `blood_last_trap_code()` at once, same thread (0=ok). Release `--trap abort` traps immediately in the host (no stderr); trap-query hooks return `0`/`""`.
 - No mutable globals: pass caller `mut s: S` (flat `@repr(C)`)/`mut [u8]`, or store `std.Storable` in `std.hot` behind opaque `u64` (no `std.Unsafe`): `try_box_new` (thread-pinned)/`try_box_new_shared` (`std.Portable`, cross-thread exclusive) -> `Result<u64, T>`; `try_with_box`/`try_with_box_mut`, or `try_box_take`/`try_box_put` for services (`try_box_claim` splits `Busy`/`Invalid`); free: `try_box_drop` (`try_box_into_inner` for `linear` `T`).
 
 ## `abi.C`, `bind.Pack`
