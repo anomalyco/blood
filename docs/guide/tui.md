@@ -20,12 +20,12 @@ fn draw(s: Counter, mut v: tui.View<Msg>) {
         v.button("inc", "+1", Msg.Inc)
     }
 }
-fn on(mut s: Counter, move msg: Msg) -> tui.Action {
-    match move msg { Msg.Inc => { s.n += 1; .Redraw } }
+fn on(mut s: Counter, move msg: Msg, mut cmds: tui.Cmds<Msg>) {
+    match move msg { Msg.Inc => { s.n += 1; cmds.redraw() } }
 }
 ```
 
-`tui.Runtime.new<Msg>(cols, rows, mode, caps, config)` (`RunConfig`: `alt_screen`, `inline_rows`, `mouse`, `kitty`, `tick_ms`, `title`). Loop: `tui.run(mut rt, mut state, config, wch, rx_ch, { mut s, mut v => draw(s, mut v) }, on, on_event)` (`draw` takes `mut S, mut View<Msg>`; `Action`: `.None`/`.Redraw`/`.Quit`). Custom: `rt.poll_host` (clamps to `keys.wait_deadline`), `step_bytes`, `route_event` (`msg_at`), `render(now_ns, draw)` + `flush(mut h)`. Commands: `ui.tokens.KeyChord`, `chord`, `matches_chord`, `CommandSpec`, `fuzzy_score`, `filter_commands`.
+`tui.Runtime.new<Msg>(cols, rows, mode, caps, config)` (`RunConfig`: `alt_screen`, `inline_rows`, `mouse`, `kitty`, `tick_ms`, `title`). Loop: `tui.run(mut rt, mut state, config, wch, rx_ch, { mut s, mut v => draw(s, mut v) }, on, on_event)` (or `run_with_canvas`; `Cmds<Msg>`: `redraw`, `redraw_after`, `send`, `after`, `focus`, `set_title`, `set_clipboard`, `notify`, `quit`; `on_event` returns `EventOutcome`). Custom: `rt.poll_host` (clamps to `keys.wait_deadline`), `step_bytes`, `route_event` (`msg_at`), `render(now_ns, draw)` + `flush(mut h)`. Commands: `ui.tokens.KeyChord`, `chord`, `matches_chord`, `CommandSpec`, `fuzzy_score`, `filter_commands`.
 
 ## `tui.kit` (4 files, `namespace tui.kit`)
 

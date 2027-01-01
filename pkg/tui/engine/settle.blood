@@ -697,111 +697,144 @@ priv fn is_ctrl_c(ev: terminal.Event) -> bool {
 }
 
 /// Runs up to `RENDER_PASSES` render passes directly into `rt.view` until focus/hover
-/// settles, returning `true` when no further pass is needed.
-priv fn settle_view<S: std.Storable, Msg: std.Storable>(
+/// settles, consuming any deferred `pending_focus` after the first layout pass and returning `true`
+/// when no further pass is needed.
+priv fn settle_view_with_focus<S: std.Storable, Msg: std.Storable>(
     mut rt: Runtime<Msg>,
     mut state: S,
+    mut pending_focus: Option<ui.tokens.Id>,
     now_ns: u64,
-    draw: |mut S, mut View<Msg>| -> (),
+    draw: (mut S, mut View<Msg>) -> (),
 ) -> bool {
     for _pass: u8 in 0..RENDER_PASSES {
         begin_render(mut rt, now_ns)
         draw(mut state, mut rt.view)
-        if !end_pass_needs_redraw(mut rt) { return true }
+        let needs = end_pass_needs_redraw(mut rt)
+        let moved = if pending_focus is .Some(target) {
+            pending_focus = .None
+            cmd_move_focus(mut rt, target)
+        } else {
+            false
+        }
+        if !needs && !moved { return true }
     }
     false
 }
 
-/// Applies the `Action` returned for one event, marking `rt` dirty on `Redraw` and returning
-/// `true` when the loop should quit (including unhandled Ctrl-C).
-priv fn apply_event_action<Msg>(mut rt: Runtime<Msg>, routed: Option<u32>, ev: terminal.Event, act: Action) -> bool {
-    match act {
-        Action.Quit => true,
-        Action.Redraw => { rt.mark_dirty(); false },
-        Action.None => (routed is .None) && is_ctrl_c(ev),
-    }
-}
-
 /// Dispatches decoded `events` against `state` without compacting `rt.rx`, rebuilding the
-/// declaration and layout before the next event whenever `rt` becomes dirty. Returns `true`
-/// when a callback requested quit or left Ctrl-C unhandled.
+/// declaration and layout before the next event whenever `rt.layout_dirty` is set. Returns `true`
+/// when a callback requested `Quit` or returned `EventOutcome.Ignored` for Ctrl-C.
 priv fn dispatch_events<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
     mut rt: Runtime<Msg>,
     mut state: S,
+    mut cs: CmdState<Msg>,
     events: [terminal.Event],
     now_ns: u64,
-    draw: |mut S, mut View<Msg>| -> (),
-    on: |mut S, move Msg| -> Action,
-    on_event: |mut S, terminal.Event, [u8]| -> Action,
+    draw: (mut S, mut View<Msg>) -> (),
+    on: (mut S, move Msg, mut Cmds<Msg>) -> (),
+    on_event: (mut S, terminal.Event, [u8], mut Cmds<Msg>) -> EventOutcome,
 ) -> bool {
     for ev in events {
         if rt.layout_dirty {
-            rt.layout_dirty = !settle_view(mut rt, mut state, now_ns, draw)
+            rt.layout_dirty = !settle_view_with_focus(mut rt, mut state, mut cs.pending_focus, now_ns, draw)
         }
         let routed = rt.route_event(ev)
-        let act = match routed {
-            .Some(ix) => match rt.msg_at(ix) {
-                .Some(m) => on(mut state, move m),
-                .None => Action.None,
+        let outcome = match routed {
+            .Some(ix) => {
+                if rt.msg_at(ix) is .Some(m) {
+                    on(mut state, move m, mut cs.sink)
+                }
+                EventOutcome.Handled
             },
-            .None => on_event(mut state, ev, rt.rx.view_of()),
+            .None => on_event(mut state, ev, rt.rx.view_of(), mut cs.sink),
         }
-        if apply_event_action(mut rt, routed, ev, act) {
+        let (quit, _ran) = apply_and_pump_cmds(mut rt, mut state, mut cs, now_ns, on, MAX_RX_BATCH)
+        if quit { return true }
+        if (routed is .None) && (outcome is .Ignored) && is_ctrl_c(ev) {
             return true
         }
     }
     false
 }
 
-/// Drains at most `max_batch` queued messages from `rx_ch`, returning `(quit, dirty, more_rx)`.
-/// `more_rx` is true when the batch filled so the loop can render pending frames and poll
-/// non-blockingly before draining again.
+/// Drains queued messages from `rx_ch` (and their `Effect.Send` follow-ups, sharing `max_batch`),
+/// applying each message's commands into `rt` and `cs`. Returns `(quit, more_rx)`. `more_rx` is true
+/// when the batch filled so the loop can render pending frames and poll non-blockingly before
+/// draining again.
 priv fn drain_rx_batch<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
     rx_ch: std.sync.Channel<Msg>,
     mut state: S,
-    on: |mut S, move Msg| -> Action,
+    mut cs: CmdState<Msg>,
+    now_ns: u64,
+    on: (mut S, move Msg, mut Cmds<Msg>) -> (),
     max_batch: u64,
-) -> (bool, bool, bool) {
-    let dirty = false
-    let drained = 0u64
-    while drained < max_batch {
+) -> (bool, bool) {
+    let used = 0u64
+    while used < max_batch {
         let got = rx_ch.try_recv()
         match move got {
             .Ok(msg) => {
-                match on(mut state, move msg) {
-                    Action.Quit => return (true, dirty, false),
-                    Action.Redraw => { dirty = true },
-                    Action.None => (),
-                }
-                drained = drained + 1u64
+                on(mut state, move msg, mut cs.sink)
+                used += 1u64
+                let rem = max_batch - used
+                let (quit, ran) = apply_and_pump_cmds(mut rt, mut state, mut cs, now_ns, on, rem)
+                used += ran
+                if quit { return (true, false) }
             },
             .Err(_) => break,
         }
     }
-    (false, dirty, max_batch > 0u64 && drained == max_batch)
+    (false, max_batch > 0u64 && used >= max_batch)
+}
+
+@derive(Copy, Eq)
+priv enum RunPaint {
+    Plain,
+    Canvas,
 }
 
 /// Runs the terminal event loop on `rt` until quit or terminal loss, draining messages from
-/// `rx_ch` and input from the terminal. `state` is borrowed mutably so the caller keeps the final
-/// state after exit. `draw` declares the frame directly into `mut View<Msg>` (and may be invoked
-/// multiple times per frame and between batched events while settling focus/hover), `on` updates
-/// `state` from routed widget messages or `rx_ch`, and `on_event` receives decoded events that
-/// produced no widget message (with `rx` borrowed uncompacted so `Event.Paste` spans stay valid).
-/// Returning `Action.None` for Ctrl-C exits cleanly through `terminal.Host.close`. Clears pending
-/// frame-flush state before closing its host; create a fresh `Runtime` for any subsequent `run`
-/// call or replacement `Host`.
+/// `rx_ch`, queued [[Cmds]] effects and timers, and input from the terminal. `state` is borrowed
+/// mutably so the caller keeps the final state after exit. `draw` declares the frame directly into
+/// `mut View<Msg>` (and may be invoked multiple times per frame and between batched events while
+/// settling focus/hover), `on` updates `state` and pushes [[Effect]]s into `mut Cmds<Msg>` for
+/// routed widget messages, `rx_ch`, `Send`, and `After`, and `on_event` receives decoded events
+/// that produced no widget message (with `rx` borrowed uncompacted so `Event.Paste` spans stay
+/// valid). Returning `EventOutcome.Ignored` for Ctrl-C exits cleanly through `terminal.Host.close`.
+/// Clears pending frame-flush state before closing its host; create a fresh `Runtime` for any
+/// subsequent `run` call or replacement `Host`.
 pub fn run<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
     mut rt: Runtime<Msg>,
     mut state: S,
     config: RunConfig,
     wch: terminal.WakeChannel,
     rx_ch: std.sync.Channel<Msg>,
-    draw: |mut S, mut View<Msg>| -> (),
-    on: |mut S, move Msg| -> Action,
-    on_event: |mut S, terminal.Event, [u8]| -> Action,
+    draw: (mut S, mut View<Msg>) -> (),
+    on: (mut S, move Msg, mut Cmds<Msg>) -> (),
+    on_event: (mut S, terminal.Event, [u8], mut Cmds<Msg>) -> EventOutcome,
 ) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
     let h = open_host(config)
     run_with_host(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event)
+}
+
+/// Like [[run]], invoking `after_paint` in [[PaintLayer]] order on each rendered frame before
+/// encoding (matching [[Runtime.render_with_canvas]]): each visible base-layer canvas pre-clipped
+/// to `c.area`, then `PaintLayer.Base` unclipped, then each laid-out overlay followed by its
+/// visible canvases.
+pub fn run_with_canvas<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    config: RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: (mut S, mut View<Msg>) -> (),
+    on: (mut S, move Msg, mut Cmds<Msg>) -> (),
+    on_event: (mut S, terminal.Event, [u8], mut Cmds<Msg>) -> EventOutcome,
+    after_paint: (S, PaintPass, mut terminal.Grid) -> (),
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let h = open_host(config)
+    run_with_host_impl(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event, .Canvas, after_paint)
 }
 
 priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
@@ -811,9 +844,28 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
     cfg: RunConfig,
     wch: terminal.WakeChannel,
     rx_ch: std.sync.Channel<Msg>,
-    draw: |mut S, mut View<Msg>| -> (),
-    on: |mut S, move Msg| -> Action,
-    on_event: |mut S, terminal.Event, [u8]| -> Action,
+    draw: (mut S, mut View<Msg>) -> (),
+    on: (mut S, move Msg, mut Cmds<Msg>) -> (),
+    on_event: (mut S, terminal.Event, [u8], mut Cmds<Msg>) -> EventOutcome,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    run_with_host_impl(
+        mut rt, mut state, move h, cfg, wch, rx_ch, draw, on, on_event,
+        .Plain, { _s, _pass, mut _g => () },
+    )
+}
+
+priv fn run_with_host_impl<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    move h: terminal.Host,
+    cfg: RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: (mut S, mut View<Msg>) -> (),
+    on: (mut S, move Msg, mut Cmds<Msg>) -> (),
+    on_event: (mut S, terminal.Event, [u8], mut Cmds<Msg>) -> EventOutcome,
+    paint_mode: RunPaint,
+    after_paint: (S, PaintPass, mut terminal.Grid) -> (),
 ) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     if !h.is_tty() {
         clear_flush_state(mut rt)
@@ -826,14 +878,26 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
     }
     let scratch: [u8; 4096] = [0; 4096]
     let events = Vec.with_capacity<terminal.Event>(64u64)
+    let cs = cmd_state_new<Msg>()
     let quit = false
     let status = 0i32
     let next_tick = if cfg.tick_ms > 0 { add_ns(h.now(), cfg.tick_ms) } else { 0u64 }
     while !quit && h.is_tty() {
-        // Drain prequeued or woken messages before rendering/blocking.
-        let (rx_quit, rx_dirty, more_rx) = drain_rx_batch(rx_ch, mut state, on, MAX_RX_BATCH)
-        if rx_dirty { rt.mark_dirty() }
-        if rx_quit { break }
+        // Drain leftover Send follow-ups, prequeued/woken messages, and due timers before rendering.
+        let turn_now = h.now()
+        if !cs.sends.is_empty() {
+            let (sq, _sran) = pump_sends(mut rt, mut state, mut cs, turn_now, on, MAX_RX_BATCH)
+            if sq { quit = true; break }
+        }
+        let (rx_quit, more_rx) = drain_rx_batch(mut rt, rx_ch, mut state, mut cs, turn_now, on, MAX_RX_BATCH)
+        if rx_quit { quit = true; break }
+        let more_timers = false
+        if cmd_has_timers(cs) {
+            let (tq, mt) = fire_due_timers(mut rt, mut state, mut cs, turn_now, on, MAX_RX_BATCH)
+            if tq { quit = true; break }
+            more_timers = mt
+        }
+        let more_work = more_rx || more_timers || !cs.sends.is_empty()
         if rt.modes.want != 0 {
             if !h.apply(mut rt.modes) {
                 status = 1
@@ -843,8 +907,21 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
         let retry_dl = 0u64
         if rt.is_dirty() {
             let now = h.now()
-            let settled = settle_view(mut rt, mut state, now, draw)
-            let _ = paint_and_encode(mut rt, settled)
+            let settled = settle_view_with_focus(mut rt, mut state, mut cs.pending_focus, now, draw)
+            if paint_mode is .Canvas {
+                let it = canvas_iter_begin(mut rt)
+                let link_gen = terminal.link_generation(rt.grid)
+                while canvas_iter_next(mut rt, mut it) is .Some(layer) {
+                    let clipped = layer is .Canvas(_)
+                    defer { canvas_iter_leave(mut rt, clipped) }
+                    let pass = PaintPass { decl: rt.view.decl, laid: rt.laid, layer }
+                    after_paint(state, pass, mut rt.grid)
+                }
+                finish_canvas_dirty(mut rt, settled, link_gen)
+                let _ = encode_frame(mut rt)
+            } else {
+                let _ = paint_and_encode(mut rt, settled)
+            }
             if !rt.flush(mut h) {
                 status = 1
                 break
@@ -853,9 +930,13 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
                 retry_dl = add_ns(h.now(), SETTLE_RETRY_MS)
             }
         }
-        let wait_base = min_deadline(next_tick, retry_dl)
+        if !flush_cmd_osc(mut cs, mut h) {
+            status = 1
+            break
+        }
+        let wait_base = min_deadline(min_deadline(next_tick, retry_dl), cmd_next_deadline(cs))
         compact_rx_impl(mut rt)
-        let poll_dl = if more_rx { 1u64 } else { wait_base }
+        let poll_dl = if more_work { 1u64 } else { wait_base }
         let ready = rt.poll_host(mut h, wch, poll_dl, mut scratch)
         if ready < 0 {
             status = 1
@@ -865,7 +946,7 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
         let has_now = false
         let ev_now = 0u64
         let dl_due = if !input_ready && rt.keys.deadline != 0 {
-            let key_timed_out = ready == 0 && !more_rx && (wait_base == 0 || wait_base >= rt.keys.deadline)
+            let key_timed_out = ready == 0 && !more_work && (wait_base == 0 || wait_base >= rt.keys.deadline)
             if key_timed_out {
                 true
             } else {
@@ -881,17 +962,20 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
             events.clear()
             drain_events(mut rt, ev_now, mut events)
             h.sync_input_deadline(rt.keys.deadline)
-            if dispatch_events(mut rt, mut state, events.view_of(), ev_now, draw, on, on_event) {
+            if dispatch_events(mut rt, mut state, mut cs, events.view_of(), ev_now, draw, on, on_event) {
                 quit = true
             }
         }
-        if cfg.tick_ms > 0 {
+        if !quit && cfg.tick_ms > 0 {
             let now2 = h.now()
             if now2 >= next_tick {
                 next_tick = add_ns(now2, cfg.tick_ms)
                 rt.mark_dirty()
             }
         }
+    }
+    if quit && status == 0 && !flush_cmd_osc(mut cs, mut h) {
+        status = 1
     }
     clear_host_progress(mut rt)
     clear_flush_state(mut rt)

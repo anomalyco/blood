@@ -34,7 +34,8 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
   `rect` and `inner_rect`).
 - `commands.blood` — `CommandSpec`, `ui.tokens.KeyChord` matching (`chord`, `matches_chord`), and fuzzy command filtering.
 - `vlist.blood` — `VList` (exact `i64`-row Fenwick tree), `Seek`, `VisibleRange`.
-- `runtime.blood`, `engine/{host,settle}.blood` (all declare `namespace tui`) - `Action`, `Hit`, `NodeKind`, `RunConfig`, `Runtime<Msg>` (incl. `hit_at`, `click_in`, `node_kind`), `open_host`, and `run` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
+- `cmds.blood` - `EventOutcome`, `Effect<Msg>` (`Effect.map`), and reusable `Cmds<Msg>` sink (`redraw`, `redraw_after`, `send`, `after`, `focus`, `set_title`, `set_progress`, `set_cursor_shape`, `set_clipboard`, `notify`, `quit`, `drain`, `scope`), plus private per-loop timer/send/OSC state.
+- `runtime.blood`, `engine/{host,settle}.blood` (all declare `namespace tui`) - `Hit`, `NodeKind`, `RunConfig`, `Runtime<Msg>` (incl. `hit_at`, `click_in`, `node_kind`), `open_host`, `run`, and `run_with_canvas` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
 - `input.blood` — `KeyEvent`, `InputAction`, `EditKind`, `InputEdit`, `TextInputState` over `ui.doc.Document`, `TextInputOptions`, `text_input`, `text_input_themed`.
 - `harness.blood` — `TestApp<Msg>`, `LayoutIssue`, `AuditIssue`, `golden_diff`, `Runtime.lint_layout`, `Runtime.audit_frame`, `audit_focus`.
 
