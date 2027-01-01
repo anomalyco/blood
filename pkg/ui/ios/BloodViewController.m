@@ -8,6 +8,7 @@
 #import "../mac/ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
 #include <math.h>
+#include <string.h>
 
 // HostEvent on the wire: points in sixteenths, time in monotonic ns.
 enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key };
@@ -50,6 +51,12 @@ static const double kScrollMaxVelocity = 8000.0;
 @property(nonatomic) BOOL dragging, controlDrag, hasVelocity, flingActive, flingStarted;
 @property(nonatomic) BOOL wantsKeyboard, wantsFrame, mirroring, suspended, retry, inFlight;
 @property(nonatomic) BOOL pendingResize, flushingResize, deferResizeFlush;
+@property(nonatomic) BloodIosLayoutMode layoutMode;
+@property(nonatomic) BOOL hasSentEnv, pendingEnv, hasSentInsets, pendingInsets;
+@property(nonatomic) BOOL flushingMeta;
+@property(nonatomic) uint32_t lastEnvFlags;
+@property(nonatomic) int32_t lastEnvScaleMilli;
+@property(nonatomic) UIView *keyboardProbe;
 @property(nonatomic) BloodIosCallbacks callbacks;
 @property(nonatomic) uint32_t pendingScrollEndMods;
 @property(nonatomic) CGSize size, pendingSize;
@@ -59,6 +66,19 @@ static const double kScrollMaxVelocity = 8000.0;
         text:(NSData *)text atNs:(uint64_t)nowNs;
 - (void)clearActiveTextInputResponder;
 - (void)syncActiveTextInputResponder;
+- (void)envDidChange:(NSNotification *)notification;
+- (void)keyboardProbeDidLayout;
+@end
+
+@interface BloodKeyboardProbe : UIView
+@property(nonatomic, weak) BloodSurface *owner;
+@end
+
+@implementation BloodKeyboardProbe
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self.owner keyboardProbeDidLayout];
+}
 @end
 
 @interface BloodElement : UIAccessibilityElement
@@ -347,7 +367,68 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
            isfinite((float)scale) && (float)scale > 0.0f;
 }
 
-@implementation BloodSurface
+// --- Environment (BLOOD_IOS_EV_ENV) and ViewportInsets (BLOOD_IOS_EV_INSETS) ---
+static const double kBodyBasePt = 17.0;
+static const int32_t kTextScaleMinMilli = 500;
+static const int32_t kTextScaleMaxMilli = 5000;
+static const int32_t kTextScaleDefaultMilli = 1000;
+
+typedef struct {
+    uint32_t flags;
+    int32_t scaleMilli;
+} BloodEnvSnapshot;
+
+typedef struct {
+    float left;
+    float top;
+    float right;
+    float bottom;
+    float keyboardHeight;
+} BloodInsetsSnapshot;
+
+static int32_t textScaleMilliForTraits(UITraitCollection *traits) {
+    UIFontMetrics *metrics = [UIFontMetrics metricsForTextStyle:UIFontTextStyleBody];
+    if (!metrics) return kTextScaleDefaultMilli;
+    CGFloat scaled = [metrics scaledValueForValue:(CGFloat)kBodyBasePt
+                   compatibleWithTraitCollection:traits];
+    double milli = ((double)scaled / kBodyBasePt) * 1000.0;
+    if (!isfinite(milli) || milli <= 0.0) return kTextScaleDefaultMilli;
+    if (milli <= (double)kTextScaleMinMilli) return kTextScaleMinMilli;
+    if (milli >= (double)kTextScaleMaxMilli) return kTextScaleMaxMilli;
+    return (int32_t)llround(milli);
+}
+
+static float sanitizeInset(CGFloat v) {
+    if (!isfinite(v) || v <= 0.0) return 0.0f;
+    float f = (float)v;
+    return (isfinite(f) && f > 0.0f) ? f : 0.0f;
+}
+
+static bool insetsEqual(BloodInsetsSnapshot a, BloodInsetsSnapshot b) {
+    return a.left == b.left && a.top == b.top && a.right == b.right &&
+           a.bottom == b.bottom && a.keyboardHeight == b.keyboardHeight;
+}
+
+static void storeF32LE(uint8_t *dst, float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof bits);
+    dst[0] = (uint8_t)(bits & 0xFFu);
+    dst[1] = (uint8_t)((bits >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((bits >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((bits >> 24) & 0xFFu);
+}
+
+static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPORT_INSETS_BYTES]) {
+    storeF32LE(out + 0, ins.left);
+    storeF32LE(out + 4, ins.top);
+    storeF32LE(out + 8, ins.right);
+    storeF32LE(out + 12, ins.bottom);
+    storeF32LE(out + 16, ins.keyboardHeight);
+}
+
+@implementation BloodSurface {
+    BloodInsetsSnapshot _lastInsets;
+}
 + (Class)layerClass { return CAMetalLayer.class; }
 - (BOOL)canBecomeFirstResponder { return YES; }
 
@@ -367,7 +448,52 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     [nc addObserver:self selector:@selector(edited:) name:UITextFieldTextDidChangeNotification object:_input];
     [nc addObserver:self selector:@selector(suspend:) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(resume:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(envDidChange:)
+               name:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(envDidChange:)
+               name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(envDidChange:)
+               name:UIAccessibilityDarkerSystemColorsStatusDidChangeNotification object:nil];
+    if (@available(iOS 17.0, *)) {
+        [self registerForTraitChanges:@[
+            UITraitUserInterfaceStyle.class,
+            UITraitPreferredContentSizeCategory.class,
+        ] withHandler:^(__kindof id<UITraitEnvironment> traitEnvironment,
+                        UITraitCollection *previousCollection) {
+            (void)previousCollection;
+            [(BloodSurface *)traitEnvironment envDidChange:nil];
+        }];
+    }
     return self;
+}
+
+- (void)setLayoutMode:(BloodIosLayoutMode)layoutMode {
+    _layoutMode = (layoutMode == BloodIosLayoutModeEdgeToEdge)
+        ? BloodIosLayoutModeEdgeToEdge
+        : BloodIosLayoutModeSafeArea;
+    if (_layoutMode != BloodIosLayoutModeEdgeToEdge || _keyboardProbe) return;
+    // Track only docked keyboard overlap through UIKeyboardLayoutGuide so
+    // dismissal, rotation, interactive drag, undocked/floating iPad keyboards,
+    // other displays, and Stage Manager window moves stay in sync with UIKit.
+    UIKeyboardLayoutGuide *guide = self.keyboardLayoutGuide;
+    guide.followsUndockedKeyboard = NO;
+    if (@available(iOS 17.0, *)) {
+        guide.usesBottomSafeArea = NO;
+    }
+    BloodKeyboardProbe *probe = [[BloodKeyboardProbe alloc] initWithFrame:CGRectZero];
+    probe.owner = self;
+    probe.hidden = YES;
+    probe.userInteractionEnabled = NO;
+    probe.isAccessibilityElement = NO;
+    probe.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:probe];
+    [NSLayoutConstraint activateConstraints:@[
+        [probe.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [probe.trailingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [probe.topAnchor constraintEqualToAnchor:guide.topAnchor],
+        [probe.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+    ]];
+    _keyboardProbe = probe;
 }
 
 - (void)didMoveToWindow {
@@ -375,6 +501,10 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     [_link invalidate];
     _link = nil;
     if (!self.window) {
+        if (_layoutMode == BloodIosLayoutModeEdgeToEdge) {
+            _keyboardProbe.bounds = CGRectZero;
+            if (!lastTrapCode(&_callbacks)) _pendingInsets = YES;
+        }
         [self clearActiveTextInputResponder];
         [self suspend:nil];
         return;
@@ -387,6 +517,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 }
 
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [self clearActiveTextInputResponder];
     if (_handle) {
         uint64_t h = _handle;
@@ -394,6 +525,120 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
         if (_callbacks.close) _callbacks.close(h);
     }
     if (_renderer) ui_metal_destroy(_renderer);
+}
+
+- (BloodEnvSnapshot)currentEnv {
+    uint32_t flags = 0;
+    if (UIAccessibilityIsReduceMotionEnabled()) flags |= BLOOD_IOS_ENV_FLAG_REDUCE_MOTION;
+    if (UIAccessibilityIsReduceTransparencyEnabled()) {
+        flags |= BLOOD_IOS_ENV_FLAG_REDUCE_TRANSPARENCY;
+    }
+    if (UIAccessibilityDarkerSystemColorsEnabled()) {
+        flags |= BLOOD_IOS_ENV_FLAG_INCREASE_CONTRAST;
+    }
+    UITraitCollection *traits = self.traitCollection;
+    if (traits && traits.userInterfaceStyle == UIUserInterfaceStyleDark) {
+        flags |= BLOOD_IOS_ENV_FLAG_DARK;
+    }
+    return (BloodEnvSnapshot){ .flags = flags, .scaleMilli = textScaleMilliForTraits(traits) };
+}
+
+- (float)currentKeyboardHeight {
+    if (_layoutMode != BloodIosLayoutModeEdgeToEdge || !_keyboardProbe || !self.window) return 0.0f;
+    CGFloat maxH = self.bounds.size.height;
+    if (!isfinite(maxH) || maxH <= 0.0) return 0.0f;
+    CGFloat h = _keyboardProbe.bounds.size.height;
+    if (!isfinite(h) || h <= 0.0) return 0.0f;
+    if (h > maxH) h = maxH;
+    if (@available(iOS 17.0, *)) {
+        return sanitizeInset(h);
+    }
+    // Before iOS 17 usesBottomSafeArea is unavailable, so an offscreen guide
+    // rests at safeAreaLayoutGuide.bottomAnchor instead of the bottom edge.
+    CGFloat safeBottom = self.safeAreaInsets.bottom;
+    if (isfinite(safeBottom) && safeBottom > 0.0 && h <= safeBottom + 0.5) {
+        return 0.0f;
+    }
+    return sanitizeInset(h);
+}
+
+- (BloodInsetsSnapshot)currentInsets {
+    UIEdgeInsets sa = self.safeAreaInsets;
+    return (BloodInsetsSnapshot){
+        .left = sanitizeInset(sa.left),
+        .top = sanitizeInset(sa.top),
+        .right = sanitizeInset(sa.right),
+        .bottom = sanitizeInset(sa.bottom),
+        .keyboardHeight = [self currentKeyboardHeight],
+    };
+}
+
+- (void)flushPendingEnvAndInsets {
+    if (_flushingMeta || _inFlight || _suspended || _flushingResize || _deferResizeFlush ||
+        !_renderer || !_handle || !self.window) return;
+    _flushingMeta = YES;
+    for (int pass = 0; pass < 8 && (_pendingEnv || _pendingInsets); pass++) {
+        if (_suspended || !_renderer || !_handle || !self.window) break;
+        if (_pendingEnv) {
+            _pendingEnv = NO;
+            BloodEnvSnapshot env = [self currentEnv];
+            if (!_hasSentEnv || env.flags != _lastEnvFlags ||
+                env.scaleMilli != _lastEnvScaleMilli) {
+                if (![self send:BLOOD_IOS_EV_ENV mods:env.flags a:env.scaleMilli b:0 text:nil]) {
+                    if (!_suspended && !lastTrapCode(&_callbacks)) _pendingEnv = YES;
+                    break;
+                }
+                _hasSentEnv = YES;
+                _lastEnvFlags = env.flags;
+                _lastEnvScaleMilli = env.scaleMilli;
+            }
+            continue;
+        }
+        if (_pendingInsets) {
+            _pendingInsets = NO;
+            if (_layoutMode != BloodIosLayoutModeEdgeToEdge) continue;
+            BloodInsetsSnapshot ins = [self currentInsets];
+            if (!_hasSentInsets || !insetsEqual(ins, _lastInsets)) {
+                uint8_t wire[BLOOD_IOS_VIEWPORT_INSETS_BYTES];
+                encodeInsetsLE(ins, wire);
+                NSData *payload = [NSData dataWithBytes:wire length:sizeof wire];
+                if (![self send:BLOOD_IOS_EV_INSETS mods:0 a:0 b:0 text:payload]) {
+                    if (!_suspended && !lastTrapCode(&_callbacks)) _pendingInsets = YES;
+                    break;
+                }
+                _hasSentInsets = YES;
+                _lastInsets = ins;
+            }
+        }
+    }
+    _flushingMeta = NO;
+    [self updateLinkPaused];
+}
+
+- (void)envDidChange:(NSNotification *)notification {
+    (void)notification;
+    if (!NSThread.isMainThread) {
+        __weak BloodSurface *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf envDidChange:nil];
+        });
+        return;
+    }
+    _pendingEnv = YES;
+    [self flushPendingEnvAndInsets];
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    if (_layoutMode != BloodIosLayoutModeEdgeToEdge) return;
+    _pendingInsets = YES;
+    [self flushPendingEnvAndInsets];
+}
+
+- (void)keyboardProbeDidLayout {
+    if (_layoutMode != BloodIosLayoutModeEdgeToEdge || lastTrapCode(&_callbacks)) return;
+    _pendingInsets = YES;
+    [self flushPendingEnvAndInsets];
 }
 
 - (void)clearFling {
@@ -435,8 +680,9 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 
 - (void)updateLinkPaused {
     BOOL canDispatch = _callbacks.event && (_handle || _callbacks.open);
+    BOOL pendingMeta = (_pendingEnv || _pendingInsets) && _renderer && _handle && self.window;
     _link.paused = _suspended || !canDispatch ||
-        (!_retry && !_pendingResize && !_flingActive && !_wantsFrame);
+        (!_retry && !_pendingResize && !pendingMeta && !_flingActive && !_wantsFrame);
 }
 
 // Returns NO when a pending terminal Scroll could not be sent (suspended or send: returned NO).
@@ -478,6 +724,8 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     _suspended = NO;
     [self updateLinkFrameRate];
     _size = CGSizeZero;
+    _pendingEnv = YES;
+    if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
     [self setNeedsLayout];
 }
 
@@ -502,6 +750,8 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
             return;
         }
         _handle = opened;
+        _pendingEnv = YES;
+        if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
     }
     BOOL wasFlushing = _flushingResize;
     _flushingResize = YES;
@@ -553,7 +803,12 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     }
     if (_renderer && !changed) {
         _flushingResize = wasFlushing;
-        [self updateLinkPaused];
+        if (!wasFlushing && !_suspended && !lastTrapCode(&_callbacks) &&
+            (_pendingEnv || _pendingInsets)) {
+            [self flushPendingEnvAndInsets];
+        } else {
+            [self updateLinkPaused];
+        }
         return;
     }
     if (!_renderer) {
@@ -569,6 +824,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     }
     _size = size;
     _scale = scale;
+    if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
     uint32_t mods = _finger ? ResizeKeepTouch : 0;
     if (![self send:Resize mods:mods a:fixed(size.width) b:fixed(size.height) text:nil] &&
         !_suspended && _callbacks.event && !lastTrapCode(&_callbacks)) {
@@ -579,7 +835,13 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
         CGSizeEqualToSize(_size, _pendingSize) && _scale == _pendingScale) {
         _pendingResize = NO;
     }
-    if (!wasFlushing) [self updateLinkPaused];
+    if (!wasFlushing) {
+        if (!_suspended && !lastTrapCode(&_callbacks) && (_pendingEnv || _pendingInsets)) {
+            [self flushPendingEnvAndInsets];
+        } else {
+            [self updateLinkPaused];
+        }
+    }
 }
 
 - (void)flushPendingResize {
@@ -597,10 +859,15 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
         _pendingResize = YES;
         _pendingSize = size;
         _pendingScale = scale;
+        if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
         return;
     }
     if (_handle && _renderer && CGSizeEqualToSize(_size, size) && _scale == scale) {
         _pendingResize = NO;
+        if (_layoutMode == BloodIosLayoutModeEdgeToEdge && !lastTrapCode(&_callbacks)) {
+            _pendingInsets = YES;
+            [self flushPendingEnvAndInsets];
+        }
         return;
     }
     [self applyResize:size scale:scale];
@@ -677,6 +944,10 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     }
     if (_pendingResize) {
         [self flushPendingResize];
+        return;
+    }
+    if (_pendingEnv || _pendingInsets) {
+        [self flushPendingEnvAndInsets];
         return;
     }
     if (_retry) {
@@ -820,6 +1091,8 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
         [self clearActiveTextInputResponder];
         [self clearFling];
         _pendingResize = NO;
+        _pendingEnv = NO;
+        _pendingInsets = NO;
         _pendingScrollEndMods = 0;
         _retry = NO;
         _wantsFrame = NO;
@@ -844,10 +1117,18 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
             NSLog(@"Cannot save Blood snapshot: %@", error);
     }
     _editorBytes = requests >> 8;
+    // UIKit may have ended editing before the final keyboard guide update.
+    BOOL repeatedRequest = _wantsKeyboard && (requests & WantsKeyboard);
     _wantsKeyboard = (requests & WantsKeyboard) != 0;
-    [self syncKeyboard:kind == UI_EV_COMMIT || kind == UI_EV_PREEDIT];
+    if (kind != BLOOD_IOS_EV_INSETS || !repeatedRequest || _input.isFirstResponder) {
+        [self syncKeyboard:kind == UI_EV_COMMIT || kind == UI_EV_PREEDIT];
+    }
     if (_pendingResize && !_suspended && !_flushingResize && !_deferResizeFlush) {
         [self flushPendingResize];
+    }
+    if ((_pendingEnv || _pendingInsets) && !_suspended && !_flushingResize &&
+        !_deferResizeFlush && !_flushingMeta) {
+        [self flushPendingEnvAndInsets];
     }
     return YES;
 }
@@ -1099,17 +1380,23 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     NSURL *_url;
     BloodIosCallbacks _callbacks;
     BOOL _hasCallbacks;
+    BloodIosLayoutMode _layoutMode;
 }
 - (instancetype)initWithSnapshotURL:(NSURL *)url {
-    return [self initWithSnapshotURL:url callbacks:NULL];
+    return [self initWithSnapshotURL:url callbacks:NULL layoutMode:BloodIosLayoutModeSafeArea];
 }
-- (instancetype)initWithCallbacks:(const BloodIosCallbacks *)callbacks {
-    return [self initWithSnapshotURL:nil callbacks:callbacks];
+- (instancetype)initWithCallbacks:(const BloodIosCallbacks *)callbacks
+                       layoutMode:(BloodIosLayoutMode)layoutMode {
+    return [self initWithSnapshotURL:nil callbacks:callbacks layoutMode:layoutMode];
 }
 - (instancetype)initWithSnapshotURL:(NSURL *)url
-                          callbacks:(const BloodIosCallbacks *)callbacks {
+                          callbacks:(const BloodIosCallbacks *)callbacks
+                         layoutMode:(BloodIosLayoutMode)layoutMode {
     if ((self = [super initWithNibName:nil bundle:nil])) {
         _url = url;
+        _layoutMode = (layoutMode == BloodIosLayoutModeEdgeToEdge)
+            ? BloodIosLayoutModeEdgeToEdge
+            : BloodIosLayoutModeSafeArea;
         if (callbacks) {
             _callbacks = *callbacks;
             _hasCallbacks = YES;
@@ -1122,14 +1409,28 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     BloodSurface *surface = [[BloodSurface alloc] initWithFrame:CGRectZero];
     surface.snapshotURL = _url;
     if (_hasCallbacks) surface.callbacks = _callbacks;
+    surface.layoutMode = _layoutMode;
     surface.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:surface];
-    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [surface.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [surface.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-        [surface.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [surface.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor]
-    ]];
+    switch (_layoutMode) {
+    case BloodIosLayoutModeEdgeToEdge:
+        [NSLayoutConstraint activateConstraints:@[
+            [surface.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+            [surface.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+            [surface.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+            [surface.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor]
+        ]];
+        break;
+    case BloodIosLayoutModeSafeArea: {
+        UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [surface.topAnchor constraintEqualToAnchor:safe.topAnchor],
+            [surface.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+            [surface.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+            [surface.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor]
+        ]];
+        break;
+    }
+    }
 }
 @end

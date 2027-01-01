@@ -14,6 +14,7 @@ Blood's packages. `blood pkg add csv` fetches the matching release; `blood map '
 - `epub` (early): EPUB container reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
 - `html` (early): entities and escaping
+- `jsonschema`, `jsonschema.gen` (early): JSON Schema Draft 2020-12 validation and codegen
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
@@ -64,6 +65,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `diff`: diffs, patches and three-way merges
 - `fuzzy`: scored fuzzy matching for pickers
 - `grammar`: constrains model output to a JSON Schema, regex or EBNF grammar
+- `humanize` (early): compact English dates, relative times, numbers and percentages
 - `regex`: regular expressions
 - `syntax`: a fast lexer for highlighting ten languages
 - `text.font` (early): TrueType/OpenType parser
