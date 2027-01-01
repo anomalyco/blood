@@ -2,7 +2,8 @@
 
 Pure-Blood, zero-`unsafe` deterministic JSON Schema to Blood type generator
 (`namespace jsonschema.gen`, `caps: []`, no FFI, no I/O). Depends only on
-[`pkg/jsonschema`](../README.md) (and `std.json` for RFC 6901 pointers).
+[`pkg/jsonschema`](../README.md) and [`pkg/graph`](../../graph/README.md)
+(plus `std.json` for RFC 6901 pointers).
 
 ## What it emits
 
