@@ -21,9 +21,10 @@ Every frame begins with a fixed 12-byte header (`HEADER_BYTES`):
   with `Error.CsrfRejected` as soon as the first byte arrives, dropping ASCII HTTP requests such
   as `GET ` or `POST` before a full header is read. Mismatches in bytes `1..4` fail
   `Error.InvalidFrame`.
-- **Early header checks:** once 12 bytes arrive, `Frame.decode` validates the header and enforces
-  `min(max_bytes, MAX_EXTENDED_FRAME_BYTES)` (standard `MAX_FRAME_BYTES` is 16 MiB; hard ceiling
-  `MAX_EXTENDED_FRAME_BYTES` is 64 MiB) before waiting for the payload.
+- **Early header checks:** once 12 bytes arrive, `Frame.decode_header` and `Frame.decode` validate
+  the header (including rejecting `has_tail` with `len < 4`) and clamp `max_bytes` to
+  `min(max_bytes, MAX_EXTENDED_FRAME_BYTES)` (matching `Frame.encode`; standard `MAX_FRAME_BYTES`
+  is 16 MiB, hard ceiling `MAX_EXTENDED_FRAME_BYTES` is 64 MiB) before waiting for the payload.
 - **Payload and binary tail:** when `0x08` is clear, the payload is UTF-8 JSON. When `0x08` is
   set, the payload is `json_len: u32 LE` followed by UTF-8 JSON bytes and arbitrary raw `tail`
   bytes. `Frame.parse_message` parses `Frame.json` with `pkg/jsonrpc`.
@@ -36,20 +37,22 @@ Every frame begins with a fixed 12-byte header (`HEADER_BYTES`):
   `std.Eq` compares with `std.crypto.ct_eq`, and `std.Show` always emits `"<REDACTED>"`.
   `AuthToken.to_hex` returns 64 lowercase hexadecimal characters for writing to a `0600`
   discovery file.
-- **`Discovery`:** JSON-serializable metadata (`DISCOVERY_SCHEMA = 1`). `Discovery.parse_json`
-  validates `token_hex` through `AuthToken.from_hex` (and wipes the temporary token). Its custom
-  `std.Show` always prints `Some("<REDACTED>")` when `token_hex` is present and `None` otherwise,
-  so tokens are never logged through formatting.
+- **`Discovery`:** JSON-serializable metadata (`DISCOVERY_SCHEMA = 1`). `token_hex` is a plain
+  `Option<str>` DTO field (not auto-wiped; omitted `token_hex` decodes as `.None`).
+  `Discovery.parse_json` validates `token_hex` through `AuthToken.from_hex` (and wipes the
+  temporary token). `std.Eq` compares `token_hex` with `std.crypto.ct_eq`, and `std.Show` always
+  prints `Some("<REDACTED>")` when `token_hex` is present and `None` otherwise.
 
 ## Routing, verbs, and MCP
 
 - `MethodScope.classify` routes `ipc.{hello,subscribe,unsubscribe,verbs}` to `.Transport`,
-  `ui.<rest>` to `.Ui`, and `app.<rest>` (bare `[a-z0-9_.-]` name without a `ui.`, `app.`, or
-  `ipc.` prefix) to `.App`.
-- `VerbSpec.validate` checks the bare name and compiles `params_schema_json` as a JSON Schema
-  object via `jsonschema.Schema.compile`.
+  `ui.<rest>` to `.Ui`, and `app.<rest>` to `.App`. Verb names are `1..=128` bytes of
+  `[a-z0-9_.-]` with no leading, trailing, or consecutive `.` (and `app.<rest>` forbids a `ui.`,
+  `app.`, or `ipc.` prefix).
+- `VerbSpec.validate` checks the bare name and compiles `params_schema_json` (default
+  `{"type":"object"}`) as a JSON Schema object via `jsonschema.Schema.compile`.
 - `VerbSpec.to_mcp_tool` and `mcp_tools` project verbs to `mcp.Tool` named `app.<name>` using
-  `mcp.Schema.parse` (which requires a top-level `"type": "object"` field; the default `"{}"`
-  passes `VerbSpec.validate` for non-MCP verbs and fails `to_mcp_tool` with `Error.InvalidVerb`).
-  `mcp_tools` returns `[]` unless `DomainPolicy` is `.Enabled { allow_mcp: true, .. }`, and
-  rejects duplicate verb names.
+  `mcp.Schema.parse` with no rewriting (requires top-level `"type": "object"`; an explicit `"{}"`
+  passes `VerbSpec.validate` and fails `to_mcp_tool` with `Error.InvalidVerb`). Pass schemas
+  without duplicate object keys. `mcp_tools` returns `[]` unless `DomainPolicy` is
+  `.Enabled { allow_mcp: true, .. }`, and rejects duplicate verb names.
