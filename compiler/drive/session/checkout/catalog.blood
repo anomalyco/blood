@@ -435,7 +435,7 @@ fn accepted_catalog_key(
 /// every chunk digest up front; POSIX `ReadMap` opens (`catalog_index_open*`) verify the trailer,
 /// `row_offsets`, and header varints at open and authenticate each remaining 8 KiB slab chunk on
 /// first read via `blood.ingest.ChunkAuth` (latching `corrupt` on any mismatch). Like v3, mapped
-/// reads rely on `CheckoutFile.save` and `catalog_index_save_owned` publishing via atomic rename so the mapped inode stays
+/// reads rely on `CheckoutFile.save`, `catalog_index_save_owned`, and `catalog_index_splice_refs` publishing via atomic rename so the mapped inode stays
 /// immutable between verification and subsequent probe reads.
 const CATALOG_INDEX_DOMAIN: str = "b2.drive.catalog-index.v2"
 const CATALOG_INDEX_CHUNK_DOMAIN: str = "b2.drive.catalog-index-chunk.v1"
@@ -818,12 +818,7 @@ priv fn catalog_index_save_owned(
     let offs_buf = std.bytes.Bytes.with_capacity(table_bytes)
     catalog_index_push_offsets(mut offs_buf, offsets)
     offs_buf.push_u32_le(index_len.to_u32())
-    let staged_res: Result<std.sys.AtomicFile, std.sys.IoError> = try {
-        Result<std.sys.AtomicFile, std.sys.IoError>.Ok(std.sys.AtomicFile.create(target.path, CHECKOUT_DEFAULT_MODE)?)
-    } catch {
-        e => Result<std.sys.AtomicFile, std.sys.IoError>.Err(e)
-    }
-    let staged = match move staged_res {
+    let staged = match catalog_index_create_staged(target.path) {
         .Ok(f) => move f
         .Err(err) => return .Some(CheckoutWrite { miss: .Some("${target.path}: ${err.kind.message()}") })
     }
@@ -842,37 +837,369 @@ priv fn catalog_index_save_owned(
             j += 1u64
         }
         if keep_refs {
-            catalog_index_write_part(staged, mut h, refs_section)?
+            catalog_index_write_tail(staged, target.path, hdr.view_of(), refs_section, sz.chunk_count, mut h)?
         } else {
             let absent: [u8; 1] = [CATALOG_REFS_ABSENT]
-            catalog_index_write_part(staged, mut h, absent)?
+            catalog_index_write_tail(staged, target.path, hdr.view_of(), absent, sz.chunk_count, mut h)?
         }
-        if h.carry.len() > 0u64 {
-            let d = h.hasher.digest(h.carry.view_of(), h.chunks)
-            h.digests.push_bytes(d)
-            h.chunks += 1u64
-        }
-        if h.chunks != sz.chunk_count {
-            fail std.sys.io(std.sys.IoKind.Invalid, target.path)
-        }
-        let trailer = catalog_index_trailer_digest(hdr.view_of(), h.digests.view_of())
-        std.sys.AtomicFile.write_all(staged, h.digests.view_of())?
-        std.sys.AtomicFile.write_all(staged, trailer)?
         .None
     } catch {
         e => .Some(e)
     }
+    .Some(catalog_index_commit_staged(move staged, target.path, sz.total_len, write_err))
+}
+
+priv fn catalog_index_create_staged(path: str) -> Result<std.sys.AtomicFile, std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        Result<std.sys.AtomicFile, std.sys.IoError>.Ok(std.sys.AtomicFile.create(path, CHECKOUT_DEFAULT_MODE)?)
+    } catch {
+        e => Result<std.sys.AtomicFile, std.sys.IoError>.Err(e)
+    }
+}
+
+priv fn catalog_index_write_tail(
+    staged: std.sys.AtomicFile,
+    path: str,
+    hdr: [u8],
+    refs: [u8],
+    expected_chunks: u64,
+    mut h: CatalogIndexHasher,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    catalog_index_write_part(staged, mut h, refs)?
+    if h.carry.len() > 0u64 {
+        let d = h.hasher.digest(h.carry.view_of(), h.chunks)
+        h.digests.push_bytes(d)
+        h.chunks += 1u64
+    }
+    if h.chunks != expected_chunks {
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    let trailer = catalog_index_trailer_digest(hdr, h.digests.view_of())
+    std.sys.AtomicFile.write_all(staged, h.digests.view_of())?
+    std.sys.AtomicFile.write_all(staged, trailer)?
+}
+
+priv fn catalog_index_commit_staged(
+    move staged: std.sys.AtomicFile,
+    path: str,
+    total_len: u64,
+    write_err: Option<std.sys.IoError>,
+) -> CheckoutWrite needs { std.sys.Fs } {
     match write_err {
         .Some(err) => {
             std.sys.AtomicFile.abort(move staged)
-            .Some(CheckoutWrite { miss: .Some("${target.path}: ${err.kind.message()}") })
+            CheckoutWrite { miss: .Some("${path}: ${err.kind.message()}") }
         }
         .None => {
             try { std.sys.AtomicFile.commit(move staged)? } catch {
-                err => return .Some(CheckoutWrite { miss: .Some("${target.path}: ${err.kind.message()}") })
+                err => return CheckoutWrite { miss: .Some("${path}: ${err.kind.message()}") }
             }
-            .Some(CheckoutWrite { written: sz.total_len })
+            CheckoutWrite { written: total_len }
         }
+    }
+}
+
+/// Streaming buffer size for `catalog_index_splice_refs` (exact multiple of the 8 KiB chunk size
+/// so batched `refs_section` comparisons stay chunk-aligned).
+priv const CATALOG_INDEX_COPY_BYTES: u64 = 32u64 * CATALOG_INDEX_CHUNK_LEN
+
+priv struct CatalogIndexSplicePlan {
+    priv meta: CatalogIndexFrameMeta
+    priv held_len: u64
+    priv full_chunks: u64
+    priv tail_len: u64
+    priv old_refs_len: u64
+    priv sz: CatalogIndexSizes
+}
+
+@derive(Copy)
+priv enum CatalogRefsMatch {
+    Same
+    Different
+    Corrupt
+}
+
+priv enum CatalogIndexCopy {
+    Done
+    SourceFault
+    WriteErr(std.sys.IoError)
+}
+
+priv enum CatalogIndexSplice {
+    Rebuild
+    Unchanged
+    Staged { file: std.sys.AtomicFile, total_len: u64 }
+    Failed(str)
+}
+
+priv fn catalog_index_fd_len_ok(fd: std.os.Fd, held_len: u64) -> bool needs { std.sys.Fs } {
+    let .Some(post) = (try std.sys.Fs.stat_fd(fd)).ok() else { return false }
+    (post.kind is std.sys.FileKind.File) && post.len == held_len
+}
+
+/// Read data chunk `chunk_idx` into `into` (replacing prior contents) and verify it against the
+/// trailer-authenticated `table`.
+priv fn catalog_index_read_chunk(
+    fd: std.os.Fd,
+    meta: CatalogIndexFrameMeta,
+    table: [u8],
+    chunk_idx: u64,
+    mut hasher: blood.ChunkHasher,
+    mut into: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    if chunk_idx >= meta.chunk_count { return false }
+    let data_len = meta.data_hi - meta.data_lo
+    let rel = chunk_idx * meta.chunk_size
+    let len = std.num.min<u64>(data_len - rel, meta.chunk_size)
+    into.clear()
+    if !catalog_read_exact_at(fd, meta.data_lo + rel, len, mut into) { return false }
+    let got = hasher.digest(into.view_of(), chunk_idx)
+    blood.ingest.digest_eq_32(got, table, chunk_idx * 32u64)
+}
+
+/// Compare the existing trailing `refs_section` (starting at `plan.tail_len` in the already-verified
+/// `boundary` chunk `plan.full_chunks`) against an equal-length `want`. Every matching chunk is
+/// verified against `table` so tampered on-disk bytes that happen to equal `want` never produce a
+/// false `Same` no-op; a mismatching chunk returns `Different` so the caller overwrites it.
+priv fn catalog_index_refs_match(
+    fd: std.os.Fd,
+    plan: CatalogIndexSplicePlan,
+    table: [u8],
+    boundary: [u8],
+    want: [u8],
+    mut hasher: blood.ChunkHasher,
+) -> CatalogRefsMatch needs { std.sys.Fs } {
+    let first_part = boundary[plan.tail_len..boundary.len()]
+    if !std.bytes.eq(first_part, want[0u64..first_part.len()]) {
+        return .Different
+    }
+    let pos = first_part.len()
+    if pos == want.len() { return .Same }
+    let cap = std.num.min<u64>(want.len() - pos, CATALOG_INDEX_COPY_BYTES)
+    let scratch = std.bytes.Bytes.with_capacity(cap)
+    let c = plan.full_chunks + 1u64
+    while pos < want.len() {
+        let take = std.num.min<u64>(want.len() - pos, CATALOG_INDEX_COPY_BYTES)
+        scratch.clear()
+        let file_off = plan.meta.data_lo + c * plan.meta.chunk_size
+        if !catalog_read_exact_at(fd, file_off, take, mut scratch) { return .Corrupt }
+        let batch = scratch.view_of()
+        if !std.bytes.eq(batch, want[pos..pos + take]) { return .Different }
+        let off = 0u64
+        while off < take {
+            let clen = std.num.min<u64>(take - off, plan.meta.chunk_size)
+            let got = hasher.digest(batch[off..off + clen], c)
+            if !blood.ingest.digest_eq_32(got, table, c * 32u64) { return .Corrupt }
+            off += clen
+            c += 1u64
+        }
+        pos += take
+    }
+    .Same
+}
+
+priv fn catalog_index_copy_prefix(
+    fd: std.os.Fd,
+    staged: std.sys.AtomicFile,
+    data_lo: u64,
+    full_bytes: u64,
+) -> CatalogIndexCopy needs { std.sys.Fs } {
+    if full_bytes == 0u64 { return .Done }
+    let cap = std.num.min<u64>(full_bytes, CATALOG_INDEX_COPY_BYTES)
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let copied = 0u64
+    while copied < full_bytes {
+        let take = std.num.min<u64>(full_bytes - copied, CATALOG_INDEX_COPY_BYTES)
+        buf.clear()
+        if !catalog_read_exact_at(fd, data_lo + copied, take, mut buf) {
+            return .SourceFault
+        }
+        try { std.sys.AtomicFile.write_all(staged, buf.view_of())? } catch {
+            err => return .WriteErr(err)
+        }
+        copied += take
+    }
+    .Done
+}
+
+priv fn catalog_index_splice_apply(
+    fd: std.os.Fd,
+    path: str,
+    catalog: blood_core.ContentDigest,
+    plan: CatalogIndexSplicePlan,
+    old_table: [u8],
+    boundary: [u8],
+    want: [u8],
+    move hasher: blood.ChunkHasher,
+) -> CatalogIndexSplice needs { std.sys.Fs } {
+    if plan.old_refs_len == want.len() {
+        match catalog_index_refs_match(fd, plan, old_table, boundary, want, mut hasher) {
+            .Same => {
+                if !catalog_index_fd_len_ok(fd, plan.held_len) { return .Rebuild }
+                return .Unchanged
+            }
+            .Corrupt => return .Rebuild
+            .Different => ()
+        }
+    }
+    let new_hdr = std.bytes.Bytes.with_capacity(CATALOG_INDEX_HEADER_LEN)
+    catalog_index_push_header(mut new_hdr, plan.sz.body_len, catalog, plan.sz.chunk_count.to_u32())
+    let staged = match catalog_index_create_staged(path) {
+        .Ok(f) => move f
+        .Err(err) => return .Failed("${path}: ${err.kind.message()}")
+    }
+    // Keep the trailer-authenticated digests of untouched full prefix chunks verbatim instead of
+    // re-hashing them, so any pre-existing corruption in an uninspected interior chunk stays
+    // detectable and is never re-signed under a fresh digest.
+    let digests = std.bytes.Bytes.with_capacity(plan.sz.table_len)
+    digests.push_bytes(old_table[0u64..plan.full_chunks * 32u64])
+    let h = CatalogIndexHasher {
+        hasher: move hasher,
+        carry: Vec.with_capacity<u8>(CATALOG_INDEX_CHUNK_LEN),
+        digests: move digests,
+        chunks: plan.full_chunks,
+    }
+    try { std.sys.AtomicFile.write_all(staged, new_hdr.view_of())? } catch {
+        err => {
+            std.sys.AtomicFile.abort(move staged)
+            return .Failed("${path}: ${err.kind.message()}")
+        }
+    }
+    let full_bytes = plan.full_chunks * plan.meta.chunk_size
+    match catalog_index_copy_prefix(fd, staged, plan.meta.data_lo, full_bytes) {
+        .Done => ()
+        .SourceFault => {
+            std.sys.AtomicFile.abort(move staged)
+            return .Rebuild
+        }
+        .WriteErr(err) => {
+            std.sys.AtomicFile.abort(move staged)
+            return .Failed("${path}: ${err.kind.message()}")
+        }
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        catalog_index_write_part(staged, mut h, boundary[0u64..plan.tail_len])?
+        catalog_index_write_tail(staged, path, new_hdr.view_of(), want, plan.sz.chunk_count, mut h)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if write_err is .Some(err) {
+        std.sys.AtomicFile.abort(move staged)
+        return .Failed("${path}: ${err.kind.message()}")
+    }
+    if !catalog_index_fd_len_ok(fd, plan.held_len) {
+        std.sys.AtomicFile.abort(move staged)
+        return .Rebuild
+    }
+    .Staged { file: move staged, total_len: plan.sz.total_len }
+}
+
+priv fn catalog_index_splice_from_fd(
+    fd: std.os.Fd,
+    held_len: u64,
+    target: CheckoutFile,
+    catalog: blood_core.ContentDigest,
+    refs_section: [u8],
+) -> CatalogIndexSplice needs { std.sys.Fs } {
+    if held_len < CATALOG_INDEX_MIN_LEN { return .Rebuild }
+    let old_hdr = std.bytes.Bytes.with_capacity(CATALOG_INDEX_HEADER_LEN)
+    if !catalog_read_exact_at(fd, 0u64, CATALOG_INDEX_HEADER_LEN, mut old_hdr) { return .Rebuild }
+    let .Some(meta) = catalog_index_parse_header(old_hdr.view_of(), held_len, catalog) else {
+        return .Rebuild
+    }
+    let tail_bytes = meta.table_len + 32u64
+    let old_tail = std.bytes.Bytes.with_capacity(tail_bytes)
+    if !catalog_read_exact_at(fd, meta.table_off, tail_bytes, mut old_tail) { return .Rebuild }
+    let old_table = old_tail.view_of()[0u64..meta.table_len]
+    let expected_trailer = catalog_index_trailer_digest(old_hdr.view_of(), old_table)
+    if !blood.ingest.digest_eq_32(expected_trailer, old_tail.view_of(), meta.table_len) {
+        return .Rebuild
+    }
+    let hasher = blood.ChunkHasher.new(CATALOG_INDEX_CHUNK_DOMAIN)
+    let chunk_buf = std.bytes.Bytes.with_capacity(meta.chunk_size)
+    if !catalog_index_read_chunk(fd, meta, old_table, 0u64, mut hasher, mut chunk_buf) {
+        return .Rebuild
+    }
+    let loaded_chunk = 0u64
+    let decl_count = std.bytes.load_u32_le(chunk_buf.view_of(), 0u64).to_u64()
+    let .Some(offsets_end) = catalog_index_offsets_end(meta, decl_count) else { return .Rebuild }
+    let len_rel = offsets_end - meta.data_lo
+    let len_chunk = len_rel / meta.chunk_size
+    let len_in_chunk = len_rel - len_chunk * meta.chunk_size
+    if len_chunk != loaded_chunk {
+        if !catalog_index_read_chunk(fd, meta, old_table, len_chunk, mut hasher, mut chunk_buf) {
+            return .Rebuild
+        }
+        loaded_chunk = len_chunk
+    }
+    if len_in_chunk + 4u64 > chunk_buf.len() { return .Rebuild }
+    let index_len = std.bytes.load_u32_le(chunk_buf.view_of(), len_in_chunk).to_u64()
+    let .Some((_, index_end)) = catalog_index_split(offsets_end, meta.data_hi, index_len) else {
+        return .Rebuild
+    }
+    let base_len = index_end - meta.data_lo
+    let full_chunks = base_len / meta.chunk_size
+    let tail_len = base_len - full_chunks * meta.chunk_size
+    // `index_end < meta.data_hi`, so `full_chunks < meta.chunk_count` and `tail_len` addresses the
+    // first byte (tag) of the existing `refs_section`. Verify the entire boundary chunk before
+    // reusing its `[0..tail_len]` prefix in a newly hashed chunk.
+    if full_chunks != loaded_chunk {
+        if !catalog_index_read_chunk(fd, meta, old_table, full_chunks, mut hasher, mut chunk_buf) {
+            return .Rebuild
+        }
+    }
+    let old_refs_len = meta.data_hi - index_end
+    if tail_len >= chunk_buf.len() || !catalog_refs_tag_len_ok(chunk_buf.byte(tail_len), old_refs_len) {
+        return .Rebuild
+    }
+    let .Some((sz, keep_refs)) = catalog_index_pick_refs(base_len, refs_section) else {
+        return .Rebuild
+    }
+    if sz.total_len > target.limit {
+        return .Failed("${target.path}: ${sz.total_len} bytes exceeds ${target.limit}")
+    }
+    let plan = CatalogIndexSplicePlan { meta, held_len, full_chunks, tail_len, old_refs_len, sz }
+    if keep_refs {
+        catalog_index_splice_apply(
+            fd, target.path, catalog, plan, old_table, chunk_buf.view_of(), refs_section, move hasher,
+        )
+    } else {
+        let absent: [u8; 1] = [CATALOG_REFS_ABSENT]
+        catalog_index_splice_apply(
+            fd, target.path, catalog, plan, old_table, chunk_buf.view_of(), absent, move hasher,
+        )
+    }
+}
+
+/// Replace only the trailing `refs_section` of an existing v5 `checkout.index` /
+/// `staged-checkout.index` for `catalog` without re-reading the catalog pack or rebuilding
+/// `FrozenCheckoutIndex`. Authenticates the header, trailer, `decl_count` chunk, `index_len` chunk,
+/// and the boundary chunk containing `index_end` (plus every matching `refs_section` chunk on an
+/// equal-length no-op), copies untouched full prefix chunks together with their original
+/// trailer-authenticated chunk digests, and hashes only the boundary chunk and new `refs_section`.
+/// Returns `.None` when the existing sidecar is missing, mismatched, malformed, corrupt in an
+/// inspected chunk, or resized mid-read so the caller can rebuild from `catalog_bytes_in`.
+priv fn catalog_index_splice_refs(
+    dir: str,
+    slot: CatalogSlot,
+    catalog: blood_core.ContentDigest,
+    refs_section: [u8],
+) -> Option<CheckoutWrite> needs { std.sys.Fs } {
+    if refs_section.len() > 0u64 && !catalog_refs_section_valid_tag(refs_section) {
+        return .Some(CheckoutWrite { miss: .Some("invalid catalog refs section") })
+    }
+    let target = catalog_index_file_in(dir, slot)
+    let (fd, held_len) = checkout_file_open_read(target) ?? return .None
+    let outcome = catalog_index_splice_from_fd(fd, held_len, target, catalog, refs_section)
+    // Close the source descriptor before renaming over `target.path` (required on Windows).
+    std.sys.close_quiet(move fd)
+    match move outcome {
+        .Rebuild => .None
+        .Unchanged => .Some(CheckoutWrite {})
+        .Failed(why) => .Some(CheckoutWrite { miss: .Some(move why) })
+        .Staged { file, total_len } =>
+            .Some(catalog_index_commit_staged(move file, target.path, total_len, .None))
     }
 }
 
@@ -1191,7 +1518,7 @@ priv fn catalog_index_load_with_offsets(dir: str, slot: CatalogSlot, catalog: bl
 }
 
 /// Open a `FrozenCheckoutIndex` backed by a read-only `std.ReadMap` on POSIX (where
-/// `CheckoutFile.save` and `catalog_index_save_owned` use atomic rename, keeping the mapped inode immutable), verifying the
+/// `CheckoutFile.save`, `catalog_index_save_owned`, and `catalog_index_splice_refs` use atomic rename, keeping the mapped inode immutable), verifying the
 /// trailer, `row_offsets`, and header varints at open and each remaining 8 KiB slab chunk lazily on
 /// first read; falls back to eager `catalog_index_load` on Windows (so a live mapping never blocks
 /// concurrent renames) or a single-buffer `read_at` when `mmap_ro_fd` returns `ENOSYS`/`ENOTSUP`.
