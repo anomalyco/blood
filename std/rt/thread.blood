@@ -26,9 +26,13 @@ priv const THREAD_CONTROL_ALIGN: u64 = 16
 /// `0..32` are parent-only and never read or written by the child thread.
 /// `32..64` are written by the parent before OS thread creation; `THREAD_ARENA_BASE_OFF` is then
 /// owned and cleared by the child once installed into `STATE_ARENA_BASE`.
-/// `64..80` are accessed strictly as `u32` atomics (one width per word); `THREAD_PROF_STATE_OFF`
-/// is child-only after creation.
-/// `80..` holds the copied `rt_job_parts` payload followed by an optional 8-byte-aligned name.
+/// `64..80` and `96..104` are accessed strictly as `u32` atomics (one width per word);
+/// `THREAD_PROF_STATE_OFF` is child-only after creation.
+/// `80..96` are written by the parent before OS thread creation when CPU affinity is requested
+/// (`THREAD_AFF_OFF_OFF == 0` otherwise). `104..112` pads the header to 16 bytes.
+/// `112..` holds the copied `rt_job_parts` payload, an optional 8-byte-aligned name, and an
+/// optional 8-byte-aligned CPU affinity payload (Linux `cpu_set_t` bytes or Windows
+/// `mask: u64, group: u64`).
 priv const THREAD_OS_HANDLE_OFF: u64 = 0
 priv const THREAD_OS_TID_OFF: u64 = 8
 priv const THREAD_SLOT_ADDR_OFF: u64 = 16
@@ -41,7 +45,23 @@ priv const THREAD_DONE_OFF: u64 = 64
 priv const THREAD_HAS_RET_OFF: u64 = 68
 priv const THREAD_TRAP_OFF: u64 = 72
 priv const THREAD_PROF_STATE_OFF: u64 = 76
-priv const THREAD_HEADER_BYTES: u64 = 80
+priv const THREAD_AFF_OFF_OFF: u64 = 80
+priv const THREAD_AFF_LEN_OFF: u64 = 88
+priv const THREAD_START_STATE_OFF: u64 = 96
+priv const THREAD_START_ERRNO_OFF: u64 = 100
+priv const THREAD_HEADER_BYTES: u64 = 112
+
+/// Pre-entry affinity handshake states in `THREAD_START_STATE_OFF` (used only when
+/// `THREAD_AFF_OFF_OFF != 0`).
+priv const THREAD_START_PENDING: u32 = 0
+priv const THREAD_START_OK: u32 = 1
+priv const THREAD_START_FAILED: u32 = 2
+
+/// Maximum supported 0-based logical CPU count for [[Thread.Options]] affinity (4096 bits = 64
+/// `u64` words = 512 bytes, matching [[POOL_MAX_SLOTS]]).
+pub const THREAD_AFFINITY_MAX_CPUS: u32 = 4096
+pub const THREAD_AFFINITY_WORDS: u64 = 64
+priv const THREAD_WIN_AFF_BYTES: u64 = 16
 
 /// Bits stored in `THREAD_PROF_STATE_OFF` by the child thread.
 priv const THREAD_PROF_ENTERED: u32 = 1
@@ -109,6 +129,7 @@ pub struct ThreadWinCreateResult {
     pub cb: u64,
     pub id: u64,
     pub win_error: u32,
+    pub errno: i32 = 0,
 }
 
 /// Outcome returned by [[thread_join_reap]] after attempting the OS join.
@@ -188,6 +209,9 @@ priv shareable extern service ThreadEntryWinSys {
 @target(os: "linux")
 priv shareable extern service ThreadNameLinuxSys {
     fn set_name(thread: ThreadPtr, name: ThreadPtr) -> i32 = "pthread_setname_np";
+    /// `sched_setaffinity(2)` (present on glibc, musl, and Android Bionic, unlike
+    /// `pthread_attr_setaffinity_np`).
+    fn set_affinity(pid: i32, bytes: u64, mask: u64) -> i32 = "sched_setaffinity";
 }
 
 @target(os: "macos")
@@ -249,8 +273,132 @@ priv fn thread_clamp_and_round(raw: u64, min_bytes: u64, align: u64) -> std.Opti
 /// stays free of foreign-service host reach before `Threads.spawn_raw` (preserving `caps: []`
 /// under `Threads.Denied`). [[thread_resolve_stack_bytes]] re-runs [[thread_clamp_and_round]] with
 /// the live [[rt_page_bytes]] and platform minimum to handle cold-cache 64 KiB-page hosts.
+/// Maps flat 0-based logical CPU indices to a single Windows processor group `(group, mask, errno)`
+/// using `GetActiveProcessorGroupCount` and `GetActiveProcessorCount`. Returns `EINVAL` for an
+/// empty slice or out-of-range CPU, and `ENOTSUP` when requested CPUs span multiple groups.
 @overflow(wrap)
-pub fn thread_precheck_options(name: std.Option<str>, stack_bytes: std.Option<u64>) -> i32 {
+priv fn thread_win_resolve_affinity(cpus: [u32]) -> (u16, u64, i32) {
+    if !(std.os.target() is .Windows) { return (0, 0, std.os.ENOTSUP) }
+    if cpus.len() == 0 { return (0, 0, std.os.EINVAL) }
+    let groups = provide { WinAffinitySys } { WinAffinitySys.get_active_processor_group_count() }
+    if groups == 0 { return (0, 0, std.os.ENOTSUP) }
+    let chosen_group: u16 = 0
+    let has_group = false
+    let mask: u64 = 0
+    for i in 0..cpus.len() {
+        let cpu = cpus[i]
+        let base: u32 = 0
+        let found = false
+        let g: u16 = 0
+        while g < groups {
+            let cnt = provide { WinRtSys } { WinRtSys.get_active_processor_count(g) }
+            if cnt > 0 && cpu >= base && cpu - base < cnt {
+                let bit = cpu - base
+                if bit >= 64 { return (0, 0, std.os.EINVAL) }
+                if has_group && chosen_group != g { return (0, 0, std.os.ENOTSUP) }
+                chosen_group = g
+                has_group = true
+                mask = mask | (1u64 << bit.to_u64())
+                found = true
+                break
+            }
+            if cnt > std.u32.MAX - base { break }
+            base += cnt
+            g += 1
+        }
+        if !found { return (0, 0, std.os.EINVAL) }
+    }
+    if mask == 0 { return (0, 0, std.os.EINVAL) }
+    (chosen_group, mask, 0)
+}
+
+/// Validates a requested CPU affinity slice and returns `(aff_bytes, errno)` (`(0, 0)` for `.None`).
+@overflow(wrap)
+priv fn thread_precheck_affinity(affinity: std.Option<[u32]>) -> (u64, i32) {
+    let .Some(cpus) = affinity else { return (0, 0) }
+    if cpus.len() == 0 { return (0, std.os.EINVAL) }
+    if std.os.target() is .Linux {
+        let max_cpu: u32 = 0
+        for i in 0..cpus.len() {
+            let cpu = cpus[i]
+            if cpu >= THREAD_AFFINITY_MAX_CPUS { return (0, std.os.EINVAL) }
+            if cpu > max_cpu { max_cpu = cpu }
+        }
+        let words = (max_cpu.to_u64() >> 6) + 1
+        let bytes = words << 3
+        (if bytes < CPU_SET_BYTES { CPU_SET_BYTES } else { bytes }, 0)
+    } else if std.os.target() is .Windows {
+        // Pure range check only so `Thread.spawn` under `Threads.Denied` never calls Win32
+        // processor-group queries; `thread_encode_affinity` resolves the live group in `Threads.Live`.
+        for i in 0..cpus.len() {
+            if cpus[i] >= THREAD_AFFINITY_MAX_CPUS { return (0, std.os.EINVAL) }
+        }
+        (THREAD_WIN_AFF_BYTES, 0)
+    } else {
+        // macOS/XNU does not expose logical-CPU-index pinning (only optional cache-tag hints,
+        // unsupported on Apple Silicon).
+        (0, std.os.ENOTSUP)
+    }
+}
+
+/// Reads the calling thread's allowed logical CPU bitmask into `words` (`THREAD_AFFINITY_WORDS`
+/// `u64` words, bit `cpu % 64` of `words[cpu / 64]`). Returns `0` on success or a positive errno.
+@overflow(wrap)
+pub fn thread_current_affinity_words(mut words: [u64; 64]) -> i32 {
+    for i in 0..THREAD_AFFINITY_WORDS { words[i] = 0 }
+    if std.os.target() is .Wasm || std.perf.steps() != 0 { return std.os.ENOTSUP }
+    if std.os.target() is .Linux {
+        let bytes = THREAD_AFFINITY_WORDS * 8
+        let buf = rt_alloc_host(bytes)
+        if buf == 0 { return std.os.ENOMEM }
+        zero_bytes(buf, bytes)
+        let rc = provide { ThreadSys } { ThreadSys.affinity(0i32, bytes, buf) }
+        if rc != 0 {
+            let err = rt_posix_errno(std.os.EINVAL)
+            rt_free_host(buf)
+            return err
+        }
+        for i in 0..THREAD_AFFINITY_WORDS {
+            words[i] = rt_load_u64(buf, i << 3)
+        }
+        rt_free_host(buf)
+        0
+    } else if std.os.target() is .Windows {
+        let ga = WinGroupAffinity {}
+        let ok = provide { WinKernelSys, WinAffinitySys } {
+            WinAffinitySys.get_thread_group_affinity(WinKernelSys.get_current_thread(), mut ga)
+        }
+        if ok == 0 {
+            let win_err = provide { WinKernelSys } { WinKernelSys.get_last_error() }
+            return if win_err != 0 { std.rt.win32_error_to_errno(win_err) } else { std.os.EINVAL }
+        }
+        let base: u64 = 0
+        let g: u16 = 0
+        while g < ga.group {
+            let cnt = provide { WinRtSys } { WinRtSys.get_active_processor_count(g) }
+            base += cnt.to_u64()
+            g += 1
+        }
+        for b in 0u64..64u64 {
+            if (ga.mask & (1u64 << b)) != 0 {
+                let cpu = base + b
+                if cpu < THREAD_AFFINITY_MAX_CPUS.to_u64() {
+                    words[cpu >> 6] = words[cpu >> 6] | (1u64 << (cpu & 63))
+                }
+            }
+        }
+        0
+    } else {
+        std.os.ENOTSUP
+    }
+}
+
+@overflow(wrap)
+pub fn thread_precheck_options(
+    name: std.Option<str>,
+    stack_bytes: std.Option<u64>,
+    cpu_affinity: std.Option<[u32]> = .None,
+) -> i32 {
     if std.os.target() is .Wasm || std.perf.steps() != 0 {
         return std.os.ENOTSUP
     }
@@ -264,7 +412,8 @@ pub fn thread_precheck_options(name: std.Option<str>, stack_bytes: std.Option<u6
             return std.os.EINVAL
         }
     }
-    0
+    let (_, aff_err) = thread_precheck_affinity(cpu_affinity)
+    aff_err
 }
 
 /// Maps a cached Linux `sigaction(2)` libc ABI tag (`LINUX_SA_ABI_*`) to its `_SC_THREAD_STACK_MIN`
@@ -332,61 +481,91 @@ priv fn thread_reserve_id() -> u64 {
     }
 }
 
-/// Computes `(total_bytes, name_off)` for a control block holding `pay_len` payload bytes and
-/// `name_bytes` encoded name bytes (`0` when unnamed), returning `.None` on `u64` overflow.
-/// `name_off` is 8-byte aligned whenever `name_bytes != 0` (so also 2-byte aligned for `PCWSTR`).
+/// Computes `(total_bytes, name_off, aff_off)` for a control block holding `pay_len` payload bytes,
+/// `name_bytes` encoded name bytes (`0` when unnamed), and `aff_bytes` affinity payload bytes
+/// (`0` when unpinned), returning `.None` on `u64` overflow. Both `name_off` and `aff_off` are
+/// 8-byte aligned when non-zero.
 @overflow(wrap)
-priv fn thread_control_layout(pay_len: u64, name_bytes: u64) -> std.Option<(u64, u64)> {
+priv fn thread_control_layout(
+    pay_len: u64,
+    name_bytes: u64,
+    aff_bytes: u64 = 0,
+) -> std.Option<(u64, u64, u64)> {
     if pay_len > std.u64.MAX - THREAD_HEADER_BYTES { return .None }
-    let pay_end = THREAD_HEADER_BYTES + pay_len
-    if name_bytes == 0 { return .Some((pay_end, 0)) }
-    if pay_end > std.u64.MAX - 7 { return .None }
-    let name_off = (pay_end + 7) & (7u64 ^ std.u64.MAX)
-    if name_bytes > std.u64.MAX - name_off { return .None }
-    .Some((name_off + name_bytes, name_off))
+    let end = THREAD_HEADER_BYTES + pay_len
+    let name_off: u64 = if name_bytes == 0 {
+        0
+    } else {
+        if end > std.u64.MAX - 7 { return .None }
+        let off = (end + 7) & (7u64 ^ std.u64.MAX)
+        if name_bytes > std.u64.MAX - off { return .None }
+        end = off + name_bytes
+        off
+    }
+    let aff_off: u64 = if aff_bytes == 0 {
+        0
+    } else {
+        if end > std.u64.MAX - 7 { return .None }
+        let off = (end + 7) & (7u64 ^ std.u64.MAX)
+        if aff_bytes > std.u64.MAX - off { return .None }
+        end = off + aff_bytes
+        off
+    }
+    .Some((end, name_off, aff_off))
 }
 
-/// Allocates a control block sized for `pay_len` and `name_bytes` and records it in `parts_addr`
-/// indivisibly via [[host_cell_alloc_into]].
-priv fn thread_alloc_control_block(pay_len: u64, name_bytes: u64, parts_addr: u64) -> (u64, u64) {
-    let .Some((total_bytes, name_off)) = thread_control_layout(pay_len, name_bytes) else {
-        return (0, 0)
+/// Allocates a control block sized for `pay_len`, `name_bytes`, and `aff_bytes` and records it in
+/// `parts_addr` indivisibly via [[host_cell_alloc_into]].
+priv fn thread_alloc_control_block(
+    pay_len: u64,
+    name_bytes: u64,
+    aff_bytes: u64,
+    parts_addr: u64,
+) -> (u64, u64, u64) {
+    let .Some((total_bytes, name_off, aff_off)) = thread_control_layout(pay_len, name_bytes, aff_bytes) else {
+        return (0, 0, 0)
     }
     let cb = host_cell_alloc_into(total_bytes, THREAD_CONTROL_ALIGN, parts_addr, SPAWN_PARTS_CB_OFF)
-    (cb, name_off)
+    (cb, name_off, aff_off)
 }
 
-/// Allocates a control block sized for `pay_len` and `text` encoded as NUL-terminated UTF-16LE,
-/// records it in `parts_addr`, and encodes `text` directly into `cb + name_off` with zero temporary
-/// heap allocation. Returns `(cb, name_off, errno)`.
+/// Allocates a control block sized for `pay_len`, `text` encoded as NUL-terminated UTF-16LE, and
+/// `aff_bytes`, records it in `parts_addr`, and encodes `text` directly into `cb + name_off` with
+/// zero temporary heap allocation. Returns `(cb, name_off, aff_off, errno)`.
 @overflow(wrap)
-priv fn thread_alloc_control_utf16(pay_len: u64, text: str, parts_addr: u64) -> (u64, u64, i32) {
+priv fn thread_alloc_control_utf16(
+    pay_len: u64,
+    text: str,
+    aff_bytes: u64,
+    parts_addr: u64,
+) -> (u64, u64, u64, i32) {
     let .Some(units) = std.rt.utf8_utf16_nul_units(text) else {
-        return (0, 0, std.os.ENOMEM)
+        return (0, 0, 0, std.os.ENOMEM)
     }
-    if units > std.u64.MAX / 2 { return (0, 0, std.os.ENOMEM) }
+    if units > std.u64.MAX / 2 { return (0, 0, 0, std.os.ENOMEM) }
     let name_bytes = units * 2
-    let (cb, name_off) = thread_alloc_control_block(pay_len, name_bytes, parts_addr)
-    if cb == 0 { return (0, 0, std.os.ENOMEM) }
+    let (cb, name_off, aff_off) = thread_alloc_control_block(pay_len, name_bytes, aff_bytes, parts_addr)
+    if cb == 0 { return (0, 0, 0, std.os.ENOMEM) }
     std.rt.utf8_encode_utf16_nul_at(text, cb, name_off)
-    (cb, name_off, 0)
+    (cb, name_off, aff_off, 0)
 }
 
 /// Allocates a control block, records it in `parts_addr`, and encodes the optional thread name
 /// directly into it (precondition: `name` has already passed [[thread_precheck_options]] and holds
-/// no interior NUL). Returns `(cb, name_off, errno)`.
+/// no interior NUL). Returns `(cb, name_off, aff_off, errno)`.
 @overflow(wrap)
 priv fn thread_alloc_control(
     pay_len: u64,
     name: std.Option<str>,
+    aff_bytes: u64,
     parts_addr: u64,
-) -> (u64, u64, i32) {
+) -> (u64, u64, u64, i32) {
     let .Some(text) = name else {
-        let (cb, name_off) = thread_alloc_control_block(pay_len, 0, parts_addr)
-        return (cb, name_off, if cb == 0 { std.os.ENOMEM } else { 0 })
+        let (cb, name_off, aff_off) = thread_alloc_control_block(pay_len, 0, aff_bytes, parts_addr)
+        return (cb, name_off, aff_off, if cb == 0 { std.os.ENOMEM } else { 0 })
     }
     if std.os.target() is .Windows {
-        thread_alloc_control_utf16(pay_len, text, parts_addr)
+        thread_alloc_control_utf16(pay_len, text, aff_bytes, parts_addr)
     } else {
         let limit = if std.os.target() is .MacOs {
             THREAD_MACOS_NAME_MAX
@@ -394,15 +573,40 @@ priv fn thread_alloc_control(
             THREAD_LINUX_NAME_MAX
         }
         let utf8_len = std.text.floor_char_boundary(text, limit)
-        let (cb, name_off) = thread_alloc_control_block(pay_len, utf8_len + 1, parts_addr)
-        if cb == 0 { return (0, 0, std.os.ENOMEM) }
+        let (cb, name_off, aff_off) = thread_alloc_control_block(pay_len, utf8_len + 1, aff_bytes, parts_addr)
+        if cb == 0 { return (0, 0, 0, std.os.ENOMEM) }
         for i in 0..utf8_len {
             rt_store_u8(cb, name_off + i, text.byte(i))
         }
         rt_store_u8(cb, name_off + utf8_len, 0)
-        (cb, name_off, 0)
+        (cb, name_off, aff_off, 0)
     }
 }
+
+/// Encodes a validated affinity slice into `cb + aff_off` (`aff_bytes` bytes).
+@overflow(wrap)
+priv fn thread_encode_affinity(cb: u64, aff_off: u64, aff_bytes: u64, cpus: [u32]) -> i32 {
+    if std.os.target() is .Linux {
+        zero_bytes(cb + aff_off, aff_bytes)
+        for i in 0..cpus.len() {
+            let cpu = cpus[i].to_u64()
+            let woff = (cpu >> 6) << 3
+            let cur = rt_load_u64(cb + aff_off, woff)
+            rt_store_u64(cb + aff_off, woff, cur | (1u64 << (cpu & 63)))
+        }
+        0
+    } else if std.os.target() is .Windows {
+        let (group, mask, err) = thread_win_resolve_affinity(cpus)
+        if err != 0 { return err }
+        rt_store_u64(cb + aff_off, 0, mask)
+        rt_store_u64(cb + aff_off, 8, group.to_u64())
+        0
+    } else {
+        std.os.ENOTSUP
+    }
+}
+
+
 
 /// Allocates a `cap`-byte child arena block via [[arena_block_new]] and records it at
 /// `parts_addr + SPAWN_PARTS_ARENA_OFF` with no intervening step-trap point.
@@ -468,6 +672,7 @@ pub fn thread_join_cleanup(jparts_addr: u64) {
 ///
 /// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics and externs.
 @cold
+@overflow(wrap)
 pub fn thread_posix_create(
     entry_addr: u64,
     cb: u64,
@@ -502,20 +707,52 @@ pub fn thread_posix_create(
     } else {
         guard_rc
     }
-    if rc == 0 {
-        rt_store_u64(cb, THREAD_OS_HANDLE_OFF, tid)
-        rt_store_u64(cb, THREAD_OS_TID_OFF, tid)
-        if parts_addr != 0 {
-            rt_store_u64(parts_addr, SPAWN_PARTS_PHASE_OFF, SPAWN_PHASE_PUBLISHED)
-        }
-    }
     let _ = provide { ThreadAttrSys } { ThreadAttrSys.destroy(attr) }
     rt_free_host(attr_mem)
-    if rc == 0 {
-        ThreadSpawnResult { cb, id, errno: 0 }
-    } else {
-        ThreadSpawnResult { cb: 0, id: 0, errno: rc }
+    if rc != 0 {
+        return ThreadSpawnResult { cb: 0, id: 0, errno: rc }
     }
+    rt_store_u64(cb, THREAD_OS_HANDLE_OFF, tid)
+    rt_store_u64(cb, THREAD_OS_TID_OFF, tid)
+    // Complete any pre-entry affinity handshake inside this step-uncounted frame before publishing
+    // `SPAWN_PHASE_PUBLISHED`, so a step-budget trap cannot leak a pending/failed thread.
+    if rt_load_u64(cb, THREAD_AFF_OFF_OFF) != 0 {
+        let st = loop {
+            let cur = std.rt.atomic_load_at<u32>(cb + THREAD_START_STATE_OFF, .Acquire)
+            if cur != THREAD_START_PENDING { break cur }
+            let pk = rt_job_parts_fn({ =>
+                park_u32_timeout_raw(cb + THREAD_START_STATE_OFF, THREAD_START_PENDING, 10_000_000)
+            })
+            let pk_env = if pk.2 == 0 { 0 } else { pk.1 }
+            let pk_trap = rt_job_run_uncounted(pk.0, pk_env)
+            let _ = std.u64.black_box(pk.1)
+            if pk_trap != 0 {
+                let _ = provide { ThreadSys } { ThreadSys.yield_now() }
+            }
+        }
+        if st != THREAD_START_OK {
+            let raw_err = std.rt.atomic_load_at<u32>(cb + THREAD_START_ERRNO_OFF, .Acquire).to_i32()
+            let jrc = provide { ThreadSys } { ThreadSys.join(.Raw(tid), .None) }
+            if jrc != 0 {
+                if parts_addr != 0 {
+                    rt_store_u64(parts_addr, SPAWN_PARTS_PHASE_OFF, SPAWN_PHASE_PUBLISHED)
+                }
+                rt_trap(TRAP_ASSERTION_FAILED, 0)
+            }
+            if parts_addr != 0 {
+                // Child already freed `arena_base` in `thread_worker_exit_step`.
+                rt_store_u64(parts_addr, SPAWN_PARTS_ARENA_OFF, 0)
+                host_cell_free_from(parts_addr, SPAWN_PARTS_CB_OFF, THREAD_CONTROL_ALIGN)
+            }
+            return ThreadSpawnResult {
+                cb: 0, id: 0, errno: if raw_err != 0 { raw_err } else { std.os.EINVAL },
+            }
+        }
+    }
+    if parts_addr != 0 {
+        rt_store_u64(parts_addr, SPAWN_PARTS_PHASE_OFF, SPAWN_PHASE_PUBLISHED)
+    }
+    ThreadSpawnResult { cb, id, errno: 0 }
 }
 
 /// Calls `CreateThread` with `STACK_SIZE_PARAM_IS_A_RESERVATION`, captures `GetLastError()`
@@ -525,6 +762,7 @@ pub fn thread_posix_create(
 /// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics, externs, and
 /// `win_opt_ptr_uncounted`.
 @cold
+@overflow(wrap)
 pub fn thread_win_create(
     entry_addr: u64,
     cb: u64,
@@ -559,6 +797,41 @@ pub fn thread_win_create(
     let _ = std.u64.black_box(tid_addr)
     rt_store_u64(cb, THREAD_OS_HANDLE_OFF, handle)
     rt_store_u64(cb, THREAD_OS_TID_OFF, tid.to_u64())
+    if rt_load_u64(cb, THREAD_AFF_OFF_OFF) != 0 {
+        let st = loop {
+            let cur = std.rt.atomic_load_at<u32>(cb + THREAD_START_STATE_OFF, .Acquire)
+            if cur != THREAD_START_PENDING { break cur }
+            let pk = rt_job_parts_fn({ =>
+                park_u32_timeout_raw(cb + THREAD_START_STATE_OFF, THREAD_START_PENDING, 10_000_000)
+            })
+            let pk_env = if pk.2 == 0 { 0 } else { pk.1 }
+            let pk_trap = rt_job_run_uncounted(pk.0, pk_env)
+            let _ = std.u64.black_box(pk.1)
+            if pk_trap != 0 {
+                let _ = provide { WinRtSys } { WinRtSys.switch_to_thread() }
+            }
+        }
+        if st != THREAD_START_OK {
+            let raw_err = std.rt.atomic_load_at<u32>(cb + THREAD_START_ERRNO_OFF, .Acquire).to_i32()
+            let waited = provide { WinKernelSys } {
+                WinKernelSys.wait_for_single_object(handle, WIN_WAIT_FOREVER)
+            }
+            if waited != WIN_WAIT_OBJECT_0 {
+                if parts_addr != 0 {
+                    rt_store_u64(parts_addr, SPAWN_PARTS_PHASE_OFF, SPAWN_PHASE_PUBLISHED)
+                }
+                rt_trap(TRAP_ASSERTION_FAILED, 0)
+            }
+            let _ = provide { WinKernelSys } { WinKernelSys.close_handle(handle) }
+            if parts_addr != 0 {
+                rt_store_u64(parts_addr, SPAWN_PARTS_ARENA_OFF, 0)
+                host_cell_free_from(parts_addr, SPAWN_PARTS_CB_OFF, THREAD_CONTROL_ALIGN)
+            }
+            return ThreadWinCreateResult {
+                cb: 0, id: 0, win_error: 0, errno: if raw_err != 0 { raw_err } else { std.os.EINVAL },
+            }
+        }
+    }
     if parts_addr != 0 {
         rt_store_u64(parts_addr, SPAWN_PARTS_PHASE_OFF, SPAWN_PHASE_PUBLISHED)
     }
@@ -579,6 +852,7 @@ pub fn thread_spawn_raw(
     parts_addr: u64,
     name: std.Option<str>,
     stack_bytes: std.Option<u64>,
+    cpu_affinity: std.Option<[u32]> = .None,
 ) -> ThreadSpawnResult {
     if std.os.target() is .Wasm { return thread_spawn_failed(std.os.ENOTSUP) }
     if std.perf.steps() != 0 { return thread_spawn_failed(std.os.ENOTSUP) }
@@ -586,6 +860,8 @@ pub fn thread_spawn_raw(
     let .Some(resolved_stack) = thread_resolve_stack_bytes(stack_bytes) else {
         return thread_spawn_failed(std.os.EINVAL)
     }
+    let (aff_bytes, aff_err) = thread_precheck_affinity(cpu_affinity)
+    if aff_err != 0 { return thread_spawn_failed(aff_err) }
     let slot_addr = rt_load_u64(parts_addr, SPAWN_PARTS_SLOT_OFF)
     let slot_align = rt_load_u64(parts_addr, SPAWN_PARTS_SLOT_ALIGN_OFF)
     let job_parts = rt_job_parts_fn(job)
@@ -594,9 +870,16 @@ pub fn thread_spawn_raw(
     // Latch multi-threaded slow frees and resolve sanitizer flags before allocating or spawning.
     rt_latch_slow_free()
 
-    let (cb, name_off, alloc_errno) = thread_alloc_control(pay_len, name, parts_addr)
+    let (cb, name_off, aff_off, alloc_errno) = thread_alloc_control(pay_len, name, aff_bytes, parts_addr)
     if cb == 0 {
         return thread_spawn_failed(alloc_errno)
+    }
+    if cpu_affinity is .Some(cpus) && aff_off != 0 {
+        let enc_err = thread_encode_affinity(cb, aff_off, aff_bytes, cpus)
+        if enc_err != 0 {
+            thread_release_staged(parts_addr)
+            return thread_spawn_failed(enc_err)
+        }
     }
 
     let arena_cap = rt_state_get(STATE_ARENA_CAP)
@@ -624,35 +907,42 @@ pub fn thread_spawn_raw(
     std.rt.atomic_store_at<u32>(cb + THREAD_HAS_RET_OFF, 0, .Relaxed)
     std.rt.atomic_store_at<u32>(cb + THREAD_TRAP_OFF, 0, .Relaxed)
     std.rt.atomic_store_at<u32>(cb + THREAD_PROF_STATE_OFF, 0, .Relaxed)
+    rt_store_u64(cb, THREAD_AFF_OFF_OFF, aff_off)
+    rt_store_u64(cb, THREAD_AFF_LEN_OFF, aff_bytes)
+    std.rt.atomic_store_at<u32>(cb + THREAD_START_STATE_OFF, THREAD_START_PENDING, .Relaxed)
+    std.rt.atomic_store_at<u32>(cb + THREAD_START_ERRNO_OFF, 0, .Relaxed)
     if pay_len != 0 {
         rt_memcpy(cb, THREAD_HEADER_BYTES, job_parts.1, 0, pay_len)
     }
     let _ = std.u64.black_box(job_parts.1)
 
-    if std.os.target() is .Windows {
+    let started = if std.os.target() is .Windows {
         if false { let _ = thread_entry_win(0) }
         let entry_addr = std.ffi.CFn.raw(provide { ThreadEntryWinSys } { ThreadEntryWinSys.entry() })
         let created = thread_win_create(entry_addr, cb, id, resolved_stack, parts_addr)
         if created.cb != 0 {
-            return ThreadSpawnResult { cb: created.cb, id: created.id, errno: 0 }
-        }
-        let errno = if created.win_error != 0 {
-            std.rt.win32_error_to_errno(created.win_error)
+            ThreadSpawnResult { cb: created.cb, id: created.id, errno: 0 }
         } else {
-            std.os.EAGAIN
+            let errno = if created.errno != 0 {
+                created.errno
+            } else if created.win_error != 0 {
+                std.rt.win32_error_to_errno(created.win_error)
+            } else {
+                std.os.EAGAIN
+            }
+            thread_release_staged(parts_addr)
+            thread_spawn_failed(errno)
         }
-        thread_release_staged(parts_addr)
-        thread_spawn_failed(errno)
     } else {
         if false { let _ = thread_entry(0) }
         let entry_addr = std.ffi.CFn.raw(provide { ThreadEntryPosixSys } { ThreadEntryPosixSys.entry() })
         let created = thread_posix_create(entry_addr, cb, id, resolved_stack, parts_addr)
-        if created.cb != 0 {
-            return created
+        if created.cb == 0 {
+            thread_release_staged(parts_addr)
         }
-        thread_release_staged(parts_addr)
         created
     }
+    started
 }
 
 /// Resolves `SetThreadDescription` dynamically from an already-loaded system module so older
@@ -711,6 +1001,46 @@ priv fn thread_worker_init(cb: u64) {
     let name_off = rt_load_u64(cb, THREAD_NAME_OFF_OFF)
     if name_off != 0 {
         thread_apply_name(cb + name_off)
+    }
+    let aff_off = rt_load_u64(cb, THREAD_AFF_OFF_OFF)
+    if aff_off != 0 {
+        let aff_len = rt_load_u64(cb, THREAD_AFF_LEN_OFF)
+        let err = thread_apply_affinity(cb + aff_off, aff_len)
+        if err != 0 {
+            std.rt.atomic_store_at<u32>(cb + THREAD_START_ERRNO_OFF, err.to_u32(), .Release)
+            std.rt.atomic_store_at<u32>(cb + THREAD_START_STATE_OFF, THREAD_START_FAILED, .Release)
+        } else {
+            std.rt.atomic_store_at<u32>(cb + THREAD_START_STATE_OFF, THREAD_START_OK, .Release)
+        }
+        std.rt.wake_one_u32(cb + THREAD_START_STATE_OFF)
+    }
+}
+
+/// Applies the pre-encoded affinity payload at `aff_addr` to the calling thread before `entry`
+/// executes. Returns `0` on success or a positive errno on failure.
+@overflow(wrap)
+priv fn thread_apply_affinity(aff_addr: u64, aff_len: u64) -> i32 {
+    if std.os.target() is .Linux {
+        let rc = provide { ThreadNameLinuxSys } {
+            ThreadNameLinuxSys.set_affinity(0i32, aff_len, aff_addr)
+        }
+        if rc == 0 { 0 } else { rt_posix_errno(std.os.EINVAL) }
+    } else if std.os.target() is .Windows {
+        let ga = WinGroupAffinity {
+            mask: rt_load_u64(aff_addr, 0),
+            group: rt_load_u64(aff_addr, 8).to_u16(),
+        }
+        let ok = provide { WinKernelSys, WinAffinitySys } {
+            WinAffinitySys.set_thread_group_affinity(WinKernelSys.get_current_thread(), ga, .None)
+        }
+        if ok != 0 {
+            0
+        } else {
+            let win_err = provide { WinKernelSys } { WinKernelSys.get_last_error() }
+            if win_err != 0 { std.rt.win32_error_to_errno(win_err) } else { std.os.EINVAL }
+        }
+    } else {
+        std.os.ENOTSUP
     }
 }
 
@@ -787,8 +1117,19 @@ pub fn thread_worker_run(cb: u64) {
         first_trap = init_trap
         std.rt.atomic_store_at<u32>(cb + THREAD_TRAP_OFF, init_trap, .Relaxed)
     }
+    let has_aff = rt_load_u64(cb, THREAD_AFF_OFF_OFF) != 0
+    if has_aff && std.rt.atomic_load_at<u32>(cb + THREAD_START_STATE_OFF, .Acquire) == THREAD_START_PENDING {
+        std.rt.atomic_store_at<u32>(cb + THREAD_START_ERRNO_OFF, std.os.EAGAIN.to_u32(), .Release)
+        std.rt.atomic_store_at<u32>(cb + THREAD_START_STATE_OFF, THREAD_START_FAILED, .Release)
+        let wk = rt_job_parts_fn({ => std.rt.wake_one_u32(cb + THREAD_START_STATE_OFF) })
+        let wk_env = if wk.2 == 0 { 0 } else { wk.1 }
+        let _ = rt_job_run_uncounted(wk.0, wk_env)
+        let _ = std.u64.black_box(wk.1)
+    }
+    let start_ok = !has_aff
+        || std.rt.atomic_load_at<u32>(cb + THREAD_START_STATE_OFF, .Acquire) == THREAD_START_OK
 
-    if first_trap == 0 {
+    if first_trap == 0 && start_ok {
         let code = rt_load_u64(cb, THREAD_JOB_CODE_OFF)
         let pay_len = rt_load_u64(cb, THREAD_JOB_PAY_OFF)
         let env = if pay_len == 0 { 0 } else { cb + THREAD_HEADER_BYTES }
