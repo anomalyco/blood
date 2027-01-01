@@ -4803,7 +4803,7 @@ await withGpuTextureUsage(async () => {
 
   // 29b. start() wheel (zoom/zero/non-finite/consumption/captureScroll), PageUp/PageDown scoping,
   //      Tab EV.key(0,0) single-dispatch, Escape in #access input without double-fire, and DPR cap.
-  const runHost = async ({ startOpts, dataCaptureScroll, setupFake, setupSurface } = {}, fn) => {
+  const runHost = async ({ startOpts, dataCaptureScroll, setupFake, setupSurface, setupWindow } = {}, fn) => {
     const { doc: hDoc, root: hRoot, makeEl: hEl } = makeMockDom()
     const body = hEl('body')
     const html = hEl('html')
@@ -4874,6 +4874,7 @@ await withGpuTextureUsage(async () => {
     }
     setupFake?.(fake)
     const winObj = makeMockWindow()
+    setupWindow?.(winObj)
     let resizeCb = null
     const orig = {
       doc: globalThis.document, win: globalThis.window, mm: globalThis.matchMedia,
@@ -4914,6 +4915,34 @@ await withGpuTextureUsage(async () => {
       if (orig.gpu) Object.defineProperty(globalThis.navigator, 'gpu', orig.gpu)
       else delete globalThis.navigator.gpu
     }
+  }
+
+  // visualViewport integration: start() forwards resize/DPR, reveals only when shrunk, and stop() detaches.
+  {
+    const vv = Object.assign(makeMockWindow(), { height: 800, offsetTop: 0, scale: 1 })
+    let seenSurface = null
+    await runHost({
+      setupFake: f => { f.headerState.focus = 11n },
+      setupWindow: w => { w.innerHeight = 800; w.visualViewport = vv },
+    }, async ({ hDoc, html, surface, hAccess }) => {
+      seenSurface = surface
+      html.clientHeight = 800
+      const inp = hAccess.children[2], calls = []
+      delete inp.dataset.offscreen
+      inp.getBoundingClientRect = () => ({ top: -1400, bottom: -1368 })
+      inp.scrollIntoView = opts => calls.push(opts)
+      hDoc.activeElement = inp
+      globalThis.devicePixelRatio = 2; emitEvent(vv, 'resize', {})
+      assert.equal(hDoc.getElementById('back').width, 400)
+      assert.equal(calls.length, 0)
+      delete inp.dataset.offscreen
+      inp.getBoundingClientRect = () => ({ top: 600, bottom: 632 })
+      hDoc.activeElement = inp
+      vv.height = 500; emitEvent(vv, 'resize', {})
+      assert.deepEqual(calls, [{ block: 'nearest', inline: 'nearest' }])
+    })
+    assert.equal(vv.listeners.get('resize')?.size ?? 0, 0)
+    assert.equal(seenSurface.listeners.get('focusin')?.size ?? 0, 0)
   }
 
   await runHost({}, async ({ hDoc, body, html, surface, hAccess, hOv, extBtn, extLink, extArea, extInp, extDiv, fake, winObj, triggerResize, setScrollMax }) => {
@@ -6556,6 +6585,8 @@ await withGpuTextureUsage(async () => {
     const injected = doc.getElementById('blood-ui-host-style')
     assert.equal(head.children[0], injected)
     assert.ok(injected.textContent.includes('margin: 0'))
+    assert.match(injected.textContent, /font:\s*13px system-ui/)
+    assert.match(injected.textContent, /@media \(pointer: coarse\) \{\s*:is\(#access, #access-overlay\) input \{ font-size: 16px; \}\s*\}/)
     delete globalThis.document
     assert.doesNotThrow(() => rel())
     globalThis.document = doc

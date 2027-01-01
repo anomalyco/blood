@@ -1242,6 +1242,42 @@ UI_LINUX_INTERNAL bool sync_wayland_ui_scale(LinuxShell *s) {
 }
 
 #if UI_LINUX_HAS_TEXT_INPUT
+// UI-thread only; caller must not hold s->mu because shell_die acquires it on flush failure.
+static uint64_t wayland_apply_ime_cursor(LinuxShell *s) {
+    if (!s || !s->ti) return 0u;
+    if (!s->ti_entered) return 1u;
+    UiImeCursor next = s->ti_cursor;
+    if (next.active != 0u) {
+        float ui_sc = ui_scale_of(s);
+        if (!s->ti_enabled) {
+            zwp_text_input_v3_enable(s->ti);
+            s->ti_enabled = true;
+        }
+        float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+        float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+        float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
+        float ch_in = (isfinite(next.h) && next.h > 0.0f) ? next.h : 16.0f;
+        float cw = fminf(fmaxf(cw_in * ui_sc, 1.0f), 1000000.0f);
+        float ch = fminf(fmaxf(ch_in * ui_sc, 1.0f), 1000000.0f);
+        zwp_text_input_v3_set_cursor_rectangle(
+            s->ti,
+            (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
+        );
+    } else {
+        if (!s->ti_enabled) return 1u;
+        zwp_text_input_v3_disable(s->ti);
+        s->ti_enabled = false;
+    }
+    zwp_text_input_v3_commit(s->ti);
+    if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
+        shell_die(s);
+        return 0u;
+    }
+    return 1u;
+}
+#endif
+
+#if UI_LINUX_HAS_TEXT_INPUT
 static bool ti_copy_str(UiImeBuf *dst, const char *src) {
     if (!src) {
         ui_ime_buf_clear(dst);
@@ -1251,11 +1287,19 @@ static bool ti_copy_str(UiImeBuf *dst, const char *src) {
 }
 
 static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)d; (void)ti; (void)surf;
+    (void)ti;
+    LinuxShell *s = d;
+    if (!s || (s->wl_surf && surf != s->wl_surf)) return;
+    s->ti_entered = true;
+    s->ti_enabled = false;
+    if (s->ti_cursor.active != 0u) (void)wayland_apply_ime_cursor(s);
 }
 static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)ti; (void)surf;
+    (void)ti;
     LinuxShell *s = d;
+    if (!s || (s->wl_surf && surf != s->wl_surf)) return;
+    s->ti_entered = false;
+    s->ti_enabled = false;
     pthread_mutex_lock(&s->mu);
     ui_linux_ti_clear_pending_locked(s);
     bool had = s->ime_preedit.len > 0u;
@@ -1277,10 +1321,12 @@ static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text,
         s->ti_preedit_pend_begin = 0;
         s->ti_preedit_pend_end = 0;
         s->ti_pending_preedit = false;
+        s->ti_preedit_failed = true;
     } else {
         s->ti_preedit_pend_begin = cb < 0 ? 0 : cb;
         s->ti_preedit_pend_end = ce < 0 ? s->ti_preedit_pend_begin : ce;
         s->ti_pending_preedit = true;
+        s->ti_preedit_failed = false;
     }
     pthread_mutex_unlock(&s->mu);
 }
@@ -1311,6 +1357,7 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
     uint64_t ts = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool commit_ok = !s->ti_commit_failed;
+    bool committed = false;
     if (commit_ok && s->ti_pending_commit && s->ti_commit_pend.len > 0u) {
         if (ui_linux_ime_queue_commit_locked(
                 s,
@@ -1318,12 +1365,7 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
                 s->ti_commit_pend.len,
                 s->ime_preedit.len > 0u,
                 ts)) {
-            if (!s->ti_pending_preedit && s->ime_preedit.len > 0u) {
-                ui_ime_buf_clear(&s->ime_preedit);
-                (void)ui_linux_push_locked(s, (HostEvent){
-                    .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
-                });
-            }
+            committed = true;
         } else {
             commit_ok = false;
         }
@@ -1343,6 +1385,11 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
         if (cb > ce) { int32_t tmp = cb; cb = ce; ce = tmp; }
         (void)ui_linux_push_locked(s, (HostEvent){
             .kind = UI_EV_PREEDIT, .mods = plen, .a = cb, .b = ce, .t_ns = ts,
+        });
+    } else if (commit_ok && (committed || !s->ti_preedit_failed) && s->ime_preedit.len > 0u) {
+        ui_ime_buf_clear(&s->ime_preedit);
+        (void)ui_linux_push_locked(s, (HostEvent){
+            .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
         });
     }
     ui_linux_ti_clear_pending_locked(s);
@@ -1510,8 +1557,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         s->wl_frac_mgr = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1u);
         attach_wayland_fractional_scale(s);
 #if UI_LINUX_HAS_TEXT_INPUT
-    } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
-        s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
+    } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr && ver >= 1u) {
+        s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1u);
 #endif
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         WlClipState *cs = wl_clip_find(s);
@@ -1632,6 +1679,9 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->ti) { zwp_text_input_v3_destroy(s->ti); s->ti = NULL; }
     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
+    s->ti_entered = false;
+    s->ti_enabled = false;
+    s->ti_cursor = (UiImeCursor){ 0 };
 #endif
     WaylandRegistry *reg = wayland_registry(s);
     destroy_layer(reg);
@@ -1756,6 +1806,11 @@ fail:
     pthread_mutex_lock(&s->mu);
     s->head = 0u;
     s->tail = 0u;
+#if UI_LINUX_HAS_TEXT_INPUT
+    ui_linux_ti_clear_pending_locked(s);
+    ui_ime_buf_clear(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
+#endif
     pthread_mutex_unlock(&s->mu);
     return false;
 }
@@ -1997,26 +2052,9 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
 
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
-    if (!s->ti) return 0u;
-    if (next.active != 0u) {
-        float ui_sc = ui_scale_of(s);
-        zwp_text_input_v3_enable(s->ti);
-        float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
-        float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
-        float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
-        float ch_in = (isfinite(next.h) && next.h > 0.0f) ? next.h : 16.0f;
-        float cw = fminf(fmaxf(cw_in * ui_sc, 1.0f), 1000000.0f);
-        float ch = fminf(fmaxf(ch_in * ui_sc, 1.0f), 1000000.0f);
-        zwp_text_input_v3_set_cursor_rectangle(
-            s->ti,
-            (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
-        );
-    } else {
-        zwp_text_input_v3_disable(s->ti);
-    }
-    zwp_text_input_v3_commit(s->ti);
-    if (s->wl_dpy) wl_display_flush(s->wl_dpy);
-    return 1u;
+    if (!s || !s->ti) return 0u;
+    s->ti_cursor = next;
+    return wayland_apply_ime_cursor(s);
 }
 #endif
 
