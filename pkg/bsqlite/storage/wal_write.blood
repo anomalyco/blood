@@ -57,16 +57,12 @@ priv enum ParentVerify { Full, Pinned }
 /// replacement directory, while preserving the descriptor-pinned-WAL
 /// `main`-rename contract under `.Pinned`. Both mutable sidecars must still
 /// show one link when the named parent-drain proof is granted.
-/// Under `SyncPolicy.Off`, the directory flush is deferred via `OFF_SYNC_DIR`
-/// while the name checks still run. Clears `OFF_SYNC_DIR` only after both the
-/// flush and the name checks succeed.
+/// Under `SyncPolicy.Off`, the directory flush is skipped (leaving
+/// `wal_dir_synced` unchanged) while the name checks still run. Sets
+/// `wal_dir_synced = true` only after both the flush and name checks succeed.
 priv fn sync_wal_parent(mut p: Pager, verify: ParentVerify, sync: SyncPolicy) needs { std.sys.Fs } fails { Error } {
     let .Some(wal) = p.files.wal else { return }
-    if sync is .Off {
-        p.files.off_sync = p.files.off_sync | OFF_SYNC_DIR
-    } else {
-        sync_parent(p.files.wal_name)?
-    }
+    if !(sync is .Off) { sync_parent(p.files.wal_name)? }
     if p.lease.scope is .Named {
         match verify {
             .Full => check_main_and_shm_names(p, .Single)?,
@@ -77,7 +73,7 @@ priv fn sync_wal_parent(mut p: Pager, verify: ParentVerify, sync: SyncPolicy) ne
         }
         check_name(p.files.wal_name, wal, .Single)?
     }
-    if !(sync is .Off) { p.files.off_sync = p.files.off_sync & (0xffu8 ^ OFF_SYNC_DIR) }
+    if !(sync is .Off) { p.files.wal_dir_synced = true }
 }
 
 /// Create `-wal` exclusively, or adopt an existing distinct regular `-wal`
@@ -102,12 +98,16 @@ priv fn ww_create_or_adopt_wal(mut p: Pager) -> WalOrigin needs { std.sys.Fs } f
                 check_name(p.files.wal_name, created, .Single)?
             }
             p.files.wal = staged
+            p.files.wal_dir_synced = false
             .Created
         },
         .Err(.Busy) => {
             if p.lease.access is .SharedWriter && can_adopt_live_wal(p) {
                 adopt_live_wal_sidecar(mut p)?
-                if p.files.wal is .Some(_) { return .Adopted }
+                if p.files.wal is .Some(_) {
+                    p.files.wal_dir_synced = false
+                    return .Adopted
+                }
             }
             fail .Busy
         },
@@ -205,44 +205,54 @@ priv fn ww_sync_wal_or_defer(mut p: Pager, sync: SyncPolicy) needs { std.sys.Fs 
 }
 
 priv fn ww_repay_wal(mut p: Pager, frames: u32) needs { std.sys.Fs } fails { Error } {
+    // Sample emptiness before draining so a concurrent writer's truncation
+    // during a PASSIVE checkpoint cannot be recorded as already drained.
+    let was_empty = frames == 0 && slot_len(p.files.wal)? == 0
     ww_stable_wal_or_poison(mut p)?
     let .Wal(log) = p.snap.base else { return }
     let updated = log
     if frames != 0 && log.generation is .Some(gen) {
         updated.stable = .Through(gen.id, frames)
         p.snap.base = .Wal(updated)
-    } else if frames == 0 && slot_len(p.files.wal)? == 0 {
+    } else if was_empty {
         updated.stable = .Empty
         p.snap.base = .Wal(updated)
     }
 }
 
-/// Repay durability barriers deferred under `SyncPolicy.Off` on this connection
-/// before the next durable WAL publication, generation reuse, checkpoint, or
-/// close. While prior `-wal` bytes remain (including after `OFF` `RESTART`,
-/// where `frames == 0` still retains the physical log), drain dir and `-wal`
-/// before `main` so an older durable WAL prefix cannot tear a newer durable
-/// `main`. Once `-wal` was truncated (`OFF_SYNC_MAIN_FIRST` or a 0-byte log),
-/// drain `main` first, then dir, then `-wal` (always draining an attached
-/// `-wal` when `main` was owed). Both deferred file drains poison on failure so
-/// a consumed writeback error can never be cleared by a retry.
+/// Repay owed durability barriers (barriers skipped under `SyncPolicy.Off`, an
+/// unproven `-wal` parent-directory entry including live-pin adoption/refresh,
+/// and a live-pinned join of a new WAL generation) before the next durable WAL
+/// publication, checkpoint, or uncontended close. While prior `-wal` bytes
+/// remain (including after `OFF` `RESTART`, where `frames == 0` still retains
+/// the physical log), drain dir and `-wal` before `main` so an older durable
+/// WAL prefix cannot tear a newer durable `main`. Once `-wal` was truncated
+/// (`OFF_SYNC_MAIN_FIRST` or a 0-byte log when `main` is owed), drain `main`
+/// first, then dir, then `-wal` (always draining an attached `-wal` when `main`
+/// was owed). Both deferred file drains poison on failure so a consumed
+/// writeback error can never be cleared by a retry.
 ///
 /// The durability guarantee holds once repayment returns (a crash mid-repayment
-/// still lies within `OFF`'s window) and is per connection: a separate durable
-/// connection cannot observe another connection's unpaid `OFF` `main` drain
-/// after a 0-frame `RESTART`/`TRUNCATE`.
+/// still lies within `OFF`'s window; a contended close skips checkpoint and
+/// repayment, leaving sidecars for peers). An uncontended `OFF` close unlinks
+/// `-wal`/`-shm` without draining `main`, so a later opener of the sidecar-less
+/// database cannot observe that unsynced `main` until its next durable
+/// checkpoint or uncontended close.
 @inline(never)
 priv fn ww_repay_off_syncs(mut p: Pager, sync: SyncPolicy) needs { std.sys.Fs } fails { Error } {
-    if sync is .Off || p.files.off_sync == 0 { return }
+    if sync is .Off { return }
     if p.files.wal is .None {
-        p.files.off_sync = p.files.off_sync & (0xffu8 ^ (OFF_SYNC_DIR | OFF_SYNC_WAL | OFF_SYNC_MAIN_FIRST))
+        p.files.wal_dir_synced = false
+        p.files.off_sync = p.files.off_sync & (0xffu8 ^ (OFF_SYNC_WAL | OFF_SYNC_MAIN_FIRST))
     }
+    let need_dir = p.files.wal is .Some(_) && !p.files.wal_dir_synced
+    if p.files.off_sync == 0 && !need_dir { return }
     let frames = match p.snap.base { .Wal(log) => log.committed.frames, _ => 0u32 }
     let verify: ParentVerify = if descriptor_pinned_wal(p) { .Pinned } else { .Full }
     let main_first = (p.files.off_sync & OFF_SYNC_MAIN_FIRST) != 0 ||
-        (frames == 0 && p.files.wal is .Some(_) && slot_len(p.files.wal)? == 0)
+        ((p.files.off_sync & OFF_SYNC_MAIN) != 0 && frames == 0 && p.files.wal is .Some(_) && slot_len(p.files.wal)? == 0)
     if !main_first {
-        if (p.files.off_sync & OFF_SYNC_DIR) != 0 { sync_wal_parent(mut p, verify, sync)? }
+        if need_dir { sync_wal_parent(mut p, verify, sync)? }
         if (p.files.off_sync & (OFF_SYNC_WAL | OFF_SYNC_MAIN)) != 0 && p.files.wal is .Some(_) {
             ww_repay_wal(mut p, frames)?
         }
@@ -256,7 +266,7 @@ priv fn ww_repay_off_syncs(mut p: Pager, sync: SyncPolicy) needs { std.sys.Fs } 
         p.files.off_sync = p.files.off_sync | OFF_SYNC_WAL
     }
     if had_main { ww_stable_main_or_poison(mut p)? }
-    if (p.files.off_sync & OFF_SYNC_DIR) != 0 { sync_wal_parent(mut p, verify, sync)? }
+    if p.files.wal is .Some(_) && !p.files.wal_dir_synced { sync_wal_parent(mut p, verify, sync)? }
     if (p.files.off_sync & OFF_SYNC_WAL) != 0 && p.files.wal is .Some(_) {
         ww_repay_wal(mut p, frames)?
     }
@@ -320,41 +330,59 @@ priv fn adopt(mut p: Pager, use_log: LogUse, sync: SyncPolicy) needs { std.sys.F
         else { check_lease_names_allow_new_wal(p)? }
     }
     if base.handoff is .Inherited {
-        // A foreign checkpointer may have left other pages volatile, so main
-        // is drained before an inherited log's commits are built upon. An
-        // empty log has nothing whose order main must precede (stock SQLite).
-        if base.committed.frames != 0 || (durable && (p.files.off_sync & OFF_SYNC_MAIN_FIRST) != 0) {
-            ww_sync_main_or_defer(mut p, sync)?
-        }
         let end = 0u64
         if base.committed.frames != 0 { end = ww_committed_end(base)? }
-        // Re-check for a peer-created -wal on Keep (Append reaches ww_create_or_adopt_wal).
-        if use_log is .Keep && p.lease.access is .SharedWriter && p.files.wal is .None {
-            adopt_live_wal_sidecar(mut p)?
+        // Re-check for a peer-created -wal on Keep; bind a missing name before
+        // the parent drain on Append. Checkpoints must never create a log.
+        let created_new = false
+        if p.files.wal is .None {
+            if use_log is .Keep && p.lease.access is .SharedWriter {
+                adopt_live_wal_sidecar(mut p)?
+            } else if use_log is .Append {
+                created_new = ww_create_or_adopt_wal(mut p)? is .Created
+            }
         }
         let drained_empty = false
-        if p.files.wal is .Some(_) {
+        let drain_main_after_wal = false
+        if created_new {
+            // A brand-new inode has no prior -wal to precede (any lease-local
+            // OFF_SYNC_MAIN is repaid below).
+            drained_empty = durable
+        } else if p.files.wal is .Some(_) {
             let have = slot_len(p.files.wal)?
             if base.committed.frames != 0 {
+                // A foreign checkpointer may have left main volatile, so drain
+                // main before building on an inherited log's commits (unlike
+                // ww_repay_off_syncs, main precedes -wal here; a crash between
+                // the two remains in the mid-repayment window).
+                ww_sync_main_or_defer(mut p, sync)?
                 // Never append at physical EOF by inference: the prefix must cover
                 // every committed stride, and a torn suffix is trimmed to that end.
                 if have < end { fail Error.Truncated }
                 if have > end { ww_cut(mut p, end)? }
-            }
-            // The prefix is drained even at exact EOF.
-            ww_sync_wal_or_defer(mut p, sync)?
-            drained_empty = durable && have == 0
-        } else if use_log is .Append {
-            // Bind the missing name before the parent drain. Checkpoints
-            // still drain absence and must never create a log.
-            match ww_create_or_adopt_wal(mut p)? {
-                .Created => { drained_empty = durable }
-                .Adopted => {
-                    let have = slot_len(p.files.wal)?
-                    ww_sync_wal_or_defer(mut p, sync)?
-                    drained_empty = durable && have == 0
+                // The prefix is drained even at exact EOF.
+                ww_sync_wal_or_defer(mut p, sync)?
+            } else if have == 0 || (p.files.off_sync & OFF_SYNC_MAIN_FIRST) != 0 {
+                // An existing 0-byte -wal may follow a peer's synchronous=OFF
+                // TRUNCATE that left main volatile: drain main before making
+                // the 0-byte truncation or a new generation durable.
+                ww_sync_main_or_defer(mut p, sync)?
+                if !durable && have == 0 {
+                    p.files.off_sync = p.files.off_sync | OFF_SYNC_MAIN_FIRST
                 }
+                ww_sync_wal_or_defer(mut p, sync)?
+                drained_empty = durable && have == 0
+            } else {
+                // Nonempty -wal at 0 committed frames (such as a peer's
+                // synchronous=OFF RESTART, which retains physical frames):
+                // drain -wal and the parent dir before main so an older durable
+                // WAL prefix cannot tear a newer durable main, and drain main
+                // before a new generation overwrites the retained log.
+                ww_sync_wal_or_defer(mut p, sync)?
+                drain_main_after_wal = true
             }
+        } else if base.committed.frames != 0 {
+            ww_sync_main_or_defer(mut p, sync)?
         }
         // Drain the parent directory whenever this adoption holds a WAL name
         // for Append or Keep: stat cannot prove directory-entry durability for
@@ -366,6 +394,12 @@ priv fn adopt(mut p: Pager, use_log: LogUse, sync: SyncPolicy) needs { std.sys.F
             if (try sync_wal_parent(mut p, verify, sync)) is .Err(e) {
                 mark_wal_inherited(mut p, base)
                 fail e
+            }
+            if drain_main_after_wal {
+                if (try ww_sync_main_or_defer(mut p, sync)) is .Err(e) {
+                    mark_wal_inherited(mut p, base)
+                    fail e
+                }
             }
             let adopted = base
             adopted.handoff = .Adopted
@@ -380,9 +414,13 @@ priv fn adopt(mut p: Pager, use_log: LogUse, sync: SyncPolicy) needs { std.sys.F
                 adopted.stable = .Unknown
             }
             p.snap.base = .Wal(adopted)
+        } else if drain_main_after_wal {
+            ww_sync_main_or_defer(mut p, sync)?
         }
     }
-    ww_repay_off_syncs(mut p, sync)?
+    if !(use_log is .Retire) || p.files.off_sync != 0 {
+        ww_repay_off_syncs(mut p, sync)?
+    }
     if use_log is .Retire { ww_retire_log(mut p, sync)? }
 }
 
@@ -421,7 +459,8 @@ priv fn ww_retire_log(mut p: Pager, sync: SyncPolicy) needs { std.sys.Fs } fails
     }
     if (held is .Some(_) || shm is .Some(_)) && sync is .Extra { sync_parent(name)? }
     close_slot(mut p.files.wal)
-    p.files.off_sync = p.files.off_sync & (0xffu8 ^ (OFF_SYNC_DIR | OFF_SYNC_WAL | OFF_SYNC_MAIN_FIRST))
+    p.files.wal_dir_synced = false
+    p.files.off_sync = p.files.off_sync & (0xffu8 ^ (OFF_SYNC_WAL | OFF_SYNC_MAIN_FIRST))
     if shm is .Some(_) {
         close_slot(mut p.files.shm)
         p.files.made_shm = false
@@ -479,11 +518,9 @@ priv enum HeaderDrain { Drain, Defer, Off }
 /// The shared index, if present, already publishes zero frames. Drain the
 /// truncation before writing any part of the next generation.
 priv fn write_generation(mut p: Pager, header: HeaderDrain) -> Option<u64> needs { std.sys.Fs } fails { Error } {
-    let _ = ww_log(p)?
+    let log = ww_log(p)?
     check_lease(p)?
     let parent_sync: SyncPolicy = if header is .Off { .Off } else { .Full }
-    ww_repay_off_syncs(mut p, parent_sync)?
-    let log = ww_log(p)?
     let size = p.pool.geometry.size
     if !page_size_valid(size) || size > 0xffff_ffff { fail Error.Corrupt }
     let gen_id = tick(mut p.clock)?
@@ -532,7 +569,7 @@ priv fn write_generation(mut p: Pager, header: HeaderDrain) -> Option<u64> needs
         if origin is .Adopted { log = ww_log(p)? }
         attached = .Some(origin)
         need_parent_sync = true
-    } else if log.handoff is .Inherited {
+    } else if log.handoff is .Inherited || (!(header is .Off) && !p.files.wal_dir_synced) {
         need_parent_sync = true
     }
     // Drain the parent directory before writing any bytes to -wal so a prior
@@ -681,7 +718,7 @@ priv fn append_log(mut p: Pager, batch: Sealed, config: Settings) -> Frontier ne
     }
     if pre.handoff is .Inherited {
         adopt(mut p, .Append, sync)?
-    } else if !(sync is .Off) && p.files.off_sync != 0 {
+    } else if !(sync is .Off) && (p.files.off_sync != 0 || !p.files.wal_dir_synced) {
         ww_repay_off_syncs(mut p, sync)?
     }
     let opened = ww_log(p)?
