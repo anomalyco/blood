@@ -2,7 +2,9 @@
 
 Headless benchmark driver over `pkg/ui` (links `ui` with `allow_ffi: true` for the package boundary; the headless workloads make no FFI calls). Every workload runs headless through
 `ui.Window.headless` (and `ui.FakeShell` for projection parity) with `ui.OutlineText`, requiring no
-window server or GPU device.
+window server or GPU device. An **opt-in** `--suite gpu` additionally measures macOS GPU power
+through a tiny linked IOReport helper; it is excluded from `--suite all` and never runs in the
+default headless path.
 
 ## Layout `size_of` pins
 
@@ -81,6 +83,75 @@ blood build bench.ui.main -o /tmp/ui-bench
 blood-dev bench-run --dry-run --suite ui
 blood-dev bench-run --suite ui --blood blood --out bench/out/ui.json
 ```
+
+
+### Opt-in GPU power suite (--suite gpu)
+
+`--suite gpu` is deliberately excluded from `--suite all`; the default headless suites, JSON
+schema 1, `--check-sizes`, and `--table` output are unchanged and make zero FFI or WindowServer
+calls.
+
+```sh
+# Headless Metal (offscreen, no visible window), 6 workloads, 200 ms smoke run
+/tmp/ui-bench --suite gpu --duration-ms 200 --table
+
+# Same suite with standard native windows (uses the native window host)
+/tmp/ui-bench --suite gpu --windowed --table
+
+# JSON (schema: 1, suite: "gpu")
+/tmp/ui-bench --suite gpu --duration-ms 3000
+```
+
+Flags (`--duration-ms` and `--windowed` affect only `--suite gpu`; other suites keep their
+headless behavior):
+
+| Flag | Meaning |
+| --- | --- |
+| `--suite gpu` | Opt-in GPU power suite; excluded from `--suite all`. |
+| `--duration-ms N` | Per-workload sample window in ms (default `3000`, clamped to `100..=60000`). |
+| `--windowed` | GPU suite opens standard native windows instead of offscreen Metal (`SurfaceMode.Headless {}`). |
+| `--format json|table`, `--table` | Same output format switch as the headless suite. |
+
+Workloads (900x600 logical points, ~60 Hz paced frames, each window opened with
+`ui.Window.open` + `ui.WindowHost`):
+
+| Workload | Scene |
+| --- | --- |
+| `idle_pre` / `idle_post` | Static rounded card held open with no frames presented during the sample; averaged as the idle baseline. |
+| `spinner` | Rounded cards with `ui.kit.spinner` plus canvas strokes using `Drift.Breathe`. |
+| `text_stream` | Scrollable text lines appending a new token every ~16 ms frame. |
+| `list_scroll` | 100,000-row `ui.VList` scrolling continuously with realized virtual rows. |
+| `table_scroll` | 10,000-row multi-column `ui.VList` table scrolling continuously. |
+
+Each row reports `workload`, `status` (`ok` / `unavailable`), `wall_ms`, `frames`,
+`gpu_energy_nj`, `gpu_mw`, `gpu_delta_mw` (signed delta above the averaged idle baseline),
+`cpu_ms` (process `getrusage` user+sys time), and `rss_bytes`. Unavailable readings stay
+`null` in JSON and `-` in the table (never a fabricated `0.0 mW`). When IOReport or
+`GPU Energy` is absent (non-Apple builds, older hosts) every row reports `unavailable` and
+the command still exits `0`.
+
+The native helper is `gpu_power_mac.c` (macOS only; `libIOReport` + `CoreFoundation`) and
+`gpu_power_stub.c` for Linux/Windows; it binds only
+`bench_ui_gpu_probe_{open,read,close}` and `bench_ui_cpu_time_ns`. It samples
+`IOReportCopyChannelsInGroup("Energy Model")` → `GPU Energy` with
+`IOReportSimpleGetIntegerValue(item, 0)` and converts the channel's
+`IOReportChannelGetUnitLabel` (`nJ` / `uJ` / `mJ` / `J`) to nanojoules in Blood. The delta is
+computed by direct subtraction `sample1 - sample0` (never `IOReportCreateSamplesDelta`, which
+returns zeros on recent macOS), rejects non-monotonic/wrapped counters, and requires no `sudo`.
+The macOS process is built/run as a normal user; no WindowServer is needed in the default
+headless GPU mode.
+
+Caveats for meaningful numbers:
+
+- `GPU Energy` from IOReport is **system-wide** GPU energy, not per-process. Run on a quiet host and
+  compare runs with idle baselines (ABBA / `idle_pre` + `idle_post` averaging) rather than comparing
+  absolute mW across machines.
+- On a locked display, WindowServer scanout is inactive, so absolute power is lower than an active
+  display; relative workload deltas and rankings remain useful.
+- The headless GPU mode uses offscreen Metal (no visible window); `--windowed` adds native window
+  presentation and compositor cost. Keep both sides consistent when comparing rows.
+- `gpu_power_stub.c` returns unavailable and only implements POSIX `getrusage` CPU time where
+  available; Windows/Wasm report `unavailable` cleanly.
 
 ### Inspecting shard counts and out-of-line tiny leaf calls
 
