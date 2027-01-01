@@ -327,10 +327,14 @@ static void discardPostedEvents(uint64_t gen) {
     pthread_mutex_unlock(&gPostLock);
 }
 
+static bool hasSurfaceSize(CGSize size) {
+    return size.width > 0 && size.height > 0;
+}
+
 static bool canDrainPosts(BloodSurface *s) {
     // resume: clears size until layout updates the existing renderer.
     return !s.suspended && !s.inFlight && s.renderer && s.window && s.handle &&
-           s.size.width > 0 && !s.pendingResize && !s.flushingResize && !s.flushingMeta &&
+           hasSurfaceSize(s.size) && !s.pendingResize && !s.flushingResize && !s.flushingMeta &&
            !s.pendingEnv && !s.pendingInsets;
 }
 
@@ -348,7 +352,20 @@ static void drainPostedEvents(size_t idx, uint64_t gen) {
         pthread_mutex_unlock(&gPostLock);
         return;
     }
-    for (uint32_t delivered = 0; delivered < kPostQueueCap; delivered++) {
+    // Snapshot the queued count once so events posted during delivery wait for
+    // the next main-queue turn instead of keeping this drain running up to cap.
+    uint32_t budget = 0;
+    pthread_mutex_lock(&gPostLock);
+    if (gPostSlots[idx].generation == gen && gPostSlots[idx].queue) {
+        budget = gPostSlots[idx].count;
+    }
+    if (budget == 0) {
+        if (gPostSlots[idx].generation == gen) gPostSlots[idx].drainScheduled = false;
+        pthread_mutex_unlock(&gPostLock);
+        return;
+    }
+    pthread_mutex_unlock(&gPostLock);
+    for (uint32_t delivered = 0; delivered < budget; delivered++) {
         bool ready = canDrainPosts(s);
         BloodPostedEvent ev = { 0 };
         pthread_mutex_lock(&gPostLock);
@@ -851,10 +868,10 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 
 - (void)flushPendingEnvAndInsets {
     if (_flushingMeta || _inFlight || _suspended || _flushingResize || _deferResizeFlush ||
-        !_renderer || !_handle || !self.window || _size.width == 0) return;
+        !_renderer || !_handle || !self.window || !hasSurfaceSize(_size)) return;
     _flushingMeta = YES;
     for (int pass = 0; pass < 8 && (_pendingEnv || _pendingInsets); pass++) {
-        if (_suspended || !_renderer || !_handle || !self.window) break;
+        if (_suspended || !_renderer || !_handle || !self.window || !hasSurfaceSize(_size)) break;
         if (_pendingEnv) {
             _pendingEnv = NO;
             BloodEnvSnapshot env = [self currentEnv];
@@ -957,7 +974,8 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 
 - (void)updateLinkPaused {
     BOOL canDispatch = _callbacks.event && (_handle || _callbacks.open);
-    BOOL pendingMeta = (_pendingEnv || _pendingInsets) && _renderer && _handle && self.window;
+    BOOL pendingMeta = (_pendingEnv || _pendingInsets) && _renderer && _handle && self.window &&
+                       hasSurfaceSize(_size);
     _link.paused = _suspended || !canDispatch ||
         (!_retry && !_pendingResize && !pendingMeta && !_flingActive && !_wantsFrame);
 }
@@ -1025,6 +1043,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         uint64_t opened = _callbacks.open((const uint8_t *)data.bytes, (size_t)data.length);
         if (!opened) {
             NSLog(@"Cannot open Blood snapshot: %s", lastTrapMsg(&_callbacks));
+            _pendingResize = NO;
             _flushingResize = wasFlushing;
             [self updateLinkPaused];
             return;
@@ -1040,6 +1059,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
                       (unsigned long long)opened);
             }
             if (reg != kPostRegShared && _callbacks.close) _callbacks.close(opened);
+            _pendingResize = NO;
             _flushingResize = wasFlushing;
             [self updateLinkPaused];
             return;
@@ -1255,6 +1275,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     }
     if (_pendingEnv || _pendingInsets) {
         [self flushPendingEnvAndInsets];
+        if (_pendingEnv || _pendingInsets) [self updateLinkPaused];
         return;
     }
     if (_retry) {
