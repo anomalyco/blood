@@ -10,7 +10,7 @@ Small, self-contained Blood applications exercising everyday scripting, web API,
 
 ## Running
 
-All unit tests run offline using `std.sys.MemFs`, `sql.sqlite.Memory` / `bsqlite.Database.open_memory`, `http.Client.Stub`, in-memory `http.Conn` / `http.response_service`, and virtual clocks (no sockets; only the concurrent-drain tests use bounded `std.sync.WaitFlag` timed waits under `std.tasks.PoolTasks`):
+All unit tests run offline using `std.sys.MemFs`, `sql.sqlite.Memory` / `bsqlite.Database.open_memory`, `http.Client.Stub`, in-memory `http.Conn` / `http.response_service`, and virtual clocks (no sockets; only the concurrent-drain tests use bounded `std.sync.WaitFlag` timed waits under `std.tasks.Tasks.Live`):
 
 ```sh
 blood check bench/everyday/etl/ bench/everyday/todobackend/ bench/everyday/webhook-hub/
