@@ -30,19 +30,21 @@ Use `cache.verify_typed<MyClaims>(raw_jwt, validation)?` to decode a verified pa
   Avoid embedding secret query tokens in `Config.url` if formatting `Config` via `Show`.
 - **Single-hop `http.Client` expectation:** provide a single-hop `http.Client` layer. Do not stack
   `http.Client.Redirects` unless you intentionally trust redirect targets for key material.
-- **Pre-fetch header and algorithm check:** `verify` and `verify_typed` check
-  `validation.allowed_algorithms`, `jwt.peek_header_with(token, validation.limits)`, and reject
-  symmetric (`HS*`) or disallowed algorithms before issuing any HTTP request.
+- **Pre-fetch header and algorithm check:** `verify` and `verify_typed` check non-empty algorithm
+  policy, compact framing, and the header and algorithm via `jwt.Jwks.peek_header` (rejecting
+  symmetric `HS*` and disallowed algorithms) before any HTTP call; payload and signature decoding
+  happen once a key set is available.
 - **Bounded body read and error redaction:** `refresh` sends `GET` with
   `Accept: application/jwk-set+json, application/json`, requires HTTP `200`, reads at most
   `Config.jwks.max_bytes` bytes (failing `.BodyTooLarge` on `max_bytes + 1`), and always closes the
   response `http.BodyHandle`. `Error` carries only trusted local messages and never includes raw
   URLs, query strings, redirect targets, headers, or response bodies.
-- **Monotonic TTL and cooldown:** cache expiry (`ttl`, default 300 s) and refresh throttling
-  (`min_refresh_interval`, default 10 s) use `std.sys.Clock.now()` with saturating math. Failed
-  refreshes still record the attempt timestamp (triggering cooldown) and leave any prior cached JWKS
-  and expiry untouched. Expired entries are never served; if refreshing an expired cache fails,
-  verification fails closed.
+- **Monotonic TTL and cooldown:** cache expiry (`ttl`, default 300 s) starts when a fetched JWKS
+  finishes parsing, while refresh throttling (`min_refresh_interval`, default 10 s) is anchored at
+  dispatch, both using `std.sys.Clock.now()` with saturating math. Failed refreshes still record
+  the dispatch timestamp (triggering cooldown) and leave any prior cached JWKS and expiry untouched.
+  Expired entries are never served; if refreshing an expired cache fails (including when
+  `ttl < min_refresh_interval` hits `.RefreshCooldown`), verification fails closed.
 - **Key rotation:** on `.KeyNotFound` for a token carrying a `kid` (when this call has not already
   refreshed), `verify` and `verify_typed` refresh once and retry. If still inside cooldown, they
   return `.Jwt(.KeyNotFound)` rather than `.RefreshCooldown`. `kid`-less `.KeyNotFound`,
