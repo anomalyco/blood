@@ -160,7 +160,7 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Options`/`Config`, `as_`/`
 | Start, learn, inspect | `new [PATH] [--name PKG] [--lib\|--workspace]` / `guide [topic\|list]` / `show [--sig\|--docs\|--callers\|--expanded] SYM...` |
 | Bind checkout | `load DIR` |
 | Check, lint, migrate | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `rewrite (--to VER [--from VER]\|--pass NAME\|RULES.blood) [--apply]` |
-| Signatures, API | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` / `api show ROOT... [--target T]...` |
+| Signatures, API | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` / `api (show\|diff --compare FILE) ROOT... [--target T]...` |
 | Tests | `test [TARGET...] [-k TEXT] [--all-reaching] [--list] [--dev\|--release] [--guard[=underflow]] [--seed N\|--seeds N\|START:COUNT\|--fuzz N\|Ns\|--replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm\|native] [--trace] [--timeout SEC\|TEST=SEC]... [--show-output] [--update] [--slowest N]` |
 | Build, measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev\|--release] [--symbols] [--target TRIPLE] [ENTRY\|FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
 | Packages, cache, tools | `pkg add\|remove\|update\|lock\|fetch\|why\|info\|search` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `lsp` |
