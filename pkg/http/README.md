@@ -210,7 +210,10 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 pub fn serve_notes() fails { std.sys.IoError, http.RouteConflict, http.InvalidHeader } {
     let api = Notes.Http.router()?
     let policy = http.Policy {
-        cors: .Some(http.CorsConfig { allow_origins: ["https://app.example"] }),
+        cors: .Some(http.CorsConfig {
+            allow_origins: ["https://app.example"],
+            allow_headers: "Authorization",
+        }),
         security_headers: .Some(http.Policy.SecurityHeaders {}),
         request_id_header: .Some("X-Request-Id"),
         max_body: .Some(64 * 1024),
@@ -220,6 +223,7 @@ pub fn serve_notes() fails { std.sys.IoError, http.RouteConflict, http.InvalidHe
         http.server.serve(8080, api.router(), { mut req =>
             policy.run(mut req, { mut req =>
                 try {
+                    // Extracts and syntax-checks the token only; verify it (for example with jwt) before dispatching.
                     let _token = req.require_bearer()?
                     Notes.Http.answer(api, mut req) ?? http.Response.status(404)
                 } catch {
@@ -231,7 +235,7 @@ pub fn serve_notes() fails { std.sys.IoError, http.RouteConflict, http.InvalidHe
 }
 ```
 
-`Request.require_bearer` (`401` with `WWW-Authenticate: Bearer`), `Request.require_api_key` (`401`, fail-closed on empty expected key, compared via `std.crypto.ct_eq`), and `Request.require_header` (`400`) all fail with `http.Answered`. Because closure parameters in Blood cannot declare a closed `fails { Answered }` row, `Policy.run` takes `(mut Request) -> Response` and does not auto-catch `http.Answered`; catch it with `try { ... } catch { http.Answered { answer } => answer }` inside the closure so `Policy.run` still attaches CORS, security headers, and the echoed request ID to the early response.
+`Request.require_bearer` (`401` with `WWW-Authenticate: Bearer`), `Request.require_api_key` (`401` with `WWW-Authenticate: ApiKey`, fail-closed on empty expected key, compared via `std.crypto.ct_eq`), and `Request.require_header` (`400`) all fail with `http.Answered`. Because closure parameters in Blood cannot declare a closed `fails { Answered }` row, `Policy.run` takes `(mut Request) -> Response` and does not auto-catch `http.Answered`; catch it with `try { ... } catch { http.Answered { answer } => answer }` inside the closure so `Policy.run` still attaches CORS, security headers, and the echoed request ID to the early response.
 
 ### Traps and recoverable failures
 
