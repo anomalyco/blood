@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Blood's cryptography (`std.crypto` and BLAKE3 in `std.hash`) and TLS are early pre-alpha and unaudited. Do not use them in production.** Their APIs will change.
 
-What Blood picks when you don't say, what each choice costs, and how to change it.
+What Blood picks, its cost, and how to change it.
 
 | Area | Default | What it costs | Change it |
 |---|---|---|---|
@@ -26,7 +26,7 @@ every lookup scan the map.
 uses SipHash-1-3 with a random key (`needs { std.sys.Random }`). In `caps: []` code, prefer
 `std.BTreeMap`/`std.BTreeSet` over a fixed-key `with_key(key)` (tests and compile-time code only).
 
-`pkg/http` never puts request headers in a map. It scans them in order and limits how many it accepts: 32
+`pkg/http` never maps request headers. It scans them and limits the count: 32
 for HTTP/1.1, unless you raise `Config.max_headers`.
 
 ## Memory
@@ -40,15 +40,18 @@ Each thread reuses small freed blocks:
 - **32- and 64-byte blocks** come from 16 KiB slabs. After a burst, an ordinary thread keeps up to a
   quarter of its peak, within 4 to 64 MiB. A pool worker keeps 512 KiB between batches and 128 KiB when
   idle.
-- **Larger blocks** go straight to the system allocator, and a thread gives everything back when it exits.
+- **Larger blocks** go to the system allocator; a thread returns all when it exits.
 
-Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
+Three switches find memory bugs (`BLOOD_RT_` prefix):
 
 | Set | Effect |
 |---|---|
 | `BLOOD_RT_SCRUB=1` | Fills freed memory with `0xDD` and checks it before reuse |
 | `BLOOD_RT_NOCACHE=1` | System allocator (`leaks`/Instruments; `--asan` implies it on Linux/macOS); 64-bit Linux KDF scratch >=128 KiB may still use `mmap` |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
+
+Apple apps (incl. simulators, Mac Catalyst) skip these switches; ASan detection stays on,
+and `BLOOD_THREADS` is read only on single-threaded startup.
 
 ## CPU
 
@@ -57,8 +60,8 @@ Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
 | x86-64 | `x86-64-v3`: AVX2, so Intel Haswell, AMD Zen or newer |
 | Linux arm64 | `armv8.2-a` with dot product and LSE atomics |
 | Windows arm64 | `armv8-a` with LSE atomics and crypto |
-| Macs with Apple silicon, and Apple simulators | `apple-m1` |
-| iPhone and other Apple devices | `apple-a7` IR/libLLVM/LTO floor; no `-mcpu` |
+| Macs with Apple silicon and simulators | `apple-m1` |
+| iPhone and other Apple devices | `apple-a7` IR/LTO floor; no `-mcpu` |
 | WebAssembly | 128-bit SIMD, bulk memory, mutable globals, sign extension and saturating conversions |
 
 Override with `BLOOD_CPU`:
@@ -97,12 +100,12 @@ values below 14.4 or unreadable ones keep the default. Builds for iOS and other 
   Native `max_steps` skips `std` runtime, sync and task internals (not callbacks); the VM counts
   them.
 
-Budgets can block inlining; wrap a small private `fn` instead of the hot function.
+Budgets can block inlining; use a small private `fn`.
 
 ## What a package may do
 
 To limit what a workspace package can `provide` or grant and its `main` can need, set `caps` in its
-`package.blood`. Without it, there's no such limit. Callers can pass more: `needs { std.sys.Env }` works
+`package.blood`. Without it there's no limit. Callers can pass more: `needs { std.sys.Env }` works
 with `caps: []`. Tests also get `test_caps`.
 
 A package you fetch gets nothing until you grant it:
@@ -118,7 +121,7 @@ A package you fetch gets nothing until you grant it:
 
 `package.lock` pins every fetched package's contents. Blood verifies and reads them directly from
 the read-only per-user package cache (`~/.cache/blood/v1/pkgs`,
-`%LOCALAPPDATA%\blood\cache\v1\pkgs` on Windows) without copying them into the checkout, and
+`%LOCALAPPDATA%\blood\cache\v1\pkgs` on Windows) without copying into the checkout, and
 refuses any entry not matching the lock.
 
 ### Using a dependency's C service
@@ -127,7 +130,7 @@ Your root package can `provide` a C service without an `ffi` block when a direct
 service and you gave it `allow_ffi: true`. For example, `provide { ui.WindowHost }` for a desktop app.
 
 The `provide` must be written in the body of the root `main` or a test. It doesn't work in a helper, a
-closure or a forked task. It also doesn't cover:
+closure or a forked task. It doesn't cover:
 
 - `std.os.Libc`, `std.Unsafe` or C functions the root declares itself
 - a service marked `@indirect`
