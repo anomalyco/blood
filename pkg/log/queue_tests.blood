@@ -400,7 +400,6 @@ priv fn expect_idle(
     assert clearing.load(.Acquire) == 0
     assert pending(m) == 0
     assert m.with() { mut st => st.clear_waiters } == 0
-    assert m.with() { mut st => st.clear_gates.is_empty() }
     assert !m.with() { mut st => st.in_flight }
 }
 
@@ -426,9 +425,13 @@ test "a pending clear defers draining and a closed sink ignores clear" {
         clearing.store(0, .Release)
         file_drain(m, lock, clearing)
         expect_events(contents()?, ["queued"])?
+        let allocs_before = std.perf.heap_allocs()
+        let clear_gate = std.sync.Semaphore.new(CLEAR_GATE_CAP)
         m.with() { mut st => st.closed = true }
         lock.acquire(1)
-        file_clear_run(m, lock, clearing)?
+        file_clear_run(m, lock, clear_gate, clearing)?
+        assert std.perf.heap_allocs() == allocs_before
+        assert clear_gate.available_permits() == CLEAR_GATE_CAP
         assert lock.available_permits() == 0
         lock.release(1)
         assert m.with() { mut st => st.closed }
@@ -502,9 +505,12 @@ priv layer DuringRemove(m: std.sync.Mutex<FileState>): std.sys.Fs needs { std.sy
 }
 
 priv fn clear_with_arrival(
-    m: std.sync.Mutex<FileState>, lock: std.sync.Semaphore, clearing: std.sync.Atomic<u64>,
+    m: std.sync.Mutex<FileState>,
+    lock: std.sync.Semaphore,
+    clear_gate: std.sync.Semaphore,
+    clearing: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    provide { DuringRemove(m) } { file_clear_run(m, lock, clearing)? }
+    provide { DuringRemove(m) } { file_clear_run(m, lock, clear_gate, clearing)? }
 }
 
 test "a line arriving during removal is drained before clear returns" {
@@ -512,11 +518,13 @@ test "a line arriving during removal is drained before clear returns" {
         let m = file_open(config())?
         defer file_close(move m)
         let lock = std.sync.Semaphore.new(1)
+        let clear_gate = std.sync.Semaphore.new(CLEAR_GATE_CAP)
         let clearing = std.sync.Atomic.new<u64>(0)
         assert enqueue(m, "before")
         file_drain(m, lock, clearing)
         expect_events(contents()?, ["before"])?
-        clear_with_arrival(m, lock, clearing)?
+        clear_with_arrival(m, lock, clear_gate, clearing)?
+        assert clear_gate.available_permits() == CLEAR_GATE_CAP
         expect_idle(m, lock, clearing)
         expect_events(contents()?, ["during"])?
     }
@@ -560,6 +568,7 @@ test "two clears behind a blocked write discard stale work without drops" {
             let m = file_open(config())?
             defer file_close(move m)
             let lock = std.sync.Semaphore.new(1)
+            let clear_gate = std.sync.Semaphore.new(CLEAR_GATE_CAP)
             let clearing = std.sync.Atomic.new<u64>(0)
             let entered = std.sync.Latch.new(1)
             let resume = std.sync.Latch.new(1)
@@ -568,8 +577,8 @@ test "two clears behind a blocked write discard stale work without drops" {
                 let writer = fork { blocked_drain(m, lock, clearing, entered, resume) }
                 let started = entered.wait_timeout(std.time.seconds(5))
                 let queued = enqueue(m, "stale")
-                let a = fork { (try file_clear_run(m, lock, clearing)) is .Ok }
-                let b = fork { (try file_clear_run(m, lock, clearing)) is .Ok }
+                let a = fork { (try file_clear_run(m, lock, clear_gate, clearing)) is .Ok }
+                let b = fork { (try file_clear_run(m, lock, clear_gate, clearing)) is .Ok }
                 let waited = await_waiters(clearing)
                 let remaining = pending(m)
                 resume.count_down()
@@ -581,6 +590,7 @@ test "two clears behind a blocked write discard stale work without drops" {
                 assert waited
                 assert remaining == 1
             }
+            assert clear_gate.available_permits() == CLEAR_GATE_CAP
             expect_idle(m, lock, clearing)
             assert probe_count(p, .Writes) == 1
             assert dropped(m) == 0
@@ -599,11 +609,12 @@ test "closing under two waiting clears drops the pending line only once" {
         let m = file_open(config())?
         defer file_close(move m)
         let lock = std.sync.Semaphore.new(1)
+        let clear_gate = std.sync.Semaphore.new(CLEAR_GATE_CAP)
         let clearing = std.sync.Atomic.new<u64>(0)
         lock.acquire(1)
         scope {
-            let a = fork { (try file_clear_run(m, lock, clearing)) is .Ok }
-            let b = fork { (try file_clear_run(m, lock, clearing)) is .Ok }
+            let a = fork { (try file_clear_run(m, lock, clear_gate, clearing)) is .Ok }
+            let b = fork { (try file_clear_run(m, lock, clear_gate, clearing)) is .Ok }
             let waited = await_waiters(clearing)
             let queued = enqueue(m, "discard")
             m.with() { mut st => st.closed = true }
@@ -613,6 +624,7 @@ test "closing under two waiting clears drops the pending line only once" {
             assert waited
             assert queued
         }
+        assert clear_gate.available_permits() == CLEAR_GATE_CAP
         expect_idle(m, lock, clearing)
         assert dropped(m) == 1
         assert m.with() { mut st => st.closed }
@@ -626,6 +638,7 @@ test "a full-queue waiter parks off the I/O permit while a clear is registered" 
         let m = file_open(config())?
         defer file_close(move m)
         let lock = std.sync.Semaphore.new(1)
+        let clear_gate = std.sync.Semaphore.new(CLEAR_GATE_CAP)
         let clearing = std.sync.Atomic.new<u64>(0)
         for i in 0..=MAX_PENDING_LINES { assert enqueue(m, "$i") }
         let registered = std.sync.Latch.new(1)
@@ -634,43 +647,53 @@ test "a full-queue waiter parks off the I/O permit while a clear is registered" 
         let finished = std.sync.Latch.new(1)
         scope {
             let holder = fork {
-                let gate = std.sync.Shared.new(std.sync.Semaphore.new(1))
-                defer std.sync.Shared.release(move gate)
-                gate.with() { g =>
-                    g.with_permit(1) {
-                        let id_opt = m.with() { mut st =>
-                            register_clear_waiter(mut st, clearing, gate)
-                        }
-                        registered.count_down()
-                        release_clear.wait()
-                        if id_opt is .Some(id) {
-                            m.with() { mut st => unregister_clear_waiter(mut st, clearing, id) }
-                        }
-                        id_opt is .Some
+                clear_gate.with_permit(1) {
+                    m.with() { mut st =>
+                        st.clear_waiters += 1
+                        let _ = clearing.fetch_add(1, .Release)
+                    }
+                    registered.count_down()
+                    release_clear.wait()
+                    m.with() { mut st =>
+                        st.clear_waiters -= 1
+                        let _ = clearing.fetch_sub(1, .Release)
                     }
                 }
             }
             let reg_ok = registered.wait_timeout(std.time.seconds(5))
             let waiter = fork {
                 started.count_down()
-                drain_for_room(m, lock, clearing)
+                drain_for_room(m, lock, clear_gate, clearing)
                 finished.count_down()
             }
             let ran = started.wait_timeout(std.time.seconds(5))
             let finished_early = finished.wait_timeout(std.time.millis(50))
             let permits = lock.available_permits()
+            let gate_permits = clear_gate.available_permits()
+            let second_clear = clear_gate.try_with_permit(1) { true } is .Some(true)
             let queued = pending(m)
             release_clear.count_down()
-            assert holder.join_ok()
+            holder.join_ok()
             waiter.join_ok()
             assert reg_ok
             assert ran
             assert !finished_early
             assert permits == 1
+            assert gate_permits == CLEAR_GATE_CAP - 1
+            assert second_clear
             assert queued == MAX_PENDING_LINES + 1
         }
         assert contents()? == ""
-        assert m.with() { mut st => st.clear_waiters == 0 && st.clear_gates.is_empty() }
+        assert clear_gate.available_permits() == CLEAR_GATE_CAP
+        assert m.with() { mut st => st.clear_waiters } == 0
         assert clearing.load(.Acquire) == 0
+        // The WaitClear path itself must stay allocation-free (no Shared box to leak on trap).
+        m.with() { mut st => st.clear_waiters = 1 }
+        let allocs_before = std.perf.heap_allocs()
+        drain_for_room(m, lock, clear_gate, clearing)
+        let allocs_after = std.perf.heap_allocs()
+        m.with() { mut st => st.clear_waiters = 0 }
+        assert allocs_after == allocs_before
+        assert clear_gate.available_permits() == CLEAR_GATE_CAP
     }
 }

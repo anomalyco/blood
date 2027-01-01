@@ -31,6 +31,7 @@ pub struct File.Config {
 
 priv const MAX_PENDING_LINES: u64 = 1024u64;
 priv const MAX_DRAIN_PER_CALL: u64 = MAX_PENDING_LINES + 1u64;
+priv const CLEAR_GATE_CAP: u64 = 1u64 << 30
 
 @derive(Copy)
 priv enum SpanLineTag {
@@ -113,17 +114,11 @@ priv enum ClearSlot {
     Acquired { open: Option<OpenTarget>, path: str, keep: u8 },
 }
 
-/// Per-`clear` semaphore held via `with_permit` while a `clear` is registered, so full-queue
-/// producers park off `io_lock` and still wake on a recoverable `@export` trap.
-priv struct ClearGate {
-    priv id: u64,
-    priv gate: std.sync.Shared<std.sync.Semaphore>,
-}
-
+@derive(Copy, Eq)
 priv enum RoomAction {
     Retry,
     Drain,
-    WaitClear(std.sync.Shared<std.sync.Semaphore>),
+    WaitClear,
 }
 
 priv struct FileState {
@@ -132,8 +127,6 @@ priv struct FileState {
     closed: bool,
     in_flight: bool,
     priv clear_waiters: u64,
-    priv next_clear_id: u64,
-    priv clear_gates: Vec<ClearGate>,
     path: str,
     mode: u32,
     max_bytes: u64,
@@ -255,8 +248,6 @@ priv fn file_open(move config: File.Config) -> std.sync.Mutex<FileState> needs {
         closed: false,
         in_flight: false,
         clear_waiters: 0u64,
-        next_clear_id: 0u64,
-        clear_gates: Vec.new_linear<ClearGate>(),
         path: config.path,
         mode: config.mode,
         max_bytes: config.max_bytes,
@@ -287,8 +278,7 @@ priv fn file_close(move m: std.sync.Mutex<FileState>) needs { std.sys.Fs } {
             }
         }
     }
-    let FileState { open, in_flight, line_boundary, path, clear_gates, .. } = move st
-    release_clear_gates(move clear_gates)
+    let FileState { open, in_flight, line_boundary, path, .. } = move st
     if move open is .Some(ot) {
         let OpenTarget { fd: h, kind } = move ot
         if !was_closed && !in_flight && line_boundary is .AfterWriteError {
@@ -899,70 +889,29 @@ priv fn drain_step_locked(
     }
 }
 
-priv fn release_clear_gates(move gates: Vec<ClearGate>) {
-    gates.drain_with() { move entry =>
-        let ClearGate { gate, .. } = move entry
-        std.sync.Shared.release(move gate)
-    }
-}
-
-priv fn register_clear_waiter(
-    mut st: FileState,
-    clearing: std.sync.Atomic<u64>,
-    gate: std.sync.Shared<std.sync.Semaphore>,
-) -> Option<u64> {
-    if st.closed { return .None }
-    let id = st.next_clear_id
-    st.next_clear_id += 1u64
-    st.clear_waiters += 1u64
-    st.clear_gates.push_linear(ClearGate { id, gate: gate.share() })
-    let _ = clearing.fetch_add(1u64, std.sync.Ordering.Release)
-    .Some(id)
-}
-
-priv fn unregister_clear_waiter(
-    mut st: FileState,
-    clearing: std.sync.Atomic<u64>,
-    id: u64,
-) {
-    st.clear_waiters -= 1u64
-    let _ = clearing.fetch_sub(1u64, std.sync.Ordering.Release)
-    let n = st.clear_gates.len()
-    for i in 0u64..n {
-        if st.clear_gates[i].id == id {
-            if move st.clear_gates.try_remove(i) is .Some(entry) {
-                let ClearGate { gate, .. } = move entry
-                std.sync.Shared.release(move gate)
-            }
-            return
-        }
-    }
-}
-
 /// Waits for room when the pending queue is full so concurrent bursts apply backpressure instead
-/// of dropping lines. While a `clear` is registered, callers park on that `clear`'s own semaphore
-/// instead of contending on `io_lock`; holding it via `with_permit` wakes parked callers on both
-/// normal completion and a recoverable `@export` trap (where `defer` does not run).
+/// of dropping lines. While a `clear` is registered, callers wait for all `CLEAR_GATE_CAP` permits
+/// on the inline layer-owned `clear_gate` instead of contending on `io_lock`; each `clear` holds
+/// one permit via `with_permit`, so both normal completion and a recoverable `@export` trap wake
+/// parked callers with zero heap allocations.
 priv fn drain_for_room(
     m: std.sync.Mutex<FileState>,
     io_lock: std.sync.Semaphore,
+    clear_gate: std.sync.Semaphore,
     clearing: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs } {
     let action = std.sync.Mutex.with<FileState, RoomAction>(m, { mut st =>
         if st.closed || file_can_accept(st) {
             .Retry
-        } else if st.clear_waiters > 0u64 && !st.clear_gates.is_empty() {
-            .WaitClear(st.clear_gates[0u64].gate.share())
+        } else if st.clear_waiters > 0u64 {
+            .WaitClear
         } else {
             .Drain
         }
     })
-    match move action {
+    match action {
         .Retry => (),
-        .WaitClear(gate) => {
-            defer std.sync.Shared.release(move gate)
-            gate.with() { g => g.with_permit(1u64) {} }
-        },
+        .WaitClear => clear_gate.with_permit(CLEAR_GATE_CAP) {},
         .Drain => {
             let (drained, recheck) = io_lock.with_permit(1u64) { drain_step_locked(m, 0u64) }
             if recheck && drained < MAX_DRAIN_PER_CALL && file_has_work(m) {
@@ -1036,17 +985,20 @@ priv fn clear_with_gate(
     state: std.sync.Mutex<FileState>,
     io_lock: std.sync.Semaphore,
     clearing: std.sync.Atomic<u64>,
-    gate: std.sync.Shared<std.sync.Semaphore>,
 ) -> (Option<std.sys.IoError>, u64, bool) needs { std.sys.Fs } {
-    let id_opt = std.sync.Mutex.with<FileState, Option<u64>>(state, { mut st =>
-        register_clear_waiter(mut st, clearing, gate)
+    let registered: bool = std.sync.Mutex.with<FileState, bool>(state, { mut st =>
+        if st.closed { return false }
+        st.clear_waiters += 1u64
+        let _ = clearing.fetch_add(1u64, std.sync.Ordering.Release)
+        true
     })
-    let .Some(clear_id) = id_opt else { return (.None, 0u64, false) }
+    if !registered { return (.None, 0u64, false) }
     io_lock.with_permit(1u64, || -> (Option<std.sys.IoError>, u64, bool) {
         let slot: ClearSlot = std.sync.Mutex.with<FileState, ClearSlot>(state, |mut st: FileState| -> ClearSlot {
             if st.closed {
                 while st.pending.pop_front() is .Some(_) { st.dropped += 1u64 }
-                unregister_clear_waiter(mut st, clearing, clear_id)
+                st.clear_waiters -= 1u64
+                let _ = clearing.fetch_sub(1u64, std.sync.Ordering.Release)
                 st.in_flight = false
                 .Closed
             } else {
@@ -1060,7 +1012,8 @@ priv fn clear_with_gate(
                 let clear_ok = err is .None
                 let (first_lease, recheck_if_none) = std.sync.Mutex.with<FileState, (Option<WriteLease>, bool)>(state, |mut st: FileState| -> (Option<WriteLease>, bool) {
                     if clear_ok { st.line_boundary = .Aligned }
-                    unregister_clear_waiter(mut st, clearing, clear_id)
+                    st.clear_waiters -= 1u64
+                    let _ = clearing.fetch_sub(1u64, std.sync.Ordering.Release)
                     if st.closed {
                         while st.pending.pop_front() is .Some(_) { st.dropped += 1u64 }
                         st.in_flight = false
@@ -1091,13 +1044,12 @@ priv fn clear_with_gate(
 priv fn file_clear_run(
     state: std.sync.Mutex<FileState>,
     io_lock: std.sync.Semaphore,
+    clear_gate: std.sync.Semaphore,
     clearing: std.sync.Atomic<u64>,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     let _ = io_lock.available_permits()
-    let gate = std.sync.Shared.new(std.sync.Semaphore.new(1u64))
-    defer std.sync.Shared.release(move gate)
-    let (first_err, drained, need_recheck) = gate.with() { g =>
-        g.with_permit(1u64) { clear_with_gate(state, io_lock, clearing, gate) }
+    let (first_err, drained, need_recheck) = clear_gate.with_permit(1u64) {
+        clear_with_gate(state, io_lock, clearing)
     }
     if need_recheck && drained < MAX_DRAIN_PER_CALL && file_has_work(state) {
         file_drain_from(state, io_lock, clearing, drained)
@@ -1129,9 +1081,10 @@ pub shareable service File.Control {
 /// before yielding, with any remainder flushed in order on the next operation or when `provide`
 /// exits before closing the open descriptor. When concurrent callers fill the bounded 1,024-line
 /// pending queue, additional calls wait on the I/O permit to drain (or for a pending `File.clear`
-/// to finish) before retrying enqueue instead of dropping records. Because full-queue callers wait
-/// for the active writer to drain, a `std.sys.Fs.write_all` implementation (or underlying pipe or
-/// FIFO) must not block waiting on a sibling caller that logs more than 1,024 lines to unblock it.
+/// to finish) before retrying enqueue instead of dropping records. Because the 1,024-line queue
+/// capacity is shared across all callers, sink I/O (`std.sys.Fs` operations such as `write_all`,
+/// or an underlying pipe or FIFO) must not depend on any caller completing a log operation on
+/// the same sink to make progress.
 ///
 /// `O_CLOEXEC` is forced by `std.os.open_bytes` on POSIX (`openat_cpath_raw`); on Windows,
 /// `win_open_ptr` passes `Option.None` (`NULL` `lpSecurityAttributes`, Win32's non-inheritable
@@ -1173,6 +1126,7 @@ pub layer File(move config: File.Config): std.Log, File.Control needs { std.Log,
     let state: std.sync.Mutex<FileState> = file_open(move config)?
     defer file_close(move state)
     let io_lock: std.sync.Semaphore = std.sync.Semaphore.new(1u64)
+    let clear_gate: std.sync.Semaphore = std.sync.Semaphore.new(CLEAR_GATE_CAP)
     let clearing: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
 
     @inline
@@ -1185,7 +1139,7 @@ pub layer File(move config: File.Config): std.Log, File.Control needs { std.Log,
             let (should_drain, resolved) = loop {
                 match enqueue_emit(state, ts_ns, level, target, ctx, msg, fields) {
                     .Some(res) => break res,
-                    .None => drain_for_room(state, io_lock, clearing),
+                    .None => drain_for_room(state, io_lock, clear_gate, clearing),
                 }
             }
             if should_drain { file_drain(state, io_lock, clearing) }
@@ -1218,7 +1172,7 @@ pub layer File(move config: File.Config): std.Log, File.Control needs { std.Log,
                         state, ts_ns, now_ns, level, target, eff_parent, inner, name, fields,
                     ) {
                         .Some(res) => break res,
-                        .None => drain_for_room(state, io_lock, clearing),
+                        .None => drain_for_room(state, io_lock, clear_gate, clearing),
                     }
                 }
                 if should_drain { file_drain(state, io_lock, clearing) }
@@ -1236,7 +1190,7 @@ pub layer File(move config: File.Config): std.Log, File.Control needs { std.Log,
         let (should_drain, forward) = loop {
             match enqueue_end(state, ts_ns, now_ns, meta, status, fields) {
                 .Some(res) => break res,
-                .None => drain_for_room(state, io_lock, clearing),
+                .None => drain_for_room(state, io_lock, clear_gate, clearing),
             }
         }
         if should_drain { file_drain(state, io_lock, clearing) }
@@ -1248,7 +1202,7 @@ pub layer File(move config: File.Config): std.Log, File.Control needs { std.Log,
         })
     }
     fn clear() fails { std.sys.IoError } {
-        file_clear_run(state, io_lock, clearing)?
+        file_clear_run(state, io_lock, clear_gate, clearing)?
     }
 }
 
