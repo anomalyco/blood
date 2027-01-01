@@ -31,11 +31,15 @@ New-Item -ItemType Directory -Force -Path "$ws/pkg/ui" | Out-Null
 Copy-Item -Recurse std "$ws/std"
 Copy-Item -Recurse pkg/ui/desktop "$ws/pkg/ui/desktop"
 Copy-Item tools/verify/windows-cred/main.blood "$ws/pkg/ui/desktop/windows_cred_verify.blood"
+$pkg = "$ws/pkg/ui/desktop/package.blood"
+$manifest = Get-Content -Raw -LiteralPath $pkg
+if (-not $manifest.Contains("    caps: []")) { throw "expected 'caps: []' in staged package.blood" }
+Set-Content -LiteralPath $pkg -Value $manifest.Replace("    caps: []", "    caps: [.Stdio, .Clock]") -NoNewline -Encoding ascii
 Set-Content -Path "$ws/workspace.blood" -Value 'Workspace { members: ["std", "pkg/ui/desktop"] }'
 Push-Location $ws
 try {
   $env:BLOOD_STD_STORE = "0"
-  blood build --dev ui.desktop.windows_cred_main -o "$ws/windows-cred.exe"
+  blood build --dev ui.desktop.main -o "$ws/windows-cred.exe"
   if ($LASTEXITCODE -ne 0) { throw "windows-cred build failed ($LASTEXITCODE)" }
   & "$ws/windows-cred.exe"
 } finally {
