@@ -20,3 +20,8 @@ the connection unseeded until the host calls `bsqlite_set_random_seed(db, seed_p
 non-null 32-byte buffer; passing a length other than 32 returns `BSQLITE_MISUSE`, and passing a
 null pointer with a non-zero length traps in the `@export` slice wrapper (returning `BSQLITE_TRAP`
 (`0`) on native and raising a Wasm trap on `wasm32`).
+
+Writable file-backed `bsqlite_open` and `bsqlite_open_v2` follow `Database.Mode.Write`'s default
+`Database.Admission.Trusted` (there is no `.Full` open flag yet; `PRAGMA integrity_check` is
+available), while `bsqlite_open_image` and in-memory `bsqlite_open_v2` opens stay `.Full` via
+`Database.open_memory`.
