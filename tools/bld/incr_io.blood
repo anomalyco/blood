@@ -173,8 +173,15 @@ priv fn elf_relative_for(target: linker.incr.Target) -> Option<u32> {
     }
 }
 
+/// Digest stored in `.Script` `InputStamp.content_sha256` capturing linker
+/// script lookup inputs (`--sysroot`, `-L` dirs, `cwd`, and lookup mode).
+///
+/// The fixed-width `v2` domain prefix invalidates earlier v14 sidecars that
+/// omitted `.AuxFile` sysroot-confinement tags on nested thin archives,
+/// without bumping `linker.incr.STATE_VERSION`.
 priv fn script_env_hash(sysroot: str, lib_dirs: [str], cwd: str, mode: ScriptEnvMode) -> [u8; 32] {
     let buf: Vec<u8> = []
+    buf.push_bytes(b"bld.incr.elf-script-env.v2")
     let sb = std.bytes.of_str(sysroot)
     buf.push_u64_le(sb.len())
     buf.push_bytes(sb.view_of())
@@ -1344,45 +1351,83 @@ priv fn check_probe_trailing_stamps(
     .None
 }
 
-/// Revalidate real-path `--sysroot` confinement for script-expanded auxiliary
-/// stamps. Renaming a directory inside the sysroot on the same filesystem and
-/// replacing it with a symlink leaves child stat fields unchanged, so
-/// `stat_matches` alone does not detect it.
-priv fn script_aux_in_sysroot(
+priv fn join_cwd_if_rel(cwd: str, p: str) -> str {
+    if p.starts_with("/") { p.clone() } else { join_thin_rel(cwd, p) }
+}
+
+/// Revalidate ELF `.AuxFile` tag digests and real-path `--sysroot` confinement
+/// for script-expanded and thin-archive auxiliary stamps. Renaming a directory
+/// on the same filesystem and replacing it with a symlink leaves child stat
+/// fields unchanged, so `stat_matches` alone does not detect it.
+///
+/// Enforces the confinement tag recorded by the archive or script lookup owner.
+/// When `sysroot` is empty, only `zero_sha()` is accepted; when non-empty,
+/// unknown digests (including `zero_sha()`) and unresolved sysroot errors fail
+/// closed.
+priv fn elf_aux_in_sysroot(
     probe: linker.incr.SidecarProbe,
     n_top: u64,
     sysroot: str,
+    cwd: str,
     mut probe_rem: u64,
 ) -> bool needs { std.sys.Fs } {
     if sysroot.is_empty() {
-        return true
-    }
-    let saw_script = for i in 0..n_top {
-        if probe.stamps[i].kind == .Script {
-            break true
-        }
-    } else {
-        false
-    }
-    if !saw_script {
-        return true
-    }
-    let norm_sr = trim_trailing_slashes(sysroot)
-    let sr_prefix = if norm_sr == "/" { "/" } else { "$norm_sr/" }
-    for k in n_top..probe.stamps.len() {
-        let rec = probe.stamps[k]
-        if rec.kind == .Cwd || rec.kind == .Absent {
-            continue
-        }
-        let raw_p = probe.str_at(rec.path_off, rec.path_len)
-        let .Ok(pstr) = try std.text.from_utf8_slice(raw_p) else {
-            return false
-        }
-        if pstr.starts_with(sr_prefix) {
-            if (try check_script_in_sysroot_real(pstr, norm_sr, sysroot, mut probe_rem)) is .Err(_) {
+        let z = zero_sha()
+        for k in n_top..probe.stamps.len() {
+            let rec = probe.stamps[k]
+            if rec.kind != .Cwd && rec.kind != .Absent
+                && !std.bytes.eq(rec.content_sha256[0..32], z[0..32]) {
                 return false
             }
         }
+        return true
+    }
+    let unc = elf_aux_tag_hash(.Unconfined, "")
+    let need_sr = for k in n_top..probe.stamps.len() {
+        let rec = probe.stamps[k]
+        if rec.kind == .Cwd || rec.kind == .Absent { continue }
+        if !std.bytes.eq(rec.content_sha256[0..32], unc[0..32]) { break true }
+        let raw_p = probe.str_at(rec.path_off, rec.path_len)
+        let .Ok(p) = try std.text.from_utf8_slice(raw_p) else { return false }
+        if p.is_empty() { return false }
+    } else { false }
+    if !need_sr { return true }
+    if !cwd.starts_with("/") { return false }
+    let sr_lookup = join_cwd_if_rel(cwd, trim_trailing_slashes(sysroot))
+    if (try charge_probe(mut probe_rem)) is .Err(_) { return false }
+    let sr_real: str = match resolve_sysroot_state(sr_lookup) {
+        .Present { real } => real,
+        .Missing => "",
+        .Unresolved => return false,
+    }
+    let sr_missing = sr_real.is_empty()
+    let tags = elf_aux_tags_for(sr_real)
+    for k in n_top..probe.stamps.len() {
+        let rec = probe.stamps[k]
+        if rec.kind == .Cwd || rec.kind == .Absent { continue }
+        let .Some(tag) = decode_elf_aux_tag(rec.content_sha256, tags) else { return false }
+        let raw_p = probe.str_at(rec.path_off, rec.path_len)
+        let .Ok(pstr) = try std.text.from_utf8_slice(raw_p) else { return false }
+        if pstr.is_empty() { return false }
+        match tag {
+            .Unconfined => continue,
+            .SysrootMissing => if sr_missing { continue } else { return false },
+            .OutsideSysroot => {
+                if sr_missing { return false }
+                // `make_thin_ar_meta` skips real-path confinement when `sr_real == "/"`.
+                if sr_real == "/" { continue }
+            }
+            .InSysroot | .ArchiveInSysroot => if sr_missing { return false },
+        }
+        let p_lookup = join_cwd_if_rel(cwd, pstr)
+        let .Some(r_p) = resolve_path_budgeted(p_lookup, mut probe_rem) else { return false }
+        let ok = match tag {
+            .InSysroot => is_strict_in_real_root(r_p, sr_real),
+            .ArchiveInSysroot => lex_in_norm_root(r_p, sr_real),
+            .OutsideSysroot => !lex_in_norm_root(r_p, sr_real),
+            .Unconfined | .SysrootMissing => false,
+        }
+        if !ok { return false }
     }
     true
 }
@@ -1486,7 +1531,7 @@ priv fn check_elf_sidecar_probe(
     if check_probe_trailing_stamps(probe, n_top, alias_pair, cwd, .None) is .Some(dec) {
         return dec
     }
-    if !script_aux_in_sysroot(probe, n_top, sysroot, mut probe_rem) {
+    if !elf_aux_in_sysroot(probe, n_top, sysroot, cwd, mut probe_rem) {
         return .Fallback { reason: "InputsChanged" }
     }
 

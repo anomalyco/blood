@@ -94,6 +94,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `http.tls` | HTTPS for `http.client` (needs `tls.Tls`) | `Clock`, `Fs`, `Net`, `Random`, `Scheduler` |
 | `jsonrpc` (early) | JSON-RPC 2.0 messages, clients and servers | pure |
 | `jwt` (early) | signs and verifies JSON Web Tokens | pure |
+| `jwt.http` (early) | cached HTTP JWKS fetcher and key rotation over `http.Client` | `Clock` |
 | `mcp` (early) | MCP server, client and extensions | pure |
 | `mcp.client` (early) | MCP server, client and extensions | pure |
 | `mcp.events` (early) | MCP server, client and extensions | pure |
