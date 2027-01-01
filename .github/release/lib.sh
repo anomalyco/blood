@@ -637,3 +637,70 @@ check_tag_and_release_absent() {
     die "Release $tag already exists in $repo (draft or published); compiler releases are immutable. Bump compiler/ir/version.blood for a new release."
   fi
 }
+
+# tag_and_release_checksums <repo> <tool> <version> <sha> <sums-file> <sums-sha256>:
+# verifies <sums-file> matches <sums-sha256>, ensures tag <tool>-v<version> exists at commit <sha>
+# (peeling up to 4 annotated tag layers; failing closed on mismatch or non-404 API errors), and
+# either verifies an existing published (non-draft) GitHub Release carries exactly one uploaded
+# SHA256SUMS.txt whose downloaded bytes match <sums-sha256>, or creates it with --verify-tag
+# --latest=false. Runs in a subshell so its EXIT trap never replaces a caller's trap.
+tag_and_release_checksums() (
+  set -euo pipefail
+  [ $# -eq 6 ] || die "usage: tag_and_release_checksums <repo> <tool> <version> <sha> <sums-file> <sums-sha256>"
+  repo=$1 tool=$2 version=$3 sha=$4 sums=$5 sums_sha=$6
+  LC_ALL=C
+  [ -n "$repo" ] || die "Missing repository."
+  is_tool_name "$tool" || die "Invalid tool name '$tool'."
+  is_semver "$version" || die "Invalid version '$version'."
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "Invalid commit SHA '$sha'."
+  [ -f "$sums" ] && [ ! -L "$sums" ] || die "Missing SHA256SUMS.txt artifact."
+  is_sha256 "$sums_sha" || die "Missing or invalid SHA256SUMS_SHA256 output."
+  [ "$(sha256_of "$sums")" = "$sums_sha" ] || die "SHA256SUMS.txt digest mismatch."
+
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  tag="$tool-v$version"
+  if ref_json=$(gh api "repos/$repo/git/ref/tags/$tag" 2>"$work/tag.err"); then
+    obj_type=$(jq -er '.object.type' <<< "$ref_json")
+    obj_sha=$(jq -er '.object.sha' <<< "$ref_json")
+    for _ in 1 2 3 4; do
+      [ "$obj_type" = tag ] || break
+      [[ "$obj_sha" =~ ^[0-9a-f]{40}$ ]] || die "Invalid tag object SHA '$obj_sha' for $tag."
+      tag_json=$(gh api "repos/$repo/git/tags/$obj_sha")
+      obj_type=$(jq -er '.object.type' <<< "$tag_json")
+      obj_sha=$(jq -er '.object.sha' <<< "$tag_json")
+    done
+    [ "$obj_type" = commit ] && [ "$obj_sha" = "$sha" ] ||
+      die "Existing tag $tag points to $obj_type $obj_sha, expected commit $sha."
+    echo "$tag already exists at $sha."
+  else
+    grep -q 'HTTP 404' "$work/tag.err" || { cat "$work/tag.err" >&2; die "Failed to inspect tag $tag."; }
+    gh api "repos/$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" > /dev/null
+    echo "Tagged $tag at $sha."
+  fi
+
+  if rel_json=$(gh release view "$tag" --repo "$repo" --json isDraft,assets 2>"$work/rel.err"); then
+    is_draft=$(jq -er '.isDraft | tostring' <<< "$rel_json")
+    [ "$is_draft" = false ] ||
+      die "Existing release $tag is a draft; inspect and delete it before retrying."
+    jq -e '([.assets[] | select(.name == "SHA256SUMS.txt")]) as $m | ($m | length) == 1 and $m[0].state == "uploaded"'       <<< "$rel_json" > /dev/null ||
+      die "Existing release $tag must have exactly 1 uploaded SHA256SUMS.txt asset."
+    mkdir -p "$work/existing"
+    gh release download "$tag" --repo "$repo" --pattern "SHA256SUMS.txt" --dir "$work/existing" --clobber
+    got_file="$work/existing/SHA256SUMS.txt"
+    [ -f "$got_file" ] && [ ! -L "$got_file" ] ||
+      die "Downloaded SHA256SUMS.txt for $tag is missing or not a regular file."
+    got_sha=$(sha256_of "$got_file")
+    [ "$got_sha" = "$sums_sha" ] ||
+      die "Existing release $tag SHA256SUMS.txt digest $got_sha does not match $sums_sha."
+    echo "Release $tag already exists with matching SHA256SUMS.txt."
+  else
+    grep -qE 'release not found|HTTP 404' "$work/rel.err" || { cat "$work/rel.err" >&2; die "Failed to inspect release $tag."; }
+    gh release create "$tag" "$sums" \
+      --repo "$repo" \
+      --verify-tag \
+      --latest=false \
+      --title "$tool $version" \
+      --notes "Checksums for $tool $version published via Anomaly Releases."
+  fi
+)
