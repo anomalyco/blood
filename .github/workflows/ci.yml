@@ -27,7 +27,7 @@ name: ci
 # Linux Blood jobs run on 8 vCPU / 32 GB runners (the build peaks near 10 GB and focused tests
 # near 12.4 GB). Same-repo PRs perform restore-only exact-key lookups (no cache writes on PRs)
 # for Stage-1 and apt caches. `merge_group` restores exact-key Stage-1 only (apt stays cold);
-# fork PRs, `schedule`, and `workflow_dispatch` restore nothing and build cold. Trusted `push` runs on `dev` of `anomalyco/blood` restore exact-key Stage-1 on hit, and trusted `push`/`schedule` runs on `dev`
+# fork PRs and `workflow_dispatch` restore nothing and build cold. Trusted `push`/`schedule` runs on `dev` of `anomalyco/blood` restore exact-key Stage-1 (and `schedule` restores the SHA-256-verified apt cache) on hit, and
 # publish `blood-ci-stage1-linux-x86_64-v2-*` and `blood-apt-llvm23-ubuntu2404-v2` on cache miss. The
 # token is read-only: no job holds secrets. Fork pull requests still run untrusted code on these
 # runners, so the repository requires maintainer approval before a fork PR's workflows run.
@@ -102,28 +102,41 @@ jobs:
             apps/bdev/kaizen/docs_drift_tests.blood \
             apps/bdev/kaizen/breaking_tests.blood \
             apps/bdev/docs_gate_tests.blood \
-            apps/bdev/release_readme_tests.blood
+            apps/bdev/release_readme_tests.blood \
+            apps/bdev/ci/smoke_real_pkg_tests.blood
       - name: Release scripts and seed manifest are valid
         run: |
           for f in .github/release/*.sh; do bash -n "$f"; done
           bash -c '. .github/release/lib.sh && validate_seed_manifest'
       - name: Installer self-test (Linux)
         run: sh tools/install/install_sh_test.sh
-      - name: Public shell tool self-tests
-        run: sh tools/smoke-real-pkg-test.sh
 
-  # Reads the PR's file list via a blobless git diff of the merge commit (zero REST API calls), so
-  # the heavy jobs start in seconds and in parallel with `check` without burning the GITHUB_TOKEN
-  # rate limit. A manual dispatch runs every job.
+  schedule-gate:
+    name: schedule-gate
+    if: (github.repository == 'anomalyco/blood' && github.event_name == 'schedule') || github.event_name == 'workflow_dispatch'
+    permissions:
+      actions: read
+    uses: ./.github/workflows/schedule-gate.yml
+    with:
+      workflow_file: ci.yml
+      sentinel_job: check
+      find_prev_good: true
+
+  # Reads the changed file list via a blobless git diff (zero REST API calls) against the PR/merge
+  # base or the prior green scheduled SHA from schedule-gate. A manual dispatch (or a scheduled
+  # bootstrap with no retained green baseline) runs every job (except ratchet-diff, which skips
+  # on schedule when there is no prior base).
   scope:
+    needs: schedule-gate
     if: (github.repository == 'anomalyco/blood' && github.event_name == 'schedule') || github.event_name == 'workflow_dispatch'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
-      actions: read
     outputs:
       run: ${{ steps.scope.outputs.run }}
+      base_sha: ${{ steps.scope.outputs.base_sha }}
+      bootstrap: ${{ steps.scope.outputs.bootstrap }}
       compiler: ${{ steps.scope.outputs.compiler }}
       workspace_pkg: ${{ steps.scope.outputs.workspace_pkg }}
       pr_tests: ${{ steps.scope.outputs.pr_tests }}
@@ -139,7 +152,7 @@ jobs:
     steps:
       # Sparse checkout keeps scope fast: only the git object database (trees, no blobs) is needed.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'schedule' && needs.schedule-gate.outputs.run == 'true' && needs.schedule-gate.outputs.prev_good_sha != '')
         with:
           fetch-depth: 2
           filter: blob:none
@@ -150,10 +163,10 @@ jobs:
           persist-credentials: false
       - id: scope
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
           EVENT: ${{ github.event_name }}
+          GATE_RUN: ${{ needs.schedule-gate.outputs.run }}
+          SCHEDULE_BASE: ${{ needs.schedule-gate.outputs.prev_good_sha }}
+          SCHEDULE_BOOTSTRAP: ${{ needs.schedule-gate.outputs.bootstrap }}
           PR: ${{ github.event.pull_request.number }}
           EXPECTED: ${{ github.event.pull_request.changed_files }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -165,6 +178,8 @@ jobs:
           emit_all_false() {
             {
               echo "run=false"
+              echo "base_sha="
+              echo "bootstrap=false"
               echo "compiler=false"
               echo "workspace_pkg=false"
               echo "pr_tests=false"
@@ -179,9 +194,13 @@ jobs:
               echo "ratchet_diff=false"
             } >> "$GITHUB_OUTPUT"
           }
+          VERIFIED_SCHEDULE_BASE=""
+          OUT_BOOTSTRAP="false"
           emit_all_true() {
             {
               echo "run=true"
+              echo "base_sha=$VERIFIED_SCHEDULE_BASE"
+              echo "bootstrap=$OUT_BOOTSTRAP"
               echo "compiler=true"
               echo "workspace_pkg=true"
               echo "pr_tests=true"
@@ -202,15 +221,25 @@ jobs:
             exit 0
           }
           if [ "$EVENT" = schedule ]; then
-            seen=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=dev&per_page=50" \
-              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$EVENT_MERGE_SHA\")][0].head_sha // empty" || true)
-            if [ "$seen" = "$EVENT_MERGE_SHA" ]; then
-              echo "dev is still at ${EVENT_MERGE_SHA:0:9}, already tested by a prior run." >> "$GITHUB_STEP_SUMMARY"
+            if [ "$GATE_RUN" != true ]; then
               emit_all_false
               exit 0
             fi
-          fi
-          if [ "$EVENT" != pull_request ] && [ "$EVENT" != merge_group ]; then
+            # When schedule-gate succeeded and found zero retained green baselines, run a verified
+            # full-coverage bootstrap (every job except ratchet-diff, plus full compiler/ and std/
+            # suites and the crypto/TLS scrub/nocache pass in compiler-tests
+            # + --all-pkgs in apps-check). Otherwise require a valid, fetchable 40-hex baseline.
+            if [ "$SCHEDULE_BOOTSTRAP" = true ] && [ -z "$SCHEDULE_BASE" ]; then
+              OUT_BOOTSTRAP="true"
+              echo "::notice::scope: running full-coverage scheduled bootstrap (no prior green baseline)."
+              emit_all_true
+              exit 0
+            fi
+            if ! [[ "$SCHEDULE_BASE" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::scope: invalid or missing scheduled baseline SHA '$SCHEDULE_BASE'; refusing to advance baseline without running selected tests."
+              exit 1
+            fi
+          elif [ "$EVENT" != pull_request ] && [ "$EVENT" != merge_group ]; then
             emit_all_true
             exit 0
           fi
@@ -225,10 +254,26 @@ jobs:
             if [ "$rc" -eq 1 ]; then return 1; fi
             fail_closed "Scope pattern match failed with exit $rc"
           }
-          [[ "$EVENT_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_closed "Invalid merge SHA '$EVENT_MERGE_SHA'"
+          if ! [[ "$EVENT_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            if [ "$EVENT" = schedule ]; then echo "::error::scope: invalid schedule HEAD SHA '$EVENT_MERGE_SHA'"; exit 1; fi
+            fail_closed "Invalid merge SHA '$EVENT_MERGE_SHA'"
+          fi
           MERGE_SHA=$(git rev-parse --verify HEAD 2>/dev/null || true)
-          [ "$MERGE_SHA" = "$EVENT_MERGE_SHA" ] || fail_closed "Checked out HEAD ($MERGE_SHA) != event merge SHA ($EVENT_MERGE_SHA)"
-          if [ "$EVENT" = merge_group ]; then
+          if [ "$MERGE_SHA" != "$EVENT_MERGE_SHA" ]; then
+            if [ "$EVENT" = schedule ]; then echo "::error::scope: checked out HEAD ($MERGE_SHA) != event SHA ($EVENT_MERGE_SHA)"; exit 1; fi
+            fail_closed "Checked out HEAD ($MERGE_SHA) != event merge SHA ($EVENT_MERGE_SHA)"
+          fi
+          if [ "$EVENT" = schedule ]; then
+            BASE_P="$SCHEDULE_BASE"
+            if ! git cat-file -e "$BASE_P^{commit}" 2>/dev/null; then
+              if ! GIT_TERMINAL_PROMPT=0 git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$BASE_P" 2>/dev/null; then
+                echo "::error::scope: unable to fetch schedule base_sha $BASE_P (sentinel stays skipped so next tick retries)."
+                exit 1
+              fi
+            fi
+            git cat-file -e "$BASE_P^{commit}" 2>/dev/null || { echo "::error::scope: schedule base_sha $BASE_P is unavailable"; exit 1; }
+            VERIFIED_SCHEDULE_BASE="$BASE_P"
+          elif [ "$EVENT" = merge_group ]; then
             [[ "$EVENT_MERGE_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail_closed "Invalid merge_group base_sha '$EVENT_MERGE_BASE_SHA'"
             BASE_P="$EVENT_MERGE_BASE_SHA"
             if ! git cat-file -e "$BASE_P^{commit}" 2>/dev/null; then
@@ -299,7 +344,7 @@ jobs:
               fail_closed "PR changed_files ($EXPECTED) outside diff bounds [$MIN_RECORDS, $MAX_RECORDS]"
             fi
           elif [ "$MAX_RECORDS" -eq 0 ]; then
-            fail_closed "merge_group diff $BASE_P..$MERGE_SHA reported 0 changed files"
+            fail_closed "$EVENT diff $BASE_P..$MERGE_SHA reported 0 changed files"
           fi
           # Exclude Markdown and docs/skills trees so doc-only edits (or docs mentioning Apple/arm64)
           # never trigger compiler, workspace_pkg, ui_preview or macOS builds; skill_drift still
@@ -327,17 +372,17 @@ jobs:
           OUT_COMPILER=false; OUT_WORKSPACE_PKG=false; OUT_PR_TESTS=false; OUT_SKILL=false; OUT_UI=false; OUT_BENCH=false; OUT_INSTALL=false
           OUT_CLEAN_ROOM=false; OUT_SEED_CHECK=false; OUT_OWN_FULL=false; OUT_API_DIFF=false; OUT_RATCHET_DIFF=false
           # Keep the bootstrap closure (tools/bootstrap-members.txt) plus pkg/toml/ (exercised by
-          # compiler-build's smoke-real-pkg.sh gate), but route PR-only test files under
+          # compiler-build's blood-dev ci smoke-real-pkg gate), but route PR-only test files under
           # selector-supported roots (compiler/, std/, pkg/verify/ — excluding
           # compiler/eval/interp_test.blood and blood-dev ci select-tests' covered() set)
           # and compiler/drive/guide_data.blood to OUT_PR_TESTS instead of triggering full Linux +
           # macOS k2-stage2 self-builds. Production std/sys/pal/win/* stays in OUT_COMPILER because
           # std compiles it on Linux/macOS behind runtime target checks.
-          COMPILER_SCOPE_RE='^(compiler/|std/|pkg/(binfmt|core|diff|toml|verify)/|workspace\.blood$|package\.blood$|tools/bootstrap-members\.txt$|tools/stage-bootstrap-ws\.sh$|tools/k2-stage2\.sh$|tools/query-arm64-test\.sh$|tools/smoke-real-pkg\.sh$|\.github/actions/|\.github/release/(lib\.sh|seed\.(sh|json))$|\.github/workflows/ci\.yml$)'
+          COMPILER_SCOPE_RE='^(compiler/|std/|pkg/(binfmt|core|diff|toml|verify)/|workspace\.blood$|package\.blood$|tools/bootstrap-members\.txt$|tools/stage-bootstrap-ws\.sh$|tools/k2-stage2\.sh$|tools/query-arm64-test\.sh$|apps/bdev/ci/smoke_real_pkg\.blood$|tools/dev-x64-oracle\.sh$|\.github/actions/|\.github/release/(lib\.sh|seed\.(sh|json))$|\.github/workflows/(ci|schedule-gate)\.yml$)'
           COMPILER_TEST_ONLY_RE='^(compiler/|std/|pkg/verify/).*((_tests|_test|_spec)\.blood$|/tests\.blood$)'
           # pkg/{binfmt,core,diff} are outside blood-dev ci select-tests' roots; their
           # test-only edits are checked and run by apps-check (bdev ci pkg-tests --all-reaching).
-          # pkg/toml/ stays in OUT_COMPILER because compiler-build's smoke-real-pkg.sh executes
+          # pkg/toml/ stays in OUT_COMPILER because compiler-build's blood-dev ci smoke-real-pkg executes
           # pkg/toml's tests (minimum count, Pure verdict caching, and VM engine).
           BOOTSTRAP_PKG_PREFIX_RE='^pkg/(binfmt|core|diff)/'
           COMPILER_COVERED_OR_PROD_RE='^(compiler/eval/interp_test\.blood$|compiler/(query|store_v2|dev_arm64|dev_x64|asm)/|compiler/drive/query_v2_tests\.blood$|compiler/own/strict_tests\.blood$|std/core_tests\.blood$|compiler/emit/dev_(x64|routes)_tests\.blood$|compiler/drive/test_plan_k2_cohort_x64_tests\.blood$|compiler/drive/skill_drift_tests\.blood$)'
@@ -429,7 +474,8 @@ jobs:
           if match_scope "$CHANGED_FILE" -e '^(tools/install/install(\.sh|_sh_test\.sh)$|\.github/workflows/ci\.yml$)'; then OUT_INSTALL=true; fi
           if match_scope "$NO_PKG_TEST_FILE" -e '^(pkg/|std/|compiler/drive_core/|compiler/drive/pkg|compiler/drive/packages/|compiler/emit/|compiler/link/|workspace\.blood$|package\.blood$|\.github/workflows/ci\.yml$|\.github/workflows/windows\.yml$)'; then OUT_CLEAN_ROOM=true; fi
           if match_scope "$CHANGED_FILE" -e '(^|/)package\.blood$|(^|/)workspace\.blood$|^\.github/release/seed\.json$|^\.github/workflows/ci\.yml$'; then OUT_SEED_CHECK=true; fi
-          if match_scope "$CODE_CHANGED_FILE" -e '^compiler/own/'; then OUT_OWN_FULL=true; fi
+          if match_scope "$CODE_CHANGED_FILE" -e '^compiler/(own|check)/'; then OUT_OWN_FULL=true; fi
+          if [ "$EVENT" = schedule ] && [ "$OUT_COMPILER" = true ]; then OUT_OWN_FULL=true; fi
           if match_scope "$CHANGED_FILE" -e '^(UPGRADE\.md$|releases/pending/)'; then
             OUT_API_DIFF=true
           else
@@ -445,6 +491,9 @@ jobs:
           fi
           if match_scope "$CODE_CHANGED_FILE" -e '^(std/|compiler/|apps/|pkg/|blood-lint\.json$|\.github/actions/build-bdev/|tools/build-bdev\.sh$|\.github/workflows/ratchet-diff\.yml$|\.github/release/(lib\.sh|seed\.(sh|json))$)'; then OUT_RATCHET_DIFF=true; fi
           {
+            echo "run=true"
+            echo "base_sha=$VERIFIED_SCHEDULE_BASE"
+            echo "bootstrap=false"
             echo "compiler=$OUT_COMPILER"
             echo "workspace_pkg=$OUT_WORKSPACE_PKG"
             echo "pr_tests=$OUT_PR_TESTS"
@@ -742,15 +791,15 @@ jobs:
           [[ "$key" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::warning::stage1-key: invalid stage-1 cache key: $key"; exit 1; }
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "Stage-1 cache key: $key"
-      - name: Restore exact-key Stage-1 cache (same-repo PRs, merge_group, and trusted dev push)
+      - name: Restore exact-key Stage-1 cache (same-repo PRs, merge_group, and trusted dev push/schedule)
         id: restore-stage1
-        if: ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.repository == 'anomalyco/blood' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')))) && steps.stage1-key.outcome == 'success' && steps.stage1-key.outputs.key != ''
+        if: ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.repository == 'anomalyco/blood' && (github.event_name == 'merge_group' || ((github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/dev')))) && steps.stage1-key.outcome == 'success' && steps.stage1-key.outputs.key != ''
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/stage1-cache
           key: ${{ steps.stage1-key.outputs.key }}
-      - name: Use restored Stage-1 compiler (same-repo PRs, merge_group, and trusted dev push)
+      - name: Use restored Stage-1 compiler (same-repo PRs, merge_group, and trusted dev push/schedule)
         id: use-stage1-cache
         if: steps.stage1-key.outcome == 'success' && steps.stage1-key.outputs.key != '' && steps.restore-stage1.outcome == 'success' && steps.restore-stage1.outputs.cache-hit == 'true' && steps.restore-stage1.outputs.cache-matched-key == steps.stage1-key.outputs.key
         continue-on-error: true
@@ -874,6 +923,7 @@ jobs:
           sparse-checkout: |
             /*
             !/apps/
+            /apps/bdev/
       - name: Download Stage-1 compiler (from stage1-build)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -885,7 +935,7 @@ jobs:
       - name: Install clang-23 (native comptime)
         uses: ./.github/actions/install-clang-23
         with:
-          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          use-cache: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'schedule' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev') }}
       - name: New binary loads the PR's sources into a fresh store
         env:
           BLOOD_CACHE_DIR: ${{ runner.temp }}/pr-cache
@@ -919,8 +969,10 @@ jobs:
           set -euo pipefail
           "$RUNNER_TEMP/blood-pr" build --std-store "$RUNNER_TEMP/pr-std-store"
           test -s "$RUNNER_TEMP/pr-std-store/sysroot.k2"
+          "$RUNNER_TEMP/blood-pr" --read-only-store build --dev bdev.main -o "$RUNNER_TEMP/bdev"
+          chmod +x "$RUNNER_TEMP/bdev"
           [ -x /usr/bin/time ] || { sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends time; }
-          env BLOOD_STD_STORE="$RUNNER_TEMP/pr-std-store" sh tools/smoke-real-pkg.sh "$RUNNER_TEMP/blood-pr" pkg/toml
+          env BLOOD_STD_STORE="$RUNNER_TEMP/pr-std-store" "$RUNNER_TEMP/bdev" ci smoke-real-pkg "$RUNNER_TEMP/blood-pr" pkg/toml
       # Linux x86-64 is the only host that can execute `compiler/dev_x64`: on macOS every body
       # returns before its first instruction. A worker is spawned with this PR's own binary, so the
       # seed cannot run these; they need the freshly built one on the PATH-independent path below.
@@ -1009,7 +1061,7 @@ jobs:
     needs: [scope, stage1-build]
     if: needs.scope.outputs.compiler == 'true' || needs.scope.outputs.pr_tests == 'true'
     runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 30
+    timeout-minutes: ${{ needs.scope.outputs.bootstrap == 'true' && 45 || 30 }}
     env:
       # Native drive e2e tests compile scratch workspaces in parallel on the 16-vCPU runner; std/**
       # PRs pull in ~10 host-input e2e suites concurrently and can clip 120 s under CPU contention.
@@ -1040,7 +1092,7 @@ jobs:
         uses: ./.github/actions/install-clang-23
         with:
           packages: 'clang-23 lld-23 libclang-rt-23-dev'
-          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          use-cache: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'schedule' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev') }}
       - name: Stage-1 loads the PR's sources
         env:
           SCOPE_COMPILER: ${{ needs.scope.outputs.compiler }}
@@ -1066,13 +1118,13 @@ jobs:
               \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' -o -path '*/tests/*.blood' \) | sort
           )
           tests+=(compiler/drive/query_v2_tests.blood compiler/own/strict_tests.blood std/core_tests.blood)
-          blood --read-only-store test "${tests[@]}"
+          blood test "${tests[@]}"
       # The one compiler regression in skill_drift_tests.blood: std loaded into a memory
       # workspace must refuse needs {} callers of std.os services.
       - name: std service-wiring regression
         if: needs.scope.outputs.compiler == 'true'
         run: |
-          blood --read-only-store test -k "security: needs {} callers" compiler/drive/skill_drift_tests.blood
+          blood test -k "security: needs {} callers" compiler/drive/skill_drift_tests.blood
       - name: Gate 3a — Full compiler/own/ test suite
         if: needs.scope.outputs.own_full == 'true'
         run: |
@@ -1083,17 +1135,16 @@ jobs:
           )
           [ "${#own_tests[@]}" -gt 0 ] || { echo "::error::no test files found under compiler/own/"; exit 2; }
           echo "compiler/own: running ${#own_tests[@]} test file(s)"
-          blood --read-only-store test --all-reaching "${own_tests[@]}"
+          blood test --all-reaching "${own_tests[@]}"
       # Build bdev and run the selector's self-tests plus live discoverability coverage ratchet
       # outside the PR-touched test step's 15-minute timeout.
       - name: Build bdev and check test-selector coverage
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          blood --read-only-store build --dev bdev.main -o "$RUNNER_TEMP/bdev"
+          blood build --dev bdev.main -o "$RUNNER_TEMP/bdev"
           chmod +x "$RUNNER_TEMP/bdev"
-          blood --read-only-store test apps/bdev/ci/test_select_tests.blood
+          blood test apps/bdev/ci/test_select_tests.blood
           "$RUNNER_TEMP/bdev" ci select-tests --blood "$RUNNER_TEMP/stage1/blood" --check-coverage
       # Every test file under compiler/, std/, and scoped pkg/ trees reached by the PR (or merge
       # group) via the compiler's reverse-dependency graph plus tools/ci-host-test-inputs.tsv,
@@ -1102,34 +1153,67 @@ jobs:
       # base.sha fallback). For merge_group, use github.event.merge_group.base_sha, fetch it
       # explicitly, and fail closed if empty or missing.
       - name: PR-touched compiler and std tests
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-        timeout-minutes: 15
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'schedule'
+        timeout-minutes: ${{ needs.scope.outputs.bootstrap == 'true' && 35 || 15 }}
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MERGE_BASE: ${{ github.event.merge_group.base_sha }}
+          SCHEDULE_BASE: ${{ needs.scope.outputs.base_sha }}
+          SCHEDULE_BOOTSTRAP: ${{ needs.scope.outputs.bootstrap }}
           OWN_FULL: ${{ needs.scope.outputs.own_full }}
           SCOPE_COMPILER: ${{ needs.scope.outputs.compiler }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "merge_group" ]; then
-            base=$MERGE_BASE
+          run_crypto_scrub() {
+            local list_file="$1" rc=0
+            LC_ALL=C grep -E '^(std/crypto/|std/os/ktls|std/sys/.*tls_roots|pkg/tls/|pkg/http/tls/)' "$list_file" > "$RUNNER_TEMP/crypto-tests.txt" || rc=$?
+            [ "$rc" -le 1 ] || exit "$rc"
+            if [ -s "$RUNNER_TEMP/crypto-tests.txt" ]; then
+              local ctests=()
+              mapfile -t ctests < "$RUNNER_TEMP/crypto-tests.txt"
+              # Keep the scrub/nocache crypto pass read-only against the already-warmed store.
+              BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood --read-only-store test --all-reaching "${ctests[@]}"
+            fi
+          }
+          if [ "$EVENT_NAME" = "schedule" ] && [ "$SCHEDULE_BOOTSTRAP" = "true" ]; then
+            # Full-coverage bootstrap when no prior green scheduled baseline exists: run the shared
+            # scrub/nocache crypto/TLS pass against the warmed sparse store first, then restore
+            # apps/ (needed by parse_repo_tests.blood) and run all compiler/ and std/ suites
+            # (apps-check runs --all-pkgs for pkg/ and apps/).
+            git -c core.quotepath=false ls-files -- std/crypto std/os std/sys pkg/tls pkg/http/tls \
+              | LC_ALL=C grep -E '(_tests|_test|_spec|/tests)\.blood$|/tests/.*\.blood$' \
+              | LC_ALL=C grep -vE '(^|/)\.|(^|/)package\.blood$' \
+              | LC_ALL=C sort > "$RUNNER_TEMP/bootstrap-tests.txt"
+            run_crypto_scrub "$RUNNER_TEMP/bootstrap-tests.txt"
+            [ -s "$RUNNER_TEMP/crypto-tests.txt" ] || { echo "::error::no crypto/TLS test files found for bootstrap"; exit 2; }
+            GIT_TERMINAL_PROMPT=0 git sparse-checkout disable
+            test -f apps/bgrep/package.blood
+            blood test --all-reaching compiler/ std/
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "merge_group" ] || [ "$EVENT_NAME" = "schedule" ]; then
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              base=$SCHEDULE_BASE
+            else
+              base=$MERGE_BASE
+            fi
             if [ -z "$base" ]; then
-              echo "::error::PR-touched compiler tests: merge_group base_sha is empty"
+              echo "::error::PR-touched compiler tests: $EVENT_NAME base_sha is empty"
               exit 1
             fi
             if ! [[ "$base" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::error::PR-touched compiler tests: invalid merge_group base_sha '$base'"
+              echo "::error::PR-touched compiler tests: invalid $EVENT_NAME base_sha '$base'"
               exit 1
             fi
             if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
               if ! GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet --depth=1 origin "$base"; then
-                echo "::error::PR-touched compiler tests: failed to fetch merge_group base $base"
+                echo "::error::PR-touched compiler tests: failed to fetch $EVENT_NAME base $base"
                 exit 1
               fi
             fi
             if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              echo "::error::PR-touched compiler tests: merge_group base $base is unavailable"
+              echo "::error::PR-touched compiler tests: $EVENT_NAME base $base is unavailable"
               exit 1
             fi
           else
@@ -1154,7 +1238,7 @@ jobs:
           mapfile -t tests < "$RUNNER_TEMP/pr-tests.txt"
           # `compiler/syntax/parse_repo_tests.blood` (selected directly or reached from
           # `parse_repo_support_tests.blood` under `--all-reaching`) requires `apps/` on disk
-          # (`assert apps`), so isolate both selected paths after the `--read-only-store` batches.
+          # (`assert apps`), so isolate both selected paths after the sparse-checkout batches.
           main_tests=()
           parse_repo_tests=()
           for t in "${tests[@]}"; do
@@ -1185,21 +1269,17 @@ jobs:
                 fi
               done
               if [ "${#inferred_main_tests[@]}" -gt 0 ]; then
-                blood --read-only-store test "${inferred_main_tests[@]}"
+                blood test "${inferred_main_tests[@]}"
               fi
               if [ "${#edited_main_tests[@]}" -gt 0 ]; then
-                blood --read-only-store test --all-reaching "${edited_main_tests[@]}"
+                blood test --all-reaching "${edited_main_tests[@]}"
               fi
             else
               # When `compiler != true`, focused and compiler-build covered suites are skipped.
-              blood --read-only-store test --all-reaching "${main_tests[@]}"
+              blood test --all-reaching "${main_tests[@]}"
             fi
           fi
-          grep -E '^(std/crypto/|std/os/ktls|std/sys/.*tls_roots|pkg/tls/|pkg/http/tls/)' "$RUNNER_TEMP/pr-tests.txt" > "$RUNNER_TEMP/crypto-tests.txt" || true
-          if [ -s "$RUNNER_TEMP/crypto-tests.txt" ]; then
-            mapfile -t ctests < "$RUNNER_TEMP/crypto-tests.txt"
-            BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood --read-only-store test --all-reaching "${ctests[@]}"
-          fi
+          run_crypto_scrub "$RUNNER_TEMP/pr-tests.txt"
           if [ "${#parse_repo_tests[@]}" -gt 0 ]; then
             GIT_TERMINAL_PROMPT=0 git sparse-checkout disable
             test -f apps/bgrep/package.blood
@@ -1239,7 +1319,7 @@ jobs:
         uses: ./.github/actions/install-clang-23
         with:
           packages: 'clang-23 lld-23 libclang-rt-23-dev'
-          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          use-cache: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'schedule' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev') }}
       - name: Stage-1 checks workspace members
         env:
           BLOOD_CACHE_DIR: ${{ runner.temp }}/apps-cache
@@ -1494,7 +1574,7 @@ jobs:
         uses: ./.github/actions/install-clang-23
         with:
           packages: 'clang-23 binutils'
-          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          use-cache: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'schedule' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev') }}
       - name: Build std-store and bdev
         run: |
           set -euo pipefail
@@ -1581,7 +1661,7 @@ jobs:
         uses: ./.github/actions/install-clang-23
         with:
           packages: clang-23 lld-23 rsync
-          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          use-cache: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'schedule' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev') }}
       - name: Verify wasm-ld-23
         run: |
           set -euo pipefail
@@ -1650,7 +1730,7 @@ jobs:
       - name: Install clang-23 (native comptime)
         uses: ./.github/actions/install-clang-23
         with:
-          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          use-cache: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'schedule' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev') }}
       - name: Check, test, lint, and build everyday benchmark apps
         env:
           BLOOD_STD_STORE: '0'
@@ -1709,7 +1789,7 @@ jobs:
           echo "staged=true" >> "$GITHUB_OUTPUT"
       - name: Compute exact-key Stage-1 cache key
         id: stage1-key
-        if: needs.stage1-build.result == 'skipped' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.repository == 'anomalyco/blood' && github.event_name == 'merge_group'))
+        if: needs.stage1-build.result == 'skipped' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.repository == 'anomalyco/blood' && (github.event_name == 'merge_group' || (github.event_name == 'schedule' && github.ref == 'refs/heads/dev'))))
         continue-on-error: true
         run: *stage1_key_run
       - name: Download Stage-1 compiler (from stage1-build)
@@ -1727,7 +1807,7 @@ jobs:
           "$RUNNER_TEMP/stage1/blood" --version
       - name: Restore exact-key Stage-1 cache (same-repo PRs and merge_group)
         id: restore-stage1
-        if: needs.stage1-build.result == 'skipped' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.repository == 'anomalyco/blood' && github.event_name == 'merge_group')) && steps.stage1-key.outcome == 'success' && steps.stage1-key.outputs.key != ''
+        if: needs.stage1-build.result == 'skipped' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.repository == 'anomalyco/blood' && (github.event_name == 'merge_group' || (github.event_name == 'schedule' && github.ref == 'refs/heads/dev')))) && steps.stage1-key.outcome == 'success' && steps.stage1-key.outputs.key != ''
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -1735,7 +1815,7 @@ jobs:
           key: ${{ steps.stage1-key.outputs.key }}
       - name: Use restored Stage-1 compiler (same-repo PRs and merge_group)
         id: use-stage1-cache
-        if: needs.stage1-build.result == 'skipped' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.repository == 'anomalyco/blood' && github.event_name == 'merge_group')) && steps.stage1-key.outcome == 'success' && steps.stage1-key.outputs.key != '' && steps.restore-stage1.outcome == 'success' && steps.restore-stage1.outputs.cache-hit == 'true' && steps.restore-stage1.outputs.cache-matched-key == steps.stage1-key.outputs.key
+        if: needs.stage1-build.result == 'skipped' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.repository == 'anomalyco/blood' && (github.event_name == 'merge_group' || (github.event_name == 'schedule' && github.ref == 'refs/heads/dev')))) && steps.stage1-key.outcome == 'success' && steps.stage1-key.outputs.key != '' && steps.restore-stage1.outcome == 'success' && steps.restore-stage1.outputs.cache-hit == 'true' && steps.restore-stage1.outputs.cache-matched-key == steps.stage1-key.outputs.key
         continue-on-error: true
         env:
           STAGE1_KEY: ${{ steps.stage1-key.outputs.key }}
@@ -1807,7 +1887,7 @@ jobs:
       - name: Install clang-23 (native comptime)
         uses: ./.github/actions/install-clang-23
         with:
-          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          use-cache: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'schedule' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev') }}
       - name: Run skill_drift_tests
         run: |
           mkdir -p apps
@@ -1921,7 +2001,7 @@ jobs:
       - name: Install clang-23 (native comptime)
         uses: ./.github/actions/install-clang-23
         with:
-          use-cache: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          use-cache: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'schedule' && github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev') }}
       # tools/k2-stage2.sh asserts every claim of this gate itself: the build JSON, the
       # `query files=` K2 witness, the new binary's version, and a fresh app it builds and runs to
       # exit 37.
@@ -2002,22 +2082,24 @@ jobs:
           N="$RUNNER_TEMP/k2/blood-stage2"
           env BLOOD_COMPILER="$N" BLOOD_STD_STORE="$RUNNER_TEMP/k2/std-store" sh tools/query-arm64-test.sh
 
-  # Merge-base ratchet diff (std-silent-clone and lint, shadow mode by default; exit 2 errors
-  # still fail). Reuses `blood-stage1` so `lint` runs this commit's compiler on both HEAD and BASE
-  # without rebuilding Stage 1 or adding cache usage. Intentionally outside `ci-merge-gate.needs`
-  # so it stays non-required while in shadow mode.
+  # Merge-base ratchet diff (lint enforces its allowlisted rules while keeping all other rules in
+  # shadow mode; std-silent-clone stays in shadow mode; exit 2 errors still fail). Reuses
+  # `blood-stage1` so `lint` runs this commit's compiler on both HEAD and BASE without rebuilding
+  # Stage 1 or adding cache usage. Gated by `ci-merge-gate` when `scope.outputs.ratchet_diff=true`.
   ratchet-diff:
     name: ratchet-diff
     needs: [scope, stage1-build]
     if: >-
       !cancelled() && needs.stage1-build.result == 'success' && (
-        (needs.scope.result == 'success' && needs.scope.outputs.ratchet_diff == 'true') ||
+        (needs.scope.result == 'success' && needs.scope.outputs.ratchet_diff == 'true' &&
+          (github.event_name != 'schedule' || needs.scope.outputs.base_sha != '')) ||
         (github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && github.event_name == 'push')
       )
     permissions:
       contents: read
     uses: ./.github/workflows/ratchet-diff.yml
     with:
+      base_ref: ${{ needs.scope.outputs.base_sha }}
       stage1_artifact: blood-stage1
 
   # Single unique status check for `anomalyco/blood` `main` branch protection (named
@@ -2027,7 +2109,7 @@ jobs:
   # list is untrustworthy. Also runs on `merge_group` events for GitHub Merge Queue.
   ci-merge-gate:
     name: ci-merge-gate
-    needs: [check, scope, stage1-build, apps-check, compiler-build, compiler-tests, clean-room, seed-load-check, k2-stage2, skill-drift, ui-preview, everyday-bench, install-test-macos]
+    needs: [check, scope, stage1-build, apps-check, compiler-build, compiler-tests, clean-room, seed-load-check, k2-stage2, skill-drift, ui-preview, everyday-bench, install-test-macos, ratchet-diff]
     if: always() && github.repository == 'anomalyco/blood' && ((github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
@@ -2059,9 +2141,10 @@ jobs:
           UI_PREVIEW_RESULT: ${{ needs.ui-preview.result }}
           EVERYDAY_BENCH_RESULT: ${{ needs.everyday-bench.result }}
           INSTALL_TEST_MACOS_RESULT: ${{ needs.install-test-macos.result }}
+          RATCHET_DIFF_RESULT: ${{ needs.ratchet-diff.result }}
         run: |
           set -eu
-          echo "check=$CHECK_RESULT scope=$SCOPE_RESULT stage1-build=$STAGE1_BUILD_RESULT compiler=$COMPILER workspace-pkg=$WORKSPACE_PKG pr-tests=$PR_TESTS skill-drift=$SKILL_DRIFT ui-preview=$UI_PREVIEW everyday-bench=$EVERYDAY_BENCH install-test=$INSTALL_TEST clean-room=$CLEAN_ROOM seed-check=$SEED_CHECK own-full=$OWN_FULL api-diff=$API_DIFF ratchet-diff=$RATCHET_DIFF apps-check=$APPS_CHECK_RESULT compiler-build=$COMPILER_BUILD_RESULT compiler-tests=$COMPILER_TESTS_RESULT clean-room-result=$CLEAN_ROOM_RESULT seed-load-check-result=$SEED_LOAD_CHECK_RESULT k2-stage2=$K2_STAGE2_RESULT skill-drift-result=$SKILL_DRIFT_RESULT ui-preview-result=$UI_PREVIEW_RESULT everyday-bench-result=$EVERYDAY_BENCH_RESULT install-test-macos=$INSTALL_TEST_MACOS_RESULT"
+          echo "check=$CHECK_RESULT scope=$SCOPE_RESULT stage1-build=$STAGE1_BUILD_RESULT compiler=$COMPILER workspace-pkg=$WORKSPACE_PKG pr-tests=$PR_TESTS skill-drift=$SKILL_DRIFT ui-preview=$UI_PREVIEW everyday-bench=$EVERYDAY_BENCH install-test=$INSTALL_TEST clean-room=$CLEAN_ROOM seed-check=$SEED_CHECK own-full=$OWN_FULL api-diff=$API_DIFF ratchet-diff=$RATCHET_DIFF apps-check=$APPS_CHECK_RESULT compiler-build=$COMPILER_BUILD_RESULT compiler-tests=$COMPILER_TESTS_RESULT clean-room-result=$CLEAN_ROOM_RESULT seed-load-check-result=$SEED_LOAD_CHECK_RESULT k2-stage2=$K2_STAGE2_RESULT skill-drift-result=$SKILL_DRIFT_RESULT ui-preview-result=$UI_PREVIEW_RESULT everyday-bench-result=$EVERYDAY_BENCH_RESULT install-test-macos=$INSTALL_TEST_MACOS_RESULT ratchet-diff-result=$RATCHET_DIFF_RESULT"
           fail=0
           if [ "$CHECK_RESULT" != "success" ]; then
             echo "::error::check must succeed (got: $CHECK_RESULT)"
@@ -2195,6 +2278,15 @@ jobs:
             fi
           elif [ "$INSTALL_TEST_MACOS_RESULT" != "success" ] && [ "$INSTALL_TEST_MACOS_RESULT" != "skipped" ]; then
             echo "::error::install-test-macos must succeed or be skipped when out of scope (got: $INSTALL_TEST_MACOS_RESULT)"
+            fail=1
+          fi
+          if [ "$RATCHET_DIFF" = "true" ]; then
+            if [ "$RATCHET_DIFF_RESULT" != "success" ]; then
+              echo "::error::ratchet-diff must succeed when scope.outputs.ratchet_diff=true (got: $RATCHET_DIFF_RESULT)"
+              fail=1
+            fi
+          elif [ "$RATCHET_DIFF_RESULT" != "success" ] && [ "$RATCHET_DIFF_RESULT" != "skipped" ]; then
+            echo "::error::ratchet-diff must succeed or be skipped when out of scope (got: $RATCHET_DIFF_RESULT)"
             fail=1
           fi
           exit "$fail"

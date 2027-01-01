@@ -748,6 +748,103 @@ priv fn term_exit_write_bounded(fd: i32, buf: [u8], budget_ms: u64) -> i32 needs
     rc
 }
 
+/// Runs one zero-deadline, `SIGPIPE`-safe write attempt while the caller holds `te_begin(st)`.
+/// Returns bytes written (`> 0`), `-EAGAIN` when zero bytes fit, or `-errno`.
+@overflow(wrap)
+priv fn write_once_locked(
+    st: u64, fd: i32, ptr: u64, len_in: u64,
+) -> i64 needs { TermExitSigSys, TermExitAuxSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return -std.os.ENOSYS.to_i64() }
+    let len = if len_in > TE_INT64_MAX_U64 { TE_INT64_MAX_U64 } else { len_in }
+    let set = te_sigset_single(std.os.SIGPIPE)
+    let old = te_sigset_empty()
+    let dummy = te_sigset_empty()
+    let err = TermExitSigSys.pthread_sigmask(std.sys.SIG_BLOCK, set, mut old)
+    let wrote: u64 = 0
+    if err == 0 {
+        let pending = te_sigset_empty()
+        let had = TermExitSigSys.sigpending(mut pending) == 0
+            && te_sigset_has(pending, std.os.SIGPIPE)
+        let dl = te_deadline_after_ms(0)
+        let (we, ww) = te_write_until(st, fd, ptr, len, true, dl, TE_WRITE_TRANSACTION)
+        err = we
+        wrote = ww
+        te_drain_sigpipe(set, had, err == std.os.EPIPE, wrote > 0 && wrote < len)
+        let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_SETMASK, old, mut dummy)
+    }
+    if wrote > 0 {
+        wrote.to_i64()
+    } else if err == std.os.ETIMEDOUT {
+        -std.os.EAGAIN.to_i64()
+    } else {
+        let code = if err > 0 { err } else { std.os.EIO }
+        -code.to_i64()
+    }
+}
+
+/// Single non-blocking, `SIGPIPE`-safe write attempt on any POSIX descriptor (owned or unowned),
+/// transiently toggling `O_NONBLOCK` when needed and never polling for writability.
+///
+/// For non-empty writes, lazily maps the one-time `term_exit` state block (so a crash restores a
+/// transient `O_NONBLOCK` flag) and serializes with the `term_exit` transaction lock, matching
+/// [[std.os.term_exit_write_bounded]]. Empty buffers and negative descriptors return without
+/// mapping state.
+///
+/// When `fd` matches the active cleanup output descriptor, checks the sticky resume error first
+/// and then, when `expected_gen` is `.Some(g)`, verifies the monotonic resume generation still
+/// equals `g` inside the transaction before writing, without consuming
+/// [[std.os.term_exit_take_resumed]]. Unowned descriptors ignore `expected_gen`.
+///
+/// Returns `(rc, gen)`. When the transaction is acquired, `gen` is the resume generation read
+/// inside it before releasing it (so a `SIGTSTP` deferred into transaction exit advances the
+/// counter after `gen`); on empty, invalid, or failed transaction-entry early returns, `gen` is a
+/// lock-free read of the current generation (or `0` off POSIX or on state-init failure). `rc` is
+/// bytes written (`> 0`), `0` for an empty `buf`, `-std.os.EAGAIN` when zero bytes
+/// fit without blocking, `-std.os.ECANCELED` when an owned `fd` missed `expected_gen` (zero bytes
+/// written), or `-errno` on failure (`-std.os.ENOSYS` on non-POSIX targets).
+pub fn std.os.term_exit_try_write_once(
+    fd: i32, buf: [u8], expected_gen: Option<u64> = .None,
+) -> (i64, u64) needs { std.os.Libc } {
+    term_exit_try_write_once(fd, buf, expected_gen)
+}
+
+@overflow(wrap)
+priv fn term_exit_try_write_once(
+    fd: i32, buf: [u8], expected_gen: Option<u64>,
+) -> (i64, u64) needs { std.os.Libc } {
+    if !(std.os.target() is .Linux | .MacOs) { return (-std.os.ENOSYS.to_i64(), 0) }
+    let len_in = buf.len()
+    if len_in == 0 { return (0, load_resume_gen()) }
+    let ptr = rt_slice_ptr(buf)
+    if fd < 0 || ptr == 0 { return (-std.os.EBADF.to_i64(), load_resume_gen()) }
+    let (st, init_err) = te_ensure_state()
+    if st == 0 {
+        let code = if init_err > 0 { init_err } else { std.os.ENOMEM }
+        return (-code.to_i64(), 0)
+    }
+    let res: (i64, u64) = provide { TermExitSigSys, TermExitAuxSys } {
+        if !te_begin(st) {
+            return (-std.os.EINTR.to_i64(), te_ld_u64(st, TE_OFF_RESUME_GEN, .Acquire))
+        }
+        let cur_gen = te_ld_u64(st, TE_OFF_RESUME_GEN, .Acquire)
+        let rerr = te_ld_i32(st, TE_OFF_RESUME_ERR, .Acquire)
+        let stale_gen = expected_gen is .Some(want) && want != cur_gen
+        if rerr != 0 || stale_gen {
+            let s = rt_load_u64(st, TE_OFF_SLOT)
+            if s != 0 && te_cleanup_matches_fd(s, fd) {
+                te_end(st)
+                let code = if rerr != 0 { rerr } else { std.os.ECANCELED }
+                return (-code.to_i64(), cur_gen)
+            }
+        }
+        let rc = write_once_locked(st, fd, ptr, len_in)
+        te_end(st)
+        (rc, cur_gen)
+    }
+    let _ = buf.len().black_box()
+    res
+}
+
 /// Single non-blocking `SIGPIPE`-safe write when `fd` matches the active cleanup output descriptor.
 /// Returns `(rc, handled)` where `handled == 1` when handled (`-errno` on error, `-EAGAIN` on timeout).
 pub fn std.os.term_exit_write_owned_once(fd: i32, buf: [u8]) -> (i64, i32) needs { std.os.Libc } {
@@ -777,30 +874,9 @@ priv fn term_exit_write_owned_once(fd: i32, buf: [u8]) -> (i64, i32) needs { std
             te_end(st)
             return (-rerr.to_i64(), 1i32)
         }
-        let len: u64 = if len_in > TE_INT64_MAX_U64 { TE_INT64_MAX_U64 } else { len_in }
-        let set: std.sys.SigSet = te_sigset_single(std.os.SIGPIPE)
-        let old: std.sys.SigSet = te_sigset_empty()
-        let dummy: std.sys.SigSet = te_sigset_empty()
-        let err: i32 = TermExitSigSys.pthread_sigmask(std.sys.SIG_BLOCK, set, mut old)
-        let wrote: u64 = 0u64
-        if err == 0i32 {
-            let pending: std.sys.SigSet = te_sigset_empty()
-            let had: bool = TermExitSigSys.sigpending(mut pending) == 0i32 && te_sigset_has(pending, std.os.SIGPIPE)
-            let dl: i64 = te_deadline_after_ms(0i64)
-            let (we, ww): (i32, u64) = te_write_until(st, fd, ptr, len, true, dl, TE_WRITE_TRANSACTION)
-            err = we
-            wrote = ww
-            te_drain_sigpipe(set, had, err == std.os.EPIPE, wrote > 0u64 && wrote < len)
-            let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_SETMASK, old, mut dummy)
-        }
+        let rc = write_once_locked(st, fd, ptr, len_in)
         te_end(st)
-        if wrote > 0u64 {
-            (wrote.to_i64(), 1i32)
-        } else if err == std.os.ETIMEDOUT {
-            (-std.os.EAGAIN.to_i64(), 1i32)
-        } else {
-            (-(if err != 0i32 { err } else { std.os.EIO }).to_i64(), 1i32)
-        }
+        (rc, 1)
     }
     let _ = buf.len.black_box()
     res
@@ -1008,7 +1084,7 @@ priv fn term_exit_replay_resume() -> i32 needs { std.os.Libc } {
                     if cur_re != 0i32 {
                         err = cur_re
                     } else {
-                        te_st_u32(st, TE_OFF_RESUMED, 1u32, std.sync.Ordering.Release)
+                        mark_resumed(st)
                     }
                 }
                 if epipe {
@@ -1053,6 +1129,23 @@ priv fn term_exit_replay_resume() -> i32 needs { std.os.Libc } {
         te_set_errno(saved_errno)
         err
     }
+}
+
+@inline
+@overflow(wrap)
+priv fn load_resume_gen() -> u64 {
+    if !(std.os.target() is .Linux | .MacOs) { return 0 }
+    let st = te_get_state()
+    if st == 0 { return 0 }
+    te_ld_u64(st, TE_OFF_RESUME_GEN, .Acquire)
+}
+
+/// Returns the monotonic generation counter incremented alongside each completed terminal resume
+/// (`SIGTSTP`/`SIGCONT` or [[std.os.term_exit_replay_resume]]), without consuming
+/// [[std.os.term_exit_take_resumed]] or mapping state. Returns `0` while cold or off POSIX.
+@overflow(wrap)
+pub fn std.os.term_exit_resume_gen() -> u64 needs { std.os.Libc } {
+    load_resume_gen()
 }
 
 /// Consumes and returns the pending `SIGCONT` resumed flag (`1` if set, `0` otherwise).
