@@ -528,6 +528,127 @@ priv fn k2_verdict_env_for(scope: VerdictEnvScope) -> Vec<(str, str)> {
     verdict_env_from(entries.view_of(), scope, std.sys.EnvCase.host())
 }
 
+/// Path-free representation of one environment variable's value in a `.Portable` native verdict
+/// context. Variant-tagged via `bind.Pack` so empty, disabled, raw, file-digest, and tool-digest
+/// values never collide.
+@derive(Eq, bind.Pack)
+priv enum PortableEnvValue {
+    /// Set to `""` (retained for non-`BLOOD_*` variables and duplicate-shadowed `BLOOD_*` entries).
+    Empty
+    /// Explicit disable spelling on a PGO knob (`0`, `false`, `off`, `no`, or whitespace-only).
+    Disabled
+    /// Non-path semantic value packed verbatim.
+    Raw { text: str }
+    /// Full-file content digest of a resolved non-empty regular file ([[k2_cc_digest_with]]).
+    File { digest: blood.Hash }
+    /// Invoked basename (`argv[0]`), Darwin driver kind, and full-file content digest of a
+    /// resolved non-empty regular executable ([[k2_cc_digest_with]]).
+    Tool { name: str, kind: blood.emit.DarwinDriverKind, digest: blood.Hash }
+}
+
+/// Host and target inputs for normalizing [[k2_verdict_env_for]] rows into a `.Portable` native
+/// verdict context.
+priv struct PortableEnvContext {
+    priv host_os: std.os.Os
+    priv target: blood.drive_core.Target
+    priv case_mode: std.sys.EnvCase
+    priv path_env: str
+    priv darwin_shim_dir: Option<str>
+    priv memo_access: blood.emit.HostCacheAccess
+    /// Already-hashed canonical C compiler path and digest from [[verdict_context_in]], avoiding a
+    /// second full-file hash of `BLOOD_CC` on a cold read-only cache.
+    priv resolved_cc: Option<(str, blood.Hash)> = .None
+}
+
+priv fn portable_env_realm_active(realm: PortableEnvRealm, env: PortableEnvContext) -> bool {
+    match realm {
+        .Apple => env.host_os is .MacOs || env.darwin_shim_dir is .Some || env.target.obj_format() is .MachO
+        .Android => env.target.is_android()
+        .Musl => env.target.is_musl()
+        .Windows => env.host_os is .Windows || env.target.is_coff()
+    }
+}
+
+/// Canonicalize `path` and return its full-file content digest via [[k2_cc_digest_with]], failing
+/// closed on empty, missing, dangling, unreadable, directory, FIFO/special, zero-byte, or changing
+/// files. Writes no memo when `memo_access` is `.ReadOnly`.
+priv fn portable_file_digest(
+    path: str,
+    memo_access: blood.emit.HostCacheAccess,
+) -> Option<blood.Hash> needs { std.os.Libc } {
+    if path == "" { return .None }
+    let canon = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.resolve(path)).ok()
+    } ?? return .None
+    k2_cc_digest_with(canon, memo_access is .ReadWrite)
+}
+
+@derive(Copy, Eq)
+priv enum PortableToolLookup {
+    CcDriver
+    PathOnly
+}
+
+priv fn portable_tool_value(
+    raw: str,
+    lookup: PortableToolLookup,
+    env: PortableEnvContext,
+) -> Option<PortableEnvValue> needs { std.os.Libc } {
+    let .Ok(name) = (try std.path.file_name_in(std.path.host_flavor(), raw)) else { return .None }
+    let (extra, shim_dir): (Vec<str>, Option<str>) = match lookup {
+        .CcDriver => (
+            if blood.drive_core.host_path_style() is .Windows { blood.drive_core.windows_llvm_dirs() } else { [] },
+            env.darwin_shim_dir.clone(),
+        )
+        .PathOnly => ([], .None)
+    }
+    let (resolved, kind) = resolve_cc_driver_in(raw, env.path_env, extra, shim_dir) ?? return .None
+    let digest = if env.resolved_cc is .Some((known_path, known_digest)) && resolved == known_path {
+        known_digest
+    } else {
+        portable_file_digest(resolved, env.memo_access) ?? return .None
+    }
+    .Some(.Tool { name, kind, digest })
+}
+
+/// Normalize canonically ordered `rows` from [[verdict_env_from]] (`.Native`) for a `.Portable`
+/// native verdict context: replaces single-file and executable path overrides with full-file
+/// content digests, omits inactive realm-gated directory/SDK overrides, preserves duplicate-key
+/// order and set-empty entries, and returns `.None` (fail closed) on any unresolvable, non-regular,
+/// unreadable, active opaque, or `BLOOD_PGO_GENERATE` entry.
+priv fn portable_verdict_env_from(
+    rows: [(str, str)],
+    env: PortableEnvContext,
+) -> Option<Vec<(str, PortableEnvValue)>> needs { std.os.Libc } {
+    let out: Vec<(str, PortableEnvValue)> = Vec.with_capacity(rows.len())
+    for (key, val) in rows {
+        let kind = portable_env_kind(key, env.case_mode)
+        if kind is .OpaqueWhen(realm) && !portable_env_realm_active(realm, env) { continue }
+        if val == "" {
+            out.push((key.clone(), .Empty))
+            continue
+        }
+        let encoded: PortableEnvValue = match kind {
+            .Raw => .Raw { text: val.clone() }
+            .CcDriver => portable_tool_value(val, .CcDriver, env) ?? return .None
+            .Executable => portable_tool_value(val, .PathOnly, env) ?? return .None
+            .File => .File { digest: portable_file_digest(val.trim(), env.memo_access) ?? return .None }
+            .PgoUse => match blood.drive_core.pgo_mode_from("", val) {
+                .Off => .Disabled
+                .Use { profdata } => .File { digest: portable_file_digest(profdata, env.memo_access) ?? return .None }
+                .Generate => return .None
+            }
+            .PgoGenerate => match blood.drive_core.pgo_mode_from(val, "") {
+                .Off => .Disabled
+                .Generate | .Use => return .None
+            }
+            .Opaque | .OpaqueWhen => return .None
+        }
+        out.push((key.clone(), move encoded))
+    }
+    .Some(out)
+}
+
 @derive(Copy, Eq, bind.Pack)
 struct K2CcGeneration {
     dev: u64
@@ -838,7 +959,9 @@ fn k2_verdict_context_with_hw(identity: blood.emit.BinaryIdentity, library: bloo
 }
 
 /// Like [[k2_verdict_context_with_hw]], with an explicit Darwin shim directory (`.None` skips
-/// Darwin shim classification) for hermetic cross-host testing.
+/// Darwin shim classification) for hermetic cross-host testing. In `.Portable` mode, native
+/// environment rows pass through [[portable_verdict_env_from]] (returning `.None` when any
+/// path-bearing override cannot be digested or is an active opaque directory/prefix override).
 priv fn verdict_context_in(
     identity: blood.emit.BinaryIdentity,
     library: blood.Hash,
@@ -862,14 +985,29 @@ priv fn verdict_context_in(
     if is_portable { out.push(1u8) }
     k2_verdict_pack_common(mut out, identity, library, p, opts.direct)
     bind.Pack.pack(target, mut out.items)
-    bind.Pack.pack(k2_verdict_env_for(.Native), mut out.items)
-    if !is_portable {
+    let memo_access: blood.emit.HostCacheAccess = if opts.write_memo { .ReadWrite } else { .ReadOnly }
+    let raw_env = k2_verdict_env_for(.Native)
+    if is_portable {
+        let env_context = PortableEnvContext {
+            host_os: std.os.target(),
+            target: parsed_target,
+            case_mode: std.sys.EnvCase.host(),
+            path_env: blood.drive_core.env_text("PATH"),
+            darwin_shim_dir: darwin_shim_dir.clone(),
+            memo_access,
+            resolved_cc: .Some((resolved_cc.clone(), cc_digest)),
+        }
+        let .Some(portable_env) = portable_verdict_env_from(raw_env.view_of(), env_context) else {
+            return .None
+        }
+        bind.Pack.pack(portable_env, mut out.items)
+    } else {
+        bind.Pack.pack(raw_env, mut out.items)
         bind.Pack.pack(cc, mut out.items)
         bind.Pack.pack(resolved_cc, mut out.items)
     }
     bind.Pack.pack(cc_digest, mut out.items)
     bind.Pack.pack(driver_kind, mut out.items)
-    let memo_access: blood.emit.HostCacheAccess = if opts.write_memo { .ReadWrite } else { .ReadOnly }
     if is_portable {
         // Reuse the actual emission toolchain identity (covers `BLOOD_TEST_CC` and
         // `BLOOD_RELEASE_CC`, installed libLLVM bytes + recipe, verified default clang config,
