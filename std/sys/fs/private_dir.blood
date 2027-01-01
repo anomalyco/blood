@@ -1,0 +1,316 @@
+/// Pinned, owner-only (`0700`) POSIX directory handle over [[std.os.DirFd]].
+///
+/// Operations open, inspect, read, atomically replace, lock, and unlink single leaf entries
+/// relative to the pinned descriptor with `O_NOFOLLOW` (and `O_NONBLOCK` on reads and locks),
+/// without exposing `std.os.Libc` to callers. Every operation except [[std.sys.PrivateDir.close]]
+/// requires [[std.sys.SystemFs]] on Linux or macOS and fails closed with `ENOSYS` on Windows, Wasm,
+/// and virtual, simulated, or narrowed [[std.sys.Fs]] layers.
+namespace std.sys
+
+/// Maximum byte length of a single POSIX leaf entry (`NAME_MAX`).
+priv const PRIVATE_DIR_NAME_MAX: u64 = 255
+
+/// Bounded retry count when creating an exclusive sibling temp file hits `EEXIST`.
+priv const PRIVATE_DIR_TEMP_ATTEMPTS: u64 = 16
+
+/// POSIX `S_IFMT` file-type mask inside `Stat.mode`.
+priv const PRIVATE_DIR_MODE_TYPE_MASK: u16 = 0o170000
+
+/// POSIX `S_IFDIR` directory type bits inside `Stat.mode`.
+priv const PRIVATE_DIR_MODE_DIR: u16 = 0o040000
+
+/// POSIX `S_IFREG` regular-file type bits inside `Stat.mode`.
+priv const PRIVATE_DIR_MODE_REG: u16 = 0o100000
+
+/// Group and other permission bits disallowed on private directories and files.
+priv const PRIVATE_DIR_MODE_GROUP_OTHER: u16 = 0o077
+
+/// Linear handle to a pinned, owner-only (`0700`) POSIX directory.
+///
+/// Release with [[std.sys.PrivateDir.close]].
+pub linear struct PrivateDir {
+    priv dir: std.os.DirFd,
+    priv euid: u32,
+}
+
+/// Rejects non-POSIX targets and any virtual, simulated, or narrowed [[std.sys.Fs]] layer by
+/// reusing [[std.sys.allows_native_watch]], backed by the sealed `SystemFs`-only token that
+/// `..`-forwarding layers do not inherit.
+priv fn private_dir_require_native(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux | .MacOs) || !std.sys.allows_native_watch() {
+        fail std.sys.io_of(std.os.ENOSYS, path)
+    }
+}
+
+/// Rejects empty and NUL-containing directory paths before calling the OS.
+priv fn private_dir_check_path(path: str) fails { std.sys.IoError } {
+    if path.is_empty() || std.text.find_byte_in(path, 0, path.len(), 0) < path.len() {
+        fail std.sys.io(.Invalid, path)
+    }
+}
+
+/// Rejects empty, oversized, `.`, `..`, separator-containing, and NUL-containing leaf names.
+priv fn private_dir_check_leaf(name: str) fails { std.sys.IoError } {
+    let n = name.len()
+    if n == 0 || n > PRIVATE_DIR_NAME_MAX || name == "." || name == ".." {
+        fail std.sys.io_of(std.os.EINVAL, name)
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == 0u8 {
+            fail std.sys.io_of(std.os.EINVAL, name)
+        }
+    }
+}
+
+/// Runs `fstat(2)` on an open POSIX descriptor and maps it through [[std.sys.stat_meta]].
+priv fn private_dir_fstat_raw(raw: i32, label: str) -> std.sys.Stat
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux | .MacOs) {
+        fail std.sys.io_of(std.os.ENOSYS, label)
+    }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    try {
+        let _ = std.os.Libc.fstat(raw, mut st)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, label),
+    }
+    std.sys.stat_meta(st)
+}
+
+/// Verifies `st` names a single-link, owner-only regular file owned by `euid`.
+priv fn private_dir_check_regular(st: std.sys.Stat, euid: u32, name: str)
+    fails { std.sys.IoError } {
+    let fmt = st.mode & PRIVATE_DIR_MODE_TYPE_MASK
+    if fmt == PRIVATE_DIR_MODE_DIR {
+        fail std.sys.io(.IsDir, name)
+    }
+    if fmt != PRIVATE_DIR_MODE_REG {
+        fail std.sys.io(.Invalid, name)
+    }
+    let .Some(uid) = st.uid else {
+        fail std.sys.io(.Denied, name)
+    }
+    if uid != euid || (st.mode & PRIVATE_DIR_MODE_GROUP_OTHER) != 0 || st.nlink != 1 {
+        fail std.sys.io(.Denied, name)
+    }
+}
+
+/// Opens an existing owner-only directory at `path` without following a final symlink.
+///
+/// Trailing slashes are stripped (preserving `/`) so a symlink-to-directory cannot slip past
+/// `O_NOFOLLOW`. Fails `Invalid` on an empty or NUL-containing `path`, `Other { code: ELOOP }` (or
+/// `NotDir` on kernels returning `ENOTDIR` for `O_DIRECTORY | O_NOFOLLOW`) on a symlink, `NotDir`
+/// if `path` is not a directory, `Denied` if the directory is not owned by
+/// [[std.os.current_euid]] or has any `0o077` permission bit set, and `ENOSYS` off Linux/macOS or
+/// outside [[std.sys.SystemFs]].
+pub fn PrivateDir.open(path: str) -> PrivateDir
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir_require_native(path)?
+    private_dir_check_path(path)?
+    let .Some(euid) = std.os.current_euid() else {
+        fail std.sys.io_of(std.os.ENOSYS, path)
+    }
+    let end = std.path.trim_slashes(path)
+    let dir = try {
+        provide { std.os.Libc } {
+            if end == 0 {
+                std.os.DirFd.open_dir_nofollow("/")?
+            } else if end == path.len() {
+                std.os.DirFd.open_dir_nofollow(path)?
+            } else {
+                let raw_path: [u8] = path
+                std.os.DirFd.open_dir_nofollow_bytes(raw_path[0..end])?
+            }
+        }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        provide { std.os.Libc } { private_dir_fstat_raw(dir.raw_fd(), path)? }
+    }
+    let st = match st_res {
+        .Ok(meta) => meta,
+        .Err(err) => {
+            provide { std.os.Libc } { std.os.DirFd.close_quiet(move dir) }
+            fail err
+        },
+    }
+    if (st.mode & PRIVATE_DIR_MODE_TYPE_MASK) != PRIVATE_DIR_MODE_DIR {
+        provide { std.os.Libc } { std.os.DirFd.close_quiet(move dir) }
+        fail std.sys.io(.NotDir, path)
+    }
+    let .Some(uid) = st.uid else {
+        provide { std.os.Libc } { std.os.DirFd.close_quiet(move dir) }
+        fail std.sys.io(.Denied, path)
+    }
+    if uid != euid || (st.mode & PRIVATE_DIR_MODE_GROUP_OTHER) != 0 {
+        provide { std.os.Libc } { std.os.DirFd.close_quiet(move dir) }
+        fail std.sys.io(.Denied, path)
+    }
+    PrivateDir { dir: move dir, euid }
+}
+
+/// Creates `path` with mode `0o700` if absent, then opens and verifies it with
+/// [[std.sys.PrivateDir.open]].
+///
+/// The caller must ensure the parent directory already exists and is trusted. An existing symlink
+/// at `path` causes directory creation to report `Exists` and is then rejected by `open` via
+/// `O_NOFOLLOW`.
+pub fn PrivateDir.open_or_create(path: str) -> PrivateDir
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir_require_native(path)?
+    private_dir_check_path(path)?
+    match try std.sys.Fs.create_dir_mode(path, 0o700u32) {
+        .Ok => (),
+        .Err(err) => if !(err.kind is .Exists) { fail err },
+    }
+    PrivateDir.open(path)?
+}
+
+/// Returns metadata for leaf `name` under `d` without following a symlink (`AT_SYMLINK_NOFOLLOW`).
+pub fn PrivateDir.stat(d: PrivateDir, name: str) -> std.sys.Stat
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir_require_native(name)?
+    private_dir_check_leaf(name)?
+    let st = try {
+        provide { std.os.Libc } { d.dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, name),
+    }
+    std.sys.stat_meta(st)
+}
+
+/// Reads leaf `name` under `d` up to `max_bytes`, requiring a single-link, owner-only regular file.
+///
+/// Opens with `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`, checks `fstat(2)` for a regular
+/// file (`IsDir` for directories, `Invalid` for FIFOs, sockets, and devices), matching owner UID,
+/// no `0o077` permission bits, and `nlink == 1` (`Denied` otherwise), then delegates to
+/// [[std.sys.Fs.read_regular_bounded_fd]]. Always closes the opened descriptor before returning.
+pub fn PrivateDir.read_regular_bounded(
+    d: PrivateDir,
+    name: str,
+    max_bytes: u64,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir_require_native(name)?
+    private_dir_check_leaf(name)?
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = try {
+        provide { std.os.Libc } { d.dir.open_at_bytes(name, flags, 0u32)? }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, name),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = provide { std.os.Libc } { private_dir_fstat_raw(fd.borrow().raw_fd(), name)? }
+    private_dir_check_regular(st, d.euid, name)?
+    match try std.sys.Fs.read_regular_bounded_fd(fd, max_bytes) {
+        .Ok(bytes) => bytes,
+        .Err(err) => fail err.with_path(name),
+    }
+}
+
+/// Atomically replaces leaf `name` under `d` with `bytes` using an exclusive `0o600` sibling temp
+/// file (masked by the process `umask`) and `renameat(2)`.
+///
+/// Retries up to 16 seeded temp names on `EEXIST`. Checks the `close(2)` result before renaming,
+/// and removes the temp file on any write, close, or rename failure.
+pub fn PrivateDir.write_atomic(d: PrivateDir, name: str, bytes: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir_require_native(name)?
+    private_dir_check_leaf(name)?
+    let (pid, seed) = std.sys.Fs.temp_seed(name)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    for attempt in 0..PRIVATE_DIR_TEMP_ATTEMPTS {
+        let tmp = std.os.temp_name("", name, pid, std.u64.wrapping_add(seed, attempt))
+        let opened: Result<std.os.Fd, std.os.Errno> = try {
+            provide { std.os.Libc } { d.dir.open_at_bytes(tmp, flags, 0o600u32)? }
+        }
+        let fd = match move opened {
+            .Ok(handle) => handle,
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EEXIST { continue }
+                fail std.sys.io_of(code, name)
+            },
+        }
+        match try std.sys.Fs.write_all(fd, bytes) {
+            .Ok => (),
+            .Err(err) => {
+                provide { std.os.Libc } {
+                    std.os.close_quiet(move fd)
+                    d.dir.unlink_at(tmp, 0) ?? ()
+                }
+                fail err.with_path(name)
+            },
+        }
+        let closed: Result<(), std.os.Errno> = try {
+            provide { std.os.Libc } { std.os.close(move fd)? }
+        }
+        if closed is .Err(std.os.Errno { code }) {
+            provide { std.os.Libc } { d.dir.unlink_at(tmp, 0) ?? () }
+            fail std.sys.io_of(code, name)
+        }
+        let renamed: Result<(), std.os.Errno> = try {
+            provide { std.os.Libc } { d.dir.rename_at_bytes(tmp, d.dir, name)? }
+        }
+        if renamed is .Err(std.os.Errno { code }) {
+            provide { std.os.Libc } { d.dir.unlink_at(tmp, 0) ?? () }
+            fail std.sys.io_of(code, name)
+        }
+        return
+    }
+    fail std.sys.io_of(std.os.EEXIST, name)
+}
+
+/// Attempts a non-blocking exclusive advisory lock on leaf `name` under `d`, creating it with mode
+/// `0o600` if absent.
+///
+/// Opens with `O_RDWR | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`, verifies the opened file
+/// is a single-link, owner-only regular file owned by the directory's owner UID, and locks it via
+/// [[std.sys.Fs.lock]]. Returns `.None` on `WouldBlock` (closing the descriptor) and `.Some(lock)`
+/// on success; release the returned guard with [[std.sys.Fs.Lock.release]].
+pub fn PrivateDir.try_lock(d: PrivateDir, name: str) -> Option<Fs.Lock>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir_require_native(name)?
+    private_dir_check_leaf(name)?
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = try {
+        provide { std.os.Libc } { d.dir.open_at_bytes(name, flags, 0o600u32)? }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, name),
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = provide { std.os.Libc } { private_dir_fstat_raw(fd.borrow().raw_fd(), name)? }
+    private_dir_check_regular(st, d.euid, name)?
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok => .Some(Fs.Lock { fd: move fd }),
+        .Err(err) => {
+            if err.kind is .WouldBlock {
+                std.sys.Fs.close_quiet(move fd)
+                .None
+            } else {
+                fail err.with_path(name)
+            }
+        },
+    }
+}
+
+/// Unlinks non-directory leaf `name` under `d` without following symlinks (`unlinkat(2)` with `0`).
+pub fn PrivateDir.unlink(d: PrivateDir, name: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_dir_require_native(name)?
+    private_dir_check_leaf(name)?
+    try {
+        provide { std.os.Libc } { d.dir.unlink_at(name, 0)? }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, name),
+    }
+}
+
+/// Closes the pinned directory descriptor, ignoring any secondary `close(2)` error.
+///
+/// Works even inside a narrowed or virtual [[std.sys.Fs]] layer so a linear handle can always be
+/// released during cleanup.
+pub fn PrivateDir.close(move d: PrivateDir) {
+    let PrivateDir { dir, euid: _ } = move d
+    provide { std.os.Libc } { std.os.DirFd.close_quiet(move dir) }
+}
