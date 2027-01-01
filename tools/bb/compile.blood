@@ -529,57 +529,127 @@ priv fn cache_enabled(c: Config) -> bool {
     c.cache_dir.len() > 0 && !c.verify.each && !c.verify.gates && !pgo_active(c)
 }
 
+priv const CACHE_MAGIC: [u8; 4] = [0x42, 0x42, 0x43, 0x33]
+priv const CACHE_FRAME_VERSION: u32 = 3
+priv const CACHE_DIR_VERSION: str = "v3"
+priv const CACHE_FILE_MODE: u32 = 0o600
+priv const CACHE_FILE_FORBIDDEN_MODE: u16 = 0o077
+priv const MAX_CACHE_ENTRY_BYTES: u64 = 268_435_456 // 256 MiB
+
 @derive(Copy, Eq)
 priv enum CacheKind {
     Object,
     Fragment,
 }
 
+priv struct CacheSlot {
+    bucket: str,
+    path: str,
+}
+
 priv fn cache_entry_paths(cache_dir: str, kind: CacheKind, key: str, ext: str) -> (str, str) {
     let prefix = dup_slice(key, 0, 2)
-    let v2_dir = join_path(cache_dir, "v2")
+    let v3_dir = join_path(cache_dir, CACHE_DIR_VERSION)
     let bucket = match kind {
-        .Object => join_path(v2_dir, prefix),
-        .Fragment => join_path(join_path(v2_dir, "frag"), prefix),
+        .Object => join_path(v3_dir, prefix),
+        .Fragment => join_path(join_path(v3_dir, "frag"), prefix),
     }
     let path = join_path(bucket, "$key.$ext")
     (bucket, path)
 }
 
-priv fn cache_lookup(cache_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
-    try {
-        let data = std.sys.Fs.read(cache_path)?
-        Option<Vec<u8>>.Some(move data)
-    } catch {
-        std.sys.IoError { kind, path: p } => {
-            if kind == .NotFound {
-                Option<Vec<u8>>.None
-            } else {
-                fail Error { msg: "cannot read cache entry $p: ${kind.message()}", code: 1 }
+priv fn cache_slot(cache_dir: str, kind: CacheKind, key: str, ext: str) -> CacheSlot {
+    let (bucket, path) = cache_entry_paths(cache_dir, kind, key, ext)
+    CacheSlot { bucket, path }
+}
+
+priv fn cache_decode_frame(raw: [u8], cache_path: str) -> Vec<u8> fails { Error } {
+    match try backend.ir.FrameReader.open(raw, CACHE_MAGIC, CACHE_FRAME_VERSION, 0, "cache entry") {
+        .Ok(_) => {}
+        .Err(e) => fail Error { msg: "invalid cache entry $cache_path: ${e.msg}", code: 1 },
+    }
+    let payload_len = raw.len() - backend.ir.FRAME_HEADER_LEN
+    let out = Vec.with_capacity<u8>(payload_len)
+    if payload_len > 0 {
+        out.push_bytes(raw[backend.ir.FRAME_HEADER_LEN..raw.len()])
+    }
+    out
+}
+
+priv fn cache_lookup(slot: CacheSlot) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let op = std.path.OsPath.from_str(slot.path)
+    let fd = match try std.sys.Fs.open_os(op, .ReadNonBlockNoFollow) {
+        .Ok(f) => f,
+        .Err(e) => {
+            if e.kind == .NotFound {
+                return Option<Vec<u8>>.None
+            }
+            fail Error { msg: "cannot open cache entry ${slot.path}: ${e.kind.message()}", code: 1 }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s,
+        .Err(e) => fail Error { msg: "cannot stat cache entry ${slot.path}: ${e.kind.message()}", code: 1 },
+    }
+    if st.kind != .File {
+        fail Error { msg: "cache entry ${slot.path} is not a regular file", code: 1 }
+    }
+    if !(std.os.target() is .Windows) && st.mode != 0 && (st.mode & CACHE_FILE_FORBIDDEN_MODE) != 0 {
+        fail Error { msg: "cache entry ${slot.path} has overly permissive mode", code: 1 }
+    }
+    if st.len > MAX_CACHE_ENTRY_BYTES {
+        fail Error { msg: "cache entry ${slot.path} exceeds maximum size ($MAX_CACHE_ENTRY_BYTES bytes)", code: 1 }
+    }
+    let raw = match try std.sys.Fs.read_regular_bounded_fd(fd, MAX_CACHE_ENTRY_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => fail Error { msg: "cannot read cache entry ${slot.path}: ${e.kind.message()}", code: 1 },
+    }
+    let payload = cache_decode_frame(raw.view_of(), slot.path)?
+    Option<Vec<u8>>.Some(move payload)
+}
+
+priv fn cache_write_atomic_private(cache_path: str, framed: [u8]) needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.stat_os(std.path.OsPath.from_str(cache_path)) {
+        .Ok(st) => {
+            if st.kind != .File {
+                fail Error { msg: "cache entry $cache_path is not a regular file", code: 1 }
+            }
+        }
+        .Err(e) => {
+            if e.kind != .NotFound {
+                fail Error { msg: "cannot stat cache entry $cache_path: ${e.kind.message()}", code: 1 }
             }
         }
     }
+    let wr = try std.sys.Fs.write_atomic(cache_path, framed, file_mode: .Some(CACHE_FILE_MODE))
+    if wr is .Err(e) {
+        fail Error { msg: "cannot write cache entry $cache_path: ${e.kind.message()}", code: 1 }
+    }
 }
 
-priv fn cache_store(bucket_dir: str, cache_path: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
+priv fn cache_store(slot: CacheSlot, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    if data.len() > MAX_CACHE_ENTRY_BYTES - backend.ir.FRAME_HEADER_LEN {
+        return
+    }
     try {
-        std.sys.Fs.make_dir_all(bucket_dir)?
+        std.sys.Fs.make_dir_all(slot.bucket)?
     } catch {
         std.sys.IoError { kind, path: p } => {
             // Tolerate concurrent directory creation across parallel workers;
-            // if a non-directory stands at bucket_dir, write_atomic fails loudly.
+            // if a non-directory stands at slot.bucket, the atomic write fails loudly.
             if kind != .Exists {
                 fail Error { msg: "cannot create cache directory $p: ${kind.message()}", code: 1 }
             }
         }
     }
-    try {
-        std.sys.Fs.write_atomic(cache_path, data)?
-    } catch {
-        std.sys.IoError { kind, path: p } => {
-            fail Error { msg: "cannot write cache entry $p: ${kind.message()}", code: 1 }
-        }
+    let w = backend.ir.FrameWriter.begin(CACHE_MAGIC, CACHE_FRAME_VERSION, 0, data.len())
+    w.push_raw(data)
+    let framed = match try w.finish() {
+        .Ok(b) => b,
+        .Err(e) => fail Error { msg: "cannot encode cache entry ${slot.path}: ${e.msg}", code: 1 },
     }
+    cache_write_atomic_private(slot.path, framed.view_of())?
 }
 
 priv fn print_opt_stats(os: backend.opt.Stats) needs { std.sys.Stdio } {
@@ -1806,17 +1876,27 @@ priv fn finish_write_timed(mut acc: PhaseAcc, timed: bool, t0: u64) needs { std.
     record_phase_span(mut acc, "write", t0, t1, 1)
 }
 
-priv fn write_object_timed(out_path: str, data: [u8], cache_bucket: str, cache_path: str, timed: bool, mut acc: PhaseAcc) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+@derive(Copy, Eq)
+priv enum OutWrite {
+    Direct,
+    Atomic,
+}
+
+priv fn write_object_timed(out_path: str, data: [u8], cache: Option<CacheSlot>, timed: bool, mut acc: PhaseAcc, mode: OutWrite = .Atomic) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     ensure_parent(out_path)?
     let t0: u64 = if timed { std.sys.Clock.now() } else { 0 }
-    write_bytes(out_path, data)?
-    if cache_path.len() > 0 {
-        cache_store(cache_bucket, cache_path, data)?
+    if mode == .Atomic {
+        write_bytes_atomic(out_path, data)?
+    } else {
+        write_bytes(out_path, data)?
+    }
+    if cache is .Some(slot) {
+        cache_store(slot, data)?
     }
     finish_write_timed(mut acc, timed, t0)
 }
 
-priv fn compile_one(src_path: str, out_path: str, c: Config, mut acc: PhaseAcc) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { Error } {
+priv fn compile_one(src_path: str, out_path: str, c: Config, mut acc: PhaseAcc, mode: OutWrite = .Atomic) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { Error } {
     let timed = timing_mode(c) != .Off
     let t_import0: u64 = if timed { std.sys.Clock.now() } else { 0 }
     let raw = read_bytes(src_path)?
@@ -1825,25 +1905,23 @@ priv fn compile_one(src_path: str, out_path: str, c: Config, mut acc: PhaseAcc) 
     let imp = to_object_import_options(c)
     let pgo_on = pgo_active(c)
     let use_cache = cache_enabled(c)
-    let cache_bucket: str = ""
-    let cache_path: str = ""
+    let cache_opt: Option<CacheSlot> = .None
     if use_cache {
         let exe_digest = ensure_exe_digest(mut acc)?
         let key = cache_key_hex(exe_digest, dopts, imp, kind, raw.view_of())
-        let (bucket, path) = cache_entry_paths(c.cache_dir, .Object, key, "o")
-        cache_bucket = move bucket
-        cache_path = move path
-        let hit = cache_lookup(cache_path)?
+        let slot = cache_slot(c.cache_dir, .Object, key, "o")
+        let hit = cache_lookup(slot)?
         if hit is .Some(cached) {
             if timed {
                 let t_imp1 = std.sys.Clock.now()
                 acc.import_ns += phase_elapsed(t_import0, t_imp1)
                 record_phase_span(mut acc, "import", t_import0, t_imp1, 1)
             }
-            write_object_timed(out_path, cached.view_of(), "", "", timed, mut acc)?
+            write_object_timed(out_path, cached.view_of(), .None, timed, mut acc, mode)?
             if c.report.stats { std.sys.Stdio.eprintln("cache=hit") }
             return
         }
+        cache_opt = .Some(move slot)
     }
     let want_mode1 = can_use_mode1(c, dopts)
     let m = load_prepared_bytes(src_path, move raw, kind, dopts, imp)?
@@ -1858,7 +1936,7 @@ priv fn compile_one(src_path: str, out_path: str, c: Config, mut acc: PhaseAcc) 
     } else {
         compile_prepared_serial(mut m, c, dopts, pgo_stage, mut acc)?
     }
-    write_object_timed(out_path, bytes.view_of(), cache_bucket, cache_path, timed, mut acc)?
+    write_object_timed(out_path, bytes.view_of(), cache_opt, timed, mut acc, mode)?
     if use_cache && c.report.stats {
         std.sys.Stdio.eprintln("cache=miss")
     }
@@ -1934,7 +2012,7 @@ priv fn cmd_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     if output.len() == 0 {
         fail Error { msg: "usage: bb compile <in> -o <out.o> [flags] (missing -o)", code: 2 }
     }
-    compile_one(input, output, cfg, mut acc)?
+    compile_one(input, output, cfg, mut acc, .Direct)?
     if cfg.report.time_phases { print_phase_times(acc) }
     write_profile_outputs(cfg, acc)?
     if cfg.diff_opt {

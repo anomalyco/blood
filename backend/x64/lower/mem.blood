@@ -1,6 +1,6 @@
 namespace backend.x64
 
-// Memory, zero-store coalescing, RMW, and bulk memory-op instruction lowering.
+// Memory, zero-store and vector-copy coalescing, RMW, and bulk memory-op instruction lowering.
 
 /// True when `m.globals[gi]` is a defined, non-interposable, relocation-free, non-TLS readonly
 /// global of at least `nbytes` bytes that can be addressed directly via RIP-relative `vmovdqu`.
@@ -52,12 +52,12 @@ priv fn x64_lo_coalesce_zero_stores(m: backend.ir.Module, mut lc: X64LowerState,
     let lo = o1.to_i64() + inst.c.to_i32().to_i64()
     let hi = lo + z0.to_i64()
     let bvr = if dst_slot == backend.ir.NONE { x64_lo_vr(lc, b0) } else { backend.codegen.VReg.none() }
-    let min_off: i64 = if dst_slot != backend.ir.NONE { 0 } else { -1_000_000_000 }
+    let min_off: i64 = if dst_slot != backend.ir.NONE { 0 } else { -X64_PTR_OFF_MAX }
     let max_off: i64 = if dst_slot != backend.ir.NONE {
         let sidx = dst_slot.to_u64()
         let sz: i64 = if sidx >= f.slots.len() || f.slots[sidx].dead { 0 } else { f.slots[sidx].size.to_i64() }
-        if sz < 1_000_000_000 { sz } else { 1_000_000_000 }
-    } else { 1_000_000_000 }
+        if sz < X64_PTR_OFF_MAX { sz } else { X64_PTR_OFF_MAX }
+    } else { X64_PTR_OFF_MAX }
     // `is_tls_off` values hold a raw `%fs:`-relative TPOFF, not a linear address; `InlineMemset` emits no `%fs:` prefix.
     if dst_slot == backend.ir.NONE && (bvr.is_none() || x64_lo_is_tls_off(lc, dv0) || x64_lo_is_tls_off(lc, b0) || !inst.is_mem_droppable()) { return false }
     if lo < min_off || hi > max_off { return false }
@@ -115,6 +115,266 @@ priv fn x64_lo_coalesce_zero_stores(m: backend.ir.Module, mut lc: X64LowerState,
     lc.op_scratch.clear()
     if dst_slot == backend.ir.NONE { lc.op_scratch.push(backend.codegen.Operand.use_reg(bvr)) }
     x64_lo_emit_scratch(mut lc, .InlineMemset { len: span.to_u32(), use_ymm, zero: true, dst_off: lo.to_i32(), dst_slot }, 0, 0)
+    true
+}
+
+@derive(Copy, Eq, Show)
+priv enum PtrRoot {
+    Stack(u32),
+    Global(u32),
+    NoAliasParam(u32),
+    ByvalParam(u32),
+    Param(u32),
+    Other(u32),
+}
+
+priv fn x64_lo_ptr_root(m: backend.ir.Module, f: backend.ir.Func, ptr: backend.ir.Val, init_off: i64) -> (PtrRoot, i64) {
+    if init_off < -4_000_000_000 || init_off > 4_000_000_000 {
+        return (.Other(ptr.id), init_off)
+    }
+    let cur = ptr
+    let total = init_off
+    let steps: u64 = 0
+    while steps < 8 {
+        steps += 1
+        if cur.is_none() || cur.idx() >= f.val_def.len() { break }
+        let d = f.val_def[cur.idx()]
+        if d.kind == .Param {
+            if !f.entry.is_none() && d.owner == f.entry.id {
+                let pi = d.idx.to_u64()
+                let si = f.sig.idx()
+                if si < m.sigs.len() && pi < m.sigs[si].params.len() {
+                    let attrs = m.sigs[si].params[pi].attrs
+                    if (attrs & backend.ir.PATTR_BYVAL) != 0 {
+                        return (.ByvalParam(d.idx.to_u32()), total)
+                    }
+                    if (attrs & backend.ir.PATTR_NOALIAS) != 0 {
+                        return (.NoAliasParam(d.idx.to_u32()), total)
+                    }
+                }
+                return (.Param(d.idx.to_u32()), total)
+            }
+            break
+        }
+        if d.kind != .Inst { break }
+        let inst = f.insts[d.owner.to_u64()]
+        if inst.res != cur.id || inst.res2 != backend.ir.NONE { break }
+        match inst.op {
+            .StackAddr | .GlobalAddr => {
+                let next = total + inst.b.to_i32().to_i64()
+                if !x64_lo_ptr_off_ok(next) { break }
+                let root: PtrRoot = if inst.op == .StackAddr { .Stack(inst.a) } else { .Global(inst.a) }
+                return (root, next)
+            }
+            .Copy => {
+                if inst.a == backend.ir.NONE { break }
+                cur = backend.ir.Val { id: inst.a }
+            }
+            .PtrAdd => {
+                let .Some((base, next)) = x64_lo_ptradd_const_hop(f, inst, total) else { break }
+                total = next
+                cur = base
+            }
+            _ => break,
+        }
+    }
+    (.Other(cur.id), total)
+}
+
+priv fn x64_lo_stack_in_bounds(f: backend.ir.Func, slot: u32, off: i64, len_i: i64) -> bool {
+    let si = slot.to_u64()
+    si < f.slots.len() && off >= 0 && off + len_i <= f.slots[si].size.to_i64()
+}
+
+priv fn x64_lo_byval_in_bounds(m: backend.ir.Module, f: backend.ir.Func, param_idx: u32, off: i64, len_i: i64) -> bool {
+    let si = f.sig.idx()
+    if si >= m.sigs.len() { return false }
+    let pi = param_idx.to_u64()
+    if pi >= m.sigs[si].params.len() { return false }
+    let p = m.sigs[si].params[pi]
+    (p.attrs & backend.ir.PATTR_BYVAL) != 0 && off >= 0 && off + len_i <= p.byval_size.to_i64()
+}
+
+priv fn x64_lo_ptrs_disjoint(
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    dst_ptr: backend.ir.Val,
+    dst_off0: i64,
+    src_ptr: backend.ir.Val,
+    src_off0: i64,
+    len: u64,
+) -> bool {
+    if len > X64_PTR_OFF_MAX.to_u64() { return false }
+    let (dr, d_off) = x64_lo_ptr_root(m, f, dst_ptr, dst_off0)
+    let (sr, s_off) = x64_lo_ptr_root(m, f, src_ptr, src_off0)
+    if !x64_lo_ptr_off_ok(d_off) || !x64_lo_ptr_off_ok(s_off) { return false }
+    let len_i = len.to_i64()
+    if dr == sr {
+        if dr is .Other(id) {
+            if id == backend.ir.NONE { return false }
+        }
+        return d_off + len_i <= s_off || s_off + len_i <= d_off
+    }
+    match dr {
+        .Stack(a) => {
+            if !x64_lo_stack_in_bounds(f, a, d_off, len_i) { return false }
+            match sr {
+                .Stack(b) => a != b && x64_lo_stack_in_bounds(f, b, s_off, len_i),
+                .ByvalParam(b) => x64_lo_byval_in_bounds(m, f, b, s_off, len_i),
+                .Global(_) | .NoAliasParam(_) | .Param(_) => true,
+                .Other(_) => false,
+            }
+        }
+        .ByvalParam(a) => {
+            if !x64_lo_byval_in_bounds(m, f, a, d_off, len_i) { return false }
+            match sr {
+                .Stack(b) => x64_lo_stack_in_bounds(f, b, s_off, len_i),
+                .ByvalParam(b) => a != b && x64_lo_byval_in_bounds(m, f, b, s_off, len_i),
+                .NoAliasParam(b) => a != b,
+                .Param(b) => a != b,
+                .Global(_) => true,
+                .Other(_) => false,
+            }
+        }
+        .NoAliasParam(a) => match sr {
+            .Stack(b) => x64_lo_stack_in_bounds(f, b, s_off, len_i),
+            .ByvalParam(b) => a != b && x64_lo_byval_in_bounds(m, f, b, s_off, len_i),
+            .NoAliasParam(b) => a != b,
+            .Param(b) => a != b,
+            .Global(_) => true,
+            .Other(_) => false,
+        },
+        .Param(a) => match sr {
+            .Stack(b) => x64_lo_stack_in_bounds(f, b, s_off, len_i),
+            .ByvalParam(b) => a != b && x64_lo_byval_in_bounds(m, f, b, s_off, len_i),
+            .NoAliasParam(b) => a != b,
+            _ => false,
+        },
+        .Global(_) => match sr {
+            .Stack(b) => x64_lo_stack_in_bounds(f, b, s_off, len_i),
+            .ByvalParam(b) => x64_lo_byval_in_bounds(m, f, b, s_off, len_i),
+            .NoAliasParam(_) => true,
+            _ => false,
+        },
+        .Other(_) => false,
+    }
+}
+
+/// Coalesce a strictly contiguous run of `N` (`4..=32`) single-use non-volatile
+/// `MEM_NOTRAP`/`MEM_DROPPABLE` `I64x2` loads immediately followed by `N` matching
+/// contiguous `MEM_NOTRAP`/`MEM_DROPPABLE` `I64x2` stores into YMM moves on
+/// x86-64-v3 when source and destination are proven disjoint.
+/// When every access carries `MEM_NOTRAP`, emit one interleaved YMM `InlineMemcpy`.
+/// Otherwise (`MEM_DROPPABLE` without `MEM_NOTRAP`), emit all YMM (and optional
+/// trailing XMM) loads in ascending order before all stores so no store moves
+/// ahead of a later load.
+priv fn x64_lo_coalesce_vec_copy(
+    m: backend.ir.Module,
+    mut lc: X64LowerState,
+    f: backend.ir.Func,
+    iid: backend.ir.InstId,
+    inst: backend.ir.Inst,
+) -> bool {
+    if inst.ty != .I64x2 { return false }
+    if !inst.is_mem_droppable() { return false }
+    if inst.a == backend.ir.NONE || inst.res == backend.ir.NONE || inst.res2 != backend.ir.NONE { return false }
+    if lc.use_cnt[inst.res.to_u64()] != 1 { return false }
+    let bi = lc.cur_blk.to_u64()
+    let binsts = f.blocks[bi].insts.view_of()
+    let blen = binsts.len()
+    let pos = lc.inst_pos[iid.idx()].to_u64()
+    if pos + 8 > blen || binsts[pos].id != iid.id { return false }
+    let src_ptr = backend.ir.Val { id: inst.a }
+    let src_off0 = inst.b.to_i32().to_i64()
+    let all_notrap = (inst.flags & backend.ir.MEM_NOTRAP) != 0
+    let n: u64 = 1
+    while n < 32 && pos + n < blen {
+        let lid = binsts[pos + n]
+        if lc.fold.skip_inst[lid.idx()] { break }
+        let li = f.insts[lid.idx()]
+        if li.op != .Load || li.ty != .I64x2 || !li.is_mem_droppable() { break }
+        if li.a != src_ptr.id || li.res == backend.ir.NONE || li.res2 != backend.ir.NONE { break }
+        if lc.use_cnt[li.res.to_u64()] != 1 { break }
+        if li.b.to_i32().to_i64() != src_off0 + (n * 16).to_i64() { break }
+        if (li.flags & backend.ir.MEM_NOTRAP) == 0 { all_notrap = false }
+        n += 1
+    }
+    if n < 4 || pos + n * 2 > blen { return false }
+    let s0_id = binsts[pos + n]
+    if lc.fold.skip_inst[s0_id.idx()] || lc.fold.fold_load_for[s0_id.idx()] != backend.ir.NONE { return false }
+    let s0 = f.insts[s0_id.idx()]
+    if s0.op != .Store || s0.ty != .I64x2 || !s0.is_mem_droppable() { return false }
+    if s0.a == backend.ir.NONE || s0.b != inst.res { return false }
+    if (s0.flags & backend.ir.MEM_NOTRAP) == 0 { all_notrap = false }
+    let dst_ptr = backend.ir.Val { id: s0.a }
+    let dst_off0 = s0.c.to_i32().to_i64()
+    for k in 1..n {
+        let sid = binsts[pos + n + k]
+        if lc.fold.skip_inst[sid.idx()] || lc.fold.fold_load_for[sid.idx()] != backend.ir.NONE { return false }
+        let si = f.insts[sid.idx()]
+        if si.op != .Store || si.ty != .I64x2 || !si.is_mem_droppable() { return false }
+        if si.a != dst_ptr.id || si.c.to_i32().to_i64() != dst_off0 + (k * 16).to_i64() { return false }
+        let lres = f.insts[binsts[pos + k].idx()].res
+        if si.b != lres { return false }
+        if (si.flags & backend.ir.MEM_NOTRAP) == 0 { all_notrap = false }
+    }
+    let len = n * 16
+    if !x64_lo_ptrs_disjoint(m, f, dst_ptr, dst_off0, src_ptr, src_off0, len) { return false }
+    let (db, d_peel) = x64_lo_peel_ptr_off(lc, f, dst_ptr)
+    let (sb, s_peel) = x64_lo_peel_ptr_off(lc, f, src_ptr)
+    let d_tot = d_peel.to_i64() + dst_off0
+    let s_tot = s_peel.to_i64() + src_off0
+    if !x64_lo_ptr_off_ok(d_tot) || !x64_lo_ptr_off_ok(s_tot) { return false }
+    let dst_vr = x64_lo_vr(lc, db)
+    let src_vr = x64_lo_vr(lc, sb)
+    if dst_vr.is_none() || src_vr.is_none() { return false }
+    for k in 1..(n * 2) {
+        x64_fold_skip_for(mut lc.fold, binsts[pos + k].idx(), iid.id)
+    }
+    if all_notrap {
+        // n >= 4 so len >= 64 always emits 256-bit YMM moves; match .Memcpy below.
+        lc.uses_ymm = true
+        let ops: [backend.codegen.Operand; 2] = [
+            backend.codegen.Operand.use_reg(dst_vr),
+            backend.codegen.Operand.use_reg(src_vr),
+        ]
+        x64_lo_emit0(mut lc, .InlineMemcpy { len: len.to_u32(), use_ymm: true, dst_off: d_tot.to_i32(), src_off: s_tot.to_i32(), dst_slot: backend.ir.NONE, src_slot: backend.ir.NONE }, ops[0..2])
+        return true
+    }
+    let n_ymm = n / 2
+    let has_tail = (n & 1) != 0
+    let cap: u64 = if has_tail { n_ymm + 1 } else { n_ymm }
+    let vrs: Vec<backend.codegen.VReg> = Vec.with_capacity<backend.codegen.VReg>(cap)
+    let no_idx = backend.codegen.VReg.none()
+    for i in 0..n_ymm {
+        let off = (i * 32).to_i64()
+        let vr = x64_lo_new_vr(mut lc, .I64x4)
+        let l0 = f.insts[binsts[pos + i * 2].idx()]
+        let l1 = f.insts[binsts[pos + i * 2 + 1].idx()]
+        let nt = (l0.flags & backend.ir.MEM_NOTRAP) != 0 && (l1.flags & backend.ir.MEM_NOTRAP) != 0
+        let lops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(vr)]
+        x64_lo_emit_addr0(mut lc, .Load { ty: .I64x4, addr: .Base { disp: (s_tot + off).to_i32() }, notrap: nt }, lops[0..1], src_vr, no_idx)
+        vrs.push(vr)
+    }
+    if has_tail {
+        let off = (n_ymm * 32).to_i64()
+        let vr = x64_lo_new_vr(mut lc, .I64x2)
+        let lt = f.insts[binsts[pos + n - 1].idx()]
+        let nt = (lt.flags & backend.ir.MEM_NOTRAP) != 0
+        let lops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.def_reg(vr)]
+        x64_lo_emit_addr0(mut lc, .Load { ty: .I64x2, addr: .Base { disp: (s_tot + off).to_i32() }, notrap: nt }, lops[0..1], src_vr, no_idx)
+        vrs.push(vr)
+    }
+    for i in 0..n_ymm {
+        let off = (i * 32).to_i64()
+        let sops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.use_reg(vrs[i])]
+        x64_lo_emit_addr0(mut lc, .Store { ty: .I64x4, addr: .Base { disp: (d_tot + off).to_i32() } }, sops[0..1], dst_vr, no_idx)
+    }
+    if has_tail {
+        let off = (n_ymm * 32).to_i64()
+        let sops: [backend.codegen.Operand; 1] = [backend.codegen.Operand.use_reg(vrs[n_ymm])]
+        x64_lo_emit_addr0(mut lc, .Store { ty: .I64x2, addr: .Base { disp: (d_tot + off).to_i32() } }, sops[0..1], dst_vr, no_idx)
+    }
     true
 }
 
@@ -323,7 +583,7 @@ priv fn x64_lo_lower_inst_mem(
         }
 
         .Store => {
-            let rmw_bid = lc.fold.fold_load_for[iid.idx()]
+            let rmw_bid = x64_fold_consume(mut lc.fold, iid.idx())
             if rmw_bid == backend.ir.NONE && x64_lo_coalesce_zero_stores(m, mut lc, f, iid, inst) { return }
             let val_v = backend.ir.Val { id: inst.b }
             let vty = f.ty_of(val_v)
