@@ -42,8 +42,8 @@ Sample receipts on an 8-vCPU Linux x86_64 host (`blood 0.0.14`, `ulimit -n 26214
 
 | Workload | Shards / impl | Peak open / waiting | Completed | Wall | Client RSS | Server RSS |
 |---|---|---:|---:|---:|---:|---:|
-| `normal` (200 ops, c=10, 2 ms) | `Tasks.Live` | 10 | 200 | 134 ms | 10.4 MiB | in-proc |
-| `normal` (200 ops, c=64, 2 ms) | `Tasks.Live` | 63 | 200 | 127 ms | 34.7 MiB | in-proc |
+| `normal` (200 ops, c=10, 2 ms) | `PoolTasks` | 10 | 200 | 134 ms | 10.4 MiB | in-proc |
+| `normal` (200 ops, c=64, 2 ms) | `PoolTasks` | 63 | 200 | 127 ms | 34.7 MiB | in-proc |
 | `http barrier` 10k (`poll`) | 2 shards | 10,000 | 10,000 | 605 ms | 14.8 MiB | 5.0 MiB |
 | `http barrier` 10k (`core`) | 2 shards | 10,000 | 10,000 | 569 ms | 30.6 MiB | 5.1 MiB |
 | `http active` 10k × 3 rounds | 2 shards | 10,000 | 30,000 | 765 ms | 15.0 MiB | 5.0 MiB |
