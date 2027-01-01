@@ -961,7 +961,7 @@ export async function start(opts = {}) {
   const bytes = wasmRes.value
   const [kind, draw] = renRes.value
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
-  let scale = 1, serial = 0, sendSeq = 0, raf = 0, paintRaf = 0, timer = 0, pointer = null, pointerCaptured = false
+  let scale = 1, serial = 0, sendSeq = 0, raf = 0, rafGen = 0, rafStep = false, timer = 0, pointer = null, pointerCaptured = false
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
   let lastInputWasPointer = false, bloodPointerMode = false
   let blurredSinceInput = false, syncKeyModeOnFocus = false
@@ -1005,18 +1005,15 @@ export async function start(opts = {}) {
   }
   runtimeReady = true
 
-  function clearPaint() {
-    if (paintRaf) { cancelAnimationFrame(paintRaf); paintRaf = 0 }
-  }
-
-  function clearWakeup() {
+  function clearRaf() {
     if (raf) { cancelAnimationFrame(raf); raf = 0 }
-    if (timer) { clearTimeout(timer); timer = 0 }
+    rafGen++
+    rafStep = false
   }
 
   function clearSchedule() {
-    clearWakeup()
-    clearPaint()
+    clearRaf()
+    if (timer) { clearTimeout(timer); timer = 0 }
   }
 
   function paintDirty(frame) {
@@ -1025,14 +1022,13 @@ export async function start(opts = {}) {
   }
 
   function paint(frame) {
-    clearPaint()
+    if (raf && !rafStep) clearRaf()
     lastInterleaved = !!draw(frame, width, height, scale, { baseInk: ink, overlayInk, showShapes, showLabels })
     lastPaintedPointerFocus = !!frame.pointerFocus
     needsPaint = false
   }
 
   function flushPaint() {
-    paintRaf = 0
     if (tornDown || ui.dead || !lastFrame || !(width > 0 && height > 0)) return
     if (!paintDirty(lastFrame)) return
     try {
@@ -1040,6 +1036,20 @@ export async function start(opts = {}) {
     } catch (err) {
       failRuntime(err)
     }
+  }
+
+  function ensureRaf(step) {
+    rafStep = step
+    if (raf) return
+    const gen = ++rafGen
+    raf = requestAnimationFrame(() => {
+      if (gen !== rafGen) return
+      const runStep = rafStep
+      raf = 0
+      rafStep = false
+      if (runStep) send(0, 0, 0, 0, performance.now(), false, true)
+      else flushPaint()
+    })
   }
 
   function releasePointer() {
@@ -1147,21 +1157,18 @@ export async function start(opts = {}) {
     const state = frame.wakeup.kind === 'now' ? 'moving' : frame.wakeup.kind === 'at' ? 'waiting' : 'at rest'
     setText('counter', `${++serial} · ${state}`)
     setText('stats', `${frame.count} shapes · ${frame.runs.length} labels · ${frame.controls.length} HTML controls`)
-    clearWakeup()
+    if (timer) { clearTimeout(timer); timer = 0 }
     if (frame.wakeup.kind === 'now') {
-      // The next animation-frame step paints the latest frame, flushing any pending dirty state.
-      clearPaint()
-      raf = requestAnimationFrame(() => { raf = 0; send(0, 0, 0, 0, performance.now(), false, true) })
+      // Reuse any pending rAF so repeated or alternating inputs cannot starve painting;
+      // the animation-frame step paints the latest frame, flushing any pending dirty state.
+      ensureRaf(true)
     } else {
       if (frame.wakeup.kind === 'at') {
         const waitMs = clampTimeoutMs(frame.wakeup.deadline - performance.now())
         timer = setTimeout(() => { timer = 0; send() }, waitMs)
       }
-      if (paintDirty(frame) && width > 0 && height > 0) {
-        if (!paintRaf) paintRaf = requestAnimationFrame(flushPaint)
-      } else {
-        clearPaint()
-      }
+      if (paintDirty(frame) && width > 0 && height > 0) ensureRaf(false)
+      else clearRaf()
     }
     return frame
   }

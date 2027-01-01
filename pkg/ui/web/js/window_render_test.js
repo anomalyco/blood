@@ -3604,7 +3604,7 @@ await withGpuTextureUsage(async () => {
     // FLAG_UNCHANGED skips redundant paints while preserving interleaved toggle repaints,
     // repaints on mount/DPR-only resize/pointerFocus flip/error recovery, and coalesces wheel move+scroll.
     {
-      let backClears = 0, ctxIdx = 0, throwPaint = false
+      let backClears = 0, ctxIdx = 0, throwPaint = false, paintedYs = []
       const getContext = () => {
         const { ctx } = makeFakeCtx()
         const isBack = ctxIdx++ === 0
@@ -3612,6 +3612,11 @@ await withGpuTextureUsage(async () => {
         ctx.clearRect = (...args) => {
           if (isBack) backClears++
           return origClear(...args)
+        }
+        const origRoundRect = ctx.roundRect
+        ctx.roundRect = (...args) => {
+          paintedYs.push(args[1])
+          return origRoundRect(...args)
         }
         const origSet = ctx.setTransform
         ctx.setTransform = (...args) => {
@@ -3708,15 +3713,24 @@ await withGpuTextureUsage(async () => {
         flushRaf()
         assert.equal(backClears, perPaint)
 
-        // DPR-only resize clears canvas backing store, so it paints synchronously and cancels any pending paint rAF.
+        // DPR-only resize clears canvas backing store: clean FLAG_UNCHANGED still repaints synchronously,
+        // and a resize with a pending paint rAF paints synchronously and cancels the pending rAF.
         const origDpr = globalThis.devicePixelRatio
         try {
+          assert.equal(rafs.size, 0)
+          backClears = 0
+          fake.headerState.flags = FLAG_UNCHANGED
+          globalThis.devicePixelRatio = 2
+          globalThis.window.emit('resize')
+          assert.equal(backClears, perPaint)
+          assert.equal(rafs.size, 0)
+
           backClears = 0
           nextFlags = [0, FLAG_UNCHANGED]
           move()
           const pendingId = [...rafs.keys()][0]
           assert.equal(rafs.size, 1)
-          globalThis.devicePixelRatio = 2
+          globalThis.devicePixelRatio = 3
           globalThis.window.emit('resize')
           assert.equal(backClears, perPaint)
           assert.ok(cancelledRafs.includes(pendingId))
@@ -3750,29 +3764,57 @@ await withGpuTextureUsage(async () => {
         assert.equal(rafs.size, 0)
         assert.equal(backClears, 0)
 
-        // Dirty + wakeup='now' replaces a pending paint rAF with one step rAF that paints once (even if tick is unchanged).
+        // Successive animating inputs (and idle->now upgrades) reuse the same rAF without cancelling it,
+        // so repeated inputs cannot starve painting, and the tick paints the latest frame once.
         backClears = 0
-        nextFlags = [0, FLAG_ANIMATING, FLAG_UNCHANGED]
+        paintedYs = []
+        const cancelBeforeAnim = cancelledRafs.length
+        nextFlags = [0, FLAG_ANIMATING, FLAG_ANIMATING, FLAG_ANIMATING, FLAG_UNCHANGED]
         move()
-        const replacedId = [...rafs.keys()][0]
+        const sharedId = [...rafs.keys()][0]
         move()
-        assert.ok(cancelledRafs.includes(replacedId))
+        const prevScrollY = -scrollY
+        assert.equal(wheel(), true)
+        const wantScrollY = -scrollY
         assert.equal(rafs.size, 1)
+        assert.equal([...rafs.keys()][0], sharedId)
+        assert.equal(cancelledRafs.length, cancelBeforeAnim)
         assert.equal(backClears, 0)
         const stepsBeforeAnim = fake.calls.steps.length
         flushRaf()
         assert.equal(fake.calls.steps.length, stepsBeforeAnim + 1)
         assert.equal(backClears, perPaint)
+        assert.ok(paintedYs.includes(wantScrollY) && !paintedYs.includes(prevScrollY))
         assert.equal(rafs.size, 0)
 
-        // Dirty + wakeup='now' downgraded to unchanged + idle preserves the pending paint on a paint rAF.
+        // Dirty + wakeup='now' downgraded to unchanged + idle reuses the rAF as paint-only (no extra step).
         backClears = 0
+        const cancelBeforeDown = cancelledRafs.length
         nextFlags = [FLAG_ANIMATING, FLAG_UNCHANGED]
         move()
         const animId = [...rafs.keys()][0]
         move()
-        assert.ok(cancelledRafs.includes(animId))
         assert.equal(rafs.size, 1)
+        assert.equal([...rafs.keys()][0], animId)
+        assert.equal(cancelledRafs.length, cancelBeforeDown)
+        const stepsBeforeDown = fake.calls.steps.length
+        flushRaf()
+        assert.equal(fake.calls.steps.length, stepsBeforeDown)
+        assert.equal(backClears, perPaint)
+
+        // Clean wakeup='now' downgraded to unchanged + idle cancels the rAF; stale cb cannot clobber a newer rAF.
+        nextFlags = [FLAG_ANIMATING | FLAG_UNCHANGED, FLAG_UNCHANGED, 0]
+        move()
+        const [staleId, staleCb] = [...rafs.entries()][0]
+        move()
+        assert.ok(cancelledRafs.includes(staleId))
+        assert.equal(rafs.size, 0)
+        move()
+        const newerId = [...rafs.keys()][0]
+        backClears = 0
+        staleCb()
+        assert.equal(backClears, 0)
+        assert.equal([...rafs.keys()][0], newerId)
         flushRaf()
         assert.equal(backClears, perPaint)
 
@@ -3835,6 +3877,20 @@ await withGpuTextureUsage(async () => {
         assert.equal(backClears, 0)
         flushRaf()
         assert.equal(backClears, perPaint)
+
+        // Clean interleaved toggle failure sets needsPaint so the next FLAG_UNCHANGED step repaints.
+        assert.equal(rafs.size, 0)
+        fake.headerState.flags = FLAG_UNCHANGED
+        throwPaint = true
+        emitEvent(doc.getElementById('labels-toggle'), 'change', { target: { checked: false } })
+        throwPaint = false
+        assert.equal(doc.getElementById('error').textContent, 'paint boom')
+        doc.getElementById('error').textContent = ''
+        backClears = 0
+        move()
+        flushRaf()
+        assert.equal(backClears, perPaint)
+        emitEvent(doc.getElementById('labels-toggle'), 'change', { target: { checked: true } })
 
         // Deferred paint failure clears timer, surfaces error, and keeps needsPaint for the next FLAG_UNCHANGED step.
         setNow(1000)
