@@ -7,7 +7,7 @@
 namespace blood.query
 
 /// Wire format version for [[ForeignForm]] stored inside `DefContent.form`.
-pub const FOREIGN_FORM_VERSION: u8 = 1u8
+pub const FOREIGN_FORM_VERSION: u8 = 2u8
 
 /// Semantic payload of one mounted foreign definition stored in K2.
 @derive(bind.Pack)
@@ -21,6 +21,12 @@ pub enum ForeignFormKind {
         sig: blood.Sig
         facts: blood.FactsSig
     }
+    /// Imported safe, non-generic Rust trait (implementable by Blood types via `impl`).
+    Trait {
+        sig: blood.Sig
+        requires_send: bool
+        requires_sync: bool
+    }
     /// Public foreign item outside the mechanically validated subset; fails closed at use.
     Refused {
         is_adt: bool
@@ -33,6 +39,15 @@ pub enum ForeignFormKind {
 pub struct ForeignForm {
     pub version: u8 = FOREIGN_FORM_VERSION
     pub kind: ForeignFormKind
+}
+
+/// Semantic supertrait contract published inside a foreign Rust trait's `Contract.Effects`
+/// (`preconditions`) so `Phase.Check` validates `impl rust.<crate>.<Trait> for BloodT` through
+/// normal `Contract` output reads without reading another member's `.Form`.
+@derive(Eq, Copy, bind.Pack)
+priv struct ForeignTraitContract {
+    priv requires_send: bool
+    priv requires_sync: bool
 }
 
 /// One simplified-ABI `extern "C"` thunk symbol keyed by Rust's 128-bit `DefPathHash`.
@@ -132,6 +147,20 @@ pub fn MethodIndex.register_foreign_owner(
     ix.owners.insert(name.clone(), origin)
 }
 
+/// Register a mounted foreign Rust trait (or secondary `pub use` re-export lineage) in `ix` so
+/// Blood `impl rust.<crate>.<Trait> for BloodT` lands in the trait's `CandidateBucket.Impl`.
+pub fn MethodIndex.register_foreign_trait(
+    mut ix: MethodIndex,
+    lin: blood.ingest.Lineage,
+    name: blood_core.DefName,
+    origin: blood.NominalOrigin,
+    move ops: Vec<str>,
+) {
+    ix.origins.insert(lin, origin)
+    ix.operations.insert(lin, move ops)
+    let _ = ix.traits.insert(name.clone())
+}
+
 /// Whether any signature row in `sigs` is a `StructRepr.Foreign` struct.
 priv fn sigs_have_foreign(sigs: blood.Sigs) -> bool {
     for i in 0..sigs.sig_count() {
@@ -187,9 +216,10 @@ priv fn front_run_foreign_sig<R: blood_core.Reads + FrontReads>(
     content: blood_core.DefContent,
 ) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
     let form = decode_foreign_form(content)?
-    let (raw_sig, is_adt): (blood.Sig, bool) = match move form.kind {
-        .Adt { sig } => (sig, true)
-        .Fn { sig, .. } => (sig, false)
+    let (raw_sig, is_adt, trait_contract): (blood.Sig, bool, Option<ForeignTraitContract>) = match move form.kind {
+        .Adt { sig } => (sig, true, .None)
+        .Fn { sig, .. } => (sig, false, .None)
+        .Trait { sig, requires_send, requires_sync } => (sig, false, .Some(ForeignTraitContract { requires_send, requires_sync }))
         .Refused { is_adt, reason } => {
             let full = display_name(name)
             let code = if is_adt { blood.Code.UnsupportedType } else { blood.Code.UnsupportedDefKind }
@@ -227,6 +257,9 @@ priv fn front_run_foreign_sig<R: blood_core.Reads + FrontReads>(
     let sig = move raw_sig
     sig.hash = blood.check.sig_digest(sig.generics, sig.types, sig.node, [], sig.values, handles)
     let (effects, _) = sig_contract(sig.node)
+    if trait_contract is .Some(tc) {
+        effects.preconditions = blood_core.packed(tc)
+    }
     let facts = blood.own.nominal_shell_facts(sig, env, arena.facts, false)
     let abi = sig_abi(mut env, sig, id)
     let row = FrontSigRow {
@@ -264,6 +297,113 @@ priv fn body_run_foreign_fn<R: blood_core.Reads + FrontReads>(
     ))
 }
 
+priv fn foreign_generic_has_marker(
+    own_sig: blood.Sig,
+    env: blood.Sigs,
+    slot: u32,
+    want: blood.MarkerTrait,
+) -> bool {
+    let gi = slot.to_u64()
+    if gi >= own_sig.generics.len() { return false }
+    for b in own_sig.generics[gi].bounds {
+        let .Some(row) = blood.row_at(env, b.target) else { continue }
+        if row.to_u64() >= env.sig_count() { continue }
+        if blood.marker_trait_sig(env.sig_view(row.to_u64())) is .Some(m) && m.implies(want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn foreign_impl_meets_crossing(
+    own_sig: blood.Sig,
+    env: blood.Sigs,
+    mut tmemo: blood.own.TypeMemo,
+    self_ty: blood.TyId,
+    q: blood.own.CrossingQ,
+) -> bool fails { blood.Unsupported } {
+    let bounds: Vec<blood.SlotBound> = []
+    if !blood.own.collect_crossing_in(own_sig.hash, own_sig.types, env, mut tmemo, self_ty, q, 0u32, mut bounds)? {
+        return false
+    }
+    for b in bounds {
+        if b.kind.needs_portable() && !foreign_generic_has_marker(own_sig, env, b.slot, .Portable) {
+            return false
+        }
+        if b.kind.needs_shareable() && !foreign_generic_has_marker(own_sig, env, b.slot, .Shareable) {
+            return false
+        }
+    }
+    true
+}
+
+/// Enforce foreign Rust trait supertrait (`Send` -> `std.Portable`, `Sync` -> `std.Shareable`),
+/// non-`linear`, and `needs`-free method contracts on `impl rust.<crate>.<Trait> for BloodT`.
+/// Reads the target trait's `Contract.Effects` only when `row_trusts[trait_row]` is `PackageTrust.Foreign`,
+/// adding zero K2 reads to pure-Blood `impl`s.
+priv fn check_foreign_trait_impl<R: blood_core.Reads>(
+    mut ctx: R,
+    env: blood.Sigs,
+    row_trusts: [blood.PackageTrust],
+    own_sig: blood.Sig,
+) fails { blood_core.ReadFault, blood.Rejected, blood.Unsupported } {
+    let blood.SigNode.Impl { target, self_ty, op_needs, .. } = own_sig.node else { return }
+    let .Some(tr_u32) = blood.row_at(env, target) else { return }
+    let tr = tr_u32.to_u64()
+    if tr >= row_trusts.len() || !(row_trusts[tr] is blood.PackageTrust.Foreign) { return }
+    if tr >= env.lineages.len() { return }
+    let .Definition { hi, lo } = env.lineages[tr] else { return }
+    let eff_key = output_key(member_product(blood_core.DefId { hi, lo }, .Contract), .Effects)
+    let effects = decode_answer<ContractEffects>(required(mut ctx, .Output(eff_key))?)?
+    let ForeignTraitContract { requires_send, requires_sync } = decode_answer<ForeignTraitContract>(effects.preconditions.view_of())?
+
+    let diags: Vec<blood.Diag> = []
+    for on in op_needs {
+        if on.needs.len() != 0u64 {
+            diags.push(blood.Diag {
+                code: blood.Code.UnsupportedType,
+                site: blood.Site.Whole,
+                args: [blood.DiagArg.Word { text: "impl of a foreign Rust trait cannot declare `needs` on its methods" }],
+            })
+            break
+        }
+    }
+    let tmemo = blood.own.type_memo_new()
+    let si = blood.Ordinal.index(self_ty)
+    let lin_ctx = blood.own.type_ctx_new(own_sig.hash, own_sig.types.clone(), env.clone(), [])
+    let own_tbl = blood.own.type_own_table(lin_ctx, mut tmemo)
+    let has_lin_param = for g in own_sig.generics { if g.linear { break true } } else { false }
+    let is_lin = has_lin_param
+        || blood.own.ty_is_linear_nominal(own_sig.types, env, self_ty)
+        || (si < own_tbl.len() && own_tbl[si].linear)
+    if is_lin {
+        diags.push(blood.Diag {
+            code: blood.Code.UnsupportedType,
+            site: blood.Site.Whole,
+            args: [blood.DiagArg.Word { text: "a `linear` type (or a type containing a `linear` value) cannot implement a foreign Rust trait" }],
+        })
+    }
+    if requires_send || requires_sync {
+        if requires_send && !foreign_impl_meets_crossing(own_sig, env, mut tmemo, self_ty, .Portable)? {
+            diags.push(blood.Diag {
+                code: blood.Code.UnsupportedType,
+                site: blood.Site.Whole,
+                args: [blood.DiagArg.Word { text: "foreign Rust trait requires `Send`, so the implementing Blood type must be `std.Portable`" }],
+            })
+        }
+        if requires_sync && !foreign_impl_meets_crossing(own_sig, env, mut tmemo, self_ty, .Shareable)? {
+            diags.push(blood.Diag {
+                code: blood.Code.UnsupportedType,
+                site: blood.Site.Whole,
+                args: [blood.DiagArg.Word { text: "foreign Rust trait requires `Sync`, so the implementing Blood type must be `std.Shareable`" }],
+            })
+        }
+    }
+    if diags.len() != 0u64 {
+        fail blood.Rejected { diags }
+    }
+}
+
 /// `Phase.Instance` producer for a mounted foreign function: reads its `(scid, local_hash)` from
 /// `ForeignForm`, looks up its thunk symbol and concrete `BirForeignSpec` layouts in
 /// `foreign_artifact_input_key()`, and synthesizes a verified 1-block `FfiKind.ForeignThunk` unit.
@@ -273,7 +413,8 @@ priv fn inst_foreign_fn<R: blood_core.Reads + FrontReads>(
     move req_key: blood.link.CanonInstKey,
     mfacts: BodyFactsSig,
 ) -> InstOutcome fails { blood_core.ReadFault, ConductFault } {
-    if !req_key.is_plain() { fail inst_gap() }
+    if req_key.op is .Some(_) { fail inst_gap() }
+    let is_plain = req_key.is_plain()
     let id = as_id(row.lin)
     let raw = required(mut ctx, .Input(blood.store_v2.member(id, .Form)))?
     let content = decode_answer<blood_core.DefContent>(raw)?
@@ -287,9 +428,28 @@ priv fn inst_foreign_fn<R: blood_core.Reads + FrontReads>(
     let art = decode_answer<ForeignArtifactTable>(art_raw.view_of())?
     let thunk_sym = foreign_table_find_thunk(art, scid, local_hash)
         ?? fail ConductFault.Missing { stage: FaultStage.Inst, what: "missing foreign Rust thunk symbol" }
-    let (env, _) = inst_env(mut ctx, id, req_key, row.edges.clone(), false)?
+    let waiting: Option<blood_core.ReadFault> = .None
+    let env_pair: Option<(blood.Sigs, u32)> = .None
+    try { env_pair = .Some(inst_env(mut ctx, id, req_key, row.edges.clone(), false)?) } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    let def_syms: Vec<compiler.SymbolHash> = []
+    if !is_plain && req_key.defs.len() != 0u64 {
+        try { def_syms = inst_def_syms(mut ctx, req_key.defs.view_of())? } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+    let .Some((base_env, _)) = move env_pair else { fail blood_core.ReadFault.Inconsistent }
+    let (env, inst_opt): (blood.Sigs, Option<blood.Instance>) = if is_plain {
+        (move base_env, .None)
+    } else {
+        let merged = try { blood.link.instance_env_merged(req_key, move base_env)? }
+            catch { gap => fail inst_unsupported(gap) }
+        (move merged.env, .Some(move merged.inst))
+    }
     let (unit, function) = try {
-        blood.link.plan_foreign_thunk_unit(row.sig, env, thunk_sym, art.layouts.view_of())?
+        blood.link.plan_foreign_thunk_unit(row.sig, env, thunk_sym, art.layouts.view_of(), inst_opt)?
     } catch {
         blood.Unsupported { feature, site, rule } => fail inst_unsupported(blood.Unsupported { feature, site, rule })
         std.Malformed { at } => fail ConductFault.Malformed { stage: FaultStage.Inst, at }
@@ -318,7 +478,8 @@ priv fn inst_foreign_fn<R: blood_core.Reads + FrontReads>(
             function: .Some(move function),
             infer: .None,
         },
-        origin: .Plain,
+        origin: if is_plain { .Plain } else { .Instance { key: move req_key } },
+        def_syms,
         scanned: .None,
         source_id: id,
         source_def_hash: row.def_hash,

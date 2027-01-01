@@ -231,6 +231,168 @@ priv fn ft_llvm_ptr_variant(
     v
 }
 
+/// Unit-local symbol name for a `FfiKind.ForeignThunk` `Rust -> Blood` callback trampoline.
+/// Includes `memo.syms.unit_name` in unit mode so distinct units in one shard never collide while
+/// mirrored `available_externally` leaves share their host unit's trampoline.
+priv fn ft_cb_sym(memo: EmitMemo, ty: u32, recv: ForeignCbRecv) -> str {
+    let tag = if memo.syms.unit_name.len() > 0u64 { memo.syms.unit_name.clone() } else { "m" }
+    let rp = match recv { .Plain => "p", .OpaqueFirst => "r" }
+    "@__blood_ftcb_${tag}_${rp}${ty}"
+}
+
+priv fn ft_cb_to_re_param(p: ForeignCbParam) -> RustExportParam {
+    match p {
+        .Unit => .Unit
+        .BoolVal => .BoolVal
+        .ScalarVal { scalar } => .ScalarVal { scalar }
+        .BoolPtr => .BoolPtr
+        .ScalarPtr { scalar } => .ScalarPtr { scalar }
+        .BorrowedStr => .BorrowedStr
+        .SlicePair { writable } => .SlicePair { writable }
+        .ThinRef { writable } => .ThinRef { writable }
+        .PlacePtr { writable, .. } => .PlacePtr { writable }
+    }
+}
+
+priv fn ft_cb_to_re_leaf(lf: ForeignCbLeaf) -> RustExportLeaf {
+    match lf {
+        .Unit => .Unit
+        .Bool => .Bool
+        .Scalar { scalar } => .Scalar { scalar }
+        .Direct { ty } => .Direct { ty }
+    }
+}
+
+/// Emit one unit-local `internal ccc` reverse trampoline for a `FfiKind.ForeignThunk` scoped
+/// callback or `impl rust.Trait for BloodT` method (`%ctx` points to `{ ptr code, ptr env }`).
+///
+/// Saves and nulls `@__blood_export_jmp` under [[cdylib_firewall]] (via [[push_cb_jmp_save]] /
+/// [[push_cb_jmp_restore]]) so a Blood trap terminates cleanly instead of `_longjmp`ing across
+/// intervening Rust frames, and restores/releases any scratch arena adopted on a foreign thread.
+priv fn emit_foreign_cb_trampoline(
+    mut rows: Vec<EmitRow>,
+    m: BirModule,
+    mut memo: EmitMemo,
+    mut traps: TrapSiteTable,
+    target: LlvmTarget,
+    flags: HeadFlags,
+    ty: u32,
+    recv: ForeignCbRecv,
+    rt_mode: RtMode,
+) fails { BodyGap } {
+    let plan = plan_foreign_callback(m, mut memo.abi, ty, recv, .Concrete)
+        ?? fail BodyGap { reason: "ForeignThunk callback signature is outside the simplified ABI" }
+    let (fn_params, ret_ty): (Vec<BirFnParam>, u32) = match m.types[ty.to_u64()] {
+        .Fn { params, ret } | .Closure { params, ret, .. } => (params.clone(), ret)
+        _ => fail BodyGap { reason: "ForeignThunk callback target is not a function type" }
+    }
+    let abi = for_fn_type(m, mut memo.abi, fn_params, ret_ty)
+    if plan.params.len() != fn_params.len() || plan.params.len() != abi.params.len() {
+        fail BodyGap { reason: "ForeignThunk callback parameter arity mismatch" }
+    }
+    let sym = ft_cb_sym(memo, ty, recv)
+    let pal = ptr_bytes(target_ptr_width(target))
+    let guard_jmp = cdylib_firewall(rt_mode, target, traps.trap)
+    let mask_node = !guard_jmp && (rt_mode is RtMode.HostExport || rt_mode is RtMode.Shared) && !target_is_wasm(target)
+    let t = Tramp {
+        allocas: "",
+        site_fn: "@.blame_host",
+        target,
+        trap_abort: traps.trap is TrapMode.Abort,
+    }
+    let head: str = ""
+    if guard_jmp { push_cb_jmp_save(mut traps, mut t, mut head, rt_mode)? }
+    if m.uses_arena {
+        head.push("  %cb_base_p = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_base")}\n")
+        head.push("  %cb_base_in = load ptr, ptr %cb_base_p, align $pal\n")
+        head.push("  %cb_arena_owned = icmp eq ptr %cb_base_in, null\n")
+        head.push("  %wm_p = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_wm")}\n")
+        head.push("  %wm_in = load i64, ptr %wm_p, align 8\n")
+    }
+    let c_params: Vec<str> = ["ptr %ctx"]
+    let call_args: Vec<str> = []
+    let body: str = ""
+    body.push("  %cb_pair = load { ptr, ptr }, ptr %ctx, align $pal\n")
+    body.push("  %cb_code = extractvalue { ptr, ptr } %cb_pair, 0\n")
+    body.push("  %cb_env = extractvalue { ptr, ptr } %cb_pair, 1\n")
+    for j in 0..plan.params.len() {
+        re_stage_param(
+            mut body, mut t, m, mut memo.abi,
+            ft_cb_to_re_param(plan.params[j]), abi.params[j], fn_params[j].ty,
+            j, sym, mut c_params, mut call_args,
+        )?
+    }
+    // Blood's closure thunk ABI (`write_closure_helpers_checked`) always takes `ptr %env` last.
+    call_args.push("ptr %cb_env")
+    push_cb_cont_save_clear(mut body, mut t, mut traps, rt_mode)?
+    if mask_node {
+        push_cb_mask_node(mut body, mut t, mut traps, rt_mode)?
+        push_cb_cont_node(mut body, mut t, mut traps, rt_mode)?
+    }
+
+    let (ret_ext, c_ret, ret_inst): (str, str, str) = match plan.ret {
+        .Leaf(lf) => match lf {
+            .Unit => {
+                let _ = re_call_into_cell(mut body, mut t, m, mut memo, ret_ty, abi, "%cb_code", move call_args, .None)?
+                ("", "void", "ret void")
+            }
+            .Bool => {
+                body.push("  %r = call fastcc i1 %cb_code(${c_join(call_args)})\n")
+                body.push("  %rb = zext i1 %r to i8\n")
+                (ft_cb_ret_ext(target, .U8), "i8", "ret i8 %rb")
+            }
+            .Scalar { scalar } => {
+                let lty = llvm_scalar(scalar)
+                let ext = if is_float(scalar) { "" } else { ft_cb_ret_ext(target, scalar) }
+                if abi.ret is .Scalar { value: av } && llvm_value_ty(av) == lty {
+                    body.push("  %r = call fastcc $lty %cb_code(${c_join(call_args)})\n")
+                    (ext, lty.clone(), "ret $lty %r")
+                } else {
+                    let cell = re_call_into_cell(mut body, mut t, m, mut memo, ret_ty, abi, "%cb_code", move call_args, .None)?
+                    let al = scalar_layout(scalar).align
+                    body.push("  %rs = load $lty, ptr $cell, align $al\n")
+                    (ext, lty.clone(), "ret $lty %rs")
+                }
+            }
+            .Direct { .. } => {
+                c_params.push("ptr %out_0")
+                let _ = re_call_into_cell(mut body, mut t, m, mut memo, ret_ty, abi, "%cb_code", move call_args, .Some("%out_0"))?
+                ("", "void", "ret void")
+            }
+        }
+        .OptionEnum { def, some } => {
+            c_params.push("ptr %out_0")
+            let cell = re_call_into_cell(mut body, mut t, m, mut memo, ret_ty, abi, "%cb_code", move call_args, .None)?
+            let tv = re_decode_two_variant(mut body, m, mut memo, ret_ty, def, cell, .None, "", .Some(ft_cb_to_re_leaf(some)), "%out_0")?
+            (ft_cb_ret_ext(target, .U8), "i8", "ret i8 $tv")
+        }
+        .ResultEnum { def, ok, err } => {
+            c_params.push("ptr %out_0")
+            c_params.push("ptr %out_1")
+            let cell = re_call_into_cell(mut body, mut t, m, mut memo, ret_ty, abi, "%cb_code", move call_args, .None)?
+            let tv = re_decode_two_variant(mut body, m, mut memo, ret_ty, def, cell, .Some(ft_cb_to_re_leaf(ok)), "%out_0", .Some(ft_cb_to_re_leaf(err)), "%out_1")?
+            (ft_cb_ret_ext(target, .U8), "i8", "ret i8 $tv")
+        }
+        .DeferredEnum { .. } => fail BodyGap { reason: "ForeignThunk callback enum return is unresolved" }
+    }
+
+    let wasm_enter = if target_is_wasm(target) { "  call void @__blood_wasm_enter()\n" } else { "" }
+    let out = "define internal ccc ${ret_ext}${c_ret} $sym(${c_join(c_params)}) ${loop_align(t.looped)}#0 {\nentry:\n${t.allocas}${wasm_enter}$head$body"
+    tramp_arena_restore(mut out, m, flags)
+    if m.uses_arena {
+        out.push("  br i1 %cb_arena_owned, label %cb_arena_out, label %cb_ret\ncb_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_ret\ncb_ret:\n")
+    }
+    push_cb_sentinel_pop(mut out, false, mask_node, pal)
+    if guard_jmp { push_cb_jmp_restore(mut out, "ret") }
+    out.push(export_cont_restore_from_ptr_ir(rt_mode, target, "cbr", "%cb_csave", "cbr_done"))
+    out.push("cbr_done:\n")
+    if target_is_wasm(target) { out.push("  call void @__blood_wasm_leave()\n") }
+    out.push("  $ret_inst\n}\n")
+    if target_is_wasm(target) { push_wasm_entry_latch_decls(mut traps, rt_mode) }
+    if m.uses_arena { track_tls(mut memo, ["@__blood_arena_base", "@__blood_arena_wm"]) }
+    rows.push(text_def_row(sym, out, true))
+}
+
 /// Emit one `FfiKind.ForeignThunk` `BirOp.CCall`.
 priv fn c_foreign_thunk_call(
     mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
@@ -238,7 +400,7 @@ priv fn c_foreign_thunk_call(
 ) fails { BodyGap } {
     if errno is .Some { fail BodyGap { reason: "ForeignThunk does not take an errno register" } }
     let dst_ty = body_reg_ty(c, dst)
-    let plan = plan_foreign_thunk(m, mut memo.abi, c.f, dst_ty, args.view_of(), .Concrete)
+    let plan = plan_foreign_thunk(m, mut memo.abi, c.f, dst_ty, args.view_of(), .Concrete, sig.ctx_params.view_of())
         ?? fail BodyGap { reason: "ForeignThunk signature is outside the simplified ABI" }
     if !foreign_thunk_sig_matches(plan, sig) {
         fail BodyGap { reason: "ForeignThunk CSignature does not match planned ABI" }
@@ -336,6 +498,21 @@ priv fn c_foreign_thunk_call(
                     let attr = if access is .Move { "ptr" } else { c_lent_arg(m, memo.abi, false, items[k]) }
                     ft_llvm_push_op(mut ops, attr, ep)
                 }
+            }
+            .OpaquePtr { ty, writable } => {
+                let sa = type_size_align(m, mut memo.abi, ty)
+                let p = if sa.size == 0u64 {
+                    ft_llvm_scratch(mut fe, "%ftz_", 1u64, sa.align)
+                } else {
+                    let acc: ForeignThunkAccess = if writable { .Inout } else { .Read }
+                    ft_llvm_base_ptr(mut out, mut fe, c, m, mut memo, arg, ty, acc)?
+                }
+                ft_llvm_push_op(mut ops, c_lent_arg(m, memo.abi, writable, ty), p)
+            }
+            .Callback { ty, recv } => {
+                let ctx_p = ft_llvm_base_ptr(mut out, mut fe, c, m, mut memo, arg, ty, .Read)?
+                ft_llvm_push_op(mut ops, "ptr", ft_cb_sym(memo, ty, recv))
+                ft_llvm_push_op(mut ops, "ptr", ctx_p)
             }
         }
     }
