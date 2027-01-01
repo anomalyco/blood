@@ -1,0 +1,383 @@
+/// Shared reachable reverse-postorder CFG graph and bounded backward bitset worklist solver.
+///
+/// Used by `compiler/lint` and shaped for later adoption by `compiler/own` (replacing
+/// `mode_graph` and `mode_solve_backward`). Uses flat row-major `Vec<u64>` slabs (`words` words
+/// per block) rather than `std.BitMatrix` because `std.BitMatrix` keeps its backing words private
+/// and lacks cross-matrix word-parallel union and mask-out operations; the flat layout also
+/// matches `compiler/own`'s existing liveness slabs with no extra allocations.
+namespace blood.cfg
+
+/// Upper bounds enforced by `FlowGraph.build` before allocating adjacency tables.
+@derive(Copy, Eq)
+pub struct FlowLimits {
+    pub max_blocks: u64
+    pub max_edges: u64
+}
+
+/// Reachable reverse-postorder view of a `Cfg` with CSR successor and predecessor adjacency.
+///
+/// `entry_reached` marks blocks reachable from `g.entry` alone; `reached` marks blocks reachable
+/// from `g.entry` or any block in `extra_roots`. `rpo` lists all `reached` blocks in reverse
+/// postorder, matching `rpo_index` and DFS `discovery` (`std.u32.MAX` when unreachable).
+/// Predecessor edges are recorded only from `reached` blocks. `extra_root` has length `blocks`
+/// when `has_extra_roots` is `true`, and is empty otherwise.
+pub struct FlowGraph {
+    pub rpo: Vec<BlockId>
+    pub rpo_index: Vec<u32>
+    pub discovery: Vec<u32>
+    pub entry_reached: Vec<bool>
+    pub reached: Vec<bool>
+    pub succ_off: Vec<u32>
+    pub succ_to: Vec<u32>
+    pub pred_off: Vec<u32>
+    pub pred_from: Vec<u32>
+    pub extra_root: Vec<bool>
+    pub has_extra_roots: bool
+}
+
+/// Per-block flat `u64` bitset slabs (`words` words per block, row-major) for `solve_backward`.
+///
+/// `gen` and `kill` must each have length `blocks * words`. `seed_out` and `extra_mask` may be
+/// empty when unused; otherwise each must also have length `blocks * words`.
+pub struct BackwardInput {
+    pub words: u64
+    pub gen: Vec<u64>
+    pub kill: Vec<u64>
+    /// Optional initial `live_out` bits ORed into each block's exit (empty means all zero).
+    pub seed_out: Vec<u64>
+    /// Optional per-block mask of bits reaching `graph`'s `extra_roots` from inside the block
+    /// before being killed (empty disables extra-root propagation into `live_in`).
+    pub extra_mask: Vec<u64>
+    /// Optional work-unit cap (`.None` runs to fixpoint; `.Some(n)` returns `.None` if exceeded).
+    pub max_work: Option<u64>
+}
+
+/// Converged backward bitset solution (`words` `u64`s per block, row-major).
+pub struct BackwardSolution {
+    pub words: u64
+    pub live_in: Vec<u64>
+    pub live_out: Vec<u64>
+    /// Union of `live_in[r]` across `graph`'s `extra_roots` (empty when `!graph.has_extra_roots`).
+    pub extra_live: Vec<u64>
+}
+
+@derive(Copy, Eq)
+priv enum ReachOrigin { Entry, Extra }
+
+/// Reads `bit` inside the row starting at word offset `base`.
+@inline
+pub fn bitset_get(words: [u64], base: u64, bit: u32) -> bool {
+    let b = bit.to_u64()
+    ((words[base + (b >> 6)] >> (b & 63)) & 1u64) != 0u64
+}
+
+/// Sets `bit` inside the row starting at word offset `base`.
+@inline
+pub fn bitset_set(mut words: Vec<u64>, base: u64, bit: u32) {
+    let b = bit.to_u64()
+    let wi = base + (b >> 6)
+    words[wi] = words[wi] | (1u64 << (b & 63))
+}
+
+/// Clears `bit` inside the row starting at word offset `base`.
+@inline
+pub fn bitset_clear(mut words: Vec<u64>, base: u64, bit: u32) {
+    let b = bit.to_u64()
+    let wi = base + (b >> 6)
+    words[wi] = words[wi] & ~(1u64 << (b & 63))
+}
+
+/// Records a definite kill of `bit` while scanning `block` backward.
+@inline
+pub fn BackwardInput.record_kill(mut input: BackwardInput, block: u64, bit: u32)
+    requires (bit.to_u64() >> 6) < input.words {
+    let base = block * input.words
+    bitset_clear(mut input.gen, base, bit)
+    bitset_set(mut input.kill, base, bit)
+    if !input.extra_mask.is_empty() { bitset_clear(mut input.extra_mask, base, bit) }
+}
+
+/// Records a read (gen) of `bit` while scanning `block` backward.
+@inline
+pub fn BackwardInput.record_gen(mut input: BackwardInput, block: u64, bit: u32)
+    requires (bit.to_u64() >> 6) < input.words {
+    let base = block * input.words
+    bitset_set(mut input.gen, base, bit)
+    bitset_clear(mut input.kill, base, bit)
+}
+
+/// Marks a mid-block point in `block` that may jump to any of `FlowGraph`'s `extra_roots`,
+/// making all bits live from `extra_live` unless cleared by an earlier `record_kill`.
+@inline
+pub fn BackwardInput.mark_extra_exit(mut input: BackwardInput, block: u64) {
+    if input.extra_mask.is_empty() { return }
+    let base = block * input.words
+    for w in 0..input.words { input.extra_mask[base + w] = std.u64.MAX }
+}
+
+priv fn collect_post_order(
+    start: u32, succ_off: Vec<u32>, succ_to: Vec<u32>, origin: ReachOrigin,
+    mut entry_reached: Vec<bool>, mut reached: Vec<bool>, mut discovery: Vec<u32>,
+    mut clock: u32, mut post: Vec<u32>,
+) {
+    let su = start.to_u64()
+    if reached[su] { return }
+    reached[su] = true
+    if origin is .Entry { entry_reached[su] = true }
+    discovery[su] = clock
+    clock += 1
+    let stack: Vec<(u32, u32)> = [(start, succ_off[su])]
+    loop {
+        let n = stack.len()
+        if n == 0 { break }
+        let (b, cur) = stack[n - 1]
+        if cur < succ_off[b.to_u64() + 1] {
+            stack[n - 1] = (b, cur + 1)
+            let nxt = succ_to[cur.to_u64()]
+            let nu = nxt.to_u64()
+            if !reached[nu] {
+                reached[nu] = true
+                if origin is .Entry { entry_reached[nu] = true }
+                discovery[nu] = clock
+                clock += 1
+                stack.push((nxt, succ_off[nu]))
+            }
+        } else {
+            stack.truncate(n - 1)
+            post.push(b)
+        }
+    }
+}
+
+priv fn build_predecessors(
+    g: Cfg, reached: Vec<bool>, succ_off: Vec<u32>, succ_to: Vec<u32>,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let nb = reached.len()
+    let pred_count = Vec.filled<u32>(nb, 0)
+    let total_edges: u64 = 0
+    for bi in 0..nb {
+        if !reached[bi] { continue }
+        if g.blocks.rows[bi].term is .Open { return .None }
+        for ei in succ_off[bi].to_u64()..succ_off[bi + 1].to_u64() {
+            pred_count[succ_to[ei].to_u64()] += 1
+            total_edges += 1
+        }
+    }
+    let pred_off: Vec<u32> = Vec.with_capacity(nb + 1)
+    let acc: u32 = 0
+    for bi in 0..nb { pred_off.push(acc); acc += pred_count[bi] }
+    pred_off.push(acc)
+    let cursor = pred_off.clone()
+    let pred_from = Vec.filled<u32>(total_edges, 0)
+    for bi in 0..nb {
+        if !reached[bi] { continue }
+        for ei in succ_off[bi].to_u64()..succ_off[bi + 1].to_u64() {
+            let su = succ_to[ei].to_u64()
+            pred_from[cursor[su].to_u64()] = bi.to_u32()
+            cursor[su] += 1
+        }
+    }
+    .Some((pred_off, pred_from))
+}
+
+/// Builds the reachable RPO and CSR adjacency graph for `g` plus optional `extra_roots`.
+///
+/// Returns `.None` when `g` is empty, exceeds `limits`, has an out-of-bounds `entry`,
+/// `extra_roots` entry, or terminator target, or has a reachable `Term.Open` block.
+pub fn FlowGraph.build(
+    g: Cfg, extra_roots: [BlockId], limits: FlowLimits,
+) -> Option<FlowGraph> {
+    let nb = g.blocks.rows.len()
+    let entry_i = blood.Ordinal.index(g.entry)
+    let u32_cap = std.u32.MAX.to_u64()
+    if nb == 0 || nb > limits.max_blocks || nb >= u32_cap || entry_i >= nb { return .None }
+    let edge_cap = std.num.min(limits.max_edges, u32_cap - 1)
+    let succ_off: Vec<u32> = Vec.with_capacity(nb + 1)
+    let succ_to: Vec<u32> = []
+    for bi in 0..nb {
+        succ_off.push(succ_to.len().to_u32())
+        let ok = term_each_target(g.blocks.rows[bi].term, { to =>
+            let ti = blood.Ordinal.index(to)
+            if ti >= nb || succ_to.len() >= edge_cap { false }
+            else { succ_to.push(ti.to_u32()); true }
+        })
+        if !ok { return .None }
+    }
+    succ_off.push(succ_to.len().to_u32())
+    let has_extra_roots = !extra_roots.is_empty()
+    let extra_root = if has_extra_roots { Vec.filled<bool>(nb, false) } else { [] }
+    for root in extra_roots {
+        let ri = blood.Ordinal.index(root)
+        if ri >= nb { return .None }
+        extra_root[ri] = true
+    }
+    let entry_reached = Vec.filled<bool>(nb, false)
+    let reached = Vec.filled<bool>(nb, false)
+    let discovery = Vec.filled<u32>(nb, std.u32.MAX)
+    let post: Vec<u32> = Vec.with_capacity(nb)
+    let clock: u32 = 0
+    collect_post_order(
+        entry_i.to_u32(), succ_off, succ_to, .Entry,
+        mut entry_reached, mut reached, mut discovery, mut clock, mut post,
+    )
+    for root in extra_roots {
+        collect_post_order(
+            blood.Ordinal.index(root).to_u32(), succ_off, succ_to, .Extra,
+            mut entry_reached, mut reached, mut discovery, mut clock, mut post,
+        )
+    }
+    let .Some((pred_off, pred_from)) = build_predecessors(g, reached, succ_off, succ_to) else {
+        return .None
+    }
+    let rpo: Vec<BlockId> = Vec.with_capacity(post.len())
+    let rpo_index = Vec.filled<u32>(nb, std.u32.MAX)
+    let i = post.len()
+    while i > 0 {
+        i -= 1
+        let bi = post[i].to_u64()
+        rpo_index[bi] = rpo.len().to_u32()
+        rpo.push(blood.Ordinal.of(bi))
+    }
+    .Some(FlowGraph {
+        rpo, rpo_index, discovery, entry_reached, reached,
+        succ_off, succ_to, pred_off, pred_from, extra_root, has_extra_roots,
+    })
+}
+
+@inline
+priv fn transfer_word(after: u64, kill: u64, gen: u64) -> u64 {
+    (after & ~kill) | gen
+}
+
+@inline
+priv fn charge_work(mut remaining: Option<u64>, cost: u64) -> bool {
+    let .Some(rem) = remaining else { return true }
+    if rem < cost { return false }
+    remaining = .Some(rem - cost)
+    true
+}
+
+@inline
+priv fn enqueue_pending(block: u32, mut queued: Vec<bool>, mut queue: Vec<u32>) {
+    let bi = block.to_u64()
+    if !queued[bi] { queued[bi] = true; queue.push(block) }
+}
+
+priv fn collect_extra_sources(
+    graph: FlowGraph, input: BackwardInput, mut remaining: Option<u64>,
+) -> Option<Vec<u32>> {
+    let sources: Vec<u32> = []
+    if !graph.has_extra_roots || input.extra_mask.is_empty() { return .Some(sources) }
+    let words = input.words
+    for bid in graph.rpo {
+        if !charge_work(mut remaining, words) { return .None }
+        let bi = blood.Ordinal.index(bid)
+        let base = bi * words
+        for w in 0..words {
+            if input.extra_mask[base + w] != 0 {
+                sources.push(bi.to_u32())
+                break
+            }
+        }
+    }
+    .Some(sources)
+}
+
+priv fn update_block_liveness(
+    graph: FlowGraph, input: BackwardInput, bi: u64, extra_live: Vec<u64>,
+    mut live_in: Vec<u64>, mut live_out: Vec<u64>,
+) -> bool {
+    let words = input.words
+    let base = bi * words
+    let s_lo = graph.succ_off[bi].to_u64()
+    let s_hi = graph.succ_off[bi + 1].to_u64()
+    let has_seed = !input.seed_out.is_empty()
+    let use_extra = graph.has_extra_roots && !input.extra_mask.is_empty()
+    let changed = false
+    for w in 0..words {
+        let out_w = if has_seed { input.seed_out[base + w] } else { 0u64 }
+        for ei in s_lo..s_hi {
+            out_w = out_w | live_in[graph.succ_to[ei].to_u64() * words + w]
+        }
+        live_out[base + w] = out_w
+        let extra_w = if use_extra { extra_live[w] & input.extra_mask[base + w] } else { 0u64 }
+        let in_w = transfer_word(out_w, input.kill[base + w], input.gen[base + w]) | extra_w
+        if in_w != live_in[base + w] {
+            live_in[base + w] = in_w
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Solves backward bitset dataflow over `graph.rpo`:
+/// `live_out[b] = seed_out[b] | union_{s in succ(b)} live_in[s]` and
+/// `live_in[b] = ((live_out[b] & ~kill[b]) | gen[b]) | (extra_live & extra_mask[b])`,
+/// where `extra_live = union_{r in extra_roots} live_in[r]`.
+///
+/// Pops blocks from an RPO-seeded stack (visiting exits first in postorder and keeping the
+/// worklist bounded by `blocks`). Returns `.None` on mismatched slab lengths, overflow, or when
+/// `input.max_work` is exhausted.
+pub fn solve_backward(graph: FlowGraph, input: BackwardInput) -> Option<BackwardSolution> {
+    let nb = graph.reached.len()
+    let words = input.words
+    if words > 0 && nb > std.u64.MAX / words { return .None }
+    let total = nb * words
+    if input.gen.len() != total || input.kill.len() != total { return .None }
+    if !input.seed_out.is_empty() && input.seed_out.len() != total { return .None }
+    if !input.extra_mask.is_empty() && input.extra_mask.len() != total { return .None }
+    if graph.succ_off.len() != nb + 1 || graph.pred_off.len() != nb + 1 { return .None }
+    if graph.has_extra_roots && graph.extra_root.len() != nb { return .None }
+    let live_in = Vec.filled<u64>(total, 0)
+    let live_out = Vec.filled<u64>(total, 0)
+    let extra_live = if graph.has_extra_roots { Vec.filled<u64>(words, 0) } else { [] }
+    if words == 0 || graph.rpo.is_empty() {
+        return .Some(BackwardSolution { words, live_in, live_out, extra_live })
+    }
+    let queue: Vec<u32> = Vec.with_capacity(graph.rpo.len())
+    let queued = Vec.filled<bool>(nb, false)
+    for bid in graph.rpo {
+        let bi = blood.Ordinal.index(bid)
+        if bi >= nb { return .None }
+        enqueue_pending(bi.to_u32(), mut queued, mut queue)
+    }
+    let remaining = input.max_work
+    let .Some(extra_sources) = collect_extra_sources(graph, input, mut remaining) else {
+        return .None
+    }
+    loop {
+        let b = queue.pop() ?? break
+        let bi = b.to_u64()
+        queued[bi] = false
+        let s_lo = graph.succ_off[bi].to_u64()
+        let s_hi = graph.succ_off[bi + 1].to_u64()
+        if s_hi < s_lo || s_hi > graph.succ_to.len() { return .None }
+        let deg = s_hi - s_lo
+        if remaining is .Some(rem) {
+            if deg >= std.u64.MAX || deg + 1 > rem / words { return .None }
+            remaining = .Some(rem - (deg + 1) * words)
+        }
+        if !update_block_liveness(graph, input, bi, extra_live, mut live_in, mut live_out) {
+            continue
+        }
+        let p_lo = graph.pred_off[bi].to_u64()
+        let p_hi = graph.pred_off[bi + 1].to_u64()
+        if p_hi < p_lo || p_hi > graph.pred_from.len() { return .None }
+        if !charge_work(mut remaining, p_hi - p_lo) { return .None }
+        for ei in p_lo..p_hi { enqueue_pending(graph.pred_from[ei], mut queued, mut queue) }
+        if graph.has_extra_roots && graph.extra_root[bi] {
+            if !charge_work(mut remaining, words) { return .None }
+            let base = bi * words
+            let grew = false
+            for w in 0..words {
+                let merged = extra_live[w] | live_in[base + w]
+                if merged != extra_live[w] { extra_live[w] = merged; grew = true }
+            }
+            if grew {
+                if !charge_work(mut remaining, extra_sources.len()) { return .None }
+                for src in extra_sources { enqueue_pending(src, mut queued, mut queue) }
+            }
+        }
+    }
+    .Some(BackwardSolution { words, live_in, live_out, extra_live })
+}

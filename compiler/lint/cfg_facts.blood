@@ -394,3 +394,486 @@ priv fn lint_cfg_visit_expr_result_tys(
         cfg_facts_visit_expr_result_tys(env, checked.def, g, wanted, 0, mut ranks, visit)
     })
 }
+
+/// Sentinel index for absent local, place, or presentation-slot entries in CFG fact helpers.
+priv const ABSENT_ID: u32 = std.u32.MAX
+
+/// Reusable decoded operand roles for a single CFG op, avoiding per-op allocations and keeping raw
+/// `blood.cfg.Op` inspection inside `cfg_facts.blood`.
+priv struct CfgOpRoles {
+    priv kill_local: u32
+    priv kill_place: u32
+    priv callee_local: u32
+    priv read_places: Vec<u32>
+    priv may_exit_nonlocal: bool
+    priv bad: bool
+}
+
+priv fn CfgOpRoles.push_site(mut s: CfgOpRoles, g: blood.cfg.Cfg, site: blood.cfg.UseId) {
+    let ui = blood.Ordinal.index(site)
+    if ui >= g.uses.rows.len() {
+        s.bad = true
+        return
+    }
+    let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+    if pi >= g.places.rows.len() || pi >= ABSENT_ID.to_u64() { s.bad = true }
+    else { s.read_places.push(pi.to_u32()) }
+}
+
+impl blood.cfg.RoleSink for CfgOpRoles {
+    fn role(mut s: Self, g: blood.cfg.Cfg, r: blood.cfg.Role) {
+        match r {
+            .AsWritten { site } => CfgOpRoles.push_site(mut s, g, site)
+            .Stated { touch } => match touch.operand {
+                .Site { site } => CfgOpRoles.push_site(mut s, g, site)
+                .Place { place } => {
+                    let pi = blood.Ordinal.index(place)
+                    if pi >= g.places.rows.len() || pi >= ABSENT_ID.to_u64() { s.bad = true }
+                    else if touch.access is .Fill {
+                        if s.kill_place != ABSENT_ID { s.bad = true }
+                        else { s.kill_place = pi.to_u32() }
+                    } else { s.read_places.push(pi.to_u32()) }
+                }
+                .Local { local } => {
+                    let li = blood.Ordinal.index(local)
+                    if li >= g.locals.rows.len() || li >= ABSENT_ID.to_u64() { s.bad = true }
+                    else if touch.access is .Define && s.kill_local == ABSENT_ID {
+                        s.kill_local = li.to_u32()
+                    } else { s.bad = true }
+                }
+                .Temp => ()
+            }
+        }
+    }
+}
+
+/// Summary of a mutation-relevant CFG op without exposing `blood.cfg.Op` or cloning call vectors.
+@derive(Copy, Eq)
+priv enum CfgMutKind {
+    Fill { dst: blood.cfg.PlaceId, src: blood.cfg.TempId },
+    Intrinsic { dst: blood.cfg.TempId, row: blood.intrinsics.IntrinsicId, arg0: blood.cfg.Arg },
+    SlotCall { dst: blood.cfg.TempId, slot: u16 },
+}
+
+/// Temp-operand usage (excluding `Fill.src` for `let _ =` and discarded joins) plus the last call
+/// op row per pre-seal expression span.
+priv struct CfgTempUse {
+    priv ready: bool
+    priv used: Vec<bool>
+    priv last_call: Map<u32, u32>
+}
+
+priv fn is_pure_mut_intrinsic(row: blood.intrinsics.IntrinsicId) -> bool {
+    row is .BufSet | .BufPush | .BufSwap | .BufTruncate | .StrPush
+}
+
+priv fn call_has_mut_arg(
+    g: blood.cfg.Cfg, args: Vec<blood.cfg.Arg>, conventions: Vec<blood.Binder>,
+) -> bool {
+    if args.len() != conventions.len() { return false }
+    for i in 0..args.len() {
+        if conventions[i] is .Mut { return true }
+        if args[i] is .Site { site } {
+            let ui = blood.Ordinal.index(site)
+            if ui < g.uses.rows.len() && g.uses.rows[ui].how is .Mut { return true }
+        }
+    }
+    false
+}
+
+/// Number of ops stored in `g`.
+@inline
+priv fn lint_cfg_op_count(g: blood.cfg.Cfg) -> u64 {
+    g.ops.rows.len()
+}
+
+/// Zero-allocation check for whether `g`'s own spanned ops contain an assignment fill, a pure
+/// mutating intrinsic, or a direct slot call with a `mut` argument.
+priv fn lint_cfg_has_mutation(def: blood.Def, g: blood.cfg.Cfg) -> bool {
+    if g.blocks.rows.is_empty() { return false }
+    let en = def.exprs.len()
+    let op_n = std.num.min(g.ops.rows.len(), g.spans.rows.len())
+    for oi in 0..op_n {
+        let .Some(sp) = g.spans.rows[oi] else { continue }
+        let si = sp.to_u64()
+        if si >= en { continue }
+        let .Some(kind) = lint_cfg_mutation_at(g, oi) else { continue }
+        let hit = match kind {
+            .Fill => def.exprs[si] is .Assign
+            .Intrinsic => true
+            .SlotCall => def.exprs[si] is .Call
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Classifies op row `oiu` as a candidate mutation (`Fill`, pure mutating `Intrinsic`, or direct
+/// `Callee.Slot` call carrying at least one `mut` argument).
+priv fn lint_cfg_mutation_at(g: blood.cfg.Cfg, oiu: u64) -> Option<CfgMutKind> {
+    if oiu >= g.ops.rows.len() { return .None }
+    match g.ops.rows[oiu] {
+        .Fill { dst, src } => .Some(.Fill { dst, src })
+        .Intrinsic { dst, row, args, .. } => {
+            if is_pure_mut_intrinsic(row) && !args.is_empty() {
+                .Some(.Intrinsic { dst, row, arg0: args[0] })
+            } else { .None }
+        }
+        .Call { dst, callee: .Slot { slot }, args, conventions, .. } => {
+            if call_has_mut_arg(g, args, conventions) {
+                .Some(.SlotCall { dst, slot })
+            } else { .None }
+        }
+        .Call | .Read | .Bind | .Make | .Pure | .Closure | .Assert
+        | .Enter | .Leave | .ScopeEnd | .SpliceMut => .None
+    }
+}
+
+/// Borrows the argument, type-argument, evidence, and convention lists of a call op row `oiu`
+/// without cloning them or exposing `blood.cfg.Op`.
+priv fn lint_cfg_with_call_parts(
+    g: blood.cfg.Cfg,
+    oiu: u64,
+    visit: (Vec<blood.cfg.Arg>, Vec<blood.TyId>, Vec<blood.EvidenceId>, Vec<blood.Binder>) -> (),
+) {
+    if oiu >= g.ops.rows.len() { return }
+    if g.ops.rows[oiu] is .Call { args, type_args, evidence, conventions, .. } {
+        visit(args, type_args, evidence, conventions)
+    }
+}
+
+/// Visits every spanned direct `Callee.Slot` call in `g` as `(span, slot)` (no closure recursion).
+priv fn lint_cfg_visit_slot_calls(g: blood.cfg.Cfg, visit: (u32, u16) -> ()) {
+    let op_n = std.num.min(g.ops.rows.len(), g.spans.rows.len())
+    for oi in 0..op_n {
+        if g.spans.rows[oi] is .Some(sp)
+            && g.ops.rows[oi] is .Call { callee: .Slot { slot }, .. }
+        { visit(sp, slot) }
+    }
+}
+
+/// Collects every destination temp in `g` defined by a zero-argument `IntrinsicId.BufNew` or a
+/// zero-argument direct `Callee.Slot` call whose slot satisfies `is_ctor`.
+priv fn lint_cfg_empty_ctor_temps(
+    g: blood.cfg.Cfg, is_ctor: u16 -> bool,
+) -> Set<blood.cfg.TempId> {
+    let out = Set.new<blood.cfg.TempId>()
+    for oi in 0..g.ops.rows.len() {
+        if g.ops.rows[oi] is .Intrinsic { dst, row: .BufNew, args, .. } && args.is_empty() {
+            let _ = out.insert(dst)
+        } else if g.ops.rows[oi] is .Call { dst, callee: .Slot { slot }, args, .. }
+            && args.is_empty() && is_ctor(slot)
+        {
+            let _ = out.insert(dst)
+        }
+    }
+    out
+}
+
+/// Visits every `ClosureId` referenced by `g`'s own ops, stopping early on `false`.
+priv fn lint_cfg_each_closure_ref(
+    g: blood.cfg.Cfg, visit: blood.ClosureId -> bool,
+) -> bool {
+    for oi in 0..g.ops.rows.len() {
+        if blood.cfg.Op.closure_id(g.ops.rows[oi]) is .Some(cid) && !visit(cid) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_cfg_op_node(g: blood.cfg.Cfg, op: blood.cfg.Op, mut roles: CfgOpRoles) -> bool {
+    roles.kill_local = ABSENT_ID
+    roles.kill_place = ABSENT_ID
+    roles.callee_local = ABSENT_ID
+    roles.read_places.clear()
+    roles.may_exit_nonlocal = op is .Call || op is .Intrinsic { closure: .Some, .. }
+    roles.bad = false
+    if op is .Call { callee, args, conventions, .. } {
+        if args.len() != conventions.len() { return false }
+        if callee is .Local { local } {
+            if local.to_u64() >= g.locals.rows.len() { return false }
+            roles.callee_local = local
+        }
+    }
+    blood.cfg.Cfg.each_role<CfgOpRoles>(g, op, mut roles)
+    !roles.bad
+}
+
+/// Decodes op row `oiu` into `roles` (including `Callee.Local` and nonlocal-exit capability),
+/// returning `false` on out-of-bounds or malformed rows.
+priv fn lint_cfg_decode_op(g: blood.cfg.Cfg, oiu: u64, mut roles: CfgOpRoles) -> bool {
+    if oiu >= g.ops.rows.len() || oiu >= ABSENT_ID.to_u64() { return false }
+    decode_cfg_op_node(g, g.ops.rows[oiu], mut roles)
+}
+
+priv fn exclude_cfg_local(g: blood.cfg.Cfg, lid: u64, mut locals: Set<u32>, mut pres: Set<u32>) {
+    if lid >= ABSENT_ID.to_u64() { return }
+    let _ = locals.insert(lid.to_u32())
+    if lid < g.locals.rows.len() && g.locals.rows[lid].pres_local is .Some(ps) && ps != ABSENT_ID {
+        let _ = pres.insert(ps)
+    }
+}
+
+priv fn exclude_cfg_place(
+    g: blood.cfg.Cfg, pi: u64, mut locals: Set<u32>, mut pres: Set<u32>,
+) -> bool {
+    if pi >= g.places.rows.len() { return false }
+    if g.places.rows[pi].root is .Local { local } {
+        exclude_cfg_local(g, blood.Ordinal.index(local), mut locals, mut pres)
+    }
+    true
+}
+
+/// Records locals captured by `g`'s closure ops and locals touched by ops whose span is in
+/// `defer_exprs`, returning `false` on malformed use, place, or op rows.
+priv fn lint_cfg_collect_op_exclusions(
+    g: blood.cfg.Cfg, defer_exprs: Set<u32>, mut roles: CfgOpRoles,
+    mut locals: Set<u32>, mut pres: Set<u32>,
+) -> bool {
+    let has_defer = !defer_exprs.is_empty()
+    let sp_n = g.spans.rows.len()
+    for oi in 0..g.ops.rows.len() {
+        if g.ops.rows[oi] is .Closure { captures, .. } {
+            for site in captures {
+                let ui = blood.Ordinal.index(site)
+                if ui >= g.uses.rows.len() { return false }
+                let pi = blood.Ordinal.index(g.uses.rows[ui].place)
+                if !exclude_cfg_place(g, pi, mut locals, mut pres) { return false }
+            }
+        }
+        if has_defer && oi < sp_n && g.spans.rows[oi] is .Some(sp) && defer_exprs.contains(sp) {
+            if !decode_cfg_op_node(g, g.ops.rows[oi], mut roles) { return false }
+            if roles.callee_local != ABSENT_ID {
+                exclude_cfg_local(g, roles.callee_local.to_u64(), mut locals, mut pres)
+            }
+            if roles.kill_local != ABSENT_ID {
+                exclude_cfg_local(g, roles.kill_local.to_u64(), mut locals, mut pres)
+            }
+            if roles.kill_place != ABSENT_ID
+                && !exclude_cfg_place(g, roles.kill_place.to_u64(), mut locals, mut pres)
+            { return false }
+            for rpi in roles.read_places {
+                if !exclude_cfg_place(g, rpi.to_u64(), mut locals, mut pres) { return false }
+            }
+        }
+    }
+    true
+}
+
+@inline
+priv fn mark_temp_used(mut used: Vec<bool>, t: blood.cfg.TempId) {
+    let ti = blood.Ordinal.index(t)
+    if ti < used.len() { used[ti] = true }
+}
+
+/// Populates `tu` once for `g` via `blood.cfg`'s temp projections (excluding `Fill.src` for
+/// `let _ =` and discarded joins, and including block edge arguments) plus the last call op row
+/// per span. Marks every temp used (failing quiet) if any op has malformed operands.
+priv fn lint_cfg_temp_uses(g: blood.cfg.Cfg, mut tu: CfgTempUse) {
+    if tu.ready { return }
+    tu.ready = true
+    let nt = g.temps.rows.len()
+    tu.used = Vec.filled<bool>(nt, false)
+    let sp_n = g.spans.rows.len()
+    let roles = CfgOpRoles {
+        kill_local: ABSENT_ID, kill_place: ABSENT_ID, callee_local: ABSENT_ID,
+        read_places: [], may_exit_nonlocal: false, bad: false,
+    }
+    for oi in 0..g.ops.rows.len() {
+        if !decode_cfg_op_node(g, g.ops.rows[oi], mut roles) {
+            tu.used = Vec.filled<bool>(nt, true)
+            return
+        }
+        if g.ops.rows[oi] is .Fill { dst, .. } {
+            for t in blood.cfg.temp_place_reads(g, dst) { mark_temp_used(mut tu.used, t) }
+            continue
+        }
+        if g.ops.rows[oi] is .Call
+            && oi < ABSENT_ID.to_u64() && oi < sp_n && g.spans.rows[oi] is .Some(sp)
+        { tu.last_call.insert(sp, oi.to_u32()) }
+        for t in blood.cfg.temp_operands(g, g.ops.rows[oi]).reads {
+            mark_temp_used(mut tu.used, t)
+        }
+    }
+    for blk in g.blocks.rows {
+        if blood.cfg.temp_term(blk.term) is .Some(t) { mark_temp_used(mut tu.used, t) }
+        for edge in blk.edge_args {
+            for t in edge.args { mark_temp_used(mut tu.used, t) }
+        }
+    }
+}
+
+/// Encodes a bare (zero-step) temp or local place as a node in `0..nt` (temps) or `nt..nt+nl`
+/// (locals) for backward closure-flow reachability.
+priv fn bare_value_node(g: blood.cfg.Cfg, place: blood.cfg.PlaceId, nt: u64) -> Option<u64> {
+    let pi = blood.Ordinal.index(place)
+    if pi >= g.places.rows.len() || !g.places.rows[pi].steps.is_empty() { return .None }
+    match g.places.rows[pi].root {
+        .Temp { temp } => {
+            let ti = blood.Ordinal.index(temp)
+            if ti < nt { .Some(ti) } else { .None }
+        }
+        .Local { local } => {
+            let li = blood.Ordinal.index(local)
+            if li < g.locals.rows.len() { .Some(nt + li) } else { .None }
+        }
+        .Arena => .None
+    }
+}
+
+priv fn mark_passed_closure(cid: u32, cap: u64, mut found: Set<u32>, mut queue: Vec<u32>) {
+    if cid.to_u64() < cap && found.insert(cid) { queue.push(cid) }
+}
+
+@inline
+priv fn push_value_node(node: u64, mut seen: Set<u64>, mut work: Vec<u64>) {
+    if seen.insert(node) { work.push(node) }
+}
+
+/// Conservatively collects every closure ID in `g` that may flow into an argument of a call
+/// matching `is_runner`, walking backward across `Fill` (including temp-rooted join slots),
+/// `Read`, `Bind`, and block `edge_args` joins across reassignments and local copies.
+priv fn collect_passed_closures_in(
+    def: blood.Def, g: blood.cfg.Cfg, cap: u64, is_runner: blood.Callee -> bool,
+    mut found: Set<u32>, mut queue: Vec<u32>,
+) {
+    let op_n = g.ops.rows.len()
+    let has_call = for oi in 0..op_n {
+        if g.ops.rows[oi] is .Call { callee, .. } && is_runner(callee) { break true }
+    } else { false }
+    if !has_call { return }
+    let nt = g.temps.rows.len()
+    let nl = g.locals.rows.len()
+    if nt >= ABSENT_ID.to_u64() || nl >= ABSENT_ID.to_u64() { return }
+    let sp_n = g.spans.rows.len()
+    let closures: Vec<(u32, u32)> = []
+    let span_cl = Map.new<u32, Vec<u32>>()
+    for oi in 0..op_n {
+        if g.ops.rows[oi] is .Closure { dst, closure, .. } {
+            let ci = blood.Ordinal.index(closure)
+            let di = blood.Ordinal.index(dst)
+            if ci < cap && ci < ABSENT_ID.to_u64() {
+                let cu = ci.to_u32()
+                if di < nt { closures.push((di.to_u32(), cu)) }
+                if oi < sp_n && g.spans.rows[oi] is .Some(sp) { span_cl.push_entry(sp, cu) }
+            }
+        }
+    }
+    if closures.is_empty() && span_cl.is_empty() { return }
+    let srcs = Map.new<u64, Vec<u64>>()
+    for oi in 0..op_n {
+        if g.ops.rows[oi] is .Fill { dst, src } {
+            let si = blood.Ordinal.index(src)
+            if si < nt && bare_value_node(g, dst, nt) is .Some(dn) {
+                srcs.push_entry(dn, si)
+            }
+        } else if g.ops.rows[oi] is .Read { dst, site } {
+            let ui = blood.Ordinal.index(site)
+            let di = blood.Ordinal.index(dst)
+            if ui < g.uses.rows.len() && di < nt
+                && bare_value_node(g, g.uses.rows[ui].place, nt) is .Some(sn)
+            { srcs.push_entry(di, sn) }
+        } else if g.ops.rows[oi] is .Bind { local, site } {
+            let ui = blood.Ordinal.index(site)
+            let li = blood.Ordinal.index(local)
+            if ui < g.uses.rows.len() && li < nl
+                && bare_value_node(g, g.uses.rows[ui].place, nt) is .Some(sn)
+            { srcs.push_entry(nt + li, sn) }
+        }
+    }
+    let nb = g.blocks.rows.len()
+    for blk in g.blocks.rows {
+        if blk.edge_args.is_empty() { continue }
+        let targets = blood.cfg.term_targets(blk.term)
+        for ea in blk.edge_args {
+            let ei = ea.edge.to_u64()
+            if ei >= targets.len() { continue }
+            let ti = blood.Ordinal.index(targets[ei])
+            if ti >= nb { continue }
+            let k_n = std.num.min(ea.args.len(), g.blocks.rows[ti].params.len())
+            for k in 0..k_n {
+                let dst_t = blood.Ordinal.index(g.blocks.rows[ti].params[k].temp)
+                let src_t = blood.Ordinal.index(ea.args[k])
+                if dst_t < nt && src_t < nt { srcs.push_entry(dst_t, src_t) }
+            }
+        }
+    }
+    let seen = Set.new<u64>()
+    let work: Vec<u64> = []
+    let en = def.exprs.len()
+    for oi in 0..op_n {
+        let .Call { callee, args, .. } = g.ops.rows[oi] else { continue }
+        if !is_runner(callee) { continue }
+        for a in args {
+            match a {
+                .Temp { temp } => {
+                    let ti = blood.Ordinal.index(temp)
+                    if ti < nt { push_value_node(ti, mut seen, mut work) }
+                }
+                .Site { site } => {
+                    let ui = blood.Ordinal.index(site)
+                    if ui < g.uses.rows.len()
+                        && bare_value_node(g, g.uses.rows[ui].place, nt) is .Some(node)
+                    { push_value_node(node, mut seen, mut work) }
+                }
+            }
+        }
+        if oi < sp_n && g.spans.rows[oi] is .Some(sp) && sp.to_u64() < en
+            && def.exprs[sp.to_u64()] is .Call { args: ast_args, .. }
+        {
+            for aa in ast_args {
+                let peeled = id_peel_block_move(def.exprs, aa.value)
+                if peeled.id < ABSENT_ID.to_u64()
+                    && span_cl.remove(peeled.id.to_u32()) is .Some(cids)
+                {
+                    for cu in cids { mark_passed_closure(cu, cap, mut found, mut queue) }
+                }
+            }
+        }
+    }
+    let head: u64 = 0
+    while head < work.len() {
+        let cur = work[head]
+        head += 1
+        if srcs.get_view(cur) is .Some(incoming) {
+            for prev in incoming { push_value_node(prev, mut seen, mut work) }
+        }
+    }
+    for (dt, cu) in closures {
+        if seen.contains(dt.to_u64()) { mark_passed_closure(cu, cap, mut found, mut queue) }
+    }
+}
+
+/// Indices in `g.closures` passed (directly or via bare locals and joins) to a call matching
+/// `is_runner`, closed over nested closures stored in the same flat `g.closures` table.
+priv fn lint_cfg_closures_passed_to(
+    def: blood.Def, g: blood.cfg.Cfg, is_runner: blood.Callee -> bool,
+) -> Set<u32> {
+    let cap = g.closures.rows.len()
+    let found = Set.new<u32>()
+    if cap == 0 || cap >= ABSENT_ID.to_u64() { return found }
+    let queue: Vec<u32> = []
+    collect_passed_closures_in(def, g, cap, is_runner, mut found, mut queue)
+    for ci in 0..cap {
+        if g.closures.rows[ci].body.closures.rows.is_empty() {
+            collect_passed_closures_in(
+                def, g.closures.rows[ci].body, cap, is_runner, mut found, mut queue,
+            )
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let ci = queue[head].to_u64()
+        head += 1
+        if !g.closures.rows[ci].body.closures.rows.is_empty() { continue }
+        let _ = lint_cfg_each_closure_ref(g.closures.rows[ci].body, { inner =>
+            let ii = blood.Ordinal.index(inner)
+            if ii < ABSENT_ID.to_u64() {
+                mark_passed_closure(ii.to_u32(), cap, mut found, mut queue)
+            }
+            true
+        })
+    }
+    found
+}

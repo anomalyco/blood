@@ -1,0 +1,938 @@
+/// `unread_mutation`: warns when a post-initialization mutation of a silent-copy or detached
+/// local binding is never read before the local is overwritten or leaves scope.
+///
+/// Runs a bounded, field-sensitive backward CFG liveness pass over checked `fn`, `test`, `prop`,
+/// non-derived `impl`, `layer`, and `service`/`trait` default bodies. Scoped to bindings where
+/// callers commonly expect an in-place alias (skipping standalone `let` dead stores,
+/// whole-binding early-drop resets of used non-`Copy` locals, explicit `move`, and `.clone()`):
+/// - Indexing and field-of-index chains (`xs[i]`, `xs[i].f`), `Copy` and non-`Copy`.
+/// - Copies of `for item in mut v` and `for item in v` loop binders (not `for item in move v`).
+/// - Cloning `std.Map` and `std.Vec` lookups (including via `?`, `??`, `try`, and `let-else`).
+/// - In-place mutations (sub-place writes and pure `mut` calls/intrinsics) on `Some`/`Ok`
+///   `let-else` payloads and tuple destructuring or `.N` projections of a place without `move`.
+/// - In-place mutations on non-`Copy` copies of a borrowed (`view`/`mut`) parameter or its field
+///   (`Copy` parameter copies stay quiet as ordinary mutable working locals).
+///
+/// Replaces any `unused_local` warning on the same `let` in O(N) so both rules never fire together.
+/// Fails quiet on budget exhaustion, unreachable blocks, malformed CFGs, parameters, direct
+/// `for item in mut v` binders, indirect slice/view writes, `_`-prefixed names, closure captures,
+/// `defer`/`errdefer`-referenced locals, `linear` and `@interior_mut` types, and closures passed to
+/// `std.test.TrapChild` runners. Because `SigNode.Fn` carries no body-effect summary, `mut` calls
+/// are restricted to the 5 pure mutating intrinsics and a positive exact-name `std.*` allowlist
+/// matched on raw `env.names` (excluding `~priv:`, `zeroize`/`wipe`/`scrub`/`volatile_zero`,
+/// `push_from_raw`, and view-returning `*_mut` methods).
+/// All raw CFG op reads stay inside `compiler/lint/cfg_facts.blood`.
+namespace blood.lint
+
+priv const LIVENESS_MAX_BLOCKS: u64 = 8192
+priv const LIVENESS_MAX_OPS: u64 = 65536
+priv const LIVENESS_MAX_SLOTS: u64 = 256
+priv const LIVENESS_MAX_LOCAL_SLOTS: u64 = 32
+priv const LIVENESS_MAX_PLACE_STEPS: u64 = 32
+priv const LIVENESS_MAX_WORK: u64 = 262144
+
+@derive(Copy, Eq)
+priv enum InitExprKind {
+    Other,
+    Indexed,
+    LocalCopy { root_slot: u32, tuple_field: bool },
+    ParamCopy { index: u32, tuple_field: bool },
+    CallInit { call_id: u32 },
+}
+
+@derive(Copy, Eq)
+priv enum BindingOrigin {
+    Indexed,
+    MutLoopElem { src_slot: u32 },
+    ReadLoopElem,
+    ParamCopy { index: u32 },
+    BorrowedClosureParam,
+    Detached,
+    CallInit { call_id: u32 },
+}
+
+@derive(Copy, Eq)
+priv enum CopyHint {
+    Indexed,
+    MutLoopElem { src_slot: u32 },
+    ReadLoopElem,
+    MapGet,
+    VecGet,
+    BorrowedParam,
+    Detached,
+}
+
+@derive(Copy, Eq)
+priv enum LocalEligibility { Unchecked, Excluded, Eligible }
+
+@derive(Copy, Eq)
+priv enum PresAlignment { Aligned, Shifted }
+
+@derive(Copy, Eq)
+priv enum TransferOp { Kill, Gen }
+
+@derive(Copy, Eq)
+priv enum BorrowPolicy { Allow, Reject }
+
+@derive(Copy, Eq)
+priv enum MutationShape { Whole, InPlace }
+
+@derive(Copy, Eq)
+priv enum TargetScope { RequireOrigin, AnyTracked }
+
+@derive(Copy, Eq)
+priv enum TypeCheck { Linear, HasClosure, MayBorrow, NonCopy, MayDrop }
+
+@derive(Copy, Eq)
+priv struct TargetSpec {
+    priv shape: MutationShape
+    priv borrow: BorrowPolicy
+    priv scope: TargetScope
+}
+
+
+@derive(Copy, Eq)
+priv struct BindingInfo { priv site_id: u32, priv origin: BindingOrigin }
+
+@derive(Copy, Eq)
+priv struct MutationSite { priv block: u64, priv op: u32, priv span: u32 }
+
+@derive(Copy, Eq)
+priv struct CandidateTarget {
+    priv slot: u32
+    priv local: u32
+    priv ast_slot: u32
+    priv hint: Option<CopyHint>
+}
+
+@derive(Copy, Eq)
+priv struct MutationCandidate { priv span: u32, priv start: u32, priv count: u32 }
+
+/// Per-definition AST origin map and dedup state shared across all checked CFGs of one subject.
+priv struct MutationScan {
+    priv pres_table: blood.PresLocalTable
+    priv align: PresAlignment
+    priv origins: Map<u32, BindingInfo>
+    priv mut_for_slots: Set<u32>
+    priv has_lookup: bool
+    priv lookup_ready: bool
+    priv lookup_calls: Map<u32, CopyHint>
+    priv defer_exprs: Set<u32>
+    priv defer_ast_slots: Set<u32>
+    priv has_trap_child: bool
+    priv discarded_ready: bool
+    priv discarded: Set<u32>
+    priv unused_let_sites: Set<u32>
+    priv drop_unused_lets: Set<u32>
+    priv seen_sites: Set<u32>
+    priv walk: UprWalk
+}
+
+/// Per-root-CFG exclusions and parameter-borrow flags shared with nested closures.
+priv struct RootExclusions {
+    priv locals: Set<u32>
+    priv pres: Set<u32>
+    priv param_borrowed: Vec<bool>
+    priv root_hash: blood.Hash
+    priv linear_params: Vec<u32>
+}
+
+/// Tracked candidate target paths and candidate mutation ops for one CFG.
+priv struct SlotTracker {
+    priv slot_place: Vec<u32>
+    priv slot_next: Vec<u32>
+    priv local_head: Vec<u32>
+    priv local_count: Vec<u32>
+    priv local_state: Vec<LocalEligibility>
+    priv path_to_slot: Map<u32, u32>
+    priv cands: Vec<MutationCandidate>
+    priv targets: Vec<CandidateTarget>
+    priv op_cand: Map<u32, u32>
+    priv block_has_cand: Vec<bool>
+}
+
+/// Lazy ownership type-query state scoped strictly to one CFG's `types` and `evidence` tables.
+priv struct LocalTypeCache {
+    priv grants: Option<blood.own.TypeGrants>
+    priv query: Option<blood.own.TypeQuery>
+}
+
+/// Whether `place` writes through a slice element, `Deref`, or `view`/`mut` projection, failing
+/// closed (`true`) on out-of-range indices or chains of `LIVENESS_MAX_PLACE_STEPS` or more.
+priv fn place_is_indirect(g: blood.cfg.Cfg, place: blood.cfg.PlaceId) -> bool {
+    let n = g.places.rows.len()
+    let start_i = blood.Ordinal.index(place)
+    if start_i >= n || g.places.rows[start_i].steps.len() >= LIVENESS_MAX_PLACE_STEPS {
+        return true
+    }
+    if place_indexes_slice(g, place) { return true }
+    let cur = place
+    loop (steps: u64 = 0) {
+        let pi = blood.Ordinal.index(cur)
+        if steps >= LIVENESS_MAX_PLACE_STEPS || pi >= n { break true }
+        let sn = g.places.rows[pi].steps.len()
+        let .Some(parent) = g.places.rows[pi].up else { break sn != 0 }
+        let parent_i = blood.Ordinal.index(parent)
+        if sn == 0 || parent_i >= n { break true }
+        if g.places.rows[pi].steps[sn - 1] is .Deref
+            || type_is_view_or_mut(g.types, g.places.rows[parent_i].ty)
+        { break true }
+        cur = parent
+        continue(steps + 1)
+    }
+}
+
+/// Whether writing `w` definitely overwrites all of `t` (same root assumed).
+priv fn steps_must_cover(w: [blood.cfg.Step], t: [blood.cfg.Step]) -> bool {
+    if w.len() > t.len() || w.len() >= LIVENESS_MAX_PLACE_STEPS { return false }
+    for k in 0..w.len() {
+        let .Field { index: wi } = w[k] else { return false }
+        let .Field { index: ti } = t[k] else { return false }
+        if wi != ti { return false }
+    }
+    true
+}
+
+priv fn local_binding_name(
+    subject: LintSubject, ctx: MutationScan, loc_pres: u32, ast_slot: u32,
+) -> Option<str> {
+    if subject.presentation is .Some(pres) {
+        let idx = loc_pres.to_u64()
+        if idx >= pres.locals.len() || is_ignored_name(pres.locals[idx]) { return .None }
+        return .Some(pres.locals[idx].clone())
+    }
+    let .Some(info) = ctx.origins.get_view(ast_slot) else { return .None }
+    let li = info.site_id.to_u64()
+    if li < subject.def.exprs.len()
+        && subject.def.exprs[li] is .Let { name, .. }
+        && !is_ignored_name(name)
+    { .Some(name.clone()) } else { .None }
+}
+
+priv fn local_is_ignored(
+    subject: LintSubject, ctx: MutationScan, loc_pres: u32, ast_slot: u32,
+) -> bool {
+    if subject.presentation is .Some(pres) {
+        let idx = loc_pres.to_u64()
+        return idx >= pres.locals.len() || is_ignored_name(pres.locals[idx])
+    }
+    let .Some(info) = ctx.origins.get_view(ast_slot) else { return true }
+    let li = info.site_id.to_u64()
+    !(li < subject.def.exprs.len()
+        && subject.def.exprs[li] is .Let { name, .. }
+        && !is_ignored_name(name))
+}
+
+priv fn direct_user_local(
+    g: blood.cfg.Cfg, excl: RootExclusions, place: blood.cfg.PlaceId,
+) -> Option<u32> {
+    let pi = blood.Ordinal.index(place)
+    if pi >= g.places.rows.len() { return .None }
+    let .Local { local } = g.places.rows[pi].root else { return .None }
+    let lu = blood.Ordinal.index(local)
+    if lu < g.header.param_count.to_u64() || lu >= g.locals.rows.len() || lu >= ABSENT_ID.to_u64() {
+        return .None
+    }
+    let loc = g.locals.rows[lu]
+    let li = lu.to_u32()
+    if !(loc.role is .User) || loc.binder is .Mut || excl.locals.contains(li) { return .None }
+    let .Some(ps) = loc.pres_local else { return .None }
+    if ps == ABSENT_ID || excl.pres.contains(ps) || place_is_indirect(g, place) { return .None }
+    .Some(li)
+}
+
+priv fn SlotTracker.new(nl: u64, nb: u64) -> SlotTracker {
+    SlotTracker {
+        slot_place: [], slot_next: [],
+        local_head: Vec.filled<u32>(nl, ABSENT_ID),
+        local_count: Vec.filled<u32>(nl, 0),
+        local_state: Vec.filled<LocalEligibility>(nl, .Unchecked),
+        path_to_slot: Map.new<u32, u32>(),
+        cands: [], targets: [], op_cand: Map.new<u32, u32>(),
+        block_has_cand: Vec.filled<bool>(nb, false),
+    }
+}
+
+priv fn SlotTracker.intern(
+    mut track: SlotTracker, g: blood.cfg.Cfg, place: blood.cfg.PlaceId, li: u32,
+) -> Option<u32> {
+    let pi = blood.Ordinal.index(place)
+    if pi >= g.places.rows.len() || pi >= ABSENT_ID.to_u64() { return .None }
+    let path_i = blood.Ordinal.index(g.places.rows[pi].path)
+    if path_i >= ABSENT_ID.to_u64() { return .None }
+    let path_key = path_i.to_u32()
+    if track.path_to_slot.get_cloned(path_key) is .Some(existing) { return .Some(existing) }
+    let lu = li.to_u64()
+    if track.slot_place.len() >= LIVENESS_MAX_SLOTS
+        || track.local_count[lu].to_u64() >= LIVENESS_MAX_LOCAL_SLOTS
+    { return .None }
+    let slot = track.slot_place.len().to_u32()
+    track.slot_place.push(pi.to_u32())
+    track.slot_next.push(track.local_head[lu])
+    track.local_head[lu] = slot
+    track.local_count[lu] += 1
+    track.path_to_slot.insert(path_key, slot)
+    .Some(slot)
+}
+
+priv fn SlotTracker.push_candidate(
+    mut track: SlotTracker, at: MutationSite, start: u64, count: u64,
+) {
+    let ci = track.cands.len().to_u32()
+    track.cands.push(MutationCandidate {
+        span: at.span, start: start.to_u32(), count: count.to_u32(),
+    })
+    track.op_cand.insert(at.op, ci)
+    track.block_has_cand[at.block] = true
+}
+
+priv fn SlotTracker.local_eligible(
+    mut track: SlotTracker, subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions,
+    li: u32, mut ctx: MutationScan, mut ts: LocalTypeCache,
+) -> bool {
+    let idx = li.to_u64()
+    match track.local_state[idx] {
+        .Eligible => return true
+        .Excluded => return false
+        .Unchecked => ()
+    }
+    let loc = g.locals.rows[idx]
+    let ok = if loc.pres_local is .Some(ps) && ps != ABSENT_ID {
+        let ignored = ctx.align is .Aligned && local_is_ignored(subject, ctx, ps, ps)
+        let deferred = ctx.align is .Aligned && ctx.defer_ast_slots.contains(ps)
+        !ignored && !deferred
+            && !upr_ty_is_unit_or_never(g.types, loc.ty)
+            && !type_is_view_or_mut(g.types, loc.ty)
+            && !upr_ty_has_interior_mut(
+                g.types, subject.env, ABSENT_ID, false, 0, loc.ty, mut ctx.walk,
+            )
+            && !check_local_type(mut ts, g, subject.env, excl, .Linear, loc.ty)
+    } else { false }
+    track.local_state[idx] = if ok { .Eligible } else { .Excluded }
+    ok
+}
+
+priv fn MutationScan.resolve_ast_slot(
+    ctx: MutationScan, subject: LintSubject, loc_pres: u32, ast_place: Option<std.meta.Expr>,
+) -> Option<u32> {
+    match ctx.align {
+        .Aligned => {
+            if ctx.mut_for_slots.contains(loc_pres) { return .None }
+            if ast_place is .Some(ap) {
+                let .Some(got) = place_root_ast_slot(subject.def.exprs, ctx.pres_table, ap)
+                    else { return .None }
+                if got != loc_pres || ctx.mut_for_slots.contains(got) { return .None }
+            }
+            .Some(loc_pres)
+        }
+        .Shifted => {
+            let .Some(ap) = ast_place else { return .None }
+            let .Some(got) = place_root_ast_slot(subject.def.exprs, ctx.pres_table, ap)
+                else { return .None }
+            if ctx.mut_for_slots.contains(got) || ctx.defer_ast_slots.contains(got) {
+                return .None
+            }
+            if local_is_ignored(subject, ctx, loc_pres, got) { return .None }
+            .Some(got)
+        }
+    }
+}
+
+priv fn MutationScan.resolve_hint(
+    mut ctx: MutationScan, subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions,
+    ast_slot: u32, local_ty: blood.TyId, shape: MutationShape, mut ts: LocalTypeCache,
+) -> Option<CopyHint> {
+    let .Some(info) = ctx.origins.get_cloned(ast_slot) else { return .None }
+    match info.origin {
+        .Indexed => .Some(.Indexed)
+        .MutLoopElem { src_slot } => .Some(.MutLoopElem { src_slot })
+        .ReadLoopElem => .Some(.ReadLoopElem)
+        .CallInit { call_id } => lookup_call_kind(mut ctx, subject, g, call_id)
+        .Detached => if shape is .InPlace { .Some(.Detached) } else { .None }
+        .BorrowedClosureParam => {
+            if shape is .InPlace
+                && check_local_type(mut ts, g, subject.env, excl, .NonCopy, local_ty)
+            { .Some(.BorrowedParam) } else { .None }
+        }
+        .ParamCopy { index } => {
+            if shape is .InPlace && root_param_is_borrowed(excl, index)
+                && check_local_type(mut ts, g, subject.env, excl, .NonCopy, local_ty)
+            { .Some(.BorrowedParam) } else { .None }
+        }
+    }
+}
+
+priv fn make_candidate_target(
+    subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions, place: blood.cfg.PlaceId,
+    ast_place: Option<std.meta.Expr>, spec: TargetSpec,
+    mut ctx: MutationScan, mut ts: LocalTypeCache, mut track: SlotTracker,
+) -> Option<CandidateTarget> {
+    let .Some(li) = direct_user_local(g, excl, place) else { return .None }
+    let loc = g.locals.rows[li.to_u64()]
+    let .Some(loc_pres) = loc.pres_local else { return .None }
+    let .Some(ast_slot) = MutationScan.resolve_ast_slot(ctx, subject, loc_pres, ast_place) else {
+        return .None
+    }
+    let hint = MutationScan.resolve_hint(
+        mut ctx, subject, g, excl, ast_slot, loc.ty, spec.shape, mut ts,
+    )
+    if spec.scope is .RequireOrigin && hint is .None { return .None }
+    if !SlotTracker.local_eligible(mut track, subject, g, excl, li, mut ctx, mut ts) {
+        return .None
+    }
+    let pi = blood.Ordinal.index(place)
+    if spec.borrow is .Reject
+        && check_local_type(mut ts, g, subject.env, excl, .MayBorrow, g.places.rows[pi].ty)
+    { return .None }
+    let .Some(slot) = SlotTracker.intern(mut track, g, place, li) else { return .None }
+    .Some(CandidateTarget { slot, local: li, ast_slot, hint })
+}
+
+priv fn arg_is_mut(g: blood.cfg.Cfg, arg: blood.cfg.Arg, conv: blood.Binder) -> Option<bool> {
+    if conv is .Mut { return .Some(true) }
+    if arg is .Site { site } {
+        let ui = blood.Ordinal.index(site)
+        if ui >= g.uses.rows.len() { return .None }
+        return .Some(g.uses.rows[ui].how is .Mut)
+    }
+    .Some(false)
+}
+
+priv fn try_add_call_candidate(
+    subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions, at: MutationSite,
+    dst: blood.cfg.TempId, slot: u16, mut ctx: MutationScan, mut ts: LocalTypeCache,
+    mut tu: CfgTempUse, mut track: SlotTracker,
+) {
+    let std.meta.ExprNode.Call { args: ast_args, .. } = subject.def.exprs[at.span.to_u64()] else {
+        return
+    }
+    let .Some(callee_row) = pure_std_callee_row(subject, slot) else { return }
+    let .Some(dst_ty) = perf_temp_ty(g, dst) else { return }
+    if !type_is_unit(g.types, dst_ty) {
+        if upr_ty_is_unit_or_never(g.types, dst_ty) { return }
+        ensure_discarded_calls(mut ctx, subject.def)
+        if !ctx.discarded.contains(at.span) { return }
+        lint_cfg_temp_uses(g, mut tu)
+        let di = blood.Ordinal.index(dst)
+        if di >= tu.used.len() || tu.used[di] { return }
+        if !(tu.last_call.get_cloned(at.span) is .Some(last) && last == at.op) { return }
+    }
+    for a in ast_args { if upr_expr_is_closure(subject.def, a.value, 0) { return } }
+    lint_cfg_with_call_parts(g, at.op.to_u64(), { args, type_args, evidence, conventions =>
+        let ok = args.len() == conventions.len()
+        let maybe_origin = ctx.align is .Shifted
+        for i in 0..args.len() {
+            if !ok { break }
+            let .Some(is_mut) = arg_is_mut(g, args[i], conventions[i]) else { ok = false; break }
+            if !is_mut { continue }
+            let .Site { site } = args[i] else { ok = false; break }
+            let ui = blood.Ordinal.index(site)
+            if ui >= g.uses.rows.len() { ok = false; break }
+            let .Some(li) = direct_user_local(g, excl, g.uses.rows[ui].place) else {
+                ok = false
+                break
+            }
+            if !maybe_origin && g.locals.rows[li.to_u64()].pres_local is .Some(ps)
+                && ctx.origins.contains(ps)
+            { maybe_origin = true }
+        }
+        if ok && maybe_origin {
+            for eid in evidence {
+                if !upr_evidence_is_pure(subject, g.evidence, eid, 0) { ok = false; break }
+            }
+        }
+        if ok && maybe_origin && !pure_std_sig_ok(
+            subject, g.types, callee_row, subject.env.sig_view(callee_row.to_u64()),
+            type_args, mut ctx.walk,
+        ) { ok = false }
+        if ok && maybe_origin {
+            for i in 0..args.len() {
+                let .Some(aty) = g.arg_ty(args[i]) else { ok = false; break }
+                if upr_ty_is_callable(g.types, aty, 0)
+                    || upr_ty_has_interior_mut(
+                        g.types, subject.env, ABSENT_ID, false, 0, aty, mut ctx.walk,
+                    )
+                    || check_local_type(mut ts, g, subject.env, excl, .Linear, aty)
+                    || check_local_type(mut ts, g, subject.env, excl, .HasClosure, aty)
+                { ok = false; break }
+                let is_mut = arg_is_mut(g, args[i], conventions[i]) is .Some(true)
+                if (is_mut || conventions[i] is .Move)
+                    && check_local_type(mut ts, g, subject.env, excl, .MayBorrow, aty)
+                { ok = false; break }
+            }
+        }
+        if ok && maybe_origin {
+            let saved = track.targets.len()
+            let any_in_scope = false
+            let need_ast = ctx.align is .Shifted || !ctx.mut_for_slots.is_empty()
+            for i in 0..args.len() {
+                if !(arg_is_mut(g, args[i], conventions[i]) is .Some(true)) { continue }
+                let .Site { site } = args[i] else { ok = false; break }
+                let place = g.uses.rows[blood.Ordinal.index(site)].place
+                let ast_place: Option<std.meta.Expr> = if need_ast && i < ast_args.len() {
+                    .Some(ast_args[i].value)
+                } else { .None }
+                let .Some(tgt) = make_candidate_target(
+                    subject, g, excl, place, ast_place,
+                    TargetSpec { shape: .InPlace, borrow: .Reject, scope: .AnyTracked },
+                    mut ctx, mut ts, mut track,
+                ) else { ok = false; break }
+                if tgt.hint is .Some { any_in_scope = true }
+                track.targets.push(tgt)
+            }
+            let count = track.targets.len() - saved
+            if ok && any_in_scope && count != 0 {
+                SlotTracker.push_candidate(mut track, at, saved, count)
+            } else {
+                track.targets.truncate(saved)
+            }
+        }
+    })
+}
+
+priv fn try_add_intrinsic_candidate(
+    subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions, at: MutationSite,
+    dst: blood.cfg.TempId, row: blood.intrinsics.IntrinsicId, arg0: blood.cfg.Arg,
+    mut ctx: MutationScan, mut ts: LocalTypeCache, mut track: SlotTracker,
+) {
+    let .Some(dst_ty) = perf_temp_ty(g, dst) else { return }
+    if !type_is_unit(g.types, dst_ty) { return }
+    let si = at.span.to_u64()
+    let ast_place: Option<std.meta.Expr> = if row is .BufSet
+        && subject.def.exprs[si] is .Assign { place, .. }
+    { .Some(place) }
+    else if subject.def.exprs[si] is .Call { args: ast_args, .. } {
+        let need_ast = ctx.align is .Shifted || !ctx.mut_for_slots.is_empty()
+        if need_ast && !ast_args.is_empty() { .Some(ast_args[0].value) } else { .None }
+    } else { return }
+    let .Site { site } = arg0 else { return }
+    let ui = blood.Ordinal.index(site)
+    if ui >= g.uses.rows.len() { return }
+    let .Some(tgt) = make_candidate_target(
+        subject, g, excl, g.uses.rows[ui].place, ast_place,
+        TargetSpec { shape: .InPlace, borrow: .Reject, scope: .RequireOrigin },
+        mut ctx, mut ts, mut track,
+    ) else { return }
+    let start = track.targets.len()
+    track.targets.push(tgt)
+    SlotTracker.push_candidate(mut track, at, start, 1)
+}
+
+/// Collects locals read (or passed via a use site or `Callee.Local`) in any entry-reachable block,
+/// returning `.None` on malformed ops so callers fail quiet.
+priv fn collect_used_locals(
+    g: blood.cfg.Cfg, flow: blood.cfg.FlowGraph, mut roles: CfgOpRoles,
+) -> Option<Vec<bool>> {
+    let nl = g.locals.rows.len()
+    let used = Vec.filled<bool>(nl, false)
+    for bi in 0..g.blocks.rows.len() {
+        if !flow.entry_reached[bi] { continue }
+        for op_id in g.blocks.rows[bi].ops {
+            if !lint_cfg_decode_op(g, blood.Ordinal.index(op_id), mut roles) { return .None }
+            if roles.callee_local != ABSENT_ID { used[roles.callee_local.to_u64()] = true }
+            for rpi in roles.read_places {
+                if g.places.rows[rpi.to_u64()].root is .Local { local } {
+                    let lu = blood.Ordinal.index(local)
+                    if lu < nl { used[lu] = true }
+                }
+            }
+        }
+    }
+    .Some(used)
+}
+
+/// Whether a whole-binding assignment `dst = value` (with RHS temp `src`) is an early-drop reset
+/// of a non-`Copy` local that is used elsewhere in `g` (e.g. `sink(v[0]); v = []`).
+/// Never-used locals (`let v = vs[0]; v = []`) and `Copy` locals remain flagged.
+priv fn is_early_drop_reset(
+    subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions, flow: blood.cfg.FlowGraph,
+    dst: blood.cfg.PlaceId, src: blood.cfg.TempId, value: std.meta.Expr,
+    mut ts: LocalTypeCache, mut roles: CfgOpRoles, mut used_locals: Option<Vec<bool>>,
+    mut empty_ctors: Option<Set<blood.cfg.TempId>>,
+) -> bool {
+    let .Some(li) = direct_user_local(g, excl, dst) else { return false }
+    if !is_empty_reset_expr(subject, g, value, src, mut empty_ctors) { return false }
+    let loc_ty = g.locals.rows[li.to_u64()].ty
+    if !check_local_type(mut ts, g, subject.env, excl, .MayDrop, loc_ty) { return false }
+    if used_locals is .None {
+        let used = collect_used_locals(g, flow, mut roles)
+            ?? Vec.filled<bool>(g.locals.rows.len(), true)
+        used_locals = .Some(move used)
+    }
+    match used_locals {
+        .Some(used) => used[li.to_u64()]
+        .None => true
+    }
+}
+
+priv fn collect_candidates(
+    subject: LintSubject, g: blood.cfg.Cfg, excl: RootExclusions, flow: blood.cfg.FlowGraph,
+    mut ctx: MutationScan, mut roles: CfgOpRoles,
+) -> Option<SlotTracker> {
+    let nb = g.blocks.rows.len()
+    let track = SlotTracker.new(g.locals.rows.len(), nb)
+    let ts = LocalTypeCache { grants: .None, query: .None }
+    let tu = CfgTempUse { ready: false, used: [], last_call: Map.new<u32, u32>() }
+    let used_locals: Option<Vec<bool>> = .None
+    let empty_ctors: Option<Set<blood.cfg.TempId>> = .None
+    let en = subject.def.exprs.len()
+    let on = lint_cfg_op_count(g)
+    for bi in 0..nb {
+        if !flow.entry_reached[bi] { continue }
+        for op_id in g.blocks.rows[bi].ops {
+            let oiu = blood.Ordinal.index(op_id)
+            if oiu >= on || oiu >= ABSENT_ID.to_u64() { return .None }
+            let .Some(sp) = perf_op_span(g, oiu) else { continue }
+            let si = sp.to_u64()
+            if si >= en { continue }
+            let .Some(kind) = lint_cfg_mutation_at(g, oiu) else { continue }
+            let at = MutationSite { block: bi, op: oiu.to_u32(), span: sp }
+            match kind {
+                .Fill { dst, src } => if subject.def.exprs[si] is .Assign { place, value } {
+                    let pi = blood.Ordinal.index(dst)
+                    let shape: MutationShape = if pi < g.places.rows.len()
+                        && !g.places.rows[pi].steps.is_empty()
+                    { .InPlace } else { .Whole }
+                    if shape is .Whole && is_early_drop_reset(
+                        subject, g, excl, flow, dst, src, value,
+                        mut ts, mut roles, mut used_locals, mut empty_ctors,
+                    ) { continue }
+                    if make_candidate_target(
+                        subject, g, excl, dst, .Some(place),
+                        TargetSpec { shape, borrow: .Allow, scope: .RequireOrigin },
+                        mut ctx, mut ts, mut track,
+                    ) is .Some(tgt) {
+                        let start = track.targets.len()
+                        track.targets.push(tgt)
+                        SlotTracker.push_candidate(mut track, at, start, 1)
+                    }
+                }
+                .Intrinsic { dst, row, arg0 } => try_add_intrinsic_candidate(
+                    subject, g, excl, at, dst, row, arg0, mut ctx, mut ts, mut track,
+                )
+                .SlotCall { dst, slot } => try_add_call_candidate(
+                    subject, g, excl, at, dst, slot, mut ctx, mut ts, mut tu, mut track,
+                )
+            }
+        }
+    }
+    .Some(track)
+}
+
+priv fn push_inline_stub_roots(
+    closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+    ci: u64, mut roots: Vec<blood.cfg.BlockId>,
+) -> bool {
+    if ci >= closures.rows.len() { return false }
+    if closures.rows[ci].inline is .Some(meta) {
+        for stub in meta.stubs { roots.push(stub.to) }
+    }
+    true
+}
+
+/// Collects inline-closure stub and `block_calls` nonlocal exit targets for `FlowGraph.build`.
+priv fn collect_nonlocal_roots(
+    g: blood.cfg.Cfg, root_closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+) -> Option<Vec<blood.cfg.BlockId>> {
+    let roots: Vec<blood.cfg.BlockId> = []
+    let use_own = !g.closures.rows.is_empty()
+    let stubs_ok = lint_cfg_each_closure_ref(g, { closure =>
+        let ci = blood.Ordinal.index(closure)
+        if use_own { push_inline_stub_roots(g.closures, ci, mut roots) }
+        else { push_inline_stub_roots(root_closures, ci, mut roots) }
+    })
+    if !stubs_ok { return .None }
+    for bc in g.block_calls {
+        if bc.leave is .Some(u) { roots.push(u.entry) }
+        if bc.fail_leave is .Some(u) { roots.push(u.entry) }
+        if bc.step is .Some(st) {
+            if st.brk is .Some(b) { roots.push(b) }
+            if st.cont is .Some(b) { roots.push(b) }
+        }
+    }
+    .Some(roots)
+}
+
+priv fn SlotTracker.visit_local(
+    track: SlotTracker, li: u64, op: TransferOp, visit: (TransferOp, u32) -> (),
+) {
+    if li >= track.local_head.len() { return }
+    let cur = track.local_head[li]
+    while cur != ABSENT_ID {
+        visit(op, cur)
+        cur = track.slot_next[cur.to_u64()]
+    }
+}
+
+priv fn SlotTracker.visit_place(
+    track: SlotTracker, g: blood.cfg.Cfg, pi: u32, op: TransferOp, visit: (TransferOp, u32) -> (),
+) {
+    let pu = pi.to_u64()
+    let .Local { local } = g.places.rows[pu].root else { return }
+    let li = blood.Ordinal.index(local)
+    if li >= track.local_head.len() { return }
+    let cur = track.local_head[li]
+    if cur == ABSENT_ID { return }
+    let deep = g.places.rows[pu].steps.len() >= LIVENESS_MAX_PLACE_STEPS
+    while cur != ABSENT_ID {
+        let sp = track.slot_place[cur.to_u64()].to_u64()
+        let hit = match op {
+            .Gen => deep || blood.cfg.places_alias(g.places.rows[sp], g.places.rows[pu])
+            .Kill => !deep && steps_must_cover(
+                g.places.rows[pu].steps.view_of(), g.places.rows[sp].steps.view_of(),
+            )
+        }
+        if hit { visit(op, cur) }
+        cur = track.slot_next[cur.to_u64()]
+    }
+}
+
+/// Applies one decoded op's backward transfer: definite kills first, then reads.
+priv fn SlotTracker.step_roles(
+    track: SlotTracker, g: blood.cfg.Cfg, roles: CfgOpRoles, visit: (TransferOp, u32) -> (),
+) {
+    if roles.kill_local != ABSENT_ID {
+        SlotTracker.visit_local(track, roles.kill_local.to_u64(), .Kill, visit)
+    }
+    if roles.kill_place != ABSENT_ID {
+        let pu = roles.kill_place.to_u64()
+        let pid: blood.cfg.PlaceId = blood.Ordinal.of(pu)
+        // Indirect slice/ref writes read the handle; indexed writes are partial and may
+        // bounds-check length, so both count as reads and never must-kill.
+        let kind: TransferOp = if place_is_indirect(g, pid) || g.places.rows[pu].indexes() {
+            .Gen
+        } else { .Kill }
+        SlotTracker.visit_place(track, g, roles.kill_place, kind, visit)
+    }
+    for rpi in roles.read_places { SlotTracker.visit_place(track, g, rpi, .Gen, visit) }
+    if roles.callee_local != ABSENT_ID {
+        SlotTracker.visit_local(track, roles.callee_local.to_u64(), .Gen, visit)
+    }
+}
+
+priv fn solve_slot_liveness(
+    g: blood.cfg.Cfg, flow: blood.cfg.FlowGraph, track: SlotTracker, mut roles: CfgOpRoles,
+) -> Option<blood.cfg.BackwardSolution> {
+    let nb = g.blocks.rows.len()
+    let words = (track.slot_place.len() + 63) >> 6
+    let total = nb * words
+    let input = blood.cfg.BackwardInput {
+        words,
+        gen: Vec.filled<u64>(total, 0),
+        kill: Vec.filled<u64>(total, 0),
+        seed_out: [],
+        extra_mask: if flow.has_extra_roots { Vec.filled<u64>(total, 0) } else { [] },
+        max_work: .Some(LIVENESS_MAX_WORK),
+    }
+    for bi in 0..nb {
+        if !flow.reached[bi] { continue }
+        let k = g.blocks.rows[bi].ops.len()
+        while k > 0 {
+            k -= 1
+            let oiu = blood.Ordinal.index(g.blocks.rows[bi].ops[k])
+            if !lint_cfg_decode_op(g, oiu, mut roles) { return .None }
+            if flow.has_extra_roots && roles.may_exit_nonlocal
+                && !track.op_cand.contains(oiu.to_u32())
+            { blood.cfg.BackwardInput.mark_extra_exit(mut input, bi) }
+            SlotTracker.step_roles(track, g, roles, { op, bit =>
+                match op {
+                    .Kill => blood.cfg.BackwardInput.record_kill(mut input, bi, bit)
+                    .Gen => blood.cfg.BackwardInput.record_gen(mut input, bi, bit)
+                }
+            })
+        }
+    }
+    blood.cfg.solve_backward(flow, input)
+}
+
+priv fn format_copy_hint(
+    subject: LintSubject, ctx: MutationScan, kind: CopyHint, name: str,
+) -> str {
+    match kind {
+        .Indexed => {
+            "`$name` holds a copy from indexing; mutate the element in place or write `$name` back"
+        }
+        .MutLoopElem { src_slot } => {
+            if ctx.align is .Aligned && subject.presentation is .Some(pres)
+                && src_slot.to_u64() < pres.locals.len()
+                && !is_ignored_name(pres.locals[src_slot.to_u64()])
+            {
+                let src = pres.locals[src_slot.to_u64()]
+                std.text.concat(
+                    "`$name` holds a copy of loop element `$src`; ",
+                    "mutate `$src` directly or write `$name` back",
+                )
+            } else {
+                "`$name` holds a copy of the loop element; mutate it directly or write `$name` back"
+            }
+        }
+        .ReadLoopElem => std.text.concat(
+            "`$name` holds a copy of a loop element; ",
+            "iterate with `for ... in mut` or read `$name` afterward",
+        )
+        .MapGet => std.text.concat(
+            "`$name` holds a cloned map value; ",
+            "use `Map.modify` to mutate in place or write `$name` back with `Map.insert`",
+        )
+        .VecGet => {
+            "`$name` holds a cloned element; mutate the element in place or write `$name` back"
+        }
+        .BorrowedParam => std.text.concat(
+            "`$name` holds a copy of a borrowed parameter; ",
+            "mutate a `mut` parameter directly, write it back, or read `$name` afterward",
+        )
+        .Detached => {
+            "read `$name` afterward, write it back, or remove this mutation if it is not needed"
+        }
+    }
+}
+
+priv fn MutationScan.emit(
+    mut ctx: MutationScan, subject: LintSubject, g: blood.cfg.Cfg, track: SlotTracker,
+    cand: MutationCandidate, live: Vec<u64>, mut out: LintReport,
+) {
+    if ctx.seen_sites.contains(cand.span) { return }
+    let lo = cand.start.to_u64()
+    let hi = lo + cand.count.to_u64()
+    for i in lo..hi {
+        if blood.cfg.bitset_get(live.view_of(), 0, track.targets[i].slot) { return }
+    }
+    let picked: Option<(CandidateTarget, CopyHint)> = .None
+    for i in lo..hi {
+        let tgt = track.targets[i]
+        if tgt.hint is .Some(hk) {
+            if !(hk is .Detached) { picked = .Some((tgt, hk)); break }
+            if picked is .None { picked = .Some((tgt, hk)) }
+        }
+    }
+    let .Some((tgt, hk)) = picked else { return }
+    let .Some(loc_pres) = g.locals.rows[tgt.local.to_u64()].pres_local else { return }
+    let .Some(name) = local_binding_name(subject, ctx, loc_pres, tgt.ast_slot) else { return }
+    let _ = ctx.seen_sites.insert(cand.span)
+    if ctx.origins.get_view(tgt.ast_slot) is .Some(info)
+        && ctx.unused_let_sites.contains(info.site_id)
+    { let _ = ctx.drop_unused_lets.insert(info.site_id) }
+    let hint = format_copy_hint(subject, ctx, hk, name)
+    flag_finding(
+        mut out, .UnreadMutation, subject.def_name, .Expr { id: cand.span },
+        "mutation of `$name` is never read", move hint,
+    )
+}
+
+priv fn MutationScan.has_origin_local(ctx: MutationScan, g: blood.cfg.Cfg) -> bool {
+    if ctx.align is .Shifted { return true }
+    for lu in g.header.param_count.to_u64()..g.locals.rows.len() {
+        let loc = g.locals.rows[lu]
+        if loc.role is .User && !(loc.binder is .Mut)
+            && loc.pres_local is .Some(ps) && ctx.origins.contains(ps)
+        { return true }
+    }
+    false
+}
+
+priv fn MutationScan.scan_cfg(
+    mut ctx: MutationScan, subject: LintSubject, g: blood.cfg.Cfg,
+    root_closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+    excl: RootExclusions, mut roles: CfgOpRoles, mut out: LintReport,
+) {
+    if !g.spliced_calls.is_empty() || !MutationScan.has_origin_local(ctx, g) { return }
+    if !lint_cfg_has_mutation(subject.def, g) { return }
+    if g.blocks.rows.len() > LIVENESS_MAX_BLOCKS || lint_cfg_op_count(g) > LIVENESS_MAX_OPS {
+        return
+    }
+    ctx.lookup_ready = false
+    if !ctx.lookup_calls.is_empty() { ctx.lookup_calls.clear() }
+    let .Some(extra_roots) = collect_nonlocal_roots(g, root_closures) else { return }
+    let limits = blood.cfg.FlowLimits {
+        max_blocks: LIVENESS_MAX_BLOCKS, max_edges: LIVENESS_MAX_OPS,
+    }
+    let .Some(flow) = blood.cfg.FlowGraph.build(g, extra_roots.view_of(), limits) else { return }
+    let .Some(track) = collect_candidates(subject, g, excl, flow, mut ctx, mut roles) else {
+        return
+    }
+    if track.cands.is_empty() || track.slot_place.is_empty() { return }
+    let .Some(lv) = solve_slot_liveness(g, flow, track, mut roles) else { return }
+    let live = Vec.filled<u64>(lv.words, 0)
+    for bi in 0..g.blocks.rows.len() {
+        if !flow.entry_reached[bi] || !track.block_has_cand[bi] { continue }
+        let base = bi * lv.words
+        for w in 0..lv.words { live[w] = lv.live_out[base + w] }
+        let k = g.blocks.rows[bi].ops.len()
+        while k > 0 {
+            k -= 1
+            let oiu = blood.Ordinal.index(g.blocks.rows[bi].ops[k])
+            if !lint_cfg_decode_op(g, oiu, mut roles) { return }
+            if flow.has_extra_roots && roles.may_exit_nonlocal
+                && !track.op_cand.contains(oiu.to_u32())
+            {
+                for w in 0..lv.words { live[w] = live[w] | lv.extra_live[w] }
+            }
+            if track.op_cand.get_cloned(oiu.to_u32()) is .Some(ci) {
+                MutationScan.emit(
+                    mut ctx, subject, g, track, track.cands[ci.to_u64()], live, mut out,
+                )
+            }
+            SlotTracker.step_roles(track, g, roles, { op, bit =>
+                match op {
+                    .Kill => blood.cfg.bitset_clear(mut live, 0, bit)
+                    .Gen => blood.cfg.bitset_set(mut live, 0, bit)
+                }
+            })
+        }
+    }
+}
+
+priv fn MutationScan.scan_tree(
+    mut ctx: MutationScan, subject: LintSubject, g: blood.cfg.Cfg,
+    root_closures: blood.Column<blood.ClosureId, blood.cfg.CfgClosure>,
+    excl: RootExclusions, depth: u64, mut roles: CfgOpRoles, mut out: LintReport,
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    MutationScan.scan_cfg(mut ctx, subject, g, root_closures, excl, mut roles, mut out)
+    let cn = g.closures.rows.len()
+    if cn == 0 { return }
+    let trap = if ctx.has_trap_child {
+        lint_cfg_closures_passed_to(subject.def, g, { callee =>
+            callee_runs_trap_child(subject, callee)
+        })
+    } else { Set.new<u32>() }
+    for ci in 0..cn {
+        if !trap.is_empty() && ci < ABSENT_ID.to_u64() && trap.contains(ci.to_u32()) { continue }
+        MutationScan.scan_tree(
+            mut ctx, subject, g.closures.rows[ci].body, root_closures, excl, depth + 1,
+            mut roles, mut out,
+        )
+    }
+}
+
+/// Rule: `UnreadMutation` - warn when a post-initialization mutation of a silent-copy or detached
+/// local binding is never read, deduplicating against `UnusedLocal` in O(N).
+priv fn check_unread_mutation(
+    subject: LintSubject, checked: blood.Checked, mut out: LintReport,
+) {
+    if subject.def.exprs.is_empty() || !def_in_mutation_scope(subject.def.kind) { return }
+    let lookups = env_lookup_scope(subject.env)
+    if !def_has_copy_binding(subject.def, lookups) { return }
+    if !any_checked_cfg(checked, { g => cfg_tree_has_mutation(subject.def, g, 0) }) { return }
+    let .Some(ctx) = build_mutation_scan(subject, out, lookups) else { return }
+    let roles = CfgOpRoles {
+        kill_local: ABSENT_ID, kill_place: ABSENT_ID, callee_local: ABSENT_ID,
+        read_places: [], may_exit_nonlocal: false, bad: false,
+    }
+    each_checked_cfg(checked, { g =>
+        if !g.blocks.rows.is_empty() || !g.closures.rows.is_empty() {
+            let excl = new_root_exclusions(g)
+            if collect_root_exclusions(mut excl, g, ctx.defer_exprs, 0, mut roles) {
+                MutationScan.scan_tree(
+                    mut ctx, subject, g, g.closures, excl, 0, mut roles, mut out,
+                )
+            }
+        }
+    })
+    if !ctx.drop_unused_lets.is_empty() {
+        out.findings.retain({ f =>
+            !(f.rule is .UnusedLocal && f.site is .Expr { id }
+                && ctx.drop_unused_lets.contains(id))
+        })
+    }
+}

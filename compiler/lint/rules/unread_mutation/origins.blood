@@ -1,0 +1,423 @@
+/// AST prefilter, silent-copy binding origin classification, and root-CFG exclusion collection
+/// for `unread_mutation`. All raw CFG op reads stay inside `compiler/lint/cfg_facts.blood`.
+namespace blood.lint
+
+@derive(Copy, Eq)
+priv enum LookupScope { Absent, Present }
+
+@derive(Copy, Eq)
+priv enum ElseArm { Absent, Present }
+
+priv fn def_in_mutation_scope(kind: blood.DefKind) -> bool {
+    match kind {
+        .Fn { func } => func.intrinsic is .None
+        .Test | .Layer => true
+        .Impl { derive_site, .. } => derive_site is .None
+        .Service { defaults, .. } | .Trait { defaults, .. } => defaults is .Some
+        .Const | .Refined | .Struct | .Enum | .Bundle | .Unsupported => false
+    }
+}
+
+priv fn lookup_name_kind(name: str) -> Option<CopyHint> {
+    if name == "std.Map.get" || name == "std.Map.get_str"
+        || name == "std.Map.lookup" || name == "std.Map.lookup_str"
+        || name == "std.Map.lookup_bytes" || name == "std.Map.get_cloned"
+        || name == "std.Map.get_cloned_str"
+    { return .Some(.MapGet) }
+    if name == "std.Vec.get" || name == "std.Vec.get_cloned" { return .Some(.VecGet) }
+    .None
+}
+
+priv fn env_lookup_scope(env: blood.Sigs) -> LookupScope {
+    for name in env.names {
+        if lookup_name_kind(name) is .Some { break .Present }
+    } else { .Absent }
+}
+
+priv fn init_node_may_copy(node: std.meta.ExprNode, lookups: LookupScope) -> bool {
+    node is .Index | .Field | .Local | .Param
+        || (lookups is .Present && node is .Call | .Propagate | .FailValue | .Try | .Block)
+}
+
+priv fn is_detached_pat(pat: std.meta.PatNode, else_arm: ElseArm) -> bool {
+    match pat {
+        .Tuple => true
+        .Variant { variant, .. } => else_arm is .Present && (variant == "Some" || variant == "Ok")
+        .Struct | .Or | .Slice | .Bind | .Typed | .Const | .Range | .Wildcard | .Lit
+        | .Bool | .U64 | .I64 | .Str | .Bare => false
+    }
+}
+
+/// Zero-allocation AST prefilter: returns `true` only when `def` contains a `Let` or `Destructure`
+/// whose initializer could match one of the silent-copy binding forms.
+priv fn def_has_copy_binding(def: blood.Def, lookups: LookupScope) -> bool {
+    let en = def.exprs.len()
+    let pn = def.pats.len()
+    for i in 0..en {
+        if def.exprs[i] is .Let { value, .. } {
+            if value.id < en && init_node_may_copy(def.exprs[value.id], lookups) { return true }
+        } else if def.exprs[i] is .Destructure { value, else_body, pattern, .. }
+            && value.id < en && pattern.id < pn
+            && is_detached_pat(
+                def.pats[pattern.id], if else_body is .Some { .Present } else { .Absent },
+            )
+            && init_node_may_copy(def.exprs[value.id], lookups)
+        { return true }
+    }
+    false
+}
+
+priv fn cfg_tree_has_mutation(def: blood.Def, g: blood.cfg.Cfg, depth: u64) -> bool {
+    if depth >= MAX_LINT_DEPTH { return false }
+    if lint_cfg_has_mutation(def, g) { return true }
+    for ci in 0..g.closures.rows.len() {
+        if cfg_tree_has_mutation(def, g.closures.rows[ci].body, depth + 1) { return true }
+    }
+    false
+}
+
+/// Classifies a binding initializer without crossing explicit `move`.
+priv fn classify_init_expr(
+    exprs: Vec<std.meta.ExprNode>, tbl: blood.PresLocalTable, start: std.meta.Expr,
+) -> InitExprKind {
+    let cur = start
+    let n = exprs.len()
+    let fields_only = true
+    let tuple_field = false
+    loop (steps: u64 = 0) {
+        if steps >= LIVENESS_MAX_PLACE_STEPS || cur.id >= n { break .Other }
+        if fields_only && exprs[cur.id] is .Index { break .Indexed }
+        if fields_only && exprs[cur.id] is .Local {
+            break .LocalCopy { root_slot: tbl.expr_at(cur.id) ?? ABSENT_ID, tuple_field }
+        }
+        if fields_only && exprs[cur.id] is .Param { index } {
+            break .ParamCopy { index, tuple_field }
+        }
+        if exprs[cur.id] is .Call {
+            break if cur.id < ABSENT_ID.to_u64() {
+                .CallInit { call_id: cur.id.to_u32() }
+            } else { .Other }
+        }
+        if exprs[cur.id] is .Field { field, base } {
+            if fields_only && id_is_ascii_digits(field, 0) { tuple_field = true }
+            cur = base
+            continue(steps + 1)
+        }
+        if exprs[cur.id] is .Propagate { value } | .FailValue { value, .. } {
+            fields_only = false
+            cur = value
+            continue(steps + 1)
+        }
+        if exprs[cur.id] is .Try { body, arms, .. } && arms.is_empty() {
+            fields_only = false
+            cur = body
+            continue(steps + 1)
+        }
+        if exprs[cur.id] is .Block { stmts, has_tail, tail } && stmts.is_empty() && has_tail {
+            fields_only = false
+            cur = tail
+            continue(steps + 1)
+        }
+        break .Other
+    }
+}
+
+/// Visits every `pres_local` bound by `root` using an explicit stack and shared `budget`.
+priv fn visit_pattern_slots(
+    pats: Vec<std.meta.PatNode>, tbl: blood.PresLocalTable, root: std.meta.Pat,
+    mut budget: u64, visit: u32 -> (),
+) -> bool {
+    let pn = pats.len()
+    let stack: Vec<std.meta.Pat> = [root]
+    loop {
+        let p = stack.pop() ?? break true
+        if budget == 0 || p.id >= pn { break false }
+        budget -= 1
+        if tbl.pat_at(p.id) is .Some(ps) && ps != ABSENT_ID { visit(ps) }
+        match pats[p.id] {
+            .Variant { fields, .. } | .Struct { fields, .. } => {
+                for f in fields { stack.push(f.pat) }
+            }
+            .Tuple { items } => for it in items { stack.push(it) }
+            .Or { alts } => for alt in alts { stack.push(alt) }
+            .Slice { prefix, suffix, .. } => {
+                for it in prefix { stack.push(it) }
+                for it in suffix { stack.push(it) }
+            }
+            .Bind | .Typed | .Const | .Range | .Wildcard | .Lit
+            | .Bool | .U64 | .I64 | .Str | .Bare => ()
+        }
+    }
+}
+
+/// Peels `Move`, `Field`, and `Index` wrappers from `start` to find a root `ExprNode.Local`'s
+/// scoped presentation-local slot in `tbl`.
+priv fn place_root_ast_slot(
+    exprs: Vec<std.meta.ExprNode>, tbl: blood.PresLocalTable, start: std.meta.Expr,
+) -> Option<u32> {
+    let cur = start
+    let n = exprs.len()
+    loop (steps: u64 = 0) {
+        if steps >= LIVENESS_MAX_PLACE_STEPS || cur.id >= n { break .None }
+        if exprs[cur.id] is .Local {
+            let .Some(ps) = tbl.expr_at(cur.id) else { break .None }
+            break if ps == ABSENT_ID { .None } else { .Some(ps) }
+        }
+        if exprs[cur.id] is .Field { base, .. } | .Index { base, .. } {
+            cur = base
+            continue(steps + 1)
+        }
+        if exprs[cur.id] is .Move { value } {
+            cur = value
+            continue(steps + 1)
+        }
+        break .None
+    }
+}
+
+@inline
+priv fn bump_max_pres(mut max_next: u64, slot: Option<u32>) {
+    if slot is .Some(ps) && ps != ABSENT_ID && ps.to_u64() + 1 > max_next {
+        max_next = ps.to_u64() + 1
+    }
+}
+
+priv fn destructure_origin(kind: InitExprKind, lookups: LookupScope) -> Option<BindingOrigin> {
+    match kind {
+        .Indexed => .Some(.Indexed)
+        .LocalCopy | .ParamCopy => .Some(.Detached)
+        .CallInit { call_id } => if lookups is .Present {
+            .Some(.CallInit { call_id })
+        } else { .None }
+        .Other => .None
+    }
+}
+
+priv fn build_mutation_scan(
+    subject: LintSubject, out: LintReport, lookups: LookupScope,
+) -> Option<MutationScan> {
+    let .Some(tbl) = lint_scoped_pres_locals(subject.def) else { return .None }
+    let origins = Map.new<u32, BindingInfo>()
+    let pending_locals: Vec<(u32, u32, u32, bool)> = []
+    let mut_for_slots = Set.new<u32>()
+    let read_for_slots = Set.new<u32>()
+    let closure_borrow_slots = Set.new<u32>()
+    let defer_stack: Vec<u32> = []
+    let max_next: u64 = 0
+    let en = subject.def.exprs.len()
+    let pn = subject.def.pats.len()
+    let pat_budget = lint_walk_budget(en, pn)
+    for i in 0..en {
+        let slot = tbl.expr_at(i)
+        bump_max_pres(mut max_next, slot)
+        if subject.def.exprs[i] is .Let { value, .. } {
+            if i < ABSENT_ID.to_u64() && slot is .Some(ps) && ps != ABSENT_ID {
+                let sid = i.to_u32()
+                match classify_init_expr(subject.def.exprs, tbl, value) {
+                    .Indexed => origins.insert(ps, BindingInfo { site_id: sid, origin: .Indexed })
+                    .LocalCopy { root_slot, tuple_field } => {
+                        pending_locals.push((ps, sid, root_slot, tuple_field))
+                    }
+                    .ParamCopy { index, tuple_field } => {
+                        let origin: BindingOrigin = if tuple_field { .Detached }
+                            else { .ParamCopy { index } }
+                        origins.insert(ps, BindingInfo { site_id: sid, origin })
+                    }
+                    .CallInit { call_id } => if lookups is .Present {
+                        origins.insert(ps, BindingInfo {
+                            site_id: sid, origin: .CallInit { call_id },
+                        })
+                    }
+                    .Other => ()
+                }
+            }
+        } else if subject.def.exprs[i] is .For { each }
+            && each.source is .Seq { access, .. }
+            && access is .Inout | .Read
+        {
+            let ok = if access is .Inout {
+                visit_pattern_slots(subject.def.pats, tbl, each.binder, mut pat_budget, { ps =>
+                    let _ = mut_for_slots.insert(ps)
+                })
+            } else {
+                visit_pattern_slots(subject.def.pats, tbl, each.binder, mut pat_budget, { ps =>
+                    let _ = read_for_slots.insert(ps)
+                })
+            }
+            if !ok { return .None }
+        } else if subject.def.exprs[i] is .Destructure { value, else_body, pattern, .. }
+            && i < ABSENT_ID.to_u64() && pattern.id < pn
+            && is_detached_pat(
+                subject.def.pats[pattern.id], if else_body is .Some { .Present } else { .Absent },
+            )
+        {
+            let kind = classify_init_expr(subject.def.exprs, tbl, value)
+            if destructure_origin(kind, lookups) is .Some(origin) {
+                let info = BindingInfo { site_id: i.to_u32(), origin }
+                if !visit_pattern_slots(subject.def.pats, tbl, pattern, mut pat_budget, { ps =>
+                    origins.insert(ps, info)
+                }) { return .None }
+            }
+        } else if subject.def.exprs[i] is .Defer { action, .. } | .Errdefer { action, .. } {
+            if action.id >= en || action.id >= ABSENT_ID.to_u64() { return .None }
+            defer_stack.push(action.id.to_u32())
+        } else if subject.def.exprs[i] is .Closure { closure } {
+            for pi in 0..closure.params.len() {
+                let bs = tbl.binder_at(i, pi)
+                bump_max_pres(mut max_next, bs)
+                if closure.params[pi].binder is .View | .Mut
+                    && bs is .Some(ps) && ps != ABSENT_ID
+                { let _ = closure_borrow_slots.insert(ps) }
+            }
+        } else if subject.def.exprs[i] is .TailLoop { inits, .. } {
+            for li in 0..inits.len() { bump_max_pres(mut max_next, tbl.binder_at(i, li)) }
+        }
+    }
+    for (ps, sid, root_slot, tuple_field) in pending_locals {
+        let origin: Option<BindingOrigin> = if root_slot != ABSENT_ID
+            && mut_for_slots.contains(root_slot)
+        { .Some(.MutLoopElem { src_slot: root_slot }) }
+        else if root_slot != ABSENT_ID && read_for_slots.contains(root_slot) {
+            .Some(.ReadLoopElem)
+        } else if tuple_field { .Some(.Detached) }
+        else if root_slot != ABSENT_ID && closure_borrow_slots.contains(root_slot) {
+            .Some(.BorrowedClosureParam)
+        } else { .None }
+        if origin is .Some(o) { origins.insert(ps, BindingInfo { site_id: sid, origin: o }) }
+    }
+    if origins.is_empty() { return .None }
+    for pi in 0..pn { bump_max_pres(mut max_next, tbl.pat_at(pi)) }
+    if subject.def.kind is .Layer { steps, .. } {
+        let lk: u64 = 0
+        for step in steps {
+            match step {
+                .Let => { bump_max_pres(mut max_next, tbl.layer_let_at(lk)); lk += 1 }
+                .Cleanup { action, .. } => {
+                    if action.id >= en || action.id >= ABSENT_ID.to_u64() { return .None }
+                    defer_stack.push(action.id.to_u32())
+                }
+            }
+        }
+    }
+    let defer_exprs = Set.new<u32>()
+    let defer_ast_slots = Set.new<u32>()
+    if !defer_stack.is_empty() {
+        let budget = lint_walk_budget(en, pn)
+        loop {
+            let eid = defer_stack.pop() ?? break
+            if !defer_exprs.insert(eid) { continue }
+            let idx = eid.to_u64()
+            if idx >= en || subject.def.exprs[idx] is .Quote { return .None }
+            if subject.def.exprs[idx] is .Local
+                && tbl.expr_at(idx) is .Some(ps) && ps != ABSENT_ID
+            { let _ = defer_ast_slots.insert(ps) }
+            if !blood.push_expr_children_budgeted(
+                mut defer_stack, subject.def.exprs[idx], mut budget,
+            ) { return .None }
+        }
+    }
+    let align: PresAlignment = match subject.presentation {
+        .Some(pres) => if max_next <= pres.locals.len() { .Aligned } else { .Shifted }
+        .None => .Aligned
+    }
+    let has_trap_child = is_trap_child_name(subject.def_name) || (
+        for name in subject.env.names {
+            if name == "std.test.TrapChild" || is_trap_child_name(name) { break true }
+        } else { false }
+    )
+    let unused_let_sites = Set.new<u32>()
+    for f in out.findings {
+        if f.rule is .UnusedLocal && f.site is .Expr { id } { let _ = unused_let_sites.insert(id) }
+    }
+    .Some(MutationScan {
+        pres_table: tbl, align, origins, mut_for_slots, has_lookup: lookups is .Present,
+        lookup_ready: false, lookup_calls: Map.new<u32, CopyHint>(),
+        defer_exprs, defer_ast_slots, has_trap_child,
+        discarded_ready: false, discarded: Set.new<u32>(), unused_let_sites,
+        drop_unused_lets: Set.new<u32>(), seen_sites: Set.new<u32>(),
+        walk: upr_walk_new(UPR_TYPE_BUDGET),
+    })
+}
+
+priv fn ensure_discarded_calls(mut ctx: MutationScan, def: blood.Def) {
+    if ctx.discarded_ready { return }
+    ctx.discarded_ready = true
+    each_discarded_in_def(def, .SilentTry, { eid, node =>
+        if node is .Call { let _ = ctx.discarded.insert(eid) }
+    })
+}
+
+priv fn lookup_call_kind(
+    mut ctx: MutationScan, subject: LintSubject, g: blood.cfg.Cfg, call_id: u32,
+) -> Option<CopyHint> {
+    if !ctx.has_lookup { return .None }
+    if !ctx.lookup_ready {
+        ctx.lookup_ready = true
+        lint_cfg_visit_slot_calls(g, { sp, slot =>
+            if blood.row_at(subject.env, blood.SlotPath { slots: [slot] }) is .Some(row) {
+                let ru = row.to_u64()
+                if ru < subject.env.names.len()
+                    && lookup_name_kind(subject.env.names[ru]) is .Some(kind)
+                { ctx.lookup_calls.insert(sp, kind) }
+            }
+        })
+    }
+    ctx.lookup_calls.get_cloned(call_id)
+}
+
+priv fn new_root_exclusions(g: blood.cfg.Cfg) -> RootExclusions {
+    let pn = std.num.min(g.header.param_count.to_u64(), g.locals.rows.len())
+    let param_borrowed: Vec<bool> = Vec.with_capacity(pn)
+    for pi in 0..pn { param_borrowed.push(g.locals.rows[pi].binder is .View | .Mut) }
+    RootExclusions {
+        locals: Set.new<u32>(), pres: Set.new<u32>(), param_borrowed,
+        root_hash: g.header.hash, linear_params: g.header.linear_params.clone(),
+    }
+}
+
+priv fn root_param_is_borrowed(excl: RootExclusions, index: u32) -> bool {
+    let iu = index.to_u64()
+    iu < excl.param_borrowed.len() && excl.param_borrowed[iu]
+}
+
+priv fn RootExclusions.add_closure(
+    mut excl: RootExclusions, g: blood.cfg.Cfg, cl: blood.cfg.CfgClosure,
+) {
+    for p in cl.params {
+        let pi = blood.Ordinal.index(p)
+        exclude_cfg_local(g, pi, mut excl.locals, mut excl.pres)
+        exclude_cfg_local(cl.body, pi, mut excl.locals, mut excl.pres)
+    }
+    for c in cl.captures {
+        let ci = blood.Ordinal.index(c)
+        exclude_cfg_local(g, ci, mut excl.locals, mut excl.pres)
+        exclude_cfg_local(cl.body, ci, mut excl.locals, mut excl.pres)
+    }
+}
+
+priv fn collect_root_exclusions(
+    mut excl: RootExclusions, g: blood.cfg.Cfg, defer_exprs: Set<u32>,
+    depth: u64, mut roles: CfgOpRoles,
+) -> bool {
+    if depth >= MAX_LINT_DEPTH { return false }
+    for pi in 0..g.header.param_count.to_u64() {
+        exclude_cfg_local(g, pi, mut excl.locals, mut excl.pres)
+    }
+    for sc in g.spliced_calls {
+        for cap in sc.captures {
+            let pi = blood.Ordinal.index(cap.place)
+            if !exclude_cfg_place(g, pi, mut excl.locals, mut excl.pres) { return false }
+        }
+    }
+    for cf in g.capture_facts { RootExclusions.add_closure(mut excl, g, cf) }
+    if !lint_cfg_collect_op_exclusions(g, defer_exprs, mut roles, mut excl.locals, mut excl.pres) {
+        return false
+    }
+    for ci in 0..g.closures.rows.len() {
+        RootExclusions.add_closure(mut excl, g, g.closures.rows[ci])
+        if !collect_root_exclusions(
+            mut excl, g.closures.rows[ci].body, defer_exprs, depth + 1, mut roles,
+        ) { return false }
+    }
+    true
+}
