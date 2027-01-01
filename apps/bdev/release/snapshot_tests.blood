@@ -268,14 +268,19 @@ test "pkg-snapshot fails closed on bad manifests, corrupt blobs, symlinks, out-i
         assert (try snap_build("/r", "/linkout", "2027.1.1", .None, SNAP_TEST_HASH, .DryRun)) is .Err(_)
         assert (try snap_build("/r", "/linkout", "2027.1.1", .None, SNAP_TEST_HASH, .Write)) is .Err(_)
 
-        // Outgoing max_bytes is enforced before writing (including dry-run), and lock contention fails closed.
-        assert (try snap_write_immutable(std.path.host_flavor(), "/real", "/real/big", b"12345", 4u64, .DryRun, "test")) is .Err(_)
-        assert (try snap_write_immutable(std.path.host_flavor(), "/real", "/real/big", b"12345", 4u64, .Write, "test")) is .Err(_)
-        assert !std.sys.Fs.exists("/real/big")?
+        // Outgoing max_bytes is enforced before writing, and lock contention fails closed without
+        // leaving published blobs or staging directories behind.
+        assert snap_test_err_has(try snap_require_max_bytes(b"12345", 4u64, "test"), "exceeds 4 bytes")
+        assert (try snap_require_max_bytes(b"1234", 4u64, "test")) is .Ok(_)
         let held: std.sys.Fs.Lock = std.sys.Fs.lock_path("/real/v1")?
-        assert (try snap_write_immutable(std.path.host_flavor(), "/real", "/real/ok", b"12", 4u64, .Write, "test")) is .Err(_)
+        let locked_res: Result<SnapBuildReport, SnapError> = try snap_build("/r", "/real", "2027.1.1", .None, SNAP_TEST_HASH, .Write)
         std.sys.Fs.Lock.release(move held)
-        assert !(snap_write_immutable(std.path.host_flavor(), "/real", "/real/ok", b"12", 4u64, .Write, "test")?)
+        assert snap_test_err_has(locked_res, "cannot lock")
+        assert std.sys.Fs.list("/real/v1/pkgs/sha256")?.len() == 0u64
+        assert std.sys.Fs.list("/real/v1/snapshots")?.len() == 0u64
+        snap_test_assert_no_stage_dirs("/real")?
+        assert (try snap_build("/r", "/real", "2027.1.1", .None, SNAP_TEST_HASH, .Write)) is .Ok(_)
+        snap_test_assert_no_stage_dirs("/real")?
 
         // Same-length corrupt blob fails verify with a digest mismatch (not a size mismatch),
         // blocks promote, and cannot be silently overwritten on rebuild.
@@ -717,5 +722,156 @@ test "pkg-snapshot rejects unknown envelope fields and refuses unverified signat
         assert snap_test_err_has(try snap_verify("/out", "2027.1.1"), "signature verification is not implemented yet")
         assert snap_test_err_has(try snap_promote("/out", "2027.1.1", SnapChannel.Nightly, .Write), "signature verification is not implemented yet")
         assert snap_test_err_has(try snap_build("/r", "/out", "2027.1.1", .None, SNAP_TEST_HASH, .Write), "refusing to overwrite existing immutable snapshot")
+    }
+}
+
+priv fn snap_test_assert_no_stage_dirs(out_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(out_dir)? {
+        assert !entry.name.starts_with(SNAP_STAGE_PREFIX)
+    }
+}
+
+priv fn snap_test_seed_pkg(root: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/pkg/${name}")?
+    snap_test_write("${root}/pkg/${name}/package.blood", "Package {\n    name: \"${name}\"\n}\n")?
+    snap_test_write("${root}/pkg/${name}/lib.blood", "namespace ${name}\npub fn v() -> u8 { 1u8 }\n")?
+}
+
+priv fn snap_test_seed_version(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/compiler/ir")?
+    snap_test_write(
+        "${root}/compiler/ir/version.blood",
+        "pub const BLOOD_VERSION_MAJOR: u16 = 2027u16\npub const BLOOD_VERSION_MINOR: u16 = 1u16\npub const BLOOD_VERSION_PATCH: u16 = 1u16\n",
+    )?
+}
+
+priv layer SnapFailOpenAfterStageFs(target: str, out_dir: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == target {
+            let staged_files: u64 = 0u64
+            for entry in std.sys.Fs.list(out_dir)? {
+                if entry.name.starts_with(SNAP_STAGE_PREFIX) {
+                    staged_files += std.sys.Fs.list("${out_dir}/${entry.name}")?.len()
+                }
+            }
+            assert staged_files == 1u64
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+priv layer SnapPlantOnLockFs(target: str, content: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .Exclusive && !std.sys.Fs.exists(target)? {
+            std.sys.Fs.write_atomic(target, content)?
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+priv layer SnapFailRenameOsFs(target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if to.display_safe() == target {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, target)
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "pkg-snapshot stages blobs before locked publish and leaves no orphans on failure" {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+
+    // 1. Late package pack failure leaves zero blobs, zero manifests, and no staging directory.
+    provide { std.sys.MemFs } {
+        snap_test_seed_version("/r")?
+        snap_test_seed_pkg("/r", "alpha")?
+        snap_test_seed_pkg("/r", "beta")?
+        let res: Result<SnapBuildReport, SnapError> = provide { SnapFailOpenAfterStageFs("/r/pkg/beta/lib.blood", "/out") } {
+            try snap_build("/r", "/out", "2027.1.1", .None, SNAP_TEST_HASH, .Write)
+        }
+        assert snap_test_err_has(res, "/r/pkg/beta/lib.blood")
+        assert std.sys.Fs.list("/out/v1/pkgs/sha256")?.len() == 0u64
+        assert std.sys.Fs.list("/out/v1/snapshots")?.len() == 0u64
+        snap_test_assert_no_stage_dirs("/out")?
+    }
+
+    // 2. Concurrent same-ID writer publishing after the initial check fails the loser with zero blobs.
+    provide { std.sys.MemFs } {
+        snap_test_seed_version("/r")?
+        snap_test_seed_pkg("/r", "alpha")?
+        snap_test_seed_pkg("/r", "beta")?
+        let winner_path: str = "/out/v1/snapshots/2027.1.1.json"
+        let winner: str = snap_test_manifest_json("2027.1.1", "2027.1.1", snap_test_pkg_body("alpha", SNAP_TEST_HASH, "1"), "[]")
+        let res: Result<SnapBuildReport, SnapError> = provide { SnapPlantOnLockFs(winner_path, winner.clone()) } {
+            try snap_build("/r", "/out", "2027.1.1", .None, SNAP_TEST_HASH, .Write)
+        }
+        assert snap_test_err_has(res, "refusing to overwrite existing immutable snapshot '2027.1.1'")
+        assert std.sys.Fs.list("/out/v1/pkgs/sha256")?.len() == 0u64
+        assert std.sys.Fs.read_text(winner_path)? == winner
+        snap_test_assert_no_stage_dirs("/out")?
+    }
+
+    // 3. Manifest-write failure rolls back unreferenced new blobs while keeping a recovered blob
+    // referenced by an existing snapshot; a clean rebuild also recovers a deleted blob.
+    provide { std.sys.MemFs } {
+        snap_test_seed_version("/r")?
+        snap_test_seed_pkg("/r", "alpha")?
+        let _ = snap_build("/r", "/out", "2027.1.1", .None, SNAP_TEST_HASH, .Write)?
+        let m1_raw: Vec<u8> = std.sys.Fs.read("/out/v1/snapshots/2027.1.1.json")?
+        let m1: SnapManifest = snap_parse_manifest(m1_raw.view_of(), "2027.1.1")?
+        let .Some(alpha_entry) = m1.signed.packages.get_view("alpha") else { assert false; return }
+        let .Some(alpha_hex) = snap_parse_sha256(alpha_entry.hash) else { assert false; return }
+        let alpha_path: str = snap_blob_path_in(flavor, "/out", alpha_hex)
+
+        std.sys.Fs.remove(alpha_path)?
+        let recovered: SnapBuildReport = snap_build("/r", "/out", "2027.1.1", .None, SNAP_TEST_HASH, .Write)?
+        assert recovered.written == 1u64 && recovered.reused == 0u64
+        assert (try snap_verify("/out", "2027.1.1")) is .Ok(_)
+        snap_test_assert_no_stage_dirs("/out")?
+
+        std.sys.Fs.remove(alpha_path)?
+        snap_test_seed_pkg("/r", "beta")?
+        let m2_path: str = "/out/v1/snapshots/2027.1.2.json"
+        let res: Result<SnapBuildReport, SnapError> = provide { SnapFailRenameOsFs(m2_path) } {
+            try snap_build("/r", "/out", "2027.1.2", .Some("2027.1.2"), SNAP_TEST_HASH, .Write)
+        }
+        assert res is .Err(_)
+        assert !std.sys.Fs.exists(m2_path)?
+        assert std.sys.Fs.exists(alpha_path)?
+        assert std.sys.Fs.list("/out/v1/pkgs/sha256")?.len() == 1u64
+        assert std.sys.Fs.list("/out/v1/snapshots")?.len() == 1u64
+        assert (try snap_verify("/out", "2027.1.1")) is .Ok(_)
+        snap_test_assert_no_stage_dirs("/out")?
+    }
+
+    // 4. Conflicting existing blob for a later package fails before moving earlier blobs.
+    provide { std.sys.MemFs } {
+        snap_test_seed_version("/r")?
+        snap_test_seed_pkg("/r", "alpha")?
+        snap_test_seed_pkg("/r", "beta")?
+        let _ = snap_build("/r", "/ref", "2027.1.1", .None, SNAP_TEST_HASH, .Write)?
+        let ref_raw: Vec<u8> = std.sys.Fs.read("/ref/v1/snapshots/2027.1.1.json")?
+        let ref_m: SnapManifest = snap_parse_manifest(ref_raw.view_of(), "2027.1.1")?
+        let .Some(alpha_entry) = ref_m.signed.packages.get_view("alpha") else { assert false; return }
+        let .Some(beta_entry) = ref_m.signed.packages.get_view("beta") else { assert false; return }
+        let .Some(alpha_hex) = snap_parse_sha256(alpha_entry.hash) else { assert false; return }
+        let .Some(beta_hex) = snap_parse_sha256(beta_entry.hash) else { assert false; return }
+        let alpha_path: str = snap_blob_path_in(flavor, "/out", alpha_hex)
+        let beta_path: str = snap_blob_path_in(flavor, "/out", beta_hex)
+
+        std.sys.Fs.make_dir_all("/out/v1/pkgs/sha256")?
+        std.sys.Fs.write_atomic(beta_path, b"corrupt-beta")?
+        assert snap_test_err_has(
+            try snap_build("/r", "/out", "2027.1.1", .None, SNAP_TEST_HASH, .Write),
+            "refusing to overwrite existing immutable blob",
+        )
+        assert !std.sys.Fs.exists(alpha_path)?
+        assert std.sys.Fs.read(beta_path)?.view_of() == b"corrupt-beta"
+        assert std.sys.Fs.list("/out/v1/snapshots")?.len() == 0u64
+        snap_test_assert_no_stage_dirs("/out")?
     }
 }
