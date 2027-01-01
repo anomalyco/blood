@@ -58,7 +58,7 @@ Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
 | Linux arm64 | `armv8.2-a` with dot product and LSE atomics |
 | Windows arm64 | `armv8-a` with LSE atomics and crypto |
 | Macs with Apple silicon, and Apple simulators | `apple-m1` |
-| iPhone and other Apple devices | Clang's default for the device |
+| iPhone and other Apple devices | `apple-a7` IR/libLLVM/LTO floor; no `-mcpu` |
 | WebAssembly | 128-bit SIMD, bulk memory, mutable globals, sign extension and saturating conversions |
 
 Override with `BLOOD_CPU`:
