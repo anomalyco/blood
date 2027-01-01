@@ -1,12 +1,21 @@
 namespace backend.x64
 
-// System V AMD64 (CallConv.C) and fast-layout (CallConv.Fast, Internal, Cold) ABI classification.
+// System V AMD64 (CallConv.C, Fast, Internal, Cold) and Windows x64 MSVC
+// (CallConv.C, Fast) ABI classification.
+
+/// Caller-reserved home/shadow space in bytes on every Windows x64 call.
+priv const WIN64_SHADOW_BYTES: u32 = 32
 
 /// Classified calling-convention layout for a signature or call site.
 priv struct AbiSig {
     priv args: Vec<backend.codegen.ArgLoc>,
+    /// Empty when all arguments are passed directly; otherwise parallel to `args`,
+    /// holding the outgoing `[RSP + off]` aligned backing-copy offset for each
+    /// Win64 indirect-by-pointer vector argument (`ir.NONE` for direct arguments).
+    priv indirect_offs: Vec<u32>,
     priv rets: Vec<backend.codegen.PReg>,
     priv stack_arg_bytes: u32,
+    priv shadow_bytes: u32,
     priv max_stack_align: u32,
     priv num_gp_args: u8,
     priv num_xmm_args: u8,
@@ -55,6 +64,19 @@ priv fn x64_abi_gpr_arg(idx: u64) -> u8 {
         4 => R8,
         _ => R9,
     }
+}
+
+priv fn x64_abi_win64_gpr_arg(idx: u64) -> u8 {
+    match idx {
+        0 => RCX,
+        1 => RDX,
+        2 => R8,
+        _ => R9,
+    }
+}
+
+priv fn x64_abi_win64_slot_of_gpr(r: u8) -> u8 {
+    if r == RCX { 0 } else if r == RDX { 1 } else if r == R8 { 2 } else { 3 }
 }
 
 priv fn x64_abi_gpr_ret(idx: u64) -> u8 {
@@ -265,8 +287,10 @@ priv fn x64_abi_classify_params(
     let total_stack = x64_abi_align_stack(stack_off, 8)?
     AbiSig {
         args: move args,
+        indirect_offs: [],
         rets: move rets,
         stack_arg_bytes: total_stack.to_u32(),
+        shadow_bytes: 0,
         max_stack_align,
         num_gp_args: num_gp,
         num_xmm_args: num_xmm,
@@ -278,16 +302,187 @@ priv fn x64_abi_classify_params(
     }
 }
 
-/// Classify a declared function signature.
-priv fn classify_sig(sig: backend.ir.Sig) -> AbiSig fails { backend.codegen.Error } {
-    x64_abi_classify_params(sig.cc, sig.variadic, sig.params.len(), sig.params.view_of(), sig.rets.view_of())?
+/// Classify a signature or call site under the Windows x64 MSVC ABI, matching
+/// LLVM `x86_64-pc-windows-msvc` for both `ccc` and `fastcc`:
+/// - 4 shared positional slots (`RCX/XMM0`, `RDX/XMM1`, `R8/XMM2`, `R9/XMM3`),
+///   then 8-byte stack slots starting past the 32-byte shadow space (`[RSP+32]`,
+///   incoming `[RBP+48]`). Flattened aggregate groups and split `i128` straddle
+///   registers and stack with no atomic-group spill or 16-byte `i128` alignment.
+/// - All 128/256-bit vector arguments are passed indirectly by pointer to a
+///   distinct caller-owned 16/32-byte-aligned stack slot (`CCPassIndirect<i64>`).
+///   Backing slots are placed at the tail of the outgoing argument area above
+///   all positional stack slots.
+/// - Returns use `RAX, RDX, RCX` (up to 3 GPRs) and `XMM0..` (up to 2 scalar FP
+///   for `C`, 3 scalar FP for `Fast` because the next spills to x87 `ST(0)`, and
+///   up to 4 vector returns `XMM0..XMM3`/`YMM0..YMM3` for both).
+priv fn x64_abi_classify_win64(
+    sig: backend.ir.Sig,
+    params: [backend.ir.Param],
+) -> AbiSig fails { backend.codegen.Error } {
+    let cc = sig.cc
+    if cc == .PtxKernel {
+        fail .Unsupported { item: "x64.abi", what: "x64 abi: CallConv.PtxKernel is unsupported" }
+    }
+    if cc.is_custom() {
+        fail .Unsupported { item: "x64.abi", what: "x64 win64 abi: custom calling convention (internal/cold) is not supported" }
+    }
+    let variadic = sig.variadic
+    if variadic && cc != .C {
+        fail .Unsupported { item: "x64.abi", what: "x64 win64 abi: variadic calls require CallConv.C" }
+    }
+    let fixed_count = sig.params.len()
+    let args: Vec<backend.codegen.ArgLoc> = Vec.with_capacity<backend.codegen.ArgLoc>(params.len())
+    let stack_off: u64 = WIN64_SHADOW_BYTES.to_u64()
+    let max_stack_align: u32 = 16
+    let num_gp: u8 = 0
+    let num_xmm: u8 = 0
+    let has_sret = false
+    let has_ymm_arg = false
+    let has_ymm_ret = false
+    let has_ind_vec = false
+
+    for i in 0..params.len() {
+        let p = params[i]
+        let is_var = variadic && i >= fixed_count
+        if i == 0 && (p.attrs & backend.ir.PATTR_GROUP_CONT) != 0 {
+            fail .Internal { item: "x64.abi", what: "x64 abi: unexpected PATTR_GROUP_CONT without preceding group start" }
+        }
+        if (p.attrs & backend.ir.PATTR_SRET) != 0 {
+            let g_limit = if variadic && i < fixed_count { fixed_count } else { params.len() }
+            let in_group = i + 1 < g_limit && (params[i + 1].attrs & backend.ir.PATTR_GROUP_CONT) != 0
+            if i != 0 || is_var || in_group {
+                fail .Unsupported { item: "x64 abi", what: "sret parameter is only supported as fixed parameter 0" }
+            }
+            has_sret = true
+        }
+        let pa = x64_abi_param_align(p)?
+        if (p.attrs & backend.ir.PATTR_BYVAL) != 0 {
+            fail .Unsupported { item: "x64.abi", what: "x64 win64 abi: byval parameter is not yet supported" }
+        }
+        let ty = p.ty
+        backend.codegen.check_abi_arg_ty(ty, "x64.abi", "x64 abi: ")?
+        let is_vec = ty.is_vec()
+        if is_vec {
+            has_ind_vec = true
+            if ty_is_ymm(ty) { has_ymm_arg = true }
+        }
+        if i < 4 {
+            if !is_vec && ty.is_float() {
+                args.push(.Reg(xmm_preg(i.to_u8())))
+                num_xmm += 1
+            } else {
+                args.push(.Reg(gpr_preg(x64_abi_win64_gpr_arg(i))))
+                num_gp += 1
+            }
+        } else {
+            let align: u32 = if pa > 8 { pa } else { 8 }
+            let (off, next_off) = x64_abi_alloc_stack(stack_off, align, 8)?
+            if align > max_stack_align { max_stack_align = align }
+            args.push(.Stack { off, size: 8 })
+            stack_off = next_off
+        }
+    }
+
+    let indirect_offs: Vec<u32> = if has_ind_vec {
+        let offs = Vec.filled<u32>(params.len(), backend.ir.NONE)
+        for i in 0..params.len() {
+            let ty = params[i].ty
+            if ty.is_vec() {
+                let b = ty.bytes()
+                let (coff, next_off) = x64_abi_alloc_stack(stack_off, b, b.to_u64())?
+                if b > max_stack_align { max_stack_align = b }
+                offs[i] = coff
+                stack_off = next_off
+            }
+        }
+        offs
+    } else {
+        []
+    }
+
+    let max_gpr_ret: u64 = 3
+    let max_scalar_fp_ret: u64 = match cc { .C => 2, .Fast => 3, .Internal | .Cold | .PtxKernel => 0 }
+    let max_vec_ret: u64 = 4
+    let rgi: u64 = 0
+    let rfi: u64 = 0
+    let rets_in = sig.rets.view_of()
+    let rets: Vec<backend.codegen.PReg> = Vec.with_capacity<backend.codegen.PReg>(rets_in.len())
+    for i in 0..rets_in.len() {
+        let ty = rets_in[i]
+        if ty == .Void { continue }
+        if ty == .I128 {
+            fail .Unsupported { item: "x64.abi", what: "x64 abi: i128 return is not yet supported" }
+        }
+        if ty.is_vec() {
+            if ty_is_ymm(ty) { has_ymm_ret = true }
+            if rfi >= max_vec_ret {
+                fail .Unsupported { item: "x64.abi", what: "x64 win64 abi: too many float/vector return values" }
+            }
+            rets.push(xmm_preg(rfi.to_u8()))
+            rfi += 1
+        } else if ty.is_float() {
+            if rfi >= max_scalar_fp_ret {
+                fail .Unsupported { item: "x64.abi", what: "x64 win64 abi: too many scalar float return values (x87 ST(0) return is unsupported)" }
+            }
+            rets.push(xmm_preg(rfi.to_u8()))
+            rfi += 1
+        } else {
+            if rgi >= max_gpr_ret {
+                fail .Unsupported { item: "x64.abi", what: "x64 win64 abi: too many integer return values" }
+            }
+            rets.push(gpr_preg(x64_abi_gpr_ret(rgi)))
+            rgi += 1
+        }
+    }
+
+    let total_stack = x64_abi_align_stack(stack_off, 8)?
+    AbiSig {
+        args: move args,
+        indirect_offs: move indirect_offs,
+        rets: move rets,
+        stack_arg_bytes: total_stack.to_u32(),
+        shadow_bytes: WIN64_SHADOW_BYTES,
+        max_stack_align,
+        num_gp_args: num_gp,
+        num_xmm_args: num_xmm,
+        has_sret,
+        has_ymm_arg,
+        has_ymm_ret,
+        variadic,
+        cc,
+    }
 }
 
-/// Classify a call site against `sig`, including any extra variadic argument types.
-priv fn classify_call(sig: backend.ir.Sig, arg_tys: [backend.ir.Ty]) -> AbiSig fails { backend.codegen.Error } {
+priv fn x64_abi_classify_for(
+    sig: backend.ir.Sig,
+    params: [backend.ir.Param],
+    os: backend.codegen.OsAbi,
+) -> AbiSig fails { backend.codegen.Error } {
+    match os {
+        .LinuxGnu => x64_abi_classify_params(sig.cc, sig.variadic, sig.params.len(), params, sig.rets.view_of())?,
+        .WindowsMsvc => x64_abi_classify_win64(sig, params)?,
+        .Darwin => fail .Unsupported { item: "x64.abi", what: "x64 abi: Darwin is not supported" },
+        .Cuda => fail .Unsupported { item: "x64.abi", what: "x64 abi: Cuda is not supported" },
+    }
+}
+
+/// Classify a declared function signature for `os`.
+priv fn classify_sig(
+    sig: backend.ir.Sig,
+    os: backend.codegen.OsAbi = .LinuxGnu,
+) -> AbiSig fails { backend.codegen.Error } {
+    x64_abi_classify_for(sig, sig.params.view_of(), os)?
+}
+
+/// Classify a call site against `sig` for `os`, including any extra variadic argument types.
+priv fn classify_call(
+    sig: backend.ir.Sig,
+    arg_tys: [backend.ir.Ty],
+    os: backend.codegen.OsAbi = .LinuxGnu,
+) -> AbiSig fails { backend.codegen.Error } {
     if arg_tys.len() == sig.params.len() {
-        return classify_sig(sig)?
+        return classify_sig(sig, os)?
     }
     let ps = backend.codegen.expand_variadic_params(sig, arg_tys, "x64.abi", "x64 abi: ")?
-    x64_abi_classify_params(sig.cc, sig.variadic, sig.params.len(), ps.view_of(), sig.rets.view_of())?
+    x64_abi_classify_for(sig, ps.view_of(), os)?
 }
