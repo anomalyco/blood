@@ -25,11 +25,13 @@ VT restoration (zero Windows C).
 | Streaming input decoder | `input.blood`, `input/escape.blood`, `input/replies.blood`, `input/stream.blood` | `Event`, `Event.types`, `Event.printable_scalar`, `Event.at_us_key`, `KeyBind`, `Event.binding`, `InputMode`, `InputForm`, `RawProtocol`, `ResetMode`, `Decoder`, `Decoder.Options`, `decoder`, `next_event`, `next_event_at`, `decoder_deadline`, `decoder_expire`, `decoder_compact`, `InputStream`, `input_stream`, `decode`, `decode_host_report`, `note_host_resize`, `compact_input`, `write_probe`, `write_kitty_keyboard` |
 | Host and cross-thread wake | `host.blood`, `wake.blood`, `win_console.blood` | `Host`, `HostOptions`, `Winsize`, `Modes`, `Host.open`, `host_open_fds`, `Host.read`, `Host.read_from`, `Host.write`, `Host.apply`, `Host.size`, `Host.close`, `Host.set_inline_rows`, `Host.set_cursor_shape`, `Host.set_cursor_color`, `Host.set_progress`, `clip_seq`, `RunOptions`, `run_options`, `StepClock`, `WakeChannel`, `Waker` |
 
-`scroll.blood` searches for a row-hash scroll band inside `diff` when no `inline_area` reservation
-is pending, `Encoder.hard_scroll` is enabled (disabled by `encoder_inline`), and at least 3 rows
-exist and changed; it emits a scroll only when scrolling is cheaper than repainting, so list scrolls
-can move the band instead of rewriting every row. Package working
-notes and mode-pairing invariants live in [`AGENTS.md`](AGENTS.md); unit and conformance suites
+`scroll.blood` checks for scrolling inside `diff` when no `inline_area` reservation is pending,
+`Encoder.hard_scroll` is enabled (disabled by `encoder_inline`), and at least 3 rows exist and
+changed; it searches for a band only after screening for a row-hash-named shift or a promising
+changed run, and emits a scroll only when the band's gain clears its floor and estimated savings
+exceed the scroll cost, so list scrolls can move the band instead of rewriting every row. Package
+working notes and mode-pairing invariants live in [`AGENTS.md`](AGENTS.md); unit and conformance
+suites
 live in `*_tests.blood`.
 
 ## In-memory rendering with `Screen`
@@ -60,8 +62,10 @@ Note that `cell_text`, `cell_width`, and `cell_style` carry `requires col < g.co
   `XTGETTCAP RGB` and `Tc`). Ongoing `Host.read`, `Host.write`, `Host.show`, `Host.apply`, and
   `Host.close` need `HostSys`, `std.os.Libc`, and `std.os.ExitCleanup`.
 - **Options:** `HostOptions` defaults to `mouse: true`, `kitty: true`, `probes: true`, and
-  `inline: 0` (non-zero reserves an inline region of that many rows). `Host.set_inline_rows` only
-  updates the teardown snapshot (and POSIX `SIGCONT` resume reservation), clamped to
+  `inline: 0` (non-zero reserves an inline region of up to that many rows, capped at the current
+  terminal height; `Host.inline_rows` records at least `1` row once reserved).
+  `Host.set_inline_rows` only updates the teardown snapshot (and POSIX `SIGCONT` resume
+  reservation), clamped to
   `[1, opts.inline]`, without writing to the terminal; `Screen` callers resize via `Screen.fit` (or
   `Event.Resize`), call `Screen.present`, and flush through `Host.show`, which updates
   `set_inline_rows` before growing and after a full-frame shrink.
@@ -81,8 +85,12 @@ Note that `cell_text`, `cell_width`, and `cell_style` carry `requires col < g.co
   POSIX `SIGCONT`, and possibly combined with `WAIT_WAKE`, `WAIT_INPUT`, or `WAIT_EXTRA`), those
   resize/resume notifications have already been drained and `Host.read` will not rediscover them:
   query `h.size()`, snapshot `(u.cols, u.trows)`, and call `Screen.fit` when both dimensions are
-  non-zero (`Screen.fit` updates rendering dimensions only and leaves cached pixel-mouse geometry in
-  `InputForm` untouched; `InputStream` callers refresh it with `note_host_resize`). On a non-zero
+  non-zero. This direct `Screen.fit` recipe covers rendering only: it leaves cached pixel-mouse cell
+  geometry in `u.keys.form` (`InputForm`) and `Modes` untouched, so with DEC mode 1016 active and no
+  in-band resize report, later pixel-mouse clicks can map to stale cells. Callers using DEC mode
+  1016 pixel mouse should use the normal `Host.read` report path or the `tui` wake loop (which
+  refreshes decoder geometry and `Modes` before decoding subsequent input); standalone `InputStream`
+  callers refresh geometry with `note_host_resize`. On a non-zero
   size whose clamped `(u.cols, u.trows)` did not change while `!u.inband` (for example, a shrink and
   grow back without a DEC mode 2048 in-band report), or whenever `WAIT_RESUMED` is set (even at an
   unchanged or zero size, or with `u.inband` set), also call `redraw(mut u.grid, mut u.enc)`, set
@@ -128,9 +136,10 @@ identity while keeping explicit overrides; `caps_from_remote_env()` (and
 
 | Variable | Effect |
 |---|---|
-| `TERM`, `COLORTERM` | Base color depth (`dumb` selects `Mono`; GNU screen caps at `C256` unless forced; else `truecolor`/`24bit`, `-direct`, or local `WT_SESSION` selects `Truecolor`; `256color` selects `C256`; otherwise `C16`) and terminal hints |
+| `TERM`, `COLORTERM` | Base color depth (`dumb` selects `Mono` unless `FORCE_COLOR` or `CLICOLOR_FORCE` overrides it; GNU screen caps at `C256` unless forced; else `truecolor`/`24bit`, `-direct`, or local `WT_SESSION` selects `Truecolor`; `256color` selects `C256`; otherwise `C16`) and terminal hints |
 | `NO_COLOR` | Non-empty selects `std.sys.ColorDepth.Mono` (empty does not disable color) |
-| `BLOOD_TERM_TRUECOLOR`, `OPENTUI_FORCE_TRUECOLOR` | When set to `1` or case-insensitive `true` (not `0`), forces `Truecolor` (including inside GNU screen, where `in_screen` otherwise caps at `C256`), still yielding to `NO_COLOR` and `TERM=dumb` |
+| `FORCE_COLOR`, `CLICOLOR_FORCE` | When non-empty and not `0`, sets `Env.force_color` (via `std.sys.ColorMode.env_override()`) so `TERM=dumb` falls through to normal color-depth resolution while keeping `Glyphs.Ascii`; still yields to `NO_COLOR`, and `0` does not disable color on non-`dumb` terminals |
+| `BLOOD_TERM_TRUECOLOR`, `OPENTUI_FORCE_TRUECOLOR` | When set to `1` or case-insensitive `true` (not `0`), forces `Truecolor` (including inside GNU screen, where `in_screen` otherwise caps at `C256`), still yielding to `NO_COLOR` (and `TERM=dumb` unless `FORCE_COLOR` or `CLICOLOR_FORCE` overrides it) |
 | `BLOOD_TERM_GLYPHS` | Overrides `Glyphs` (`octant`, `block`, or `ascii`, case-insensitive); otherwise `Ascii` for `TERM=dumb`, `Octant` for Ghostty, libghostty, Kitty, and WezTerm, else `Block` |
 | `BLOOD_TERM_{NOZWJ,UNICODE,WCWIDTH}`, `OPENTUI_FORCE_{NOZWJ,UNICODE,WCWIDTH}` | Presence forces `ui.tokens.WidthMethod` (checked in order: `NoZwj`, `Unicode`, `Wcwidth`) |
 | `FORCE_HYPERLINK`, `OPENTUI_FORCE_EXPLICIT_WIDTH` | Overrides OSC 8 hyperlink and explicit-width support |
