@@ -1675,9 +1675,61 @@ priv fn lint_k2_stream_report(
     )?
 }
 
+/// Sort `cands` by `(blocks[i], cands[i])` (`.None` first) when `blocks` is not already
+/// non-decreasing. Returns `true` only when `cands` was reordered.
+priv fn lint_order_cands_by_blocks(blocks: [Option<u32>], mut cands: Vec<u64>) -> bool {
+    if cands.len() < 2u64 || blocks.len() != cands.len() { return false }
+    let unsorted = for i in 1u64..blocks.len() {
+        if cmp_opt(blocks[i], blocks[i - 1u64]) is .Less { break true }
+    } else { false }
+    if !unsorted { return false }
+    let keyed: Vec<(Option<u32>, u64)> = Vec.with_capacity(cands.len())
+    for i in 0..cands.len() { keyed.push((blocks[i], cands[i])) }
+    keyed.sort_by({ a: (Option<u32>, u64), b: (Option<u32>, u64) =>
+        match cmp_opt(a.0, b.0) {
+            .Equal => a.1.cmp(b.1)
+            ord => ord
+        }
+    })
+    for i in 0..keyed.len() { cands[i] = keyed[i].1 }
+    true
+}
+
+/// Group stream-lint candidates by their stored `Check.TypedCore` block id (tie-breaking on
+/// catalog index) so batches scan each `.Body` block once instead of thrashing `cache.blocks`.
+priv fn lint_order_cands_for_stream(
+    mut cs: blood.query.QuerySession,
+    entries: [blood_core.DefEntry],
+    mut cands: Vec<u64>,
+) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if cands.len() < 2u64 { return false }
+    let prods: Vec<blood_core.Product> = Vec.with_capacity(cands.len())
+    for ei in cands {
+        prods.push(blood.query.member_product(entries[ei].id, blood_core.Phase.Check))
+    }
+    let blocks = cs.output_blocks(prods.view_of(), blood_core.Facet.TypedCore)?
+    lint_order_cands_by_blocks(blocks.view_of(), mut cands)
+}
+
+/// Whether `lint_k2_apply_one` records any order-sensitive output for `done`.
+/// Results returning `false` only insert into membership-only `Set`s and apply immediately.
+priv fn lint_done_has_ordered_output(
+    done: LintBatchDone,
+    cfg: blood.lint.LintConfig,
+    domains: LintDomainState,
+    shared_core: LintSharedCoreState,
+) -> bool {
+    done.rcpt.findings.len() != 0
+        || (done.wired is blood.lint.Wiring.TestOnly && !blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport))
+        || (domains.enabled && done.domains.len() != 0)
+        || (shared_core.enabled && done.shared_core_target is .Some)
+}
+
 /// Width-parameterized stream report: candidates below `LINT_PAR_MIN` take the exact serial
-/// path; larger runs batch fetch, pure decode, ordered env/error resolution, parallel intrinsic
-/// lint with cache-backed envs, and ordered merge, producing the same bytes at any width.
+/// path; larger runs visit candidates in `(TypedCore block, catalog index)` order on warm
+/// caches (identical at every width), batch fetch, pure decode, env/error resolution, and
+/// parallel intrinsic lint with cache-backed envs, then merge order-sensitive results in
+/// exact catalog index order so clean runs produce the same bytes at any width.
 priv fn lint_k2_stream_report_with(
     mut cs: blood.query.QuerySession,
     sites: ImportSites,
@@ -1763,6 +1815,13 @@ priv fn lint_k2_stream_report_with(
             }
         }
     }
+    let reordered = lint_order_cands_for_stream(mut cs, entries, mut cands)?
+    let deferred: Vec<(u64, LintBatchDone)> = []
+    let batch_cap = std.num.min(cands.len(), LINT_BATCH_SIZE)
+    let slots: Vec<LintK2Slot> = Vec.with_capacity(batch_cap)
+    // Declared after `contracts` so `w2_jobs` drops before `contracts` on early `?` exit,
+    // and cleared at the end of every batch before the next `lint_contracts_insert`.
+    let w2_jobs: Vec<LintWave2Job> = Vec.with_capacity(batch_cap)
     let lo = 0u64
     while lo < cands.len() {
         let hi = if cands.len() - lo < LINT_BATCH_SIZE { cands.len() } else { lo + LINT_BATCH_SIZE }
@@ -1777,7 +1836,7 @@ priv fn lint_k2_stream_report_with(
             }
             cs.prefetch_outputs(prefetch_prods.view_of(), [blood_core.Facet.Signature, blood_core.Facet.Fields, blood_core.Facet.TypedCore])?
         }
-        let slots: Vec<LintK2Slot> = Vec.with_capacity(hi - lo)
+        slots.clear()
         let fetch_err: Option<blood.query.QueryFault> = Option.None
         for ci in lo..hi {
             let entry_idx = cands[ci]
@@ -1861,7 +1920,7 @@ priv fn lint_k2_stream_report_with(
                 lint_k2_batch_wave1(mut slot, mounted_std, sel_names, sites)
             }
         }
-        let w2_jobs: Vec<LintWave2Job> = Vec.with_capacity(slots.len())
+        w2_jobs.clear()
         for si in 0..slots.len() {
             let err_opt = std.mem.replace<Option<blood.query.QueryFault>>(mut slots[si].err, Option.None)
             match err_opt {
@@ -1939,7 +1998,7 @@ priv fn lint_k2_stream_report_with(
             }
             w2_jobs.push(LintWave2Job { w2, slins, shashes, callees: job_callees })
         }
-        slots = []
+        slots.clear()
         if fetch_err is Option.Some(fault) { fail fault }
         if need_same_pkg_pub && !w2_jobs.is_empty() {
             for j in w2_jobs {
@@ -2021,12 +2080,26 @@ priv fn lint_k2_stream_report_with(
                 }
             }
         }
-        for job in move w2_jobs {
-            if move job.out is .Done(done) {
-                lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
+        for ji in 0..w2_jobs.len() {
+            if std.mem.replace(mut w2_jobs[ji].out, .Empty) is .Done(done) {
+                if reordered && lint_done_has_ordered_output(done, cfg, domain_state, shared_core) {
+                    let pos = entry_at.get_cloned(done.id) ?? 0u64
+                    deferred.push((pos, move done))
+                } else {
+                    lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
+                }
             }
         }
+        w2_jobs.clear()
         lo = hi
+    }
+    w2_jobs = []
+    slots = []
+    if !deferred.is_empty() {
+        deferred.sort_by({ a: (u64, LintBatchDone), b: (u64, LintBatchDone) => a.0.cmp(b.0) })
+        for (_, done) in move deferred {
+            lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
+        }
     }
     lint_k2_finish_duplicate_domains(
         mut domain_state, mut cs, sites, entries, decls, mounted_std, domain_scan,
