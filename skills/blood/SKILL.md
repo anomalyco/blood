@@ -7,7 +7,7 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 Store-backed `.blood` language (`--db DIR`/`$BLOOD_DB`). Auto-syncs disk edits on default branch unless `--read-only-store`.
 
-- **Before coding:** run `blood pkg search <kw>` (offline) and `blood map --sig 'std.*<kw>*'` (plus [Already Exists](#already-exists)) before writing any reusable helper, even small ones. `pkg info` reads `package.lock`/workspace (+ cached manifests); preview with `blood pkg add <name> --dry-run`.
+- **Before coding:** run `blood pkg search <kw>` (offline) and `blood map --sig 'std.*<kw>*'` (plus [Already Exists](#already-exists)) before writing any reusable helper, even small ones. `pkg info <name>` shows locked, workspace, or 1P catalog + sigs; preview with `blood pkg add <name> --dry-run`.
 - **No upfront dump:** do NOT `cat`/read whole `references/*.md` or `blood guide <topic>` upfront; grep one section when stuck.
 - **Inner loop:** edit, `blood test` (reached code; may skip untested `main()`).
 - **Finish:** `blood check` + `blood lint`; `blood build` for binaries.
@@ -117,7 +117,7 @@ Do not hand-roll, even small helpers: add matches with `blood pkg add <name>` to
 - **Common:** retry/backoff/jitter/cron: `schedule` | LRU/TTL/single-flight: `cache` | dotenv+TOML: `config` | rate limit/GCRA: `ratelimit` | pool: `pool` | HTTP/router/OpenAPI/SSE/WS: `http` | SQL: `sql` (`sql.sqlite`/`sql.pg`), `bsqlite`, `pg` | logs/metrics/traces: `log` (`std.Log` sinks), `metrics`, `otel`
 - **In `std`:** `std.Redacted`, `std.SecureMap`, `std.sync.SingleFlight`, `std.tasks`, `std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`
 - Data: kv redis parquet arrow gguf git bitmap graph sketch trie | Formats: bibtex csv toml yaml xml md pdf svg mermaid binfmt proto cbor msgpack semver html epub jsonschema | Archives: brotli lz4 xz zip tar snappy
-- Net: tls grpc quic jsonrpc jwt mcp s3.sigv4 | Text: regex diff fuzzy syntax grammar tree_sitter ansi text.font humanize | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
+- Net: tls grpc quic jsonrpc jwt mcp s3 | Text: regex diff fuzzy syntax grammar tree_sitter ansi text.font humanize | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
 - Math/crypto/time: math blas uint kmeans bls crypto kzg merkle secp256k1 time timeline decimal rational | OS/tools: blood_core abi objc jni walk watch verify lua
 
 ## Crypto and TLS
