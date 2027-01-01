@@ -10,9 +10,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 
 // UI-thread checks: run(context) needs no native library; runFocusNav(view) takes an attached,
-// laid-out, test-owned BloodView (native library loaded). Returns passed count or throws.
+// laid-out, visible, surface-ready, test-owned BloodView (native library loaded).
+// Returns passed count or throws.
 public final class EditorDeferredSync {
     private static final int HEADER = 96, ACTION_AT = 76, DEFERRED = 0x00080000, BG = 0x00100000;
+    private static final int FRAME = 1, EDITOR = 2;
     private int passed;
     private final ArrayList<String> failed = new ArrayList<>();
     private EditorDeferredSync() {}
@@ -60,8 +62,8 @@ public final class EditorDeferredSync {
 
     public static int runFocusNav(BloodView view) {
         EditorDeferredSync t = new EditorDeferredSync();
-        boolean hosted = view.isAttachedToWindow() && view.isLaidOut();
-        t.check(hosted, "view attached and laid out");
+        boolean hosted = view.isAttachedToWindow() && view.isLaidOut() && view.canScheduleFrame();
+        t.check(hosted, "view attached, laid out, and surface-ready");
         if (!hosted) return t.finish();
         BloodEditor ed = view.editor;
         int kA = KeyEvent.KEYCODE_A, kB = KeyEvent.KEYCODE_B, kC = KeyEvent.KEYCODE_C;
@@ -95,6 +97,7 @@ public final class EditorDeferredSync {
             boolean bad = view.applyEditorSync(withInt(deferred(), 4, 1), null, null, false, s3);
             t.check(!bad, "bad deferred returns false");
             t.drained(view, got, "bad deferred drains", "0:" + kA);
+            t.checkFinishFrame(view, got, kA, kB, kC);
             long s4 = tabKey(view, got, kA);
             view.applyEditorSync(deferred(), null, null, false, s4);
             view.onWindowFocusChanged(false);
@@ -106,6 +109,52 @@ public final class EditorDeferredSync {
             view.setOnKeyListener(null);
         }
         return t.finish();
+    }
+
+    private void checkFinishFrame(BloodView v, ArrayList<String> got, int kA, int kB, int kC) {
+        v.applyEditorSync(state(1L, 2L, "A", "one"), null, null, false, 0L);
+        long s = tabKey(v, got, kA);
+        boolean def = v.applyEditorSync(deferred(), null, null, false, s);
+        v.finishFrame(true, v.beginInFlightFrame(), FRAME | EDITOR, false, -1L, 0L, def, s);
+        check(def && v.currentFocusNavSeq() == s && v.isFramePending() && got.isEmpty(),
+                "retryable FRAME keeps hold");
+        v.finishFrame(true, v.beginInFlightFrame(), EDITOR, false, 0L, 0L, def, s);
+        check(v.currentFocusNavSeq() == s && v.isFramePending() && got.isEmpty(),
+                "zero wake keeps hold");
+        long elapsedAt = System.nanoTime() - 10_000_000L;
+        v.finishFrame(true, v.beginInFlightFrame(), EDITOR, false, 1_000_000L, elapsedAt, def, s);
+        check(v.currentFocusNavSeq() == s && v.isFramePending() && got.isEmpty(),
+                "elapsed wake keeps hold");
+        long fid = v.beginInFlightFrame();
+        v.finishFrame(true, fid - 1L, EDITOR, false, -1L, 0L, def, s);
+        check(v.currentFocusNavSeq() == s && got.isEmpty(), "stale frameId keeps hold");
+        v.finishFrame(false, fid, EDITOR, false, -1L, 0L, def, s);
+        check(v.currentFocusNavSeq() == s && got.isEmpty(), "stale surface keeps hold");
+        v.finishFrame(true, v.beginInFlightFrame(), EDITOR, false, -1L, 0L, def, 0L);
+        check(v.currentFocusNavSeq() == s && got.isEmpty(), "stale finish seq keeps hold");
+        // Unrelated future timer leaves pending false and must cancel without replaying kA.
+        v.finishFrame(true, v.beginInFlightFrame(), EDITOR, false,
+                60_000_000_000L, System.nanoTime(), def, s);
+        check(!v.isFramePending(), "future wake leaves frame unpending");
+        drained(v, got, "future wake cancels hold without replay");
+        v.dispatchKeyEvent(down(kB));
+        drained(v, got, "key after future wake delivered", "1:" + kB);
+        // WAKE_NONE (-1) cancels both the hold and the pending 60 s delayed wake.
+        long sNone = tabKey(v, got, kA);
+        boolean defNone = v.applyEditorSync(deferred(), null, null, false, sNone);
+        v.finishFrame(true, v.beginInFlightFrame(), EDITOR, false, -1L, 0L, defNone, sNone);
+        check(!v.isFramePending(), "no-wake drop leaves frame unpending");
+        drained(v, got, "no-wake drop cancels hold without replay");
+        v.dispatchKeyEvent(down(kC));
+        drained(v, got, "key after no-wake drop delivered", "1:" + kC);
+        // WAKE_UNREPORTED (-2) also cancels the hold without replay.
+        long sUnrep = tabKey(v, got, kA);
+        boolean defUnrep = v.applyEditorSync(deferred(), null, null, false, sUnrep);
+        v.finishFrame(true, v.beginInFlightFrame(), EDITOR, false, -2L, 0L, defUnrep, sUnrep);
+        check(!v.isFramePending(), "unreported-wake drop leaves frame unpending");
+        drained(v, got, "unreported-wake drop cancels hold without replay");
+        v.dispatchKeyEvent(down(kB));
+        drained(v, got, "key after unreported-wake drop delivered", "1:" + kB);
     }
 
     private static long tabKey(BloodView v, ArrayList<String> got, int code) {

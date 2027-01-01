@@ -1231,7 +1231,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     // Drop queued post-Tab keys instead of replaying them into the prior field
-    // when a deferred present finishes with no retry or wake scheduled.
+    // when a deferred present finishes with no immediate retry frame pending.
     private void cancelDeferredFocus(long frameFocusSeq) {
         if (!changingFocus || frameFocusSeq != focusNavSeq) return;
         pendingKeys.clear();
@@ -2203,13 +2203,21 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
+    boolean canScheduleFrame() {
+        return visible && ready && worker != null;
+    }
+
+    boolean isFramePending() {
+        return pending;
+    }
+
     private void scheduleWake(long wakeNs, long sampledAtNs) {
         if (wakeNs == WAKE_UNREPORTED) return;
         if (wakeNs == WAKE_NONE) {
             cancelWake();
             return;
         }
-        if (!visible || !ready || worker == null) return;
+        if (!canScheduleFrame()) return;
         if (wakeNs <= 0L) {
             requestFrame();
             return;
@@ -2393,16 +2401,21 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
-    private void drawFrame(long rawNs) {
-        final long ns = Math.max(lastFrameNs, rawNs);
-        lastFrameNs = ns;
-        flushMove();
+    long beginInFlightFrame() {
         pending = false;
         pendingVsyncNs = 0L;
         inFlight = true;
         final long frameId = ++nextFrameId;
         inFlightId = frameId;
         inFlightStartNs = System.nanoTime();
+        return frameId;
+    }
+
+    private void drawFrame(long rawNs) {
+        final long ns = Math.max(lastFrameNs, rawNs);
+        lastFrameNs = ns;
+        flushMove();
+        final long frameId = beginInFlightFrame();
         final CountDownLatch presented = new CountDownLatch(1);
         final int[] seenSeq = new int[] { -1 };
         inFlightDone = presented;
@@ -2518,7 +2531,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             }
             if (currentSurface) {
                 scheduleWake(wakeNs, wakeSampleNs);
-                if (editorDeferred && wakeNs < 0L) cancelDeferredFocus(frameFocusSeq);
+                if (editorDeferred && !pending) cancelDeferredFocus(frameFocusSeq);
             }
         }
     }
