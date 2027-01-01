@@ -136,7 +136,10 @@ closure or a forked task. It doesn't cover:
 - a service marked `@indirect`
 - `test_deps`, dependencies of dependencies, even with a `Grant`, or packages other than the root
 
-Those need an `ffi` block.
+Those need an `ffi` block. In a local package with an `ffi` block, direct `std.ffi.CFn` calls
+require `std.Unsafe` and do not need `"@indirect"` in `ffi.symbols` (fetched packages cannot hold
+`std.Unsafe`). `@indirect` `extern service` declarations still require exact `"@indirect"` in
+`ffi.symbols` (not matched by `*`).
 
 ## TLS
 

@@ -78,6 +78,9 @@ blood load --stage-only .
 | `--asan`, `--tsan`, `--ubsan` | One at a time; `--ubsan` covers only C/ObjC (Blood checks its own math and bounds) |
 | `--symbols[=lines\|full]` | Keep symbols; ELF/Mach-O add DWARF (`full`, default: lines, args, locals, struct fields; `lines`: lines and inlines only), ELF build ID, macOS `OUT.dSYM` for Apple binaries/dylibs if `dsymutil` works |
 | `--trap` | `blame` (default, exit 101), `brief` (release, no blame/symbols), `abort` (release exe/native cdylib/staticlib, trap, allows `--symbols`) |
+| `--frame-pointer` | Release-only, no `wasm32`/`--emit ir`: `non-leaf` (default), `all`, or `none` (no Apple ARM64; skips POSIX FP-chain walks). `--asan`/`--tsan` require `all` |
+| `--tune-cpu CPU` | Release-only, no `native`/`wasm32`/`--emit ir`: schedule for `CPU` (`-mtune=CPU` and IR `tune-cpu`) |
+| `--target-features=LIST` | Release-only, no `--emit ir`: once, comma-separated `+feat`/`-feat` tokens; use `=` when starting with `-` |
 | `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` (native-only) renames hooks, hides `staticlib` internals |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |

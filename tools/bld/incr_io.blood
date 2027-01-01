@@ -734,23 +734,34 @@ priv fn map_va_to_off(loads: [(u64, u64, u64)], image_len: u64, va: u64, len: u6
     .None
 }
 
+/// Expected ELF image bounds and segment alignments checked against on-disk headers (40 B).
+@derive(Copy, Eq)
+priv struct ElfWriteLayout {
+    pub image_len: u64,
+    pub header_len: u64,
+    pub ro_align: u64,
+    pub rx_align: u64,
+    pub rw_align: u64,
+}
+
 /// Independently parse the real ELF64 headers, `PT_DYNAMIC`, and section headers
 /// from `fd` and reject any planned write touching protected metadata (even if
 /// the sidecar was crafted and re-hashed).
 priv fn validate_writes_against_elf(
     fd: std.os.Fd,
     hdr: [u8],
-    plan: linker.incr.PatchPlan,
-    header_len: u64,
+    writes: [linker.incr.ByteWrite],
+    layout: ElfWriteLayout,
     target: linker.incr.Target,
     pie: ElfPieFlags,
-    ro_align: u64,
-    rx_align: u64,
-    rw_align: u64,
 ) -> bool needs { std.sys.Fs } {
     let .Some(want_machine) = elf_machine_for(target) else { return false }
     let .Some(want_rel) = elf_relative_for(target) else { return false }
-    let image_len = plan.image_len
+    let image_len = layout.image_len
+    let header_len = layout.header_len
+    let ro_align = layout.ro_align
+    let rx_align = layout.rx_align
+    let rw_align = layout.rw_align
     let .Some(ph_end) = ehdr_ph_end(hdr, header_len, want_machine) else { return false }
     if !ehdr_pie_matches(hdr, pie) { return false }
     let min_off = if ph_end > linker.elf.EHDR_SIZE { ph_end } else { linker.elf.EHDR_SIZE }
@@ -914,7 +925,7 @@ priv fn validate_writes_against_elf(
     }
 
     let prev_end: u64 = header_len
-    for w in plan.writes.view_of() {
+    for w in writes {
         let wlen = w.data.len()
         if wlen == 0 || w.file_off < prev_end || !linker.core.range_ok(image_len, w.file_off, wlen) {
             return false
@@ -1034,7 +1045,14 @@ priv fn apply_plan_fd(
     let .Ok(hdr) = try std.sys.Fs.read_exact_at(fd, 0, state.header_len) else { return .None }
     if linker.incr.window_tag(hdr.view_of()) != state.header_tag { return .None }
     let pie = ElfPieFlags { is_pie: state.is_pie, is_dyn_pie: state.is_dyn_pie }
-    if !validate_writes_against_elf(fd, hdr.view_of(), plan, state.header_len, state.target, pie, state.ro_align, state.rx_align, state.rw_align) {
+    let layout = ElfWriteLayout {
+        image_len: plan.image_len,
+        header_len: state.header_len,
+        ro_align: state.ro_align,
+        rx_align: state.rx_align,
+        rw_align: state.rw_align,
+    }
+    if !validate_writes_against_elf(fd, hdr.view_of(), plan.writes.view_of(), layout, state.target, pie) {
         return .None
     }
     // Verify every write window and retag slot preimage before mutating a single byte.
@@ -1235,6 +1253,90 @@ priv fn log_fallback(show_stats: bool, reason: str) needs { std.sys.Stdio } {
     }
 }
 
+/// Validate that `probe.stamps` has `want_top` leading non-trailing stamps
+/// followed strictly by trailing stamps; returns a fallback reason on mismatch.
+priv fn check_probe_stamp_partition(probe: linker.incr.SidecarProbe, want_top: u64) -> Option<str> {
+    let n_top: u64 = 0
+    while n_top < probe.stamps.len() && !is_trailing_stamp(probe.stamps[n_top].kind) {
+        n_top += 1
+    }
+    for k in n_top..probe.stamps.len() {
+        if !is_trailing_stamp(probe.stamps[k].kind) {
+            return .Some("CorruptSidecar")
+        }
+    }
+    if n_top != want_top {
+        return .Some("InputsChanged")
+    }
+    .None
+}
+
+/// Verify trailing `Cwd` (exactly one), `Absent`, and auxiliary-file stamps.
+/// When `want_aux_digest` is `.Some(dig)`, auxiliary stamps must also match `dig`.
+priv fn check_probe_trailing_stamps(
+    probe: linker.incr.SidecarProbe,
+    n_top: u64,
+    alias_pair: IncrAliasPair,
+    cwd: str,
+    want_aux_digest: Option<[u8; 32]>,
+) -> Option<ProbeDecision> needs { std.sys.Fs } {
+    let cwd_count: u64 = 0
+    for k in n_top..probe.stamps.len() {
+        let rec = probe.stamps[k]
+        let raw_p = probe.str_at(rec.path_off, rec.path_len)
+        let .Ok(pstr) = try std.text.from_utf8_slice(raw_p) else {
+            return .Some(.Fallback { reason: "CorruptSidecar" })
+        }
+        if rec.kind == .Cwd {
+            cwd_count += 1
+            if cwd_count != 1 {
+                return .Some(.Fallback { reason: "CorruptSidecar" })
+            }
+            if pstr != cwd {
+                return .Some(.Fallback { reason: "InputsChanged" })
+            }
+        } else if rec.kind == .Absent {
+            if incr_pair_aliases_absent(alias_pair, pstr) is .Some(w) {
+                return .Some(.AliasErr { err: incr_input_alias_err(w, pstr) })
+            }
+            match try std.sys.Fs.stat_os(std.path.OsPath.from_str(pstr)) {
+                .Err(e) => {
+                    match e.kind {
+                        .NotFound => {}
+                        _ => return .Some(.Fallback { reason: "InputsChanged" }),
+                    }
+                }
+                .Ok(sb) => {
+                    if incr_pair_matches_lstat_or_follow(alias_pair, pstr, sb) is .Some(w) {
+                        return .Some(.AliasErr { err: incr_input_alias_err(w, pstr) })
+                    }
+                    return .Some(.Fallback { reason: "InputsChanged" })
+                }
+            }
+        } else {
+            let (alias_hit, st_opt) = incr_pair_check_and_stat(alias_pair, pstr)
+            if alias_hit is .Some(w) {
+                return .Some(.AliasErr { err: incr_input_alias_err(w, pstr) })
+            }
+            if want_aux_digest is .Some(dig) {
+                if !std.bytes.eq(rec.content_sha256[0..32], dig[0..32]) {
+                    return .Some(.Fallback { reason: "InputsChanged" })
+                }
+            }
+            let .Some(st) = st_opt else {
+                return .Some(.Fallback { reason: "InputsChanged" })
+            }
+            if !stat_matches(rec, st) {
+                return .Some(.Fallback { reason: "InputsChanged" })
+            }
+        }
+    }
+    if cwd_count != 1 {
+        return .Some(.Fallback { reason: "CorruptSidecar" })
+    }
+    .None
+}
+
 /// Revalidate real-path `--sysroot` confinement for script-expanded auxiliary
 /// stamps. Renaming a directory inside the sysroot on the same filesystem and
 /// replacing it with a symlink leaves child stat fields unchanged, so
@@ -1309,17 +1411,9 @@ priv fn check_elf_sidecar_probe(
     }
 
     // Count top-level (non-trailing) stamps in the leading prefix.
-    let n_top: u64 = 0
-    while n_top < probe.stamps.len() && !is_trailing_stamp(probe.stamps[n_top].kind) {
-        n_top += 1
-    }
-    for k in n_top..probe.stamps.len() {
-        if !is_trailing_stamp(probe.stamps[k].kind) {
-            return .Fallback { reason: "CorruptSidecar" }
-        }
-    }
-    if n_top != pending.len() {
-        return .Fallback { reason: "InputsChanged" }
+    let n_top = pending.len()
+    if check_probe_stamp_partition(probe, n_top) is .Some(reason) {
+        return .Fallback { reason }
     }
 
     let senv_all = script_env_hashes_new(sysroot, lib_dirs, cwd)
@@ -1382,54 +1476,8 @@ priv fn check_elf_sidecar_probe(
     }
 
     // Verify script-expanded auxiliary files, absent probe paths, and CWD.
-    let cwd_count: u64 = 0
-    for k in n_top..probe.stamps.len() {
-        let rec = probe.stamps[k]
-        let raw_p = probe.str_at(rec.path_off, rec.path_len)
-        let .Ok(pstr) = try std.text.from_utf8_slice(raw_p) else {
-            return .Fallback { reason: "CorruptSidecar" }
-        }
-        if rec.kind == .Cwd {
-            cwd_count += 1
-            if cwd_count != 1 {
-                return .Fallback { reason: "CorruptSidecar" }
-            }
-            if pstr != cwd {
-                return .Fallback { reason: "InputsChanged" }
-            }
-        } else if rec.kind == .Absent {
-            if incr_pair_aliases_absent(alias_pair, pstr) is .Some(w) {
-                return .AliasErr { err: incr_input_alias_err(w, pstr) }
-            }
-            match try std.sys.Fs.stat_os(std.path.OsPath.from_str(pstr)) {
-                .Err(e) => {
-                    match e.kind {
-                        .NotFound => {}
-                        _ => return .Fallback { reason: "InputsChanged" },
-                    }
-                }
-                .Ok(sb) => {
-                    if incr_pair_matches_lstat_or_follow(alias_pair, pstr, sb) is .Some(w) {
-                        return .AliasErr { err: incr_input_alias_err(w, pstr) }
-                    }
-                    return .Fallback { reason: "InputsChanged" }
-                }
-            }
-        } else {
-            let (alias_hit, st_opt) = incr_pair_check_and_stat(alias_pair, pstr)
-            if alias_hit is .Some(w) {
-                return .AliasErr { err: incr_input_alias_err(w, pstr) }
-            }
-            let .Some(st) = st_opt else {
-                return .Fallback { reason: "InputsChanged" }
-            }
-            if !stat_matches(rec, st) {
-                return .Fallback { reason: "InputsChanged" }
-            }
-        }
-    }
-    if cwd_count != 1 {
-        return .Fallback { reason: "CorruptSidecar" }
+    if check_probe_trailing_stamps(probe, n_top, alias_pair, cwd, .None) is .Some(dec) {
+        return dec
     }
     if !script_aux_in_sysroot(probe, n_top, sysroot, mut probe_rem) {
         return .Fallback { reason: "InputsChanged" }
