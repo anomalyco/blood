@@ -7,17 +7,23 @@
 /// `@blood_rt_preempt_poll()` call (zero writes and zero cross-core invalidations until Clotmon
 /// sets `ST_PREEMPT = 1`).
 ///
-/// Skips `wasm32`, step-counted builds (`fe.steps != Off`), `signal_safe`, `@export` / `@c_fn`
-/// (`export_name is Some`), arena-using functions (`f.uses_arena`), runtime-internal scheduler/sync
-/// functions (`is_runtime_internal`), and every function in `unit_name_is_step_uncounted`.
+/// Fails closed outside hosted 64-bit desktop `RtMode.Program` builds that explicitly enable
+/// [[PreemptMode.TasksLive]] (so `wasm32`, mobile/embedded, future freestanding targets, libraries,
+/// shared/resident images, and programs without `Tasks.Live` emit zero safepoints). Also skips
+/// step-counted builds (`fe.steps != Off`), `signal_safe`, `@export` / `@c_fn`
+/// (`export_name is Some`), arena-using functions (`f.uses_arena`), non-ordinary [[PreemptRole]]
+/// functions (runtime-internal scheduler/sync code and non-yielding spinlock or constant-time
+/// functions), and every function in `unit_name_is_step_uncounted`.
 ///
-/// Callers enabling emission must: (1) root `std.rt.pool_preempt_poll` in reachability (the LLVM
-/// declaration alone does not keep the Blood definition alive), (2) pass `is_runtime_internal = true`
-/// for `std.rt`/`std.sync`/`std.hot` (and any split/migratable continuation function until resume
+/// Callers enabling emission must: (1) pass `PreemptMode.TasksLive` only when `Tasks.Live` is
+/// reachable and root `std.rt.pool_preempt_poll` in reachability (the LLVM declaration alone does
+/// not keep the Blood definition alive), (2) pass `PreemptRole.RuntimeInternal` for
+/// `std.rt`/`std.sync`/`std.hot` (and any split/migratable continuation function until resume
 /// entries reload `TLS_PREEMPT_PTR` with dominating PHIs, because the hoisted pointer is
 /// carrier-local — functions entered before first slot-0 attachment also stay on
-/// `@blood_preempt_zero` until the next call), and (3) update successor loop-header PHIs for both
-/// predecessor edges (`done_lbl` and `call_lbl`).
+/// `@blood_preempt_zero` until the next call) and `PreemptRole.NoYield` for non-yielding functions
+/// (such as spinlocks or constant-time loops like `std.crypto`), and (3) update successor
+/// loop-header PHIs for both predecessor edges (`done_lbl` and `call_lbl`).
 namespace compiler;
 
 /// Byte offset of `TLS_PREEMPT_PTR` inside `RtTls` (word 43; mirrors `std.rt.TLS_PREEMPT_PTR`).
@@ -27,15 +33,59 @@ pub const PREEMPT_DECL_POLL: str = "declare void @blood_rt_preempt_poll() cold n
 pub const PREEMPT_ZERO_SYM: str = "@blood_preempt_zero"
 pub const PREEMPT_DEF_ZERO: str = "@blood_preempt_zero = internal constant i64 0, align 64"
 
-/// Returns `true` iff `f` may safely emit cooperative preemption safepoints.
-priv fn preempt_fn_eligible(target: LlvmTarget, rt_mode: RtMode, f: BirFunction, fe: FnEmitter, unit_name: str, is_runtime_internal: bool) -> bool {
-    (target_ptr_width(target) is PtrWidth.B64)
-        && !(rt_mode is RtMode.Library)
+/// Build-level cooperative preemption switch: off unless `Tasks.Live` is reachable in the program.
+@derive(Copy, Eq)
+priv enum PreemptMode {
+    Off,
+    TasksLive,
+}
+
+/// Per-function preemption eligibility classification supplied by the caller.
+@derive(Copy, Eq)
+priv enum PreemptRole {
+    Ordinary,
+    /// Scheduler, sync, `std.hot`, or migratable continuation code.
+    RuntimeInternal,
+    /// Explicitly non-yielding code (spinlocks, constant-time loops, tiny-stack regions).
+    NoYield,
+}
+
+/// Caller-supplied build and function context for [[preempt_fn_eligible]].
+@derive(Copy)
+priv struct PreemptGate {
+    priv target: LlvmTarget,
+    priv rt_mode: RtMode,
+    priv mode: PreemptMode = .Off,
+    priv role: PreemptRole,
+}
+
+/// Whether `target` is a hosted 64-bit desktop target with `RtTls` and `Tasks.Live` carriers.
+/// Matched exhaustively so newly added targets (such as freestanding 64-bit) cannot opt in silently.
+priv fn preempt_target_supported(target: LlvmTarget) -> bool {
+    match target {
+        .Aarch64MacOs | .X86_64MacOs
+        | .X86_64Linux | .Aarch64Linux
+        | .X86_64Windows | .Aarch64Windows => true,
+        .Wasm32Unknown | .Wasm32Wasi
+        | .Aarch64Ios | .Aarch64IosSimulator | .Aarch64MacCatalyst
+        | .Aarch64Tvos | .Aarch64TvosSimulator
+        | .Aarch64Xros | .Aarch64XrosSimulator
+        | .Aarch64Watchos | .Aarch64WatchosSimulator
+        | .Aarch64Android => false,
+    }
+}
+
+/// Returns `true` iff `f` may safely emit cooperative preemption safepoints under `gate`.
+priv fn preempt_fn_eligible(gate: PreemptGate, f: BirFunction, fe: FnEmitter, unit_name: str) -> bool {
+    (gate.mode is PreemptMode.TasksLive)
+        && (gate.role is PreemptRole.Ordinary)
+        && preempt_target_supported(gate.target)
+        && (target_ptr_width(gate.target) is PtrWidth.B64)
+        && (gate.rt_mode is RtMode.Program)
         && (fe.steps is StepCount.Off)
         && !f.signal_safe
         && (f.export_name is Option.None)
         && !f.uses_arena
-        && !is_runtime_internal
         && !unit_name_is_step_uncounted(unit_name)
 }
 
@@ -56,9 +106,17 @@ priv fn preempt_register_decls(mut fe: FnEmitter, c: FnCtx) {
 
 /// Emits the hoisted straight-line entry-block load resolving `TLS_PREEMPT_PTR` (`344`) to a
 /// guaranteed non-null `ptr` (falling back to `@blood_preempt_zero`). Returns `ptr_ssa`.
-priv fn preempt_emit_entry(mut out: str, mut fe: FnEmitter, c: FnCtx) -> str fails { BodyGap } {
-    if !(target_ptr_width(c.target) is PtrWidth.B64) {
-        fail BodyGap { reason: "preemption safepoint emission requires a 64-bit target" }
+priv fn preempt_emit_entry(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, mode: PreemptMode, role: PreemptRole,
+) -> str fails { BodyGap } {
+    if !(mode is PreemptMode.TasksLive) || !(role is PreemptRole.Ordinary) {
+        fail BodyGap { reason: "preemption safepoint emission requires PreemptMode.TasksLive and PreemptRole.Ordinary" }
+    }
+    if !preempt_target_supported(c.target) || !(target_ptr_width(c.target) is PtrWidth.B64) {
+        fail BodyGap { reason: "preemption safepoint emission requires a hosted 64-bit desktop target" }
+    }
+    if !(c.rt_mode is RtMode.Program) {
+        fail BodyGap { reason: "preemption safepoint emission requires RtMode.Program" }
     }
     preempt_register_decls(mut fe, c)
     let rc = rt_singleton(RtSingleton.Tls)
