@@ -2520,15 +2520,21 @@ priv enum TestReach { Boundary, Source, Follow }
 /// Walk backwards from the sources of an effect. A boundary blocks only paths through
 /// that unit: a caller with a second path to the same source still inherits the effect.
 priv fn close_test_reaches(graph: Vec<ClosedNodeEntry>, lins: Vec<blood.ingest.Lineage>, classify: |UnitSummary| -> TestReach) -> Vec<bool> {
-    close_test_reaches_edges(graph, lins, classify, |_parent: UnitSummary, _child: UnitSummary| -> bool { false })
+    close_test_reaches_edges(
+        graph,
+        lins,
+        |e: ClosedNodeEntry| -> TestReach { classify(e.summary) },
+        |_parent: UnitSummary, _child: UnitSummary| -> bool { false },
+    )
 }
 
-/// Like [[close_test_reaches]], also omitting individual `parent -> child` callee edges for which
-/// `skip_edge(parent, child)` returns `true` (without marking `child` or `parent` as a boundary).
+/// Like [[close_test_reaches]], passing each full [[ClosedNodeEntry]] to `classify` and omitting
+/// individual `parent -> child` callee edges for which `skip_edge(parent, child)` returns `true`
+/// (without marking `child` or `parent` as a boundary).
 priv fn close_test_reaches_edges(
     graph: Vec<ClosedNodeEntry>,
     lins: Vec<blood.ingest.Lineage>,
-    classify: |UnitSummary| -> TestReach,
+    classify: |ClosedNodeEntry| -> TestReach,
     skip_edge: |UnitSummary, UnitSummary| -> bool,
 ) -> Vec<bool> {
     let n = graph.len()
@@ -2538,7 +2544,7 @@ priv fn close_test_reaches_edges(
     let work: Vec<u64> = []
     for i in 0..n {
         by_node.insert(graph[i].node, i)
-        match classify(graph[i].summary) {
+        match classify(graph[i]) {
             .Boundary => boundary[i] = true
             .Source => { seen[i] = true; work.push(i) }
             .Follow => ()
@@ -2823,6 +2829,119 @@ struct CohortGroupEval {
     rows: Vec<TestManifestRow>
 }
 
+/// Whether every node in `start`'s reachable sub-cone stays inside trusted `std` with no C call,
+/// `CalleeEdge.Runtime`, fiber or native-task symbol, ambient process read, or unapproved `std.rt`
+/// process boundary. Stops at [[is_sync_subcone_rt_stop]] and skips only the guarded
+/// `mutex_lock_slow_inner -> park_u32_timeout` edge without marking `park_u32_timeout` visited.
+/// Impure units must live in `std.sync` or `std.rt`; referenced consts must be pure leaves.
+priv fn sync_subcone_ok(
+    start: CloseNode,
+    units: [DevRow],
+    row_by_node: Map<CloseNode, u64>,
+    summaries: Map<CloseNode, UnitSummary>,
+) -> bool {
+    let impure_mask = UNIT_FLAG_PROCESS | UNIT_FLAG_RUN_DEPENDENT | UNIT_FLAG_CCALL
+    let seen = Set.new<CloseNode>()
+    let queue: Vec<CloseNode> = [start]
+    let _ = seen.insert(start)
+    let i: u64 = 0u64
+    while i < queue.len() {
+        let cur = queue[i]
+        i = i + 1u64
+        let .Some(s) = summaries.get_view(cur) else { return false }
+        if cur != start {
+            if is_sync_subcone_rt_stop(s.id) {
+                let .Some(ri) = row_by_node.get_cloned(cur) else { return false }
+                if units[ri].name.pkg != "std" || units[ri].name.ns != "std.rt" { return false }
+                continue
+            }
+            if is_rt_process_boundary(s.id) || is_sync_subcone_forbidden_sym(s.id) {
+                return false
+            }
+            if (s.flags.bits & UNIT_FLAG_CCALL) != 0u8 { return false }
+            let .Some(ri) = row_by_node.get_cloned(cur) else { return false }
+            let row = units[ri]
+            if row.name.pkg != "std" || row.process { return false }
+            if (s.flags.bits & impure_mask) != 0u8
+                && row.name.ns != "std.sync"
+                && row.name.ns != "std.rt"
+            {
+                return false
+            }
+        } else if (s.flags.bits & UNIT_FLAG_CCALL) != 0u8 {
+            return false
+        }
+        for e in s.callees {
+            let nxt: CloseNode = match e {
+                .Concrete { def } => .Member { def }
+                .Inst { req } => .Inst { memo: req.memo }
+                .Runtime { .. } => return false
+            }
+            let .Some(ns) = summaries.get_view(nxt) else { return false }
+            if is_guarded_mutex_park_edge(s.id, ns.id) {
+                let .Some(ri) = row_by_node.get_cloned(nxt) else { return false }
+                if units[ri].name.pkg != "std" || units[ri].name.ns != "std.rt" { return false }
+                continue
+            }
+            if seen.insert(nxt) { queue.push(nxt) }
+        }
+        for c in s.consts {
+            let .Some(cs) = summaries.get_view(.Member { def: c }) else { return false }
+            if (cs.flags.bits & (impure_mask | UNIT_FLAG_SANDBOX_CAP)) != 0u8 { return false }
+            if cs.callees.len() != 0 || cs.consts.len() != 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn sync_boundary_candidates(
+    units: [DevRow], summaries: Map<CloseNode, UnitSummary>,
+) -> Vec<CloseNode> {
+    let bad = UNIT_FLAG_CCALL | UNIT_FLAG_RUN_DEPENDENT
+    let cands: Vec<CloseNode> = []
+    for row in units {
+        if row.process || row.name.pkg != "std" || row.name.ns != "std.sync" { continue }
+        if blood.ingest.vis_is_private(row.name.label) { continue }
+        if !(audited_sync_boundary_ops(display_name(row.name)) is .Some(_)) { continue }
+        let node = close_node(row.key)
+        let .Some(s) = summaries.get_view(node) else { continue }
+        if (s.flags.bits & SYNC_BOUNDARY_FLAGS) == SYNC_BOUNDARY_FLAGS
+            && (s.flags.bits & bad) == 0u8
+        {
+            cands.push(node)
+        }
+    }
+    cands
+}
+
+/// Verifies `cands` against `summaries` once the caller has confirmed `PackageTrust.Std`.
+priv fn verify_sync_boundaries(
+    cands: [CloseNode], units: [DevRow], summaries: Map<CloseNode, UnitSummary>,
+) -> ConeBoundaries {
+    if cands.len() == 0 { return ConeBoundaries {} }
+    let row_by_node = Map.with_capacity<CloseNode, u64>(units.len())
+    for i in 0..units.len() {
+        row_by_node.insert(close_node(units[i].key), i)
+    }
+    let sync_nodes = Set.new<CloseNode>()
+    for node in cands {
+        if sync_subcone_ok(node, units, row_by_node, summaries) {
+            let _ = sync_nodes.insert(node)
+        }
+    }
+    ConeBoundaries { sync_nodes }
+}
+
+/// Collects verified [[ConeBoundaries]] for `summaries`, reading `std_pkg_trusted` only when at
+/// least one `stage_inst`-stamped `AUDITED_SYNC_BOUNDARY_STD` candidate is present.
+priv fn close_cone_boundaries<R: blood_core.Reads>(
+    mut ctx: R, units: [DevRow], summaries: Map<CloseNode, UnitSummary>,
+) -> ConeBoundaries fails { blood_core.ReadFault } {
+    let cands = sync_boundary_candidates(units, summaries)
+    if cands.is_empty() || !std_pkg_trusted(mut ctx)? { return ConeBoundaries {} }
+    verify_sync_boundaries(cands.view_of(), units, summaries)
+}
+
 priv struct CohortGroupExtras {
     priv prop_runtime: Vec<RuntimeRoot> = []
     priv test_uses_prop: Vec<bool> = []
@@ -2831,7 +2950,9 @@ priv struct CohortGroupExtras {
 
 priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core.DefId>, g_lins: Vec<blood.ingest.Lineage>, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, proc_ids: Set<blood.link.UnitId>, plans: Map<blood_core.DefId, TestCasePlan>, target: CloseTarget, gid: u32, g_split_rt: Vec<Vec<(u64, blood_core.DefId)>>, extras: CohortGroupExtras = CohortGroupExtras {}) -> CohortGroupEval fails { blood_core.ReadFault } {
     let roots = RootSpec.Tests { tests: g_lins.clone() }
-    let (cone_graph, raw_cones) = close_cold_walk(roots, target.triple, summaries, Map.new())
+    let boundaries = close_cone_boundaries(mut ctx, units.view_of(), summaries)?
+    let (cone_graph, raw_cones) =
+        close_cold_walk(roots, target.triple, summaries, Map.new(), boundaries)
     if cone_graph.len() == 0 || raw_cones.len() != g_ids.len() || g_split_rt.len() != g_ids.len() { fail blood_core.ReadFault.Inconsistent }
     let procs = close_test_process(cone_graph, proc_ids, g_lins)
     let engine_bounds = close_test_engine_bound(cone_graph, g_lins)
@@ -2894,7 +3015,10 @@ priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core
                 by_rt[ri].push(id)
             }
             close_apply_rt_summaries(mut k_sum, eff_target, by_rt)
-            let (k_graph, k_cones) = close_cold_walk(RootSpec.Tests { tests: [lin] }, target.triple, k_sum, Map.new())
+            let k_bounds = close_cone_boundaries(mut ctx, units.view_of(), k_sum)?
+            let (k_graph, k_cones) = close_cold_walk(
+                RootSpec.Tests { tests: [lin] }, target.triple, k_sum, Map.new(), k_bounds,
+            )
             if k_graph.len() == 0 || k_cones.len() != 1 { fail blood_core.ReadFault.Inconsistent }
             raw_cones[k] = k_cones[0]
             let k_procs = close_test_process(k_graph, proc_ids, [lin])
@@ -3981,7 +4105,10 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         let (g, cs) = if library {
             let seeds: Vec<CloseNode> = [.Member { def: lin } for lin in exports]
             (close_graph(seeds, summaries), Vec.new<TestConeSpec>())
-        } else { close_cold_walk(roots, target.triple, summaries, Map.new()) }
+        } else {
+            let boundaries = close_cone_boundaries(mut ctx, units.view_of(), summaries)?
+            close_cold_walk(roots, target.triple, summaries, Map.new(), boundaries)
+        }
         if g.len() == 0 { fail blood_core.ReadFault.Inconsistent }
         if cases.len() != 1 || cs.len() != 1 { fail blood_core.ReadFault.Inconsistent }
         let vm_flags = linked_vm_flags(mut ctx, units, summaries, target, cases[0].plan.has_tape)?
