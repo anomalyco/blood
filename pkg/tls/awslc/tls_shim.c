@@ -1418,6 +1418,43 @@ done:
     return rc;
 }
 
+/* Copies the TLS 1.3 client Finished verify_data (32 B for SHA-256, 48 B for SHA-384) without the
+ * 4-byte handshake header: the value sent for clients, or received and verified for servers. */
+int32_t blood_tls_conn_client_finished(blood_tls_conn *c,
+                                       uint8_t *out, size_t out_cap, uint64_t *out_len) {
+    ERR_clear_error();
+    if (c == NULL || out_len == NULL || (out_cap > 0u && out == NULL)) {
+        leave_ssl();
+        return STATUS_ERR_INVALID_ARG;
+    }
+    *out_len = 0u;
+    int32_t rc = STATUS_OK;
+    uint8_t tmp[48];
+    memset(tmp, 0, sizeof(tmp));
+    if (c->state != STATE_ESTABLISHED || c->ssl == NULL) {
+        rc = STATUS_ERR_STATE;
+        goto done;
+    }
+    size_t n = c->is_server
+        ? SSL_get_peer_finished(c->ssl, tmp, sizeof(tmp))
+        : SSL_get_finished(c->ssl, tmp, sizeof(tmp));
+    if (n != 32u && n != 48u) {
+        rc = STATUS_ERR_TLS;
+        goto done;
+    }
+    *out_len = (uint64_t)n;
+    if (out_cap < n) {
+        rc = STATUS_ERR_BUF_TOO_SMALL;
+        goto done;
+    }
+    memcpy(out, tmp, n);
+
+done:
+    OPENSSL_cleanse(tmp, sizeof(tmp));
+    leave_ssl();
+    return rc;
+}
+
 /* AWS-LC queues a peer-requested KeyUpdate until SSL_write; flush it with a zero-length write. */
 static int flush_pending_key_update(blood_tls_conn *c, raw_error *err) {
     if (SSL_get_key_update_type(c->ssl) == SSL_KEY_UPDATE_NONE) return 1;
