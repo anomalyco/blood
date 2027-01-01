@@ -653,9 +653,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             pendingImeUpper = null;
         }
         imeAnimations = 0;
+        editor.resetSession();
         cancelImeStep();
         resetEdges();
-        editor.commitImeMove(false);
         animations = 0;
         rateHintKind = RATE_AUTO;
         rateHintFixedHz = 0f;
