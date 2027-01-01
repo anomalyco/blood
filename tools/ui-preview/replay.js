@@ -10,6 +10,7 @@ await assertAbiSync()
 await import('../../pkg/ui/web/js/window_render_test.js')
 await import('../../pkg/ui/web/js/window_trap_test.js')
 await import('../../pkg/ui/web/js/mobile_viewport_test.js')
+await import('../../pkg/ui/web/js/touch_scroll_test.js')
 
 const bytes = await readFile(`${process.argv[2] ?? 'target/ui-preview'}/surface.wasm`)
 const previewModule = new WebAssembly.Module(bytes)
