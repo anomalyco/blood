@@ -23,19 +23,20 @@ blood check pkg/ui/desktop/
 blood test pkg/ui/desktop/
 ```
 
-The default suite does not touch a live credential vault (so it also passes in Windows logon sessions without a credential store). The live Windows Credential Manager round-trip is a separate standalone target in [`tools/verify/windows-cred/`](../../../tools/verify/windows-cred/) (outside `workspace.blood`); stage it into a disposable workspace and run it under an isolated account with a credential store:
+The default suite does not touch a live credential vault (so it also passes in Windows logon sessions without a credential store). The live Windows Credential Manager round-trip is a separate standalone source in [`tools/verify/windows-cred/main.blood`](../../../tools/verify/windows-cred/main.blood) (outside `workspace.blood`); stage it into a disposable copy of `pkg/ui/desktop` and run it under an isolated account with a credential store:
 
 ```powershell
 $ws = Join-Path $env:TEMP "windows-cred-ws-$PID"
-New-Item -ItemType Directory -Force -Path "$ws/pkg/ui", "$ws/tools/verify" | Out-Null
+New-Item -ItemType Directory -Force -Path "$ws/pkg/ui" | Out-Null
 Copy-Item -Recurse std "$ws/std"
 Copy-Item -Recurse pkg/ui/desktop "$ws/pkg/ui/desktop"
-Copy-Item -Recurse tools/verify/windows-cred "$ws/tools/verify/windows-cred"
-Set-Content -Path "$ws/workspace.blood" -Value 'Workspace { members: ["std", "pkg/ui/desktop", "tools/verify/windows-cred"] }'
+Copy-Item tools/verify/windows-cred/main.blood "$ws/pkg/ui/desktop/windows_cred_verify.blood"
+Set-Content -Path "$ws/workspace.blood" -Value 'Workspace { members: ["std", "pkg/ui/desktop"] }'
 Push-Location $ws
 try {
   $env:BLOOD_STD_STORE = "0"
-  blood build --dev windows_cred.main -o "$ws/windows-cred.exe"
+  blood build --dev ui.desktop.windows_cred_main -o "$ws/windows-cred.exe"
+  if ($LASTEXITCODE -ne 0) { throw "windows-cred build failed ($LASTEXITCODE)" }
   & "$ws/windows-cred.exe"
 } finally {
   Pop-Location
