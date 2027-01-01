@@ -1587,7 +1587,10 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
         emitEvent(env.win, 'keydown', k4)
         assert.equal(k4.prevented, false)
         assert.equal(readParent, false)
-        await assert.rejects(() => mount(spoof, { wasm: '/spoof.wasm' }), TypeError)
+        await assert.rejects(
+          () => mount(spoof, { wasm: '/spoof.wasm' }),
+          { name: 'TypeError', message: /mount root must be an Element/ },
+        )
 
         // Unrelated <form> shadowing parentNode, contains, nodeType, and ownerDocument.
         let shadowReads = 0
@@ -1655,11 +1658,29 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
         const hOuter = await mount(outer, { wasm: mod, backend: 'canvas2d' })
         await assert.rejects(() => mount(inner, { wasm: '/adopted-inner.wasm' }), /nested/)
         await assert.rejects(() => mount(mid, { wasm: '/adopted-mid2.wasm' }), /nested/)
-        env.doc.activeElement = inner
-        const kAdopted = mkKey('Escape', inner)
-        emitEvent(env.win, 'keydown', kAdopted)
-        assert.equal(kAdopted.prevented, true)
-        env.doc.activeElement = null
+        // Reparent outer under roots[0] (whose listener runs first) so nearestSurface must
+        // cross mid and accept mid itself rather than falling back to roots[0]'s inSurface().
+        const root0Steps = env.demos[0].fake.calls.steps
+        const outerSteps = env.demos.at(-1).fake.calls.steps
+        const root0Before = root0Steps.length
+        const outerBefore = outerSteps.length
+        nodeSlots.get(outer).parent = roots[0]
+        try {
+          for (const target of [inner, mid]) {
+            env.doc.activeElement = target
+            const kAdopted = mkKey('Escape', target)
+            emitEvent(env.win, 'keydown', kAdopted)
+            assert.equal(kAdopted.prevented, true)
+          }
+        } finally {
+          nodeSlots.get(outer).parent = env.body
+          env.doc.activeElement = null
+        }
+        assert.equal(root0Steps.length, root0Before)
+        assert.deepEqual(
+          outerSteps.slice(outerBefore).filter(s => s.kind === EV.key).map(s => s.a),
+          [27, 27],
+        )
         hOuter.destroy()
       } finally {
         if (prevNode) Object.defineProperty(globalThis, 'Node', prevNode)
