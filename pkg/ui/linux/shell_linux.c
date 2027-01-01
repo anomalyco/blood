@@ -209,6 +209,7 @@ static bool flush_scroll_end_locked(LinuxShell *s);
 
 static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev,
                              HostEvent *evicted_out) {
+    uint32_t next = (*tail + 1u) % INBOX_CAP;
     if (head != *tail) {
         HostEvent *prev = &ring[(*tail + INBOX_CAP - 1u) % INBOX_CAP];
         if (ev.kind == EV_RESIZE && prev->kind == EV_RESIZE && prev->mods == ev.mods) {
@@ -217,10 +218,11 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
             prev->t_ns = ev.t_ns;
             return true;
         }
-        if (ev.kind == EV_MOVE && prev->kind == EV_MOVE && prev->mods == ev.mods) {
-            prev->a = ev.a;
-            prev->b = ev.b;
-            prev->t_ns = ev.t_ns;
+        // Keep distinct-modifier moves separate while room remains; once full, replace the
+        // trailing move so a newer position (e.g. re-entry after releasing Shift) is not dropped.
+        if (ev.kind == EV_MOVE && prev->kind == EV_MOVE
+            && (prev->mods == ev.mods || next == head)) {
+            *prev = ev;
             return true;
         }
         if (ev.kind == EV_TICK
@@ -229,7 +231,6 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
             return true;
         }
     }
-    uint32_t next = (*tail + 1u) % INBOX_CAP;
     if (next == head) {
         if (ev.kind == EV_QUIT) return false;
         if (!ui_inbox_is_never_drop(ev.kind)) return false;
