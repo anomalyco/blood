@@ -38,7 +38,7 @@ pub fn main() -> u8 { provide { ui.WindowHost } { ui.app.run("Prefs", 320.0, 200
 
 `ui.Color` is linear RGBA: blend in sRGB via `Color.over_srgb`/`mix_srgb` (`with_alpha`/`scale_alpha`). `ui.tokens.TextOverflow.FadeEnd { width }` sets `RichLine.fade_width` in raw `Pt64` (`1/64` pt) only on overflow.
 
-Responsive: prefer `ui.Sizing` (`.Fill`, `.Hug`, `.Fixed`), `min_*`/`max_*`, `v.flex`, and `grid` `ui.GridTrack` (`.Fr`, `.Fixed`, `.Auto`). Avoid `v.width()`/`v.height()` in `draw` except breakpoints: they (and `v.list()`) set `Scene.reads_viewport()`, disabling live resize and tripping `LayoutRule.ViewportRead`.
+Responsive: prefer `ui.Sizing` (`.Fill`, `.Hug`, `.Fixed`), `min_*`/`max_*`, `v.flex`, and `grid` `ui.GridTrack` (`.Fr`, `.Fixed`, `.Auto`). Avoid `v.width()`/`v.height()` in `draw` except breakpoints: they (and `v.list()`) set `Scene.reads_viewport()`, disabling live resize and tripping `LayoutRule.ViewportRead` (with `check_viewport_read: true`).
 
 ## Text fields
 

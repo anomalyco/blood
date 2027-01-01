@@ -25,7 +25,7 @@ fn on(mut s: Counter, move msg: Msg) -> tui.Action {
 }
 ```
 
-`tui.Runtime.new<Msg>(cols, rows, mode, caps, config)` (`RunConfig`: `alt_screen`, `inline_rows`, `mouse`, `kitty`, `tick_ms`, `title`). Loop: `tui.run(mut rt, mut state, config, wch, rx_ch, draw, on, on_event)` (`draw`: `mut S, mut View<Msg>`; `Action`: `.None`/`.Redraw`/`.Quit`). Custom: `rt.poll_host`, `step_bytes`, `route_event` (`msg_at`), `keys.wait_deadline`, `render(now_ns, draw)` + `flush(mut h)`. Commands: `KeyChord`, `chord`, `matches_chord`, `CommandSpec`, `fuzzy_score`, `filter_commands`.
+`tui.Runtime.new<Msg>(cols, rows, mode, caps, config)` (`RunConfig`: `alt_screen`, `inline_rows`, `mouse`, `kitty`, `tick_ms`, `title`). Loop: `tui.run(mut rt, mut state, config, wch, rx_ch, { mut s, mut v => draw(s, mut v) }, on, on_event)` (`draw` takes `mut S, mut View<Msg>`; `Action`: `.None`/`.Redraw`/`.Quit`). Custom: `rt.poll_host`, `step_bytes`, `route_event` (`msg_at`), `keys.wait_deadline`, `render(now_ns, draw)` + `flush(mut h)`. Commands: `KeyChord`, `chord`, `matches_chord`, `CommandSpec`, `fuzzy_score`, `filter_commands`.
 
 ## `tui.kit` (4 files, `namespace tui.kit`)
 
