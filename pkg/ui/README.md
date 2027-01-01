@@ -213,6 +213,8 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 | `cmds.after(delay, msg)` | sends a message after a delay |
 | `cmds.focus(id)` | moves keyboard focus to a node |
 | `cmds.animate(id, prop, to, token)` | animates a `ui.Prop` such as `.Alpha` toward `to`, with a motion token such as `motion.SETTLE` |
+| `cmds.scroll(id, target)` | scrolls a `v.scroll` container instantly to a `ui.ScrollTarget` (`.Offset`, `.Delta`, `.Pages`, `.Start`, `.End`) after layout |
+| `cmds.reveal(id, options)` | scrolls enclosing `v.scroll` containers instantly after layout so `id` is visible (`options` defaults to `ui.RevealOptions {}`) |
 | `cmds.quit()` | closes the app |
 | `cmds.fullscreen()` | enters or leaves full screen |
 | `cmds.push(effect)` | queues any other `ui.Effect` |

@@ -1,0 +1,246 @@
+/// Instant programmatic scrolling and node reveal for `View.scroll` containers.
+///
+/// Requests from `Cmds.scroll` and `Cmds.reveal` drain FIFO in `Scene.step_finish_ops` after
+/// layout, `fit_scrolls`, and `advance_wheel_eases`, and before `commit` and
+/// `resolve_pending_focus`, so same-update content changes and `reveal` + `focus` land on the
+/// first presented frame.
+namespace ui
+
+/// Destination for moving a `View.scroll` container along its scroll axis.
+/// Non-finite values (`NaN`, `±Inf`) and zero relative steps are ignored;
+/// results clamp to `0..=max`.
+@derive(Eq, Show, Copy)
+pub enum ScrollTarget {
+    /// Absolute offset from the start in logical points.
+    Offset(f32)
+    /// Relative step in logical points (`+` toward end, `-` toward start).
+    Delta(f32)
+    /// Relative step in multiples of the inner viewport length (e.g. `1.0` full, `0.875` overlap).
+    Pages(f32)
+    /// Start of the scrollable content (`0.0`).
+    Start
+    /// End of the scrollable content (`max`).
+    End
+}
+
+/// Where `Cmds.reveal` places a node inside each enclosing `View.scroll` viewport.
+@derive(Eq, Show, Copy)
+pub enum ScrollAlign {
+    /// Move as little as possible; stay put when already visible (including `margin`).
+    Nearest
+    /// Align the node's leading edge (minus `margin`) with the viewport start.
+    Start
+    /// Center the node in the viewport (`margin` is ignored).
+    Center
+    /// Align the node's trailing edge (plus `margin`) with the viewport end.
+    End
+}
+
+/// Options for `Cmds.reveal`.
+@derive(Eq, Show, Copy)
+pub struct RevealOptions {
+    pub align: ui.ScrollAlign = .Nearest
+    /// Breathing room in logical points; non-finite/negative becomes `0.0`,
+    /// clamped to `0.5 * max(0.0, viewport - node_size)`.
+    pub margin: f32 = 0.0
+}
+
+@inline
+priv fn valid_scroll_request(req: ui.engine.ScrollRequest) -> bool {
+    match req {
+        .Container { id, target } => !id.is_none() && match target {
+            .Offset(y) => std.f32.is_finite(y)
+            .Delta(dy) => std.f32.is_finite(dy) && dy != 0.0
+            .Pages(count) => std.f32.is_finite(count) && count != 0.0
+            .Start | .End => true
+        }
+        .Reveal { id, .. } => !id.is_none()
+    }
+}
+
+priv fn enqueue_scroll<Msg>(mut w: ui.Scene<Msg>, req: ui.engine.ScrollRequest) {
+    if !valid_scroll_request(req) { return }
+    w.pending_scrolls.push(req)
+    w.hover_only_paint = false
+    w.pending = w.pending.join(ui.engine.FrameKind.Paint)
+}
+
+/// Drops queued `Container` requests for `id` when non-momentum vertical wheel or pan input
+/// reaches `id` with a non-zero delta later in the same batch before `step`.
+/// Queued `Reveal` requests are unaffected.
+@budget(max_heap_allocs: 0)
+priv fn cancel_pending_scroll<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) {
+    let n = w.pending_scrolls.len()
+    if n == 0 { return }
+    let dst: u64 = 0
+    for i in 0..n {
+        let cur = w.pending_scrolls[i]
+        if cur is .Container { id: cid, .. } && cid == id { continue }
+        w.pending_scrolls[dst] = cur
+        dst += 1
+    }
+    w.pending_scrolls.truncate(dst)
+}
+
+/// Drops an active momentum fling anchored on `id`, or on a descendant when `id` is scrollable
+/// (`most > 0.0`) and either `id` moved or the descendant fling is already `.Pinned`.
+priv fn drop_fling_for<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, most: f32, moved: bool) {
+    let drop = match w.fling {
+        .Active(t) | .Tentative(t) => t.owner.key == id.bits
+            || (moved && most > 0.0 && fling_allows(w, id.bits, .Ancestors))
+        .Pinned(t) => t.owner.key == id.bits
+            || (most > 0.0 && fling_allows(w, id.bits, .Ancestors))
+        .Idle | .Direct | .Unanchored | .Dropped | .Cancelled => false
+    }
+    if drop { w.fling = .Dropped }
+}
+
+/// Applies one scroll request immediately against the current `(decl, laid)`.
+/// Returns `.None` when unlaid, or for a `Reveal` whose target is missing or has an enclosing
+/// `View.scroll` with an empty inner viewport.
+priv fn run_scroll_request<Msg>(mut w: ui.Scene<Msg>, req: ui.engine.ScrollRequest) -> Option<bool> {
+    ui.engine.apply_scroll_request(mut w, req)
+}
+
+/// Drains queued scroll and reveal requests FIFO against the current `(decl, laid)`.
+@budget(max_heap_allocs: 0)
+priv fn drain_pending_scrolls<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    let n = w.pending_scrolls.len()
+    if n == 0 { return false }
+    let moved = false
+    for i in 0..n {
+        let req = w.pending_scrolls[i]
+        if ui.engine.apply_scroll_request(mut w, req) is .Some(true) { moved = true }
+    }
+    w.pending_scrolls.clear()
+    moved
+}
+
+namespace ui.engine
+
+/// One queued scroll or reveal operation carried by `ui.Effect.Scroll`.
+@derive(Eq, Show, Copy)
+pub enum ScrollRequest {
+    /// Move `View.scroll` container `id` to `target`.
+    Container { id: ui.Id, target: ui.ScrollTarget }
+    /// Scroll enclosing `View.scroll` ancestors so node `id` is visible.
+    Reveal { id: ui.Id, options: ui.RevealOptions = ui.RevealOptions {} }
+}
+
+priv fn scroll_to_at(mut e: Ephemera, id: ui.Id, to: f32, t_ns: u64) -> bool {
+    let i = scroll_slot(e, id)
+    let was_busy = i < e.scroll.len() && (e.scroll[i].y.busy(t_ns) || e.scroll[i].wheel is .Some(_))
+    let changed = scroll_set(mut e, id, Sprung.rest(to), .Scroll, t_ns) || was_busy
+    if changed && e.stretch_active(id) { let _ = e.stretch_release(id, t_ns) }
+    changed
+}
+
+priv fn reveal_target(align: ui.ScrollAlign, rel_y: f64, h: f64, view_h: f64, cur: f32, margin: f64, most: f32) -> f32 {
+    let at = cur.to_f64()
+    let raw = match align {
+        .Nearest if h >= view_h => if rel_y <= at && rel_y + h >= at + view_h { at } else { rel_y }
+        .Nearest if rel_y - margin < at => rel_y - margin
+        .Nearest if rel_y + h + margin > at + view_h => rel_y + h + margin - view_h
+        .Nearest => at
+        .Start => rel_y - margin
+        .Center => rel_y + 0.5 * (h - view_h)
+        .End => rel_y + h + margin - view_h
+    }
+    clamp(raw.to_f32(), most)
+}
+
+@inline
+priv fn clip_span(y: f32, h: f32, inner_y: f32, view_h: f32) -> Option<(f32, f32)> {
+    let y0 = std.num.max<f32>(y, inner_y)
+    let y1 = std.num.min<f32>(y + h, inner_y + view_h)
+    if y1 < y0 || (h > 0.0 && y1 <= y0) { .None } else { .Some((y0, y1 - y0)) }
+}
+
+priv fn apply_scroll_request<Msg>(mut w: ui.Scene<Msg>, req: ScrollRequest) -> Option<bool> {
+    if w.slab.laid.target.len() < w.slab.v.decl.len() { return .None }
+    match req {
+        .Container { id, target } => {
+            let .Some(node) = w.slab.v.decl.find(id) else { return .Some(false) }
+            let i = node.to_u64()
+            if !(w.slab.v.decl.kind[i] is .Scroll) { return .Some(false) }
+            let range = laid_scroll_range(w.slab.v.decl, w.slab.laid, i, id)
+            if !(range.height > 0.0) { return .Some(false) }
+            let t_ns = w.now_ns
+            let base = w.eph.scroll_at(id, t_ns).x.to_f64()
+            let raw: f64 = match target {
+                .Offset(y) => y.to_f64()
+                .Delta(dy) => base + dy.to_f64()
+                .Pages(count) => base + count.to_f64() * range.height.to_f64()
+                .Start => 0.0
+                .End => range.most.to_f64()
+            }
+            let moved = scroll_to_at(mut w.eph, id, clamp(raw.to_f32(), range.most), t_ns)
+            ui.drop_fling_for(mut w, id, range.most, moved)
+            .Some(moved)
+        }
+        .Reveal { id, options } => reveal_node(mut w, id, options)
+    }
+}
+
+priv fn reveal_node<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, options: ui.RevealOptions) -> Option<bool> {
+    let .Some(node) = w.slab.v.decl.find(id) else { return .None }
+    let ni = node.to_u64()
+    let n = w.slab.v.decl.len()
+    let target = w.slab.laid.target[ni]
+    if !std.f32.is_finite(target.y) || !std.f32.is_finite(target.h) || target.h < 0.0 { return .None }
+    let check = w.slab.v.decl.parent[ni]
+    let steps: u64 = 0
+    while check != ui.NO_NODE && steps < n {
+        let ci = check.to_u64()
+        if w.slab.v.decl.kind[ci] is .Scroll
+            && !(scroll_viewport_h(w.slab.v.decl, ci, w.slab.laid.target[ci]) > 0.0)
+        {
+            return .None
+        }
+        check = w.slab.v.decl.parent[ci]
+        steps += 1
+    }
+    let clean_margin = ui.nonneg_f32(options.margin)
+    let t_ns = w.now_ns
+    let y = target.y
+    let h = target.h
+    let moved = false
+    let cur_node = w.slab.v.decl.parent[ni]
+    steps = 0
+    while cur_node != ui.NO_NODE && steps < n {
+        let i = cur_node.to_u64()
+        let is_scroll = w.slab.v.decl.kind[i] is .Scroll
+        let is_list = w.slab.v.decl.kind[i] is .List
+        if is_scroll || is_list || w.slab.v.decl.clips_children(i) {
+            let view = w.slab.laid.target[i]
+            let bw = border_w_of(w.slab.v.decl, i)
+            let (inner_y, view_h) = inset_span(view.y, view.h, bw)
+            if is_scroll {
+                let sid = w.slab.v.decl.id[i]
+                let most = ui.nonneg_f32(content_h_laid(w.slab.v.decl, i, w.slab.laid.target) - view_h)
+                let cur = w.eph.scroll_at(sid, t_ns).x
+                let margin = std.num.min<f32>(clean_margin, 0.5 * ui.nonneg_f32(view_h - h)).to_f64()
+                let rel_y = y.to_f64() - inner_y.to_f64()
+                let to = reveal_target(options.align, rel_y, h.to_f64(), view_h.to_f64(), cur, margin, most)
+                // When already aligned at `cur`, cancel an active wheel ease only if `rest` violates `align`.
+                let rest = w.eph.scroll_of(sid)
+                let ease_clips = rest != cur
+                    && reveal_target(options.align, rel_y, h.to_f64(), view_h.to_f64(), rest, margin, most) != rest
+                let step_moved = (to != cur || ease_clips) && scroll_to_at(mut w.eph, sid, to, t_ns)
+                if step_moved { moved = true }
+                ui.drop_fling_for(mut w, sid, most, step_moved)
+                y = y - w.eph.scroll_of(sid)
+            } else {
+                let (_, view_w) = inset_span(view.x, view.w, bw)
+                if !(view_w > 0.0 && view_h > 0.0) { return .Some(moved) }
+                if is_list { y = y - w.eph.scroll_at(w.slab.v.decl.id[i], t_ns).x }
+            }
+            let .Some((cy, ch)) = clip_span(y, h, inner_y, view_h) else { return .Some(moved) }
+            y = cy
+            h = ch
+        }
+        cur_node = w.slab.v.decl.parent[i]
+        steps += 1
+    }
+    .Some(moved)
+}
