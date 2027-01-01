@@ -39,7 +39,7 @@ test "a repository is read from the response" {
 }
 ```
 
-`http.Client.Host` is for `main`: it brings `std.sys.Host`, `std.tasks.PoolTasks`, uncached `http.DnsLookup` and `http.Client.Live`. `tls.Tls` has no default layer, so also provide a backend: `tls.awslc.Sys, tls.awslc.Live` (from `tls.awslc` with `allow_ffi: true`, trusted native code; it does not need `crypto.awslc`) for real apps, `tls.Unaudited` (pure Blood, unaudited) for tests, or `tls.Disabled` to reject TLS connections. Other functions only declare `needs { http.Client }`. In a test, `http.Client.Stub(.empty())` needs no host services. It answers with the replies you add through `http.ClientStubCtrl`, or list in its `ClientStubConfig`. A request that matches none of them gets the stub's default reply, or fails if you didn't set one. `filter_status_ok` turns any status outside 200 to 299 into an error.
+`http.Client.Host` is for `main`: it brings `std.sys.Host`, `std.tasks.Tasks.Live`, uncached `http.DnsLookup` and `http.Client.Live`. `tls.Tls` has no default layer, so also provide a backend: `tls.awslc.Sys, tls.awslc.Live` (from `tls.awslc` with `allow_ffi: true`, trusted native code; it does not need `crypto.awslc`) for real apps, `tls.Unaudited` (pure Blood, unaudited) for tests, or `tls.Disabled` to reject TLS connections. Other functions only declare `needs { http.Client }`. In a test, `http.Client.Stub(.empty())` needs no host services. It answers with the replies you add through `http.ClientStubCtrl`, or list in its `ClientStubConfig`. A request that matches none of them gets the stub's default reply, or fails if you didn't set one. `filter_status_ok` turns any status outside 200 to 299 into an error.
 
 To customize transport policy (such as `allow_http` and `allow_private_ips` for a local endpoint, or `max_idle_per_host`) while keeping keep-alive connection pooling and streaming responses, provide `http.Client.Reactor` instead of `http.Client.Host`. Place `http.HostLookup.Cached(ttl_ns)` to the right of `http.DnsLookup` to cache DNS answers for `ttl_ns` nanoseconds (it seeds its map from `std.sys.Random` and can fail with `std.sys.IoError`):
 
@@ -54,7 +54,7 @@ pub fn main() fails { http.ClientError, std.sys.IoError } {
     }
     provide {
         std.sys.Host,
-        std.tasks.PoolTasks,
+        std.tasks.Tasks.Live,
         tls.awslc.Sys,
         tls.awslc.Live,
         http.DnsLookup,
