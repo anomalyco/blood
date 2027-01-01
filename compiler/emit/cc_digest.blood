@@ -15,6 +15,17 @@ pub struct CcDigestInfo {
     /// Optional stderr warning evaluated from the raw probed banner before `digest` hashes it.
     /// Excluded from `CcIdentity` and `digest` so cache keys stay unchanged.
     priv warning: Option<str> = Option.None
+    /// Pinned `bb` companion executable captured when `backend` is `CcBackend.Bb`.
+    /// Excluded from `CcIdentity` and `digest` so cache keys stay unchanged.
+    priv bb_pin: Option<BbPin> = Option.None
+}
+
+/// Full-byte BLAKE3 digest of the pinned `bb` companion when `backend` is `CcBackend.Bb`.
+pub fn CcDigestInfo.bb_digest(info: CcDigestInfo) -> Option<blood.Hash> {
+    match info.bb_pin {
+        .Some(p) => .Some(p.digest)
+        .None => .None
+    }
 }
 
 /// Evaluate [[blood.drive_core.clang_version_warning]] on a raw probed `CcIdentity` (before
@@ -56,7 +67,11 @@ priv fn cc_identity_for_compile(info: CcDigestInfo) -> CcIdentity needs { std.os
 /// is pinned; non-Linux hosts, Android, Linux musl x86_64 `--cdylib`, and missing libraries stay
 /// on clang). Automatic Linux `wasm32` Dev/Test selection also falls back to clang before cache
 /// lookup when the located `libLLVM` lacks host or `WebAssembly` initializers in its ELF64
-/// `DT_GNU_HASH` exports (probed without `dlopen`). Every knob uses [[std.sys.env_knob]].
+/// `DT_GNU_HASH` exports (probed without `dlopen`). An explicit `BLOOD_DEV_CC=bb`,
+/// `BLOOD_TEST_CC=bb`, or `BLOOD_RELEASE_CC=bb` selects the opt-in `bb` companion binary (winning
+/// over a pinned `BLOOD_CC`, which remains the C/FFI and link driver) and fails closed on
+/// unsupported targets, modes, or a missing `bb` (`BLOOD_BB` overrides the sibling path). Every
+/// knob uses [[std.sys.env_knob]].
 pub fn emit_cc_digest(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
     emit_cc_digest_for(cc_path, target, purpose, blood.drive_core.LinkKind.Executable)?
 }
@@ -72,6 +87,9 @@ pub fn emit_cc_digest_for(cc_path: str, target: str, purpose: blood.drive_core.E
 /// `emit_cc_digest_for` with explicit CLI `--lto`, `--pgo`, and `--opt` overrides.
 pub fn emit_cc_digest_with_knobs(cc_path: str, target: str, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, knobs: blood.drive_core.BuildKnobs, cache_access: HostCacheAccess = .ReadWrite) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
     cc_validate_build_knobs(target, purpose, knobs)?
+    if cc_bb_requested(purpose) {
+        return emit_cc_digest_bb_with(cc_path, target, purpose, kind, knobs, cache_access)?
+    }
     // In-process libLLVM has no TLS-dialect option; a Linux musl cdylib named gnu2 must take the
     // clang child path that carries the flag in its identity and argv.
     if !cc_tls_gnu2_needed(kind, target) && emit_cc_in_process_with_knobs(purpose, target, kind, knobs) && emit_cc_digest_libllvm_with(cc_path, target, purpose, knobs.opt, cache_access) is .Some(info) {
@@ -223,11 +241,7 @@ priv fn emit_cc_digest_libllvm_with(cc_path: str, target: str, purpose: blood.dr
             return .None
         }
     }
-    let cache_dir = if cache_access is .ReadWrite {
-        emit_toolchain_cache_dir()
-    } else {
-        blood.drive_core.resolve_cache_dir_readonly([blood.drive_core.TOOLCHAIN_CACHE_LEAF]) ?? ""
-    }
+    let cache_dir = emit_toolchain_cache_dir_for(cache_access)
     let .Some(content) = tool_content(cache_dir, loc.path, "libllvm", cache_access) else { return .None }
     let norm = cc_target_normalized(target)
     let raw_cpu = cc_cpu_override()
@@ -235,6 +249,495 @@ priv fn emit_cc_digest_libllvm_with(cc_path: str, target: str, purpose: blood.dr
     let cpu_cc = if cc_is_native_cpu_override(raw_cpu) && cc_target_matches_host(norm, host) { cc_resolve_path(cc_path) ?? "" } else { cc_path.clone() }
     let resolved = cc_resolve_cpu_override_for_host(cpu_cc, norm, raw_cpu, host)
     Option.Some(emit_cc_digest_libllvm_resolved(cc_path, target, content, resolved, purpose, opt))
+}
+
+/// Bump whenever `emit_bb_argv` changes its flag mapping or defaults.
+priv const BB_RECIPE: u32 = 1u32
+
+/// Full environment knob name selecting the IR object compiler for `purpose`.
+priv fn cc_bb_knob_name(purpose: blood.drive_core.EmitPurpose) -> str {
+    match purpose {
+        .Dev => "BLOOD_DEV_CC"
+        .Test => "BLOOD_TEST_CC"
+        .Release => "BLOOD_RELEASE_CC"
+    }
+}
+
+/// Whether `purpose` explicitly opted into the `bb` companion backend (`BLOOD_DEV_CC=bb`,
+/// `BLOOD_TEST_CC=bb`, or `BLOOD_RELEASE_CC=bb`). Uses literal `env_knob` suffixes so the
+/// verdict-env drift scanner sees every knob directly. Setting `BLOOD_BB` alone never opts in.
+pub fn cc_bb_requested(purpose: blood.drive_core.EmitPurpose) -> bool needs { std.os.Libc } {
+    let knob = match purpose {
+        .Dev => provide { std.sys.SystemEnv } { std.sys.env_knob("DEV_CC") } ?? ""
+        .Test => provide { std.sys.SystemEnv } { std.sys.env_knob("TEST_CC") } ?? ""
+        .Release => provide { std.sys.SystemEnv } { std.sys.env_knob("RELEASE_CC") } ?? ""
+    }
+    knob == "bb"
+}
+
+/// Whether `bb compile` runs its single-pass TPDE emitter (Dev/Test `-O0`) or standard lowering.
+@derive(Copy, Eq)
+priv enum BbEmitMode { Standard, Tpde }
+
+/// Single gate shared by [[emit_cc_digest_bb_with]] and [[emit_bb_argv]] so `CcIdentity.version`
+/// (and therefore every object-cache key and receipt) distinguishes TPDE from standard `-O0`.
+priv fn emit_bb_mode(purpose: blood.drive_core.EmitPurpose, flags: [str]) -> BbEmitMode {
+    if (purpose is .Dev | .Test) && emit_bb_opt_flag(flags) == "-O0" { .Tpde } else { .Standard }
+}
+
+/// The `bb` binary's content digest, argv recipe, and emit mode identify this backend.
+priv fn bb_identity_version(content: blood.Hash, mode: BbEmitMode) -> str {
+    match mode {
+        .Standard => "bb blake3:${content.hex()} r$BB_RECIPE",
+        .Tpde => "bb blake3:${content.hex()} r$BB_RECIPE tpde",
+    }
+}
+
+/// Map a resolved `Target` to the `bb compile --target=` spelling, or `.None` for unsupported
+/// targets. Strictly accepts non-Android Linux x86_64 and macOS ARM64 (excluding Apple app and
+/// simulator destinations).
+priv fn bb_target_name(pt: blood.drive_core.Target) -> Option<str> {
+    if pt.os() is compiler.TargetOsKind.Linux && !pt.is_android() && pt.arch() is compiler.TargetArch.X86_64 {
+        return .Some("x86_64-linux")
+    }
+    if pt.os() is compiler.TargetOsKind.MacOs && !pt.is_apple_app() && pt.arch() is compiler.TargetArch.Aarch64 {
+        return .Some("aarch64-darwin")
+    }
+    .None
+}
+
+/// Fixed baseline CPU name `bb` emits for `bb_target`, or `.None` for unsupported targets.
+priv fn bb_default_cpu(bb_target: str) -> Option<str> {
+    if bb_target == "x86_64-linux" { return .Some("x86-64-v3") }
+    if bb_target == "aarch64-darwin" { return .Some("apple-m1") }
+    .None
+}
+
+/// Whether `raw_cpu` (`BLOOD_CPU`) matches the fixed baseline ISA `bb` emits for `bb_target`.
+/// Rejects `native`, `generic`, `none`, older/newer ISAs, and arbitrary `-m*` flags so `bb` never
+/// silently ignores a CPU override or emits mismatched instructions.
+priv fn bb_cpu_allowed(bb_target: str, raw_cpu: str) -> bool {
+    let ov = std.text.trim(raw_cpu)
+    if ov == "" { return true }
+    let .Some(cpu) = bb_default_cpu(bb_target) else { return false }
+    let flag = if bb_target == "x86_64-linux" { "-march=$cpu" } else { "-mcpu=$cpu" }
+    ov == cpu || ov == flag
+}
+
+/// Shared fail-closed fault for `bb` builds requesting Clang-only emission modes.
+priv fn bb_reject_profile_or_remarks(purpose: blood.drive_core.EmitPurpose, what: str) -> EmitFault {
+    let knob = cc_bb_knob_name(purpose)
+    bb_unsupported(knob, knob, "$what (use $knob=clang)")
+}
+
+/// Return a fail-closed fault when `CcBackend.Bb` cannot honor `(purpose, locate, remarks)`.
+/// Release `cc.flags` omits `-g*`, so `emit_bb_argv` would omit `--debug-line` and silently drop
+/// DWARF for Release `--symbols=lines|full`.
+priv fn bb_reject_emit_mode(
+    purpose: blood.drive_core.EmitPurpose,
+    locate: compiler.LocateMode,
+    remarks: bool,
+) -> Option<EmitFault> {
+    if remarks { return .Some(bb_reject_profile_or_remarks(purpose, "optimization remarks")) }
+    if locate is .Profile { return .Some(bb_reject_profile_or_remarks(purpose, "profile compilation")) }
+    if purpose is .Release && locate is .Lines | .Full {
+        let what = if locate is .Lines { "release --symbols=lines" } else { "release --symbols=full" }
+        return .Some(bb_reject_profile_or_remarks(purpose, what))
+    }
+    .None
+}
+
+/// Toolchain cache directory for digest memoization, avoiding directory creation under `ReadOnly`
+/// cache access.
+priv fn emit_toolchain_cache_dir_for(cache_access: HostCacheAccess) -> str needs { std.os.Libc } {
+    if cache_access is .ReadWrite {
+        emit_toolchain_cache_dir()
+    } else {
+        blood.drive_core.resolve_cache_dir_readonly([blood.drive_core.TOOLCHAIN_CACHE_LEAF]) ?? ""
+    }
+}
+
+/// Full-byte unkeyed BLAKE3 content digest of a `bb` companion binary (never an embedded
+/// build ID), sharing the toolchain memo lane under `cache_access`.
+pub fn bb_content_digest(bb_path: str, cache_access: HostCacheAccess) -> Option<blood.Hash> needs { std.os.Libc } {
+    tool_content(emit_toolchain_cache_dir_for(cache_access), bb_path, "bb", cache_access, .FullBytes)
+}
+
+/// Verify that the currently resolved `bb` companion still matches `pin` (captured when the
+/// `CcBackend.Bb` identity was hashed), returning `(real_path, digest)`. Fails closed
+/// if `pin` is absent, `BLOOD_BB` or a symlink moved, or the executable's full-byte BLAKE3 digest
+/// changed or became unreadable.
+priv fn bb_verify_pin(
+    pin: Option<BbPin>,
+    purpose: blood.drive_core.EmitPurpose,
+    cache_access: HostCacheAccess,
+    phase: str,
+) -> (str, blood.Hash) needs { std.os.Libc } fails { EmitFault } {
+    let knob = cc_bb_knob_name(purpose)
+    let .Some(pinned) = pin else {
+        fail bb_gap(knob, "missing pinned bb companion identity $phase")
+    }
+    let resolved = try { blood.drive_core.resolve_bb_program()? } catch {
+        blood.drive_core.CompanionError { detail } => {
+            fail bb_gap(knob, "cannot verify pinned bb companion $phase: $detail")
+        }
+    }
+    if resolved != pinned.real_path {
+        let msg = "bb companion path changed $phase (pinned '${pinned.real_path}', now '$resolved')"
+        fail bb_gap(knob, msg)
+    }
+    let .Some(now_digest) = bb_content_digest(pinned.real_path, cache_access) else {
+        fail bb_gap(knob, "cannot read or hash pinned bb binary '${pinned.real_path}' $phase")
+    }
+    if now_digest != pinned.digest {
+        fail bb_gap(knob, "bb companion binary '${pinned.real_path}' changed $phase")
+    }
+    (pinned.real_path.clone(), pinned.digest)
+}
+
+/// Owner-private staged `bb` executable snapshot. `dir` is the fresh `0o700` directory created
+/// outside `stage_dir`, or `""` when placed directly inside `stage_dir`.
+priv struct BbSnapshot {
+    priv dir: str
+    priv path: str
+}
+
+/// Remove a staged `bb` snapshot file and its private temporary directory (if any).
+priv fn bb_remove_snapshot(snap: BbSnapshot) needs { std.os.Libc } {
+    if snap.path != "" { std.os.unlink_quiet(snap.path) }
+    if snap.dir != "" { std.os.rmdir(snap.dir) ?? () }
+}
+
+/// Whether `path` is a non-empty POSIX absolute path free of NUL and ASCII control bytes.
+priv fn bb_snapshot_parent_ok(path: str) -> bool {
+    path != "" && path.byte(0u64) == '/' && !blood.host.path_has_control_byte(path)
+}
+
+/// Deduplicated candidate parent directories for private executable `bb` staging, independent of
+/// the object-cache mount (`host_temp_dir()`, then trimmed `XDG_RUNTIME_DIR`).
+priv fn bb_snapshot_parents(tmp_dir: str, xdg_dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let tmp_norm = std.path.trim_dir_in(.Posix, tmp_dir)
+    let xdg_norm = std.path.trim_dir_in(.Posix, std.text.trim(xdg_dir))
+    if bb_snapshot_parent_ok(tmp_norm) { out.push(tmp_norm.clone()) }
+    if bb_snapshot_parent_ok(xdg_norm) && xdg_norm != tmp_norm { out.push(xdg_norm) }
+    out
+}
+
+priv fn bb_gap(knob: str, detail: str) -> EmitFault {
+    EmitFault.BodyGap { item: knob.clone(), reason: "$knob=bb: $detail" }
+}
+
+priv fn bb_unsupported(item: str, knob: str, detail: str) -> EmitFault {
+    EmitFault.BodyGap { item: item.clone(), reason: "$knob=bb does not support $detail" }
+}
+
+priv struct BbStageSource {
+    priv raw_fd: i32
+    priv len: u64
+    priv path: str
+    priv digest: blood.Hash
+    priv knob: str
+}
+
+priv enum BbStageCandidate { Parent(str), Stage(str) }
+@derive(Copy, Eq)
+priv enum BbStreamOutcome { Done, SourceRead, Dest(i32) }
+@derive(Copy, Eq)
+priv enum BbCopyOutcome { Staged, Retry(i32) }
+
+/// POSIX `EDQUOT` (omitted from `std.os` because MSVC UCRT `<errno.h>` lacks it).
+priv const BB_LINUX_EDQUOT: i32 = 122
+priv const BB_MACOS_EDQUOT: i32 = 69
+
+/// Whether a destination-side `errno` is a per-mount capacity or permission error eligible to fall
+/// through to the next staging candidate. `EIO` and process-wide errors fail immediately.
+priv fn bb_dst_errno_retryable(code: i32) -> bool {
+    let edquot = (std.os.linux() && code == BB_LINUX_EDQUOT)
+        || (std.os.target() is .MacOs && code == BB_MACOS_EDQUOT)
+    code == std.os.ENOSPC || edquot || code == std.os.EFBIG || code == std.os.EMLINK
+        || code == std.os.EACCES || code == std.os.EPERM || code == std.os.EROFS
+}
+
+/// Walk `raw` from `/` with `O_NOFOLLOW` (remapping macOS `/tmp` and `/var` in `blood.host`),
+/// rejecting symlinks and checking every ancestor via [[blood.host.open_safe_ancestor_dir]].
+priv fn bb_open_safe_dir(raw: str) -> blood.host.PrivateCacheDir needs { std.os.Libc } {
+    if !bb_snapshot_parent_ok(raw) { return .Invalid }
+    blood.host.open_safe_ancestor_dir(raw)
+}
+
+/// Stream `src_len` bytes from `src_raw` into `dst`, separating source reads from `dst` errors.
+priv fn bb_copy_bytes(
+    src_raw: i32, src_len: u64, dst: std.os.Fd, mut buf: std.bytes.Bytes,
+) -> BbStreamOutcome needs { std.os.Libc } {
+    let off: u64 = 0u64
+    while off < src_len {
+        let rem = src_len - off
+        let want = if rem < TOOL_HASH_CHUNK { rem } else { TOOL_HASH_CHUNK }
+        if !tool_read_at_exact(src_raw, off, want, mut buf) { return .SourceRead }
+        if (try std.os.write_all(dst, buf.view_of())) is .Err(e) { return .Dest(e.code) }
+        off += want
+    }
+    .Done
+}
+
+/// Exclusively create `.bb-pinned` under validated `dfd`, copy `src`, `fchmod` `0o500`, close, and
+/// re-hash via an anchored `O_NOFOLLOW` reopen. Never unlinks an unowned file when `O_EXCL` fails.
+priv fn bb_copy_snapshot_at(
+    dfd: std.os.DirFd, snap_path: str, src: BbStageSource, mut buf: std.bytes.Bytes,
+) -> BbCopyOutcome needs { std.os.Libc } fails { EmitFault } {
+    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+        | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let dst_res = try dfd.open_at_bytes(b".bb-pinned", flags, 0o600u32)
+    let dst: std.os.Fd = match move dst_res {
+        .Ok(fd) => fd
+        .Err(e) => {
+            if e.code == std.os.EEXIST || bb_dst_errno_retryable(e.code) { return .Retry(e.code) }
+            fail bb_gap(src.knob, "cannot create staged bb snapshot '$snap_path'")
+        }
+    }
+    let step = bb_copy_bytes(src.raw_fd, src.len, dst, mut buf)
+    if step is .Done {
+        if (try std.os.fchmod(dst.borrow().raw_fd(), 0o500u32)) is .Err(e) { step = .Dest(e.code) }
+    }
+    if !(step is .Done) {
+        std.os.close_quiet(move dst)
+        dfd.unlink_at(".bb-pinned", 0) ?? ()
+        if step is .Dest(code) && bb_dst_errno_retryable(code) { return .Retry(code) }
+        fail bb_gap(src.knob, "failed to copy pinned bb binary '${src.path}' to '$snap_path'")
+    }
+    try { std.os.close(move dst)? } catch {
+        std.os.Errno { code } => {
+            dfd.unlink_at(".bb-pinned", 0) ?? ()
+            if bb_dst_errno_retryable(code) { return .Retry(code) }
+            fail bb_gap(src.knob, "failed to close staged bb snapshot '$snap_path'")
+        }
+    }
+    let rflags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let rfd_res = try dfd.open_at_bytes(b".bb-pinned", rflags, 0u32)
+    let got: Option<blood.Hash> = match move rfd_res {
+        .Ok(rfd) => {
+            let h = tool_content_fd(rfd, "", "bb", .ReadOnly, .FullBytes)
+            std.os.close_quiet(move rfd)
+            h
+        }
+        .Err(_) => .None
+    }
+    if got != .Some(src.digest) {
+        dfd.unlink_at(".bb-pinned", 0) ?? ()
+        fail bb_gap(src.knob, "staged bb snapshot '$snap_path' did not match pinned digest")
+    }
+    .Staged
+}
+
+/// Stage and verify `src` in the first safe, executable candidate, retrying on destination-side
+/// capacity/permission errors (and `EEXIST`) and failing hard on source/digest/I/O errors.
+priv fn bb_stage_in_candidates(
+    src: BbStageSource, candidates: [BbStageCandidate],
+) -> BbSnapshot needs { std.os.Libc } fails { EmitFault } {
+    let saw_noexec = false
+    let last_errno: i32 = 0
+    let buf = std.bytes.Bytes.with_capacity(TOOL_HASH_CHUNK)
+    for cand in candidates {
+        let raw = match cand { .Parent(p) => p, .Stage(p) => p }
+        let (pfd, euid, root) = match bb_open_safe_dir(raw) {
+            .Open { dir, euid, root } => (move dir, euid, root)
+            .Missing | .Invalid => continue
+        }
+        if pfd.is_noexec() {
+            std.os.DirFd.close_quiet(move pfd)
+            saw_noexec = true
+            continue
+        }
+        let (dir, path, res) = match cand {
+            .Parent(_) => {
+                let (leaf, dfd) = try {
+                    blood.host.create_private_temp_dir_at(pfd, "blood-bb-exec", euid)?
+                } catch {
+                    std.os.Errno { code } => {
+                        std.os.DirFd.close_quiet(move pfd)
+                        if code == std.os.EEXIST || bb_dst_errno_retryable(code) {
+                            last_errno = code
+                            continue
+                        }
+                        fail bb_gap(src.knob, "cannot create staged bb directory in '$root'")
+                    }
+                }
+                let (dir, path) = ("$root/$leaf", "$root/$leaf/.bb-pinned")
+                let res = try bb_copy_snapshot_at(dfd, path, src, mut buf)
+                std.os.DirFd.close_quiet(move dfd)
+                if !(res is .Ok(.Staged)) { pfd.unlink_at(leaf, std.os.AT_REMOVEDIR) ?? () }
+                std.os.DirFd.close_quiet(move pfd)
+                (dir, path, res)
+            }
+            .Stage(_) => {
+                let st = try { pfd.borrow().fstat()? } catch {
+                    std.os.Errno { .. } => {
+                        std.os.DirFd.close_quiet(move pfd)
+                        fail bb_gap(src.knob, "cannot stat staged bb directory '$root'")
+                    }
+                }
+                if !blood.host.is_private_dir_mode_uid(
+                    std.sys.stat_mode(st), std.sys.stat_uid(st), euid,
+                ) {
+                    std.os.DirFd.close_quiet(move pfd)
+                    continue
+                }
+                let path = "$root/.bb-pinned"
+                let res = try bb_copy_snapshot_at(pfd, path, src, mut buf)
+                std.os.DirFd.close_quiet(move pfd)
+                ("", path, res)
+            }
+        }
+        let outcome = match res {
+            std.Result.Ok { value } => value
+            std.Result.Err { error } => fail error
+        }
+        match outcome {
+            .Staged => return BbSnapshot { dir, path }
+            .Retry(code) => { last_errno = code }
+        }
+    }
+    let err_note = if last_errno != 0 {
+        " (last error: ${io_errno_text(last_errno)})"
+    } else { "" }
+    let detail = if saw_noexec {
+        "all candidate staging directories were mounted noexec, unsafe, or unwritable$err_note"
+    } else if last_errno != 0 {
+        "no writable executable staging directory could hold the snapshot$err_note"
+    } else {
+        "no safe, writable, executable staging directory was found"
+    }
+    fail bb_gap(src.knob, "$detail (set TMPDIR to an absolute, writable, executable directory)")
+}
+
+/// Verify `pin` and copy the pinned `bb` executable into an owner-private `0o500` snapshot inside a
+/// safe-ancestry `0o700` executable staging directory (`TMPDIR`, then `XDG_RUNTIME_DIR`, then
+/// `stage_dir`), re-hashing the snapshot's actual bytes with no memo and no embedded ID. `BLOOD_BB`
+/// must be self-contained (no `$ORIGIN` or `@executable_path`-relative sidecar libraries).
+priv fn bb_stage_snapshot(
+    pin: Option<BbPin>,
+    stage_dir: str,
+    purpose: blood.drive_core.EmitPurpose,
+    cache_access: HostCacheAccess,
+) -> BbSnapshot needs { std.os.Libc } fails { EmitFault } {
+    let knob = cc_bb_knob_name(purpose)
+    let (src_path, digest) = bb_verify_pin(pin, purpose, cache_access, "before compile")?
+    let src = std.os.open(src_path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32)
+        ?? fail bb_gap(knob, "cannot open pinned bb '$src_path' for staging")
+    defer { std.os.close_quiet(move src) }
+    let st = src.fstat() ?? fail bb_gap(knob, "cannot stat pinned bb '$src_path' for staging")
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0u64 {
+        fail bb_gap(knob, "pinned bb binary '$src_path' is not a non-empty regular file")
+    }
+    let parents = bb_snapshot_parents(
+        blood.drive_core.host_temp_dir(), blood.drive_core.env_text("XDG_RUNTIME_DIR"),
+    )
+    let cands: Vec<BbStageCandidate> = [.Parent(p.clone()) for p in parents]
+    if stage_dir != "" { cands.push(.Stage(stage_dir.clone())) }
+    let spec = BbStageSource {
+        raw_fd: src.raw, len: meta.len, path: src_path, digest, knob,
+    }
+    bb_stage_in_candidates(spec, cands.view_of())?
+}
+
+/// Resolve and hash the `bb` companion backend identity for `(target, purpose, kind, knobs)`.
+/// Keeps `cc_path` as the C/FFI and link driver (Clang) and keeps `CcIdentity.flags` canonical,
+/// mirroring `CcBackend.LibLlvm`. Fails closed with `EmitFault.BodyGap` on any unsupported host,
+/// target, mode, or missing/unreadable `bb` binary; never falls back to Clang or libLLVM.
+priv fn emit_cc_digest_bb_with(
+    cc_path: str,
+    target: str,
+    purpose: blood.drive_core.EmitPurpose,
+    kind: blood.drive_core.LinkKind,
+    knobs: blood.drive_core.BuildKnobs,
+    cache_access: HostCacheAccess = .ReadWrite,
+) -> CcDigestInfo needs { std.os.Libc } fails { EmitFault } {
+    let knob = cc_bb_knob_name(purpose)
+    if std.os.windows() {
+        fail EmitFault.BodyGap { item: knob.clone(), reason: "$knob=bb is not supported on Windows hosts" }
+    }
+    if purpose is .Dev | .Test {
+        if dev_bb_conflict_text(knob, blood.drive_core.env_text("BLOOD_DEV_BACKEND")) is .Some(reason) {
+            fail EmitFault.BodyGap { item: knob, reason }
+        }
+    }
+    let norm = cc_target_normalized(target)
+    let sup = "(supported: x86_64-linux, aarch64-darwin)"
+    let .Some(pt) = cc_target_resolved(norm) else {
+        fail bb_unsupported(knob, knob, "unrecognized target '$target' $sup")
+    }
+    let .Some(bb_target) = bb_target_name(pt) else {
+        fail bb_unsupported(knob, knob, "target '${pt.triple()}' $sup")
+    }
+    if cc_tls_gnu2_needed(kind, norm) {
+        let msg = "GNU2 TLS dialect required for ${pt.triple()} cdylib builds"
+        fail bb_unsupported(knob, knob, msg)
+    }
+    // Explicit `--lto` (non-off) or Release `BLOOD_LTO` fails closed; `--lto off` beats
+    // `BLOOD_LTO`. A Release `CDylib` with no explicit LTO request compiles plain native objects
+    // (`LtoMode.Off`) so `cc.flags` carries no `-flto` and the link stays plain.
+    let explicit_lto = knobs.lto is .Some && !(knobs.lto is .Some(.Off))
+    let env_lto = purpose is .Release && knobs.lto is .None && !(blood.drive_core.lto_mode() is .Off)
+    if explicit_lto || env_lto {
+        let item = if explicit_lto { "--lto" } else { "BLOOD_LTO" }
+        let msg = "LTO (pass --lto off or unset BLOOD_LTO, or use $knob=clang)"
+        fail bb_unsupported(item, knob, msg)
+    }
+    let explicit_pgo = knobs.pgo is .Some && !(knobs.pgo is .Some(.Off))
+    let req_pgo = blood.drive_core.pgo_mode_or_env(knobs.pgo)
+    let env_pgo = purpose is .Release && knobs.pgo is .None && !(req_pgo is .Off)
+    if explicit_pgo || env_pgo {
+        let item = if explicit_pgo {
+            "--pgo"
+        } else if req_pgo is .Use { "BLOOD_PGO_USE" } else { "BLOOD_PGO_GENERATE" }
+        fail bb_unsupported(item, knob, "LLVM PGO (disable PGO or use $knob=clang)")
+    }
+    if knobs.tune_cpu is .Some {
+        fail bb_unsupported("--tune-cpu", knob, "--tune-cpu (use $knob=clang)")
+    }
+    if knobs.target_features is .Some {
+        fail bb_unsupported("--target-features", knob, "--target-features (use $knob=clang)")
+    }
+    if knobs.frame_pointer is .Some(fp) && !(fp is .NonLeaf) {
+        let msg = "--frame-pointer ${fp.ir_value()} (only non-leaf is supported; use $knob=clang)"
+        fail bb_unsupported("--frame-pointer", knob, msg)
+    }
+    let raw_cpu = cc_cpu_override()
+    if !bb_cpu_allowed(bb_target, raw_cpu) {
+        let (trimmed_cpu, want) = (std.text.trim(raw_cpu), bb_default_cpu(bb_target) ?? "")
+        let msg = "BLOOD_CPU='$trimmed_cpu' for $bb_target (leave BLOOD_CPU unset or set '$want')"
+        fail bb_unsupported("BLOOD_CPU", knob, msg)
+    }
+    let bb_path = try { blood.drive_core.resolve_bb_program()? } catch {
+        blood.drive_core.CompanionError { detail } => fail bb_gap(knob, detail)
+    }
+    let .Some(content) = bb_content_digest(bb_path, cache_access) else {
+        fail bb_gap(knob, "cannot read or hash bb binary '$bb_path'")
+    }
+    let host = blood.drive_core.physical_host_target()
+    let resolved = cc_resolve_cpu_override_for_host(cc_path, norm, raw_cpu, host)
+    let flags = emit_cc_flags_with_opt(
+        cc_target_flags_for_kind_resolved(
+            purpose, norm, resolved,
+            blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off,
+            kind, false,
+        ),
+        knobs.opt,
+    )
+    let mode = emit_bb_mode(purpose, flags.view_of())
+    let info = emit_cc_digest_from_identity(
+        cc_path,
+        CcIdentity {
+            version: bb_identity_version(content, mode),
+            target: norm,
+            flags,
+            backend: CcBackend.Bb,
+        },
+    )
+    info.bb_pin = .Some(BbPin { real_path: bb_path, digest: content, target: bb_target })
+    info
 }
 
 pub fn emit_toolchain_cache_dir() -> str needs { std.os.Libc } {
@@ -777,7 +1280,8 @@ pub fn emit_backing_spec_for_std_archive(cc: CcIdentity, purpose: blood.drive_co
 /// `@<file>` response files, embedded positional inputs or `--`, dangling two-argument flags,
 /// unverified compiler default-config trust, and blank targets.
 priv fn emit_cc_backing_eligible(cc: CcIdentity, remarks: bool) -> bool {
-    cc.trust is .Verified
+    !(cc.backend is .Bb)
+        && cc.trust is .Verified
         && emit_backing_spec_eligible(emit_backing_spec_from_cc(cc, blood.drive_core.EmitPurpose.Release, remarks))
 }
 
