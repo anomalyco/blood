@@ -490,6 +490,7 @@ struct UiMetal {
     uint64_t                   txb_raster_grows;
     uint64_t                   label_builds;
     uint64_t                   label_trunc_builds;
+    uint64_t                   label_trunc_attempts;
     uint32_t                   last_clip_count;
     bool                       disable_cp_fast_path;
     uint64_t                   cp_ctline_builds;
@@ -2439,6 +2440,7 @@ uint32_t ui_metal_test_color_raster_scratch_attempts(UiMetal *m) {
 uint64_t ui_metal_test_frame_builds(UiMetal *m) { return m->txb_frame_builds; }
 uint64_t ui_metal_test_label_builds(UiMetal *m) { return m->label_builds; }
 uint64_t ui_metal_test_label_trunc_builds(UiMetal *m) { return m->label_trunc_builds; }
+uint64_t ui_metal_test_label_trunc_attempts(UiMetal *m) { return m->label_trunc_attempts; }
 uint32_t ui_metal_test_last_clip_count(UiMetal *m) { return m->last_clip_count; }
 void ui_metal_test_set_cp_fast_path(UiMetal *m, bool enabled) { m->disable_cp_fast_path = !enabled; }
 uint64_t ui_metal_test_raster_grows(UiMetal *m) { return m->txb_raster_grows; }
@@ -3850,7 +3852,9 @@ static bool try_emit_fast_single_line(
         CTFontRef rf = NULL;
         if (!cp_glyph_lookup(m, font, font_id, has_color, tr->face >= FACE_USER, cp, &entry, &rf)) return false;
         double tw = (double)entry.advance;
-        if (!self_clipped_scroll && tw > (double)tr->rect[2] + 1.0 && tr->rect[2] > 20.0f) return false;
+        if (!self_clipped_scroll && ui_single_line_overflows(tw, (double)tr->rect[2], 1.0)) {
+            return false;
+        }
         float ox = 0.0f, by = 0.0f;
         single_line_origin(tr, trim_cap, al, tw, asc, desc, cap, &ox, &by);
         *out_ok = emit_glyph_inst(m, rf, entry.res_font_id, entry.single_bin != 0u, false, entry.glyph,
@@ -3879,7 +3883,9 @@ static bool try_emit_fast_single_line(
             pen += (double)entry.advance;
             single_bin = entry.single_bin != 0u;
         }
-        if (!self_clipped_scroll && pen > (double)tr->rect[2] + 1.0 && tr->rect[2] > 20.0f) return false;
+        if (!self_clipped_scroll && ui_single_line_overflows(pen, (double)tr->rect[2], 1.0)) {
+            return false;
+        }
         float ox = 0.0f, by = 0.0f;
         single_line_origin(tr, trim_cap, al, pen, asc, desc, cap, &ox, &by);
         float gy_px = by * sc;
@@ -4022,10 +4028,12 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, bool disable_kern, const
 }
 
 // `line` cut with a trailing "…" to `max_w` points: an owned line, or NULL to draw it whole. A
-// cached slot keeps the cut for its last width, so a static label never re-truncates.
+// cached slot keeps the cut (or NULL when `max_w` cannot fit "…") for its last positive width, so
+// a static label never re-truncates.
 static CTLineRef copy_truncated(UiMetal *m, Label *slot, CTLineRef line, CTFontRef font,
                                 bool disable_kern, float max_w, double *width) {
-    if (slot && slot->trunc && slot->trunc_w == max_w) {
+    if (slot && max_w > 0.0f && slot->trunc_w == max_w) {
+        if (!slot->trunc) return NULL;
         *width = slot->trunc_width;
         return (CTLineRef)CFRetain(slot->trunc);
     }
@@ -4033,11 +4041,25 @@ static CTLineRef copy_truncated(UiMetal *m, Label *slot, CTLineRef line, CTFontR
     CFDictionaryRef ea = ell_s ? font_attrs_for_ctfont(m, font, disable_kern) : NULL;
     CFAttributedStringRef eas = ea ? CFAttributedStringCreate(NULL, ell_s, ea) : NULL;
     CTLineRef tok = eas ? CTLineCreateWithAttributedString(eas) : NULL;
+#ifdef UI_METAL_TEST
+    if (tok) m->label_trunc_attempts++;
+#endif
     CTLineRef trunc = tok ? CTLineCreateTruncatedLine(line, max_w, kCTLineTruncationEnd, tok) : NULL;
+    bool had_tok = tok != NULL;
     if (tok) CFRelease(tok);
     if (eas) CFRelease(eas);
     if (ell_s) CFRelease(ell_s);
-    if (!trunc) return NULL;
+    if (!trunc) {
+        if (slot && had_tok && max_w > 0.0f) {
+            if (slot->trunc) {
+                CFRelease(slot->trunc);
+                slot->trunc = NULL;
+            }
+            slot->trunc_w = max_w;
+            slot->trunc_width = 0.0;
+        }
+        return NULL;
+    }
     if (__builtin_expect(m->trace.enabled, 0)) m->trace.cur.line_builds++;
 #ifdef UI_METAL_TEST
     m->label_trunc_builds++;
@@ -4555,11 +4577,17 @@ static bool shape_runs_to_glyphs(
                                             text_bytes + sl->byte_off, &tw, &slot);
                 if (line) {
                     CTLineRef draw_line = line;
-                    if (!self_clipped_scroll && tw > sl->rect[2] + 1.0 && sl->rect[2] > 20.0) {
+                    if (!self_clipped_scroll
+                        && ui_single_line_overflows(tw, (double)sl->rect[2], 1.0)) {
                         double cut_w = tw;
                         CTLineRef trunc = copy_truncated(m, slot, line, font, cur_disable_kern,
                                                          sl->rect[2], &cut_w);
-                        if (trunc) { draw_line = trunc; tw = cut_w; }
+                        if (trunc && cut_w <= (double)sl->rect[2] + 1.0) {
+                            draw_line = trunc;
+                            tw = cut_w;
+                        } else if (trunc) {
+                            CFRelease(trunc);
+                        }
                     }
                     uint8_t al = sl->align & 0x03u;
                     float ox = 0.0f, by = 0.0f;

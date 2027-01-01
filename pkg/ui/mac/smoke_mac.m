@@ -322,6 +322,7 @@ extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
 extern uint64_t ui_metal_test_frame_builds(UiMetal *);
 extern uint64_t ui_metal_test_label_builds(UiMetal *);
 extern uint64_t ui_metal_test_label_trunc_builds(UiMetal *);
+extern uint64_t ui_metal_test_label_trunc_attempts(UiMetal *);
 extern uint32_t ui_metal_test_last_clip_count(UiMetal *);
 extern void ui_metal_test_set_cp_fast_path(UiMetal *, bool);
 extern uint64_t ui_metal_test_raster_grows(UiMetal *);
@@ -1262,15 +1263,52 @@ static bool verify_fast_text_and_clip_dedup(void) {
              ui_metal_test_glyph_uploads(mf) == up_before;
     }
 
-    // 3. Multi-char FACE_MONO truncation (tw > rect.w > 20) still falls back to CTLine cleanly.
+    // 3. Multi-char FACE_MONO and single-codepoint truncation (including <= 20 pt) use CTLine.
     if (ok) {
         const char *long_s = "abcdefghijklmnopqrstuvwxyz0123456789";
-        TextRun t = run(8.0f, 8.0f, 48.0f, 24.0f, 0u, (uint32_t)strlen(long_s), 14u, 4u);
-        uint64_t lb0 = ui_metal_test_label_builds(mf);
-        ok = label_pixels(mf, &t, (const uint8_t *)long_s, px_fast, N) &&
-             label_pixels(mr, &t, (const uint8_t *)long_s, px_ref, N) &&
-             memcmp(px_fast, px_ref, N) == 0 &&
-             ui_metal_test_label_builds(mf) == lb0 + 1u;
+        const float widths[] = { 48.0f, 20.0f, 18.0f, 12.0f };
+        for (size_t wi = 0; wi < 4u && ok; wi++) {
+            TextRun t = run(8.0f, 8.0f, widths[wi], 24.0f, 0u, (uint32_t)strlen(long_s), 14u, 4u);
+            uint64_t lb0 = ui_metal_test_label_builds(mf);
+            uint64_t tb0 = ui_metal_test_label_trunc_builds(mf);
+            ok = label_pixels(mf, &t, (const uint8_t *)long_s, px_fast, N) &&
+                 label_pixels(mr, &t, (const uint8_t *)long_s, px_ref, N) &&
+                 memcmp(px_fast, px_ref, N) == 0 &&
+                 ui_metal_test_label_builds(mf) == (wi == 0u ? lb0 + 1u : lb0) &&
+                 ui_metal_test_label_trunc_builds(mf) == tb0 + 1u;
+        }
+        // Single wide glyph overflowing a <= 20 pt box ("W"@18 pt ~16.94 > 15.5 + 1; ell ~13.87)
+        // must actually render the same visible pixels as a literal U+2026 in the same box.
+        if (ok) {
+            TextRun t = run(8.0f, 8.0f, 15.5f, 28.0f, 0u, 1u, 18u, 0u);
+            TextRun t_ell = run(8.0f, 8.0f, 15.5f, 28.0f, 0u, 3u, 18u, 0u);
+            uint64_t lb0 = ui_metal_test_label_builds(mf);
+            uint64_t tb0 = ui_metal_test_label_trunc_builds(mf);
+            ok = label_pixels(mf, &t, (const uint8_t *)"W", px_fast, N) &&
+                 label_pixels(mr, &t_ell, (const uint8_t *)"\xE2\x80\xA6", px_ref, N) &&
+                 memcmp(px_fast, px_ref, N) == 0 &&
+                 ui_metal_test_label_builds(mf) == lb0 + 1u &&
+                 ui_metal_test_label_trunc_builds(mf) == tb0 + 1u;
+            size_t ink = 0u;
+            for (uint32_t y = 8; y < 36 && ok; y++) {
+                for (uint32_t x = 8; x < 24; x++) {
+                    if (px_fast[(y * W + x) * 4u + 2u] > 48u) ink++;
+                }
+            }
+            ok = ok && ink > 0u;
+        }
+        // Negative truncation result (box narrower than ellipsis) is cached across frames.
+        if (ok) {
+            TextRun t = run(8.0f, 8.0f, 6.0f, 24.0f, 0u, 4u, 13u, 0u);
+            uint64_t ta0 = ui_metal_test_label_trunc_attempts(mf);
+            uint64_t tb0 = ui_metal_test_label_trunc_builds(mf);
+            ok = label_pixels(mf, &t, (const uint8_t *)"Test", px_fast, N) &&
+                 ui_metal_test_label_trunc_attempts(mf) == ta0 + 1u &&
+                 ui_metal_test_label_trunc_builds(mf) == tb0 &&
+                 label_pixels(mf, &t, (const uint8_t *)"Test", px_fast, N) &&
+                 ui_metal_test_label_trunc_attempts(mf) == ta0 + 1u &&
+                 ui_metal_test_label_trunc_builds(mf) == tb0;
+        }
         if (!ok) fprintf(stderr, "fast_text mono truncation failed\n");
     }
 
@@ -1414,22 +1452,32 @@ static bool verify_fast_text_and_clip_dedup(void) {
             ok = rd_ok && ui_metal_test_last_clip_count(mf) == 0u && corner > 0u;
             if (!ok) fprintf(stderr, "clip_elision failed clips=%u corner=%zu\n", ui_metal_test_last_clip_count(mf), corner);
 
-            // 7. Clip dedup: 19,999 overflowing runs at (10,10,10,24) + 1 at (120,120,10,24) -> 2 clip slots, tight cutoff kept.
+            // 7. Clip dedup: 19,999 overflowing runs at (10,10,6,24) + 1 at (120,120,6,24)
+            // -> 2 clip slots, tight cutoff kept (6 pt is narrower than the 14 pt mono ellipsis).
             if (ok) {
                 const uint8_t wide[] = "WWWWW";
-                for (uint32_t i = 0; i < MANY - 1u; i++) runs[i] = run(10.0f, 10.0f, 10.0f, 24.0f, 0u, 5u, 14u, 4u);
-                runs[MANY - 1u] = run(120.0f, 120.0f, 10.0f, 24.0f, 0u, 5u, 14u, 4u);
+                for (uint32_t i = 0; i < MANY - 1u; i++) {
+                    runs[i] = run(10.0f, 10.0f, 6.0f, 24.0f, 0u, 5u, 14u, 4u);
+                }
+                runs[MANY - 1u] = run(120.0f, 120.0f, 6.0f, 24.0f, 0u, 5u, 14u, 4u);
                 ok = ui_metal_render(mf, NULL, 0, runs, MANY, wide, 5u, NULL, 0, NULL, 0, false, 0) > 0 &&
                      ui_metal_test_last_clip_count(mf) == 2u &&
                      ui_metal_read_pixels(mf, px_fast, N) == N;
                 size_t inside = 0, spill = 0, tail = 0;
                 if (ok) {
                     for (uint32_t y = 10; y < 34; y++) {
-                        for (uint32_t x = 10; x < 20; x++) if (px_fast[(y * W + x) * 4u + 2u] > 48u) inside++;
-                        for (uint32_t x = 22; x < 64; x++) if (px_fast[(y * W + x) * 4u + 2u] > 48u) spill++;
+                        for (uint32_t x = 10; x < 16; x++) {
+                            if (px_fast[(y * W + x) * 4u + 2u] > 48u) inside++;
+                        }
+                        for (uint32_t x = 18; x < 64; x++) {
+                            if (px_fast[(y * W + x) * 4u + 2u] > 48u) spill++;
+                        }
                     }
-                    for (uint32_t y = 120; y < 144; y++)
-                        for (uint32_t x = 120; x < 130; x++) if (px_fast[(y * W + x) * 4u + 2u] > 48u) tail++;
+                    for (uint32_t y = 120; y < 144; y++) {
+                        for (uint32_t x = 120; x < 126; x++) {
+                            if (px_fast[(y * W + x) * 4u + 2u] > 48u) tail++;
+                        }
+                    }
                     ok = inside > 0u && spill == 0u && tail > 0u;
                 }
                 if (!ok) fprintf(stderr, "clip_dedup failed clips=%u in=%zu spill=%zu tail=%zu\n",
@@ -3939,7 +3987,7 @@ static bool verify_large_glyphs(const char *png) {
 #endif
 
     // A raster taller than the supported path still produces a box, never an empty or cached entry.
-    // A narrow clip avoids allocating a giant target; width <= 20 disables line truncation.
+    // A narrow clip avoids allocating a giant target; 10 pt is narrower than the 1000 pt ellipsis.
     m = ui_metal_create(NULL, 40, 1200, 4, true);
     if (!m) return false;
     TextRun huge = run(4, 0, 10, 1200, 0, 1, 1000, 0);

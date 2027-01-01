@@ -7,6 +7,7 @@
 
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include "mac/ui_types.h"
@@ -244,6 +245,79 @@ static inline float ui_align_offset(uint8_t align, float box_w, float line_w) {
     if (al == 1u) return (box_w - w) * 0.5f;
     if (al == 2u) return box_w - w;
     return 0.0f;
+}
+
+// Whether a single-line run with measured width `line_w` exceeds `box_w` past tolerance `tol`.
+// Narrow boxes (`<= 20 pt`) are not exempt; truncation proceeds whenever the ellipsis fits.
+static inline bool ui_single_line_overflows(double line_w, double box_w, double tol) {
+    return isfinite(line_w) && isfinite(box_w) && isfinite(tol)
+        && box_w > 0.0 && line_w > box_w + tol;
+}
+
+static inline uint32_t ui_ellipsis_cluster_at(
+    const uint8_t *base, size_t stride, size_t cluster_off, uint32_t cluster_mask,
+    const uint32_t *group_ids, uint32_t ix
+) {
+    if (group_ids) return group_ids[ix];
+    uint32_t c = 0u;
+    memcpy(&c, base + (size_t)ix * stride + cluster_off, sizeof(c));
+    return c & cluster_mask;
+}
+
+// Selects the shaped glyph slice `[out_start, out_end)` fitting beside an ellipsis of advance
+// `ell_adv` in `box_w`, keeping each group (`group_ids[i]` if non-NULL, else
+// `cluster & cluster_mask`) whole. `ell_adv == 0` fits whole groups with no ellipsis. Descending
+// RTL clusters fit from the visual end and set `*out_rtl = true` so callers place the ellipsis
+// before the retained visual suffix. Returns false on invalid inputs, `ell_adv > box_w`, or if
+// no glyph is dropped.
+static inline bool ui_ellipsis_fit_glyphs(
+    const void *glyphs, size_t stride, size_t adv_off, size_t cluster_off,
+    uint32_t cluster_mask, const uint32_t *group_ids, uint32_t n, float box_w, float ell_adv,
+    uint32_t *out_start, uint32_t *out_end, float *out_width, bool *out_rtl
+) {
+    if (!glyphs || stride == 0u || n == 0u || !out_start || !out_end || !out_width) return false;
+    if (!isfinite(box_w) || !(box_w > 0.0f) || !isfinite(ell_adv)
+        || !(ell_adv >= 0.0f) || !(ell_adv <= box_w)) {
+        return false;
+    }
+    const uint8_t *base = (const uint8_t *)glyphs;
+    uint32_t first_cl = ui_ellipsis_cluster_at(base, stride, cluster_off, cluster_mask,
+                                               group_ids, 0u);
+    uint32_t last_cl = ui_ellipsis_cluster_at(base, stride, cluster_off, cluster_mask,
+                                              group_ids, n - 1u);
+    bool rtl = n > 1u && first_cl > last_cl;
+    float room = box_w - ell_adv;
+    float w = 0.0f;
+    uint32_t kept = 0u;
+    while (kept < n) {
+        uint32_t ix0 = rtl ? (n - 1u - kept) : kept;
+        uint32_t c0 = ui_ellipsis_cluster_at(base, stride, cluster_off, cluster_mask,
+                                             group_ids, ix0);
+        uint32_t k = kept;
+        float cw = 0.0f;
+        while (k < n) {
+            uint32_t ix = rtl ? (n - 1u - k) : k;
+            if (ui_ellipsis_cluster_at(base, stride, cluster_off, cluster_mask,
+                                       group_ids, ix) != c0) {
+                break;
+            }
+            float a = 0.0f;
+            memcpy(&a, base + (size_t)ix * stride + adv_off, sizeof(a));
+            if (!isfinite(a)) return false;
+            cw += a;
+            k++;
+        }
+        if (!isfinite(cw) || !isfinite(w + cw)) return false;
+        if (w + cw > room) break;
+        w += cw;
+        kept = k;
+    }
+    if (kept >= n) return false;
+    *out_start = rtl ? (n - kept) : 0u;
+    *out_end = rtl ? n : kept;
+    *out_width = w + ell_adv;
+    if (out_rtl) *out_rtl = rtl;
+    return true;
 }
 
 // Shape in natural coordinates, then scale the glyph instances. Clip boxes stay in screen space.

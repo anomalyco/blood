@@ -691,7 +691,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
                                     truncated = true;
                                     break;
                                 }
-                                Shaped eg = { .cluster = b0 + ei[k].cluster };
+                                Shaped eg = { .cluster = b0 };
                                 if (ei[k].codepoint == 0u) {
                                     eg.blank = true;
                                 } else {
@@ -830,31 +830,142 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const S
     }
 }
 
+// Hangul Jamo / syllable class for UAX #29 GB6..GB8 (matches std/unicode.blood).
+static uint32_t linux_hangul_class(uint32_t cp) {
+    if ((cp >= 0x1100u && cp <= 0x115Fu) || (cp >= 0xA960u && cp <= 0xA97Cu)) return 1u;
+    if ((cp >= 0x1160u && cp <= 0x11A7u) || (cp >= 0xD7B0u && cp <= 0xD7C6u)) return 2u;
+    if ((cp >= 0x11A8u && cp <= 0x11FFu) || (cp >= 0xD7CBu && cp <= 0xD7FBu)) return 3u;
+    if (cp >= 0xAC00u && cp <= 0xD7A3u) return ((cp - 0xAC00u) % 28u == 0u) ? 4u : 5u;
+    return 0u;
+}
+
+// Returns true when `cp` continues the extended grapheme cluster started before it (keeping
+// ASCII control bytes isolated so tabs/CR/LF never absorb following combining marks).
+static bool linux_extends_grapheme(
+    hb_unicode_funcs_t *uf, uint32_t prev_cp, uint32_t cp, uint32_t *ri_run
+) {
+    if (cp >= 0x1F1E6u && cp <= 0x1F1FFu) {
+        bool join = (*ri_run & 1u) != 0u;
+        *ri_run = join ? (*ri_run + 1u) : 1u;
+        return join;
+    }
+    *ri_run = 0u;
+    if (prev_cp < 0x20u || prev_cp == 0x7Fu || cp < 0x20u || cp == 0x7Fu) return false;
+    uint32_t ha = linux_hangul_class(prev_cp);
+    uint32_t hb_c = linux_hangul_class(cp);
+    if ((ha == 1u && hb_c >= 1u && hb_c <= 5u && hb_c != 3u)
+        || ((ha == 2u || ha == 4u) && (hb_c == 2u || hb_c == 3u))
+        || ((ha == 3u || ha == 5u) && hb_c == 3u)) {
+        return true;
+    }
+    if (cp == 0x200Cu || cp == 0x200Du || cp == 0x0E33u || cp == 0x0EB3u
+        || cp == 0xFF9Eu || cp == 0xFF9Fu
+        || (cp >= 0x1F3FBu && cp <= 0x1F3FFu) || (cp >= 0xE0020u && cp <= 0xE007Fu)) {
+        return true;
+    }
+    hb_unicode_general_category_t gc = hb_unicode_general_category(uf, cp);
+    if (gc == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK
+        || gc == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK
+        || gc == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK) {
+        return true;
+    }
+    if (prev_cp == 0x200Du) {
+        return ui_is_emoji_zwj_part(cp) || gc == HB_UNICODE_GENERAL_CATEGORY_OTHER_LETTER;
+    }
+    return hb_unicode_combining_class(uf, prev_cp) == 9u
+        && gc == HB_UNICODE_GENERAL_CATEGORY_OTHER_LETTER;
+}
+
+// Maps each shaped glyph's byte cluster to its grapheme start byte offset in `s[0..len)`,
+// preserving HarfBuzz's monotone-character control-byte policy while keeping marks, Indic
+// spacing vowel signs, virama conjuncts, Hangul Jamo, and emoji sequences whole on truncation.
+static void linux_map_grapheme_clusters(
+    const uint8_t *s, uint32_t len, const Shaped *shaped, uint32_t n, uint32_t *out_ids
+) {
+    hb_unicode_funcs_t *uf = hb_unicode_funcs_get_default();
+    bool rtl = n > 1u && shaped[0].cluster > shaped[n - 1u].cluster;
+    uint32_t off = 0u, g_start = 0u, prev_cp = 0u, ri_run = 0u;
+    for (uint32_t k = 0u; k < n; k++) {
+        uint32_t ix = rtl ? (n - 1u - k) : k;
+        uint32_t cl = shaped[ix].cluster;
+        if (cl >= len) {
+            out_ids[ix] = cl;
+            continue;
+        }
+        while (off <= cl && off < len) {
+            uint32_t cp = ui_utf8_scalar_at(s, len, off);
+            if (!linux_extends_grapheme(uf, prev_cp, cp, &ri_run)) g_start = off;
+            prev_cp = cp;
+            uint32_t next = ui_utf8_next_off(s, len, off);
+            if (next <= off) break;
+            off = next;
+        }
+        out_ids[ix] = g_start;
+    }
+}
+
 static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
     float tw = 0.0f;
     const Shaped *shaped = NULL;
     uint32_t n = shape(t, f, fb, s, len, &tw, &shaped);
-    uint32_t keep = n;
-    uint32_t ell = 0;
-    if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
-        // Too wide: as many glyphs as fit beside an ellipsis, then the ellipsis.
+    uint32_t keep_start = 0u, keep_end = n;
+    uint32_t ell = 0u;
+    float ell_x_adv = 0.0f;
+    bool ell_before = false;
+    if (ui_single_line_overflows((double)tw, (double)box_w, (double)sc)) {
+        // Too wide: as many whole grapheme clusters as fit beside an ellipsis, then the ellipsis.
+        hb_codepoint_t ell_gid = 0u;
         float ell_adv = 0.0f;
-        ell = FT_Get_Char_Index(f->ft, 0x2026u);
-        if (ell && FT_Load_Glyph(f->ft, ell, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) ell_adv = (float)f->ft->glyph->advance.x / 64.0f;
-        float w = 0.0f;
-        keep = 0;
-        while (keep < n && w + shaped[keep].adv <= box_w - ell_adv) w += shaped[keep++].adv;
-        tw = w + ell_adv;
+        if (f->hb && hb_font_get_nominal_glyph(f->hb, 0x2026u, &ell_gid) && ell_gid != 0u) {
+            ell_adv = ((float)hb_font_get_glyph_h_advance(f->hb, ell_gid) / 64.0f)
+                * f->bitmap_scale;
+            if (!(isfinite(ell_adv) && ell_adv > 0.0f)) {
+                ell_gid = 0u;
+                ell_adv = 0.0f;
+            }
+        }
+        uint32_t g_stack[256];
+        uint32_t *g_heap = NULL;
+        const uint32_t *g_ids = NULL;
+        if (s && len > 0u && n > 0u) {
+            uint32_t *dst = g_stack;
+            if (n > 256u) {
+                g_heap = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+                dst = g_heap;
+            }
+            if (dst) {
+                linux_map_grapheme_clusters(s, len, shaped, n, dst);
+                g_ids = dst;
+            }
+        }
+        uint32_t fit_start = 0u, fit_end = n;
+        float fit_w = tw;
+        bool fit_rtl = false;
+        if (ui_ellipsis_fit_glyphs(shaped, sizeof(Shaped),
+                offsetof(Shaped, adv), offsetof(Shaped, cluster), ~0u, g_ids,
+                n, box_w, ell_adv, &fit_start, &fit_end, &fit_w, &fit_rtl)
+            && (ell_gid != 0u || fit_end > fit_start)) {
+            ell = ell_gid;
+            ell_x_adv = ell_adv;
+            ell_before = fit_rtl;
+            keep_start = fit_start;
+            keep_end = fit_end;
+            tw = fit_w;
+        }
+        free(g_heap);
     }
+    bool show_ell = (keep_end - keep_start) < n && ell != 0u;
     float ox = box_x + ui_align_offset(tr->align, box_w, tw);
     float base = ui_single_line_baseline(
         tr, sc, f->ascent_px, f->descent_px, f->line_px, f->cap_px);
-    emit_range(t, em, f, fb, shaped, 0, keep, ox, base);
-    if (keep < n && ell) {
-        float pen = ox;
-        for (uint32_t i = 0; i < keep; i++) pen += shaped[i].adv;
+    float text_x = (show_ell && ell_before) ? (ox + ell_x_adv) : ox;
+    if (show_ell && ell_before) emit_glyph(t, em, f, ell, ox, base, 0.0f);
+    emit_range(t, em, f, fb, shaped, keep_start, keep_end, text_x, base);
+    if (show_ell && !ell_before) {
+        float pen = text_x;
+        for (uint32_t i = keep_start; i < keep_end; i++) pen += shaped[i].adv;
         emit_glyph(t, em, f, ell, pen, base, 0.0f);
     }
 }

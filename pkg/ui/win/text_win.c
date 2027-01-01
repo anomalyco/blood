@@ -1835,23 +1835,40 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
     uint32_t n = shape_cached_opsz(t, fslot, utf8, utf8_len, em_px, bucket, &glyphs, &tw);
     uint32_t keep = n;
     UINT16 ell_gid = 0u;
-    float ell_adv = 0.0f;
     IDWriteFontFace *ell_face = slot->face;
-    if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
-        ell_face = slot_face_for_bucket(slot, bucket);
+    uint32_t em_q4 = quantize_em_q4(em_px);
+    if (ui_single_line_overflows((double)tw, (double)box_w, (double)sc)) {
+        IDWriteFontFace *cand_face = slot_face_for_bucket(slot, bucket);
+        UINT16 cand_gid = 0u;
+        float ell_adv = 0.0f;
         UINT32 cp = 0x2026u;
-        if (SUCCEEDED(ell_face->lpVtbl->GetGlyphIndices(ell_face, &cp, 1u, &ell_gid)) && ell_gid != 0u) {
+        if (SUCCEEDED(cand_face->lpVtbl->GetGlyphIndices(cand_face, &cp, 1u, &cand_gid))
+            && cand_gid != 0u) {
             DWRITE_GLYPH_METRICS gm;
             memset(&gm, 0, sizeof(gm));
-            if (SUCCEEDED(ell_face->lpVtbl->GetDesignGlyphMetrics(ell_face, &ell_gid, 1u, &gm, FALSE))) {
-                float du = slot->metrics.designUnitsPerEm > 0u ? (float)slot->metrics.designUnitsPerEm : 2048.0f;
-                ell_adv = (float)gm.advanceWidth * em_px / du;
+            if (SUCCEEDED(cand_face->lpVtbl->GetDesignGlyphMetrics(
+                    cand_face, &cand_gid, 1u, &gm, FALSE))) {
+                float du = slot->metrics.designUnitsPerEm > 0u
+                    ? (float)slot->metrics.designUnitsPerEm : 2048.0f;
+                float em_quant = (float)em_q4 * 0.25f;
+                ell_adv = (float)gm.advanceWidth * em_quant / du;
+            }
+            if (!(isfinite(ell_adv) && ell_adv > 0.0f)) {
+                cand_gid = 0u;
+                ell_adv = 0.0f;
             }
         }
-        float w = 0.0f;
-        keep = 0u;
-        while (keep < n && w + glyphs[keep].adv <= box_w - ell_adv) w += glyphs[keep++].adv;
-        tw = w + ell_adv;
+        uint32_t fit_start = 0u, fit_end = n;
+        float fit_w = tw;
+        if (ui_ellipsis_fit_glyphs(glyphs, sizeof(ShapedGlyph),
+                offsetof(ShapedGlyph, adv), offsetof(ShapedGlyph, u16_cluster), ~UI_CLUSTER_FLAGS,
+                NULL, n, box_w, ell_adv, &fit_start, &fit_end, &fit_w, NULL)
+            && (cand_gid != 0u || fit_end > fit_start)) {
+            ell_face = cand_face;
+            ell_gid = cand_gid;
+            keep = fit_end;
+            tw = fit_w;
+        }
     }
     float ox = box_x + ui_align_offset(tr->align, box_w, tw);
     float asc = 0.0f, desc = 0.0f, line = 0.0f;
@@ -1862,8 +1879,9 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
     if (keep < n && ell_gid != 0u) {
         float pen = ox;
         for (uint32_t i = 0u; i < keep; i++) pen += glyphs[i].adv;
-        uint16_t ell_fid = (ell_face == slot->face) ? slot->face_id : intern_face(t, ell_face, NULL);
-        emit_glyph(t, em, ell_face, ell_fid, quantize_em_q4(em_px), ell_gid, pen, base, 0.0f, em->is_icon);
+        uint16_t ell_fid = (ell_face == slot->face)
+            ? slot->face_id : intern_face(t, ell_face, NULL);
+        emit_glyph(t, em, ell_face, ell_fid, em_q4, ell_gid, pen, base, 0.0f, em->is_icon);
     }
 }
 
