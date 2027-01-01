@@ -360,7 +360,7 @@ export async function openWindow(bytes, width, height, reduced) {
           surfaces: snap.surfaces,
           ring: !!(flags & FLAG_RING),
           modal: !quit && !!(flags & FLAG_MODAL),
-          unchanged,
+          unchanged: canReuse,
           pointerCapture: !quit && !!(flags & FLAG_POINTER_CAPTURE),
           wakeup: decodeWakeup(flags, deadlineNs),
           focus,
