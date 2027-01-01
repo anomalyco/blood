@@ -30,6 +30,18 @@
 #include "ui_win.h"
 #include "dwrite_c.h"
 
+// Probe via d3d12_win.c's own adapter selection (BLOOD_UI_FORCE_WARP,
+// DXGI_ADAPTER_FLAG_SOFTWARE, and the 0x1414:0x008c Basic Render Driver skip)
+// so --both skips a duplicate WARP pass on GPU-less hosts.
+static bool has_hw_adapter(void) {
+    UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = false };
+    UiGpu *probe = ui_gpu_create(&surf, 32u, 32u, 1.0f);
+    if (!probe) return true; // Let the HW pass run and report creation failure.
+    bool is_hw = !ui_gpu_is_warp(probe);
+    ui_gpu_destroy(probe);
+    return is_hw;
+}
+
 static QuadInst make_quad(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, float rad) {
     QuadInst q;
     memset(&q, 0, sizeof(q));
@@ -348,7 +360,7 @@ static bool test_text_shift_and_multiframe(bool prefer_warp, const char *png_pat
     uint64_t warm_hits_0 = 0uLL, warm_misses_0 = 0uLL;
     uint64_t warm_hits_1 = 0uLL, warm_misses_1 = 0uLL;
     for (uint32_t f = 0u; f < num_frames; f++) {
-        float phase = (float)(f % 60u) / 60.0f;
+        float phase = (float)f / (float)num_frames;
         QuadInst quads[2] = {
             make_quad(0.0f, 0.0f, (float)W_PT, (float)H_PT, 18u, 18u, 22u, 0.0f),
             make_quad(24.0f, 100.0f, 320.0f, 60.0f, 36u, 36u, 44u, 8.0f),
@@ -3047,8 +3059,15 @@ int main(int argc, char **argv) {
     if (enable_debug) {
         (void)SetEnvironmentVariableA("BLOOD_UI_D3D12_DEBUG", "1");
     }
+    (void)setvbuf(stdout, NULL, _IONBF, 0u);
 
     (void)CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool skip_hw_render = false;
+    if (run_warp && run_hw && !has_hw_adapter()) {
+        run_hw = false;
+        skip_hw_render = true;
+        printf("smoke_win[hw]: skipped duplicate render pass (default adapter resolved to WARP)\n");
+    }
     bool all_ok = true;
     if (run_warp) {
         all_ok = test_odd_width_257x193(true) && all_ok;
@@ -3079,6 +3098,10 @@ int main(int argc, char **argv) {
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(false) && all_ok;
         all_ok = test_cleartype_render(false) && all_ok;
         all_ok = test_thin_tri_aa(false) && all_ok;
+    } else if (skip_hw_render) {
+        // Default selection (prefer_warp = false) still uses shared generation slot 0 even when
+        // it falls back to WARP (forced WARP uses slot 1), so keep two-window migration covered.
+        all_ok = test_two_window_shared_recovery(false) && all_ok;
     }
     all_ok = test_text_opsz_offsets_and_growth() && all_ok;
     all_ok = test_cleartype_atlas_and_union_bounds() && all_ok;
