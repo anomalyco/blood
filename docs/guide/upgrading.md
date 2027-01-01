@@ -58,7 +58,7 @@ Idempotent passes:
 | `leading-dot` | `E.V` to `.V` where type-check stays clean (batch) |
 | `callable-type` | Pipe closure types to `A -> R`; drops extra 1-param parens |
 | `attribute-syntax` | `=`-keyed attr args to `:`; drops empty `@attr()` parens |
-| `drop-batches` | Drops default-equivalent `batches:` in `package.blood` (else refuses; batch) |
+| `drop-batches` | Drops default-equivalent `batches:` (incl. `.Leaf`-only on canonical test files, with a `blood build` note; else refuses; batch) |
 | `ffi-links` | `Ffi` OS keys to `links` (batch) |
 
 `strip-priv` is disabled (reserved, idempotent; not in `--list`, exits 2).
