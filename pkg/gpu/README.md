@@ -24,12 +24,12 @@ creation, safe swapchain presentation, and external-memory sharing through `exte
 | `lease.blood` | Exact-fence, generational `LeaseTracker` (`ResourceId`, `Fence`) stamped with a caller-supplied tracker `epoch`, separating slot reuse from deferred release under out-of-order completion. |
 | `ring.blood` | `FrameRing`: N-slot per-frame bump allocator tracking unique busy fences and idle-only growth, decoupled from GPU buffer pointers. |
 | `cache.blood` | `CacheKey` (streaming domain-separated 128-bit BLAKE3), bounded `LruIndex` with optional byte budget, and 48-byte `CacheHeader` binary-cache envelope. |
-| `handles.blood` | Linear handles (`Buffer`, `Texture`, `TextureView`, `Shader`, `Pipeline`, `ComputePipeline`, `BindGroup`, `BindGroupBuilder`, `Encoder`, `ComputePass`, `RenderPass`, `RenderPassBuilder`, `CommandBuffer`, `Sampler`, `QuerySet`, `Surface`), usage masks (including `TEX_TRANSIENT`), `TextureDesc.mip_extent`, descriptors, and `Error`. |
-| `descriptors.blood` | Copyable pipeline, sampler, depth/stencil (with depth bias), blend, vertex-layout, viewport, barrier, query, and device-capability descriptors with pull-only validation, explicit indirect-argument layouts, `TextureRegion` / `TextureViewDesc` validation, `BindingSlotMode`, and depth-only pipeline validation. |
+| `handles.blood` | Linear handles (`Buffer`, `Texture`, `TextureView`, `Shader`, `Pipeline`, `ComputePipeline`, `BindGroup`, `BindGroupBuilder`, `Encoder`, `ComputePass`, `RenderPass`, `RenderPassBuilder`, `CommandBuffer`, `Sampler`, `QuerySet`, `Surface`, `PipelineCache`, `Semaphore`), usage masks (including `TEX_TRANSIENT`), `TextureDesc.mip_extent`, descriptors, and `Error`. |
+| `descriptors.blood` | Copyable pipeline, sampler, depth/stencil (with depth bias), blend, vertex-layout, viewport, barrier, query, `MathMode`, `SpecConstant`, `DeviceMemoryBudget`, and device-capability descriptors with pull-only validation, explicit indirect-argument layouts, `TextureRegion` / `TextureViewDesc` validation, `BindingSlotMode`, and depth-only pipeline validation. |
 | `bridge.blood` | Raw-handle bridge (`Issuer`, `mint_*` / `peek_*` / `unwrap_*`) translating backend raw IDs into unforgeable linear handles; issuer bit 63 stays clear so IDs never collide with `Gpu.Sim` issuers. |
-| `service.blood` | Capability-safe `service Gpu` contract with typestate encoder/pass transitions, explicit `Fence` submission, samplers, extended/depth-only pipelines, texture views, region copies, dynamic bindings, push constants, indirect draws/dispatches, multi-attachment and view render builders, barriers, and timestamp queries. |
-| `extensions.blood` | `NativeSurface` (phantom-tagged `std.ffi.Ptr` surface creation), `Swapchain` (safe lifecycle), and `Interop` (sealed linear `ExternalHandle` with `from_*`, `borrow`, `into_parts`, and `release_external`). |
-| `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies `Gpu`, `SimGpuTape`, `NativeSurface`, `Swapchain`, and `Interop`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, canonical `SimOp` tracing, texture-view tracking/aliasing, mip/layer/z region copies, and transient attachment load/store rules. |
+| `service.blood` | Capability-safe `service Gpu` contract with typestate encoder/pass transitions, explicit `Fence` submission, samplers, extended/depth-only/cached pipelines with specialization constants, pipeline caches, memory budgets, texture views, region copies, dynamic bindings, push constants, indirect draws/dispatches, multi-attachment and view render builders, barriers, and timestamp queries. |
+| `extensions.blood` | `NativeSurface` (phantom-tagged `std.ffi.Ptr` surface creation), `Swapchain` (safe lifecycle), and `Interop` (sealed linear `ExternalHandle` across textures, buffers, queues, and semaphores with `from_*`, `borrow`, `into_parts`, and `release_external`). |
+| `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies `Gpu`, `SimGpuTape`, `NativeSurface`, `Swapchain`, and `Interop`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, canonical `SimOp` tracing, texture-view tracking/aliasing, mip/layer/z region copies, transient attachment load/store rules, and import-time snapshot buffer/semaphore interop. |
 
 ## Conventions
 
@@ -60,6 +60,7 @@ creation, safe swapchain presentation, and external-memory sharing through `exte
   still unsubmitted observe the new contents. With `SimGpuTape.set_auto_complete(false)`, writes
   and reads on buffers referenced by pending submissions fail with `InvalidUsage` until their
   fences complete.
-- Query `Gpu.format_features` for per-format hardware support and `Gpu.capabilities` for compute
-  limits. Portable descriptor validation still applies. `Gpu.compile_shader_with` accepts a
-  `ShaderDesc` with an optional label and `fast_math` (true by default; applies to MSL source).
+- Query `Gpu.format_features` for per-format hardware support, `Gpu.capabilities` for compute
+  limits, and `Gpu.memory_budget` for live device memory headroom. Portable descriptor validation
+  still applies. `Gpu.compile_shader_with` accepts a `ShaderDesc` with an optional label and
+  `math_mode` (`.Strict` by default; `.Fast` permits backend fast-math on source formats).
