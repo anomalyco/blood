@@ -785,7 +785,7 @@ struct UiMetal {
     uint32_t                   ret_active_arena;
     uint32_t                   ret_map_count;
     uint64_t                   ret_map_gen;
-    uint64_t                   ret_atlas_epoch;
+    _Atomic uint64_t           ret_atlas_epoch;
     uint64_t                   ret_cache_epoch;
     uint64_t                   ret_clip_sig;
     float                      ret_scale;
@@ -798,7 +798,7 @@ struct UiMetal {
 // ---- Retained glyph-instance slab cache -------------------------------------------------
 
 static inline void ret_note_epoch(UiMetal *m) {
-    if (m) m->ret_atlas_epoch++;
+    if (m) (void)atomic_fetch_add_explicit(&m->ret_atlas_epoch, 1uLL, memory_order_acq_rel);
 }
 
 static void ret_clear_cache(UiMetal *m) {
@@ -830,7 +830,7 @@ static bool ret_alloc(UiMetal *m) {
     m->ret_map_gen = 1uLL;
     m->ret_active_arena = 0u;
     m->ret_bias_px = 0.0f;
-    m->ret_atlas_epoch = 1uLL;
+    atomic_store_explicit(&m->ret_atlas_epoch, 1uLL, memory_order_release);
     m->ret_cache_epoch = 0uLL;
     m->ret_have_clip_sig = false;
     return m->ret_map && m->ret_prev_meta && m->ret_cur_meta && m->ret_plan
@@ -5110,16 +5110,17 @@ static int ret_try_shape(UiMetal *m,
     uint64_t clip_sig = ret_clip_hash(clips, fb_cn);
     bool clear = false;
     if (!m->ret_have_clip_sig || m->ret_clip_sig != clip_sig || !ret_f32_bits_eq(m->ret_scale, m->scale)) clear = true;
-    if (m->ret_cache_epoch != m->ret_atlas_epoch) clear = true;
+    uint64_t atlas_epoch = atomic_load_explicit(&m->ret_atlas_epoch, memory_order_acquire);
+    if (m->ret_cache_epoch != atlas_epoch) clear = true;
     if (clear) {
         ret_clear_cache(m);
         m->ret_clip_sig = clip_sig;
         m->ret_have_clip_sig = true;
         m->ret_scale = m->scale;
-        m->ret_cache_epoch = m->ret_atlas_epoch;
+        m->ret_cache_epoch = atlas_epoch;
     }
     ret_prepare_arena(m);
-    uint64_t epoch_start = m->ret_atlas_epoch;
+    uint64_t epoch_start = atlas_epoch;
     uint32_t gn_before = *out_glyph_count;
     uint32_t cn_before = *out_clip_count;
     uint64_t dropped_before = m->frame_dropped_glyphs;
@@ -5224,7 +5225,7 @@ static int ret_try_shape(UiMetal *m,
             return -1;
         }
     }
-    if (m->ret_atlas_epoch != epoch_start) {
+    if (atomic_load_explicit(&m->ret_atlas_epoch, memory_order_acquire) != epoch_start) {
         *out_glyph_count = gn_before;
         *out_clip_count = cn_before;
         m->frame_dropped_glyphs = dropped_before;
