@@ -2,232 +2,156 @@
 // and `start()` embedding options (`wasm`, `open`, `wheel`).
 // Run directly with `bun pkg/ui/web/js/embed_test.js` (also imported by `replay.js`).
 import assert from 'node:assert/strict'
-import { ABI_VERSION, EV, HEADER } from './abi.js'
-import { openWindow } from './window.js'
+import vm from 'node:vm'
+import { EV } from './abi.js'
+import { isWasmSource, openWindow } from './window.js'
 import { ensureLiveRegions, start } from './host.js'
+import { emitEvent, makeFakeWasm, makeMockDom } from './test_fixtures.js'
 
-// Minimal valid zero-import Wasm module: magic + version 1.
 const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
-
-// Minimal valid Wasm module declaring one function import `env.f : () -> ()`.
 const IMPORT_WASM = new Uint8Array([
   0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
   0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
   0x02, 0x09, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x01, 0x66, 0x00, 0x00,
 ])
+const foreignModule = bytes => vm.runInNewContext(`new WebAssembly.Module(new Uint8Array([${bytes.join(',')}]))`)
+const foreignBuffer = () => vm.runInNewContext('new ArrayBuffer(8)')
+const foreignView = () => vm.runInNewContext('new Uint8Array(8)')
 
-function makeExports(overrides = {}) {
-  const memory = new WebAssembly.Memory({ initial: 2 })
-  let bump = 256
-  const calls = { opens: [], closes: [], steps: [] }
-  const exports = {
-    memory,
-    open_surface(w, h, r) { calls.opens.push(['default', w, h, r]); return 1n },
-    open_demo(id, w, h, r) { calls.opens.push(['demo', id, w, h, r]); return 7n },
-    close_surface(h) { calls.closes.push(h); return 1 },
-    blood_alloc(n) { const p = bump; bump += (n + 15) & ~15; return p },
-    blood_free() {},
-    step_surface(h, _now, kind, _mods, a, b, hdrPtr) {
-      calls.steps.push({ h, kind, a, b })
-      const dv = new DataView(memory.buffer, hdrPtr, 128)
-      for (let i = 0; i < 128; i += 4) dv.setUint32(i, 0, true)
-      dv.setUint32(HEADER.abi, ABI_VERSION, true)
-      return 1
-    },
-    ...overrides,
-  }
-  return { exports, calls }
-}
-
-function makeFakeDoc() {
-  const byId = new Map()
-  const makeCtx = () => new Proxy({}, { get: () => () => {} })
-  const makeEl = (tag) => {
-    const attrs = new Map()
-    const classes = new Set()
-    const listeners = new Map()
-    let idVal = ''
-    const el = {
-      tagName: tag.toUpperCase(),
-      style: {},
-      dataset: {},
-      children: [],
-      parentNode: null,
-      isConnected: false,
-      clientWidth: 320,
-      clientHeight: 120,
-      width: 320,
-      height: 120,
-      get id() { return idVal },
-      set id(v) {
-        if (idVal && byId.get(idVal) === el) byId.delete(idVal)
-        idVal = String(v)
-        if (idVal && el.isConnected) byId.set(idVal, el)
-      },
-      classList: {
-        add: c => classes.add(c),
-        remove: c => classes.delete(c),
-        contains: c => classes.has(c),
-        toggle: (c, force) => {
-          const on = force === undefined ? !classes.has(c) : !!force
-          if (on) classes.add(c); else classes.delete(c)
-          return on
-        },
-      },
-      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
-      setAttribute: (k, v) => attrs.set(k, String(v)),
-      removeAttribute: k => attrs.delete(k),
-      getContext: () => makeCtx(),
-      getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 120 }),
-      contains(node) {
-        for (let cur = node; cur; cur = cur.parentNode) if (cur === el) return true
-        return false
-      },
-      insertBefore(node, ref) {
-        if (node.parentNode) node.remove()
-        const idx = ref ? el.children.indexOf(ref) : -1
-        if (idx >= 0) el.children.splice(idx, 0, node)
-        else el.children.push(node)
-        node.parentNode = el
-        node.isConnected = true
-        if (node.id) byId.set(node.id, node)
-        return node
-      },
-      appendChild(node) { return el.insertBefore(node, null) },
-      cloneNode() {
-        const c = makeEl(tag)
-        if (idVal) c.id = idVal
-        for (const [k, v] of attrs) c.setAttribute(k, v)
-        return c
-      },
-      replaceWith(next) {
-        if (!el.parentNode) return
-        const p = el.parentNode
-        const idx = p.children.indexOf(el)
-        el.remove()
-        p.insertBefore(next, p.children[idx] ?? null)
-      },
-      focus() { doc.activeElement = el },
-      blur() { if (doc.activeElement === el) doc.activeElement = body },
-      get nextSibling() {
-        if (!el.parentNode) return null
-        const idx = el.parentNode.children.indexOf(el)
-        return idx >= 0 ? (el.parentNode.children[idx + 1] ?? null) : null
-      },
-      get firstChild() { return el.children[0] ?? null },
-      querySelectorAll(sel) {
-        const want = sel.toUpperCase()
-        const out = []
-        const walk = n => { for (const ch of n.children) { if (ch.tagName === want) out.push(ch); walk(ch) } }
-        walk(el)
-        return out
-      },
-      setPointerCapture() {},
-      releasePointerCapture() {},
-      hasPointerCapture() { return false },
-      matches() { return false },
-      remove() {
-        if (el.parentNode) {
-          const idx = el.parentNode.children.indexOf(el)
-          if (idx >= 0) el.parentNode.children.splice(idx, 1)
-          el.parentNode = null
-        }
-        el.isConnected = false
-        if (idVal && byId.get(idVal) === el) byId.delete(idVal)
-      },
-      addEventListener(type, fn, opts) {
-        const list = listeners.get(type) ?? []
-        list.push({ fn, opts })
-        listeners.set(type, list)
-      },
-      removeEventListener(type, fn) {
-        const list = listeners.get(type)
-        if (list) listeners.set(type, list.filter(x => x.fn !== fn))
-      },
-      listeners,
-      emit(type, evt) {
-        for (const { fn } of [...(listeners.get(type) ?? [])]) fn(evt)
-      },
-    }
-    return el
-  }
-  const head = makeEl('head'); head.isConnected = true
-  const body = makeEl('body'); body.isConnected = true
-  const doc = {
-    head,
-    body,
-    documentElement: body,
-    activeElement: body,
-    createElement: makeEl,
-    getElementById: id => byId.get(id) ?? null,
-  }
+function makeDoc() {
+  const { doc, root, makeEl } = makeMockDom()
+  const head = makeEl('head')
+  const body = makeEl('body')
+  root.appendChild(head)
+  root.appendChild(body)
+  doc.head = head
+  doc.body = body
+  doc.documentElement = root
+  doc.activeElement = body
   return { doc, body, makeEl }
 }
 
-// 1. openWindow accepts a precompiled WebAssembly.Module, checks imports before instantiate,
-//    and invokes opts.open inside callExport (and rejects non-function opts.open).
+function makeDemoWasm(overrides = {}) {
+  const opens = []
+  const closes = []
+  const fake = makeFakeWasm({
+    open_surface(w, h, r) { opens.push(['default', w, h, r]); return 1n },
+    open_demo(id, w, h, r) { opens.push(['demo', id, w, h, r]); return 7n },
+    close_surface(h) { closes.push(h); return 1 },
+    ...overrides,
+  })
+  return { fake, opens, closes }
+}
+
+// 1. openWindow & isWasmSource handle same- and foreign-realm Modules/BufferSources, check
+//    imports before instantiate, enforce synchronous handles, and format opts.open traps.
 {
   const mod = new WebAssembly.Module(EMPTY_WASM)
-  const badMod = new WebAssembly.Module(IMPORT_WASM)
+  const fMod = foreignModule(EMPTY_WASM)
+  const fBadMod = foreignModule(IMPORT_WASM)
+  const fAb = foreignBuffer()
+  const fU8 = foreignView()
+  assert.equal(fMod instanceof WebAssembly.Module, false)
+  assert.equal(fAb instanceof ArrayBuffer, false)
+  assert.equal(isWasmSource(mod), true)
+  assert.equal(isWasmSource(fMod), true)
+  assert.equal(isWasmSource(fAb), true)
+  assert.equal(isWasmSource(fU8), true)
+  assert.equal(isWasmSource({}), false)
+  assert.equal(isWasmSource('surface.wasm'), false)
+
   const origInst = WebAssembly.instantiate
   let instCalls = 0
   const seen = []
-  const fake = makeExports()
-  WebAssembly.instantiate = async (src, imports) => {
+  const { fake, opens, closes } = makeDemoWasm()
+  let activeExports = fake.exports
+  WebAssembly.instantiate = async src => {
     instCalls++
-    seen.push([src, imports])
-    return { exports: fake.exports }
+    seen.push(src)
+    return { exports: activeExports }
   }
   try {
     await assert.rejects(() => openWindow(mod, 100, 50, false, { open: 42 }), TypeError)
+    await assert.rejects(() => openWindow(new WebAssembly.Module(IMPORT_WASM), 100, 50, false), /Unexpected imports/)
+    await assert.rejects(() => openWindow(fBadMod, 100, 50, false), /Unexpected imports/)
     assert.equal(instCalls, 0)
 
-    await assert.rejects(() => openWindow(badMod, 100, 50, false), /Unexpected imports/)
-    assert.equal(instCalls, 0)
-
-    const win = await openWindow(mod, 240, 80, true, {
+    const win = await openWindow(fMod, 240, 80, true, {
       open: (e, w, h, r) => e.open_demo(3, w, h, r),
     })
     assert.equal(instCalls, 1)
-    assert.equal(seen[0][0], mod)
-    assert.deepEqual(fake.calls.opens, [['demo', 3, 240, 80, 1]])
+    assert.equal(seen[0], fMod)
+    assert.deepEqual(opens, [['demo', 3, 240, 80, 1]])
     win.step(1)
-    assert.equal(fake.calls.steps[0].h, 7n)
+    assert.equal(fake.calls.steps[0].handle, 7n)
     win.close()
-    assert.deepEqual(fake.calls.closes, [7n])
+    assert.deepEqual(closes, [7n])
 
-    // Custom opts.open returning 0n rejects cleanly; throwing RuntimeError formats trap.
+    // 0n and async (Promise-returning) openers reject without allocating.
+    await assert.rejects(() => openWindow(mod, 100, 50, false, { open: () => 0n }), /Failed to open window/)
+    await assert.rejects(() => openWindow(mod, 100, 50, false, { open: async () => 1n }), TypeError)
+
+    // RuntimeError from opts.open runs through callExport and decodes __blood_last_trap_ptr.
+    const trapFake = makeFakeWasm({
+      __blood_last_trap_ptr() { return 64 },
+      open_demo() {
+        const dv = new DataView(trapFake.memory.buffer)
+        const name = new TextEncoder().encode('open_demo')
+        new Uint8Array(trapFake.memory.buffer, 128, name.length).set(name)
+        dv.setUint32(64, 6, true)
+        dv.setUint32(68, 19, true)
+        dv.setUint32(72, 128, true)
+        dv.setUint32(76, name.length, true)
+        throw new WebAssembly.RuntimeError('unreachable')
+      },
+    })
+    activeExports = trapFake.exports
     await assert.rejects(
-      () => openWindow(mod, 100, 50, false, { open: () => 0n }),
-      /Failed to open window/,
-    )
-    const trap = new WebAssembly.RuntimeError('boom')
-    await assert.rejects(
-      () => openWindow(mod, 100, 50, false, { open: () => { throw trap } }),
-      /boom/,
+      () => openWindow(mod, 100, 50, false, { open: e => e.open_demo() }),
+      /Blood Wasm trap kind=6 expr=19 in open_demo/,
     )
   } finally {
     WebAssembly.instantiate = origInst
   }
 }
 
-// 2. ensureLiveRegions is refcounted per document, idempotent on release, spares host-owned
-//    and host-replaced nodes, and rolls back on partial mount failure.
+// 2. ensureLiveRegions anchors in surface.ownerDocument.body (surviving wrapper removal),
+//    keys by ownerDocument (not ambient global document), is refcounted/idempotent, spares
+//    host-owned and host-replaced nodes, and rolls back on partial mount failure.
 {
   const origDoc = globalThis.document
-  const { doc, body, makeEl } = makeFakeDoc()
-  const s1 = makeEl('div'); const s2 = makeEl('div')
-  body.appendChild(s1); body.appendChild(s2)
+  const { doc, body, makeEl } = makeDoc()
+  const w1 = makeEl('div'); const s1 = makeEl('div'); w1.appendChild(s1); body.appendChild(w1)
+  const w2 = makeEl('div'); const s2 = makeEl('div'); w2.appendChild(s2); body.appendChild(w2)
   globalThis.document = doc
   try {
     const r1 = ensureLiveRegions(s1)
     const r2 = ensureLiveRegions(s2)
     assert.equal(r1.polite, r2.polite)
     assert.equal(r1.assertive, r2.assertive)
+    assert.equal(r1.polite.parentNode, body)
+    assert.equal(r1.assertive.parentNode, body)
+
+    // Releasing r1 (twice) and removing s1's wrapper leaves shared regions connected for s2.
     r1.release()
-    r1.release() // idempotent: must not drop r2's ref
-    assert.equal(doc.getElementById('blood-ui-live-polite'), r1.polite)
-    assert.equal(doc.getElementById('blood-ui-live-assertive'), r1.assertive)
+    r1.release()
+    w1.remove()
+    assert.equal(r2.polite.isConnected, true)
+    assert.equal(r2.assertive.isConnected, true)
+    assert.equal(doc.getElementById('blood-ui-live-polite'), r2.polite)
+    assert.equal(doc.getElementById('blood-ui-live-assertive'), r2.assertive)
+
+    // A surface from another document mounts into its own ownerDocument, not ambient document.
+    const frame = makeDoc()
+    const fs = frame.makeEl('div'); frame.body.appendChild(fs)
+    const rf = ensureLiveRegions(fs)
+    assert.notEqual(rf.polite, r2.polite)
+    assert.equal(rf.polite.parentNode, frame.body)
+    assert.equal(frame.doc.getElementById('blood-ui-live-polite'), rf.polite)
+    rf.release()
+    assert.equal(frame.doc.getElementById('blood-ui-live-polite'), null)
+    assert.equal(doc.getElementById('blood-ui-live-polite'), r2.polite)
+
     // Release tolerates unset global document.
     globalThis.document = undefined
     r2.release()
@@ -236,9 +160,9 @@ function makeFakeDoc() {
 
     // Host-owned polite region stays after release; owned assertive region is removed.
     globalThis.document = doc
-    const hostPolite = makeEl('div'); hostPolite.id = 'blood-ui-live-polite'
+    const hostPolite = makeEl('div', 'blood-ui-live-polite')
     body.appendChild(hostPolite)
-    const r3 = ensureLiveRegions(s1)
+    const r3 = ensureLiveRegions(s2)
     assert.equal(r3.polite, hostPolite)
     r3.release()
     assert.equal(doc.getElementById('blood-ui-live-polite'), hostPolite)
@@ -246,9 +170,9 @@ function makeFakeDoc() {
     hostPolite.remove()
 
     // Host replacing an owned node before a second mount clears ownership of the replacement.
-    const r4 = ensureLiveRegions(s1)
+    const r4 = ensureLiveRegions(s2)
     r4.polite.remove()
-    const replacement = makeEl('div'); replacement.id = 'blood-ui-live-polite'
+    const replacement = makeEl('div', 'blood-ui-live-polite')
     body.appendChild(replacement)
     const r5 = ensureLiveRegions(s2)
     r4.release(); r5.release()
@@ -263,41 +187,48 @@ function makeFakeDoc() {
       if (++n === 2) throw Error('create failed')
       return origCreate(tag)
     }
-    assert.throws(() => ensureLiveRegions(s1), /create failed/)
+    assert.throws(() => ensureLiveRegions(s2), /create failed/)
     doc.createElement = origCreate
     assert.equal(doc.getElementById('blood-ui-live-polite'), null)
-    const r6 = ensureLiveRegions(s1)
-    r6.release()
+    ensureLiveRegions(s2).release()
     assert.equal(doc.getElementById('blood-ui-live-polite'), null)
   } finally {
     globalThis.document = origDoc
   }
 }
 
-// 3. start() validates options before mutating DOM, forwards wasm (Module/URL) and open,
-//    and honors wheel modes ('none', 'focused', 'auto') and data-wheel.
+// 3. start() validates options before mutating DOM, forwards wasm (incl. foreign-realm Module,
+//    foreign-realm ArrayBuffer, and URL string) and open, and honors wheel modes & data-wheel.
 {
   const mod = new WebAssembly.Module(EMPTY_WASM)
+  const fMod = foreignModule(EMPTY_WASM)
+  const fAb = foreignBuffer()
   const keys = ['document', 'window', 'navigator', 'fetch', 'matchMedia', 'requestAnimationFrame', 'cancelAnimationFrame', 'ResizeObserver', 'devicePixelRatio']
   const saved = Object.fromEntries(keys.map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]))
   const origInst = WebAssembly.instantiate
   const setG = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true })
 
-  async function withHost(dataset, opts, fn) {
-    const { doc, body, makeEl } = makeFakeDoc()
-    const surface = makeEl('div'); surface.id = 'surface'
+  function mountSurface(dataset = {}) {
+    const { doc, body, makeEl } = makeDoc()
+    const surface = makeEl('div', 'surface')
+    surface.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 120 })
     Object.assign(surface.dataset, dataset)
-    const back = makeEl('canvas'); back.id = 'back'
-    const labels = makeEl('canvas'); labels.id = 'labels'
-    const access = makeEl('div'); access.id = 'access'
-    const btn = makeEl('button'); access.appendChild(btn)
-    surface.appendChild(back); surface.appendChild(labels); surface.appendChild(access)
+    const access = makeEl('div', 'access')
+    const btn = makeEl('button')
+    access.appendChild(btn)
+    surface.appendChild(makeEl('canvas', 'back'))
+    surface.appendChild(makeEl('canvas', 'labels'))
+    surface.appendChild(access)
     body.appendChild(surface)
-    const win = makeEl('window')
+    return { doc, body, makeEl, surface, btn }
+  }
+
+  async function withHost(dataset, opts, fn) {
+    const env = mountSurface(dataset)
     const fetches = []
-    const fake = makeExports()
-    setG('document', doc)
-    setG('window', win)
+    const demo = makeDemoWasm()
+    setG('document', env.doc)
+    setG('window', env.makeEl('window'))
     setG('navigator', {})
     setG('devicePixelRatio', 1)
     setG('matchMedia', () => ({ matches: false }))
@@ -309,26 +240,20 @@ function makeFakeDoc() {
       return { ok: true, arrayBuffer: async () => EMPTY_WASM.buffer.slice(0) }
     })
     WebAssembly.instantiate = async src => (
-      src instanceof WebAssembly.Module
-        ? { exports: fake.exports }
-        : { module: mod, instance: { exports: fake.exports } }
+      src === mod || src === fMod
+        ? { exports: demo.fake.exports }
+        : { module: mod, instance: { exports: demo.fake.exports } }
     )
     const stop = await start(opts)
     try {
-      await fn({ doc, body, surface, btn, fetches, fake })
+      await fn({ ...env, fetches, ...demo })
     } finally {
       stop()
     }
   }
 
   try {
-    // Invalid opts reject before creating overlays or live regions.
-    const { doc, body, makeEl } = makeFakeDoc()
-    const surface = makeEl('div'); surface.id = 'surface'
-    for (const [tag, id] of [['canvas', 'back'], ['canvas', 'labels'], ['div', 'access']]) {
-      const n = makeEl(tag); n.id = id; surface.appendChild(n)
-    }
-    body.appendChild(surface)
+    const { doc } = mountSurface()
     setG('document', doc)
     await assert.rejects(() => start({ wheel: 'bogus' }), RangeError)
     await assert.rejects(() => start({ open: 'nope' }), TypeError)
@@ -336,39 +261,41 @@ function makeFakeDoc() {
     assert.equal(doc.getElementById('overlay'), null)
     assert.equal(doc.getElementById('blood-ui-live-polite'), null)
 
-    // Precompiled Module skips fetch; opts.open receives exports; wheel: 'none' omits listener.
-    await withHost({}, { wasm: mod, open: (e, w, h, r) => e.open_demo(9, w, h, r), wheel: 'none' }, ({ surface, fetches, fake }) => {
+    // Foreign-realm Module skips fetch; opts.open receives exports; wheel: 'none' omits listener.
+    await withHost({}, { wasm: fMod, open: (e, w, h, r) => e.open_demo(9, w, h, r), wheel: 'none' }, ({ surface, fetches, opens }) => {
       assert.deepEqual(fetches, [])
-      assert.deepEqual(fake.calls.opens, [['demo', 9, 320, 120, 0]])
-      assert.equal((surface.listeners.get('wheel') ?? []).length, 0)
+      assert.deepEqual(opens, [['demo', 9, 200, 120, 0]])
+      assert.equal(surface.listeners.get('wheel')?.size ?? 0, 0)
     })
 
-    // data-wheel="none" omits listener; custom URL string fetches that URL.
-    await withHost({ wheel: 'none' }, { wasm: 'custom/demo.wasm' }, ({ surface, fetches }) => {
-      assert.deepEqual(fetches, ['custom/demo.wasm'])
-      assert.equal((surface.listeners.get('wheel') ?? []).length, 0)
+    // Foreign-realm ArrayBuffer skips fetch; URL object and string fetch their target; data-wheel works.
+    await withHost({ wheel: 'none' }, { wasm: fAb }, ({ surface, fetches }) => {
+      assert.deepEqual(fetches, [])
+      assert.equal(surface.listeners.get('wheel')?.size ?? 0, 0)
+    })
+    await withHost({ wheel: 'none' }, { wasm: new URL('https://example.invalid/demo.wasm') }, ({ fetches }) => {
+      assert.deepEqual(fetches, ['https://example.invalid/demo.wasm'])
     })
 
-    // wheel: 'focused' ignores wheel while focus is outside and dispatches when focused inside.
+    // wheel: 'focused' ignores wheel while unfocused and dispatches when focus is inside.
     await withHost({}, { wasm: mod, wheel: 'focused', captureScroll: true }, ({ doc, body, surface, btn, fake }) => {
-      assert.equal((surface.listeners.get('wheel') ?? []).length, 1)
-      const scrollCount = () => fake.calls.steps.filter(s => s.kind === EV.scroll).length
-      const wheelEvt = () => ({ clientX: 10, clientY: 10, deltaX: 0, deltaY: 20, deltaMode: 0, defaultPrevented: false, prevented: false, preventDefault() { this.prevented = true } })
+      assert.equal(surface.listeners.get('wheel')?.size ?? 0, 1)
+      const scrolls = () => fake.calls.steps.filter(s => s.kind === EV.scroll).length
+      const mkEvt = () => ({ clientX: 10, clientY: 10, deltaX: 0, deltaY: 20, deltaMode: 0, defaultPrevented: false, prevented: false, preventDefault() { this.prevented = true } })
       doc.activeElement = body
-      const e1 = wheelEvt(); surface.emit('wheel', e1)
-      assert.equal(scrollCount(), 0)
+      const e1 = mkEvt(); emitEvent(surface, 'wheel', e1)
+      assert.equal(scrolls(), 0)
       assert.equal(e1.prevented, false)
       doc.activeElement = btn
-      const e2 = wheelEvt(); surface.emit('wheel', e2)
-      assert.equal(scrollCount(), 1)
+      const e2 = mkEvt(); emitEvent(surface, 'wheel', e2)
+      assert.equal(scrolls(), 1)
       assert.equal(e2.prevented, true)
     })
 
-    // Default wheel: 'auto' dispatches even when focus is on body (and opts.wheel overrides data-wheel).
+    // opts.wheel: 'auto' overrides data-wheel="none" and dispatches when focus is on body.
     await withHost({ wheel: 'none' }, { wasm: mod, wheel: 'auto' }, ({ doc, body, surface, fake }) => {
       doc.activeElement = body
-      const e = { clientX: 10, clientY: 10, deltaX: 0, deltaY: 20, deltaMode: 0, defaultPrevented: false, preventDefault() {} }
-      surface.emit('wheel', e)
+      emitEvent(surface, 'wheel', { clientX: 10, clientY: 10, deltaX: 0, deltaY: 20, deltaMode: 0, defaultPrevented: false, preventDefault() {} })
       assert.equal(fake.calls.steps.filter(s => s.kind === EV.scroll).length, 1)
     })
   } finally {

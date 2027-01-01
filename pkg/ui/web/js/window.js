@@ -37,17 +37,41 @@ function toBasisU64(basis, fallback) {
 // The control names, ordering, values and clipped positions all come from Blood.
 // Every plane buffer grows lazily on demand via `blood_alloc` / `blood_free` so no
 // fixed item cap exists and unused planes allocate nothing.
-// `source` may be a `BufferSource` or a precompiled `WebAssembly.Module` (checked for zero
-// imports before instantiation so callers can compile once across multiple surfaces).
-// `opts.open(exports, width, height, reducedFlag)` overrides `exports.open_surface`.
+// Captured at load time for realm-independent brand checks (e.g. a `WebAssembly.Module` or
+// `ArrayBuffer` compiled in a same-origin parent/iframe realm where `instanceof` is false).
+const nativeModuleImports = typeof WebAssembly !== 'undefined' ? WebAssembly.Module.imports : null
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get ?? null
+
+function readWasmModuleImports(value) {
+  if (!value || typeof value !== 'object' || !nativeModuleImports) return null
+  try { return nativeModuleImports(value) } catch { return null }
+}
+
+function isBufferSource(value) {
+  if (!value || typeof value !== 'object') return false
+  if (ArrayBuffer.isView(value)) return true
+  if (!arrayBufferByteLength) return false
+  try { arrayBufferByteLength.call(value); return true } catch { return false }
+}
+
+// Realm-independent check for a `WebAssembly.Module` or `BufferSource` accepted by `openWindow`.
+export function isWasmSource(value) {
+  return isBufferSource(value) || readWasmModuleImports(value) !== null
+}
+
+// `source` may be a `BufferSource` or a precompiled `WebAssembly.Module` (including from another
+// same-origin realm; checked for zero imports before instantiation).
+// `opts.open(exports, width, height, reducedFlag)` overrides `exports.open_surface` and must
+// synchronously return a non-zero `bigint` or `number` surface handle (not a `Promise`).
 export async function openWindow(source, width, height, reduced, opts = {}) {
   const openFn = opts?.open
   if (openFn !== undefined && typeof openFn !== 'function') {
     throw TypeError('openWindow opts.open must be a function')
   }
+  const modImports = isBufferSource(source) ? null : readWasmModuleImports(source)
   let instance
-  if (source instanceof WebAssembly.Module) {
-    if (WebAssembly.Module.imports(source).length) throw Error('Unexpected imports')
+  if (modImports !== null) {
+    if (modImports.length) throw Error('Unexpected imports')
     instance = await WebAssembly.instantiate(source, {})
   } else {
     const res = await WebAssembly.instantiate(source, {})
@@ -136,6 +160,9 @@ export async function openWindow(source, width, height, reduced, opts = {}) {
   const reducedFlag = reduced ? 1 : 0
   const handle = callExport(() => openFn ? openFn(e, width, height, reducedFlag) : e.open_surface(width, height, reducedFlag))
   if (!handle) throw Error('Failed to open window')
+  if (typeof handle !== 'bigint' && typeof handle !== 'number') {
+    throw TypeError('openWindow opts.open must synchronously return a bigint or number handle')
+  }
 
   let headerPtr
   try {

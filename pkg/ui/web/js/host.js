@@ -2,7 +2,7 @@ import { EV, WHEEL_PHASE, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRI
 import { bindEditor } from './editor.js'
 import { bindVisualViewport } from './viewport.js'
 import { createTouchScroller } from './touch.js'
-import { openWindow } from './window.js'
+import { isWasmSource, openWindow } from './window.js'
 import { load, renderer } from './render.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
@@ -123,16 +123,20 @@ function applySrOnlyStyle(el) {
 
 const liveRegionState = new WeakMap()
 
-// Pre-mounts polite/assertive live regions as siblings before `surface` (outside `#access` and
-// `#access-overlay`) so modal `inert` masking never silences announcements and `surface.children`
-// ordering stays unchanged. Refcounted per document like `ensureHostStyle` so tearing down one
-// surface keeps shared regions mounted for remaining surfaces and spares host-owned nodes.
+// Pre-mounts polite/assertive live regions in a stable container of `surface.ownerDocument`
+// (`doc.body`, else `doc.documentElement`, else `surface.parentNode`), outside `#access`,
+// `#access-overlay`, and removable per-surface wrappers so modal `inert` masking or removing one
+// surface's wrapper never silences remaining surfaces and `surface.children` stays unchanged.
+// Refcounted per owning document like `ensureHostStyle`, sparing host-owned nodes.
 export function ensureLiveRegions(surface) {
   const parent = surface?.parentNode
-  if (typeof document === 'undefined' || !parent) {
+  const doc = surface?.ownerDocument ?? (typeof document !== 'undefined' ? document : null)
+  if (!doc || !parent) {
     return { polite: null, assertive: null, release: () => {} }
   }
-  const doc = document
+  const usable = node => !!node && node !== surface && !surface.contains?.(node)
+  const container = usable(doc.body) ? doc.body : usable(doc.documentElement) ? doc.documentElement : parent
+  const anchor = container === parent ? surface : (container.firstChild ?? null)
   let state = liveRegionState.get(doc)
   if (!state) {
     state = { refs: 0, owned: new Map() }
@@ -154,7 +158,7 @@ export function ensureLiveRegions(surface) {
     if (node.classList && !node.classList.contains('blood-ui-sr-only')) node.classList.add('blood-ui-sr-only')
     if (node.getAttribute?.('aria-live') == null) node.setAttribute?.('aria-live', politeness)
     if (node.getAttribute?.('aria-atomic') == null) node.setAttribute?.('aria-atomic', 'true')
-    if ((isNew || !node.parentNode) && node.parentNode !== parent) parent.insertBefore(node, surface)
+    if ((isNew || !node.parentNode) && node.parentNode !== container) container.insertBefore(node, anchor)
     return node
   }
   let polite, assertive
@@ -227,6 +231,11 @@ export function createAnnouncer(politeEl, assertiveEl) {
 }
 
 const encoder = new TextEncoder()
+const urlHrefGetter = typeof URL !== 'undefined' ? (Object.getOwnPropertyDescriptor(URL.prototype, 'href')?.get ?? null) : null
+const isUrlObject = v => {
+  if (!v || typeof v !== 'object' || !urlHrefGetter) return false
+  try { urlHrefGetter.call(v); return true } catch { return false }
+}
 
 const ev = { resize: EV.resize, move: EV.move, down: EV.down, up: EV.up, scroll: EV.scroll, key: EV.key, cancel: EV.blur, access: EV.a11yAction }
 const press = A11Y_ACT.press, focus = A11Y_ACT.focus
@@ -958,13 +967,8 @@ export async function start(opts = {}) {
     throw TypeError('start opts.open must be a function')
   }
   const wasmOpt = opts?.wasm !== undefined ? opts.wasm : 'surface.wasm'
-  const isWasmUrl = typeof wasmOpt === 'string' || (typeof URL !== 'undefined' && wasmOpt instanceof URL)
-  const isWasmSource = !isWasmUrl && (
-    (typeof WebAssembly !== 'undefined' && wasmOpt instanceof WebAssembly.Module)
-    || wasmOpt instanceof ArrayBuffer
-    || ArrayBuffer.isView(wasmOpt)
-  )
-  if (!isWasmUrl && !isWasmSource) {
+  const isWasmUrl = typeof wasmOpt === 'string' || isUrlObject(wasmOpt)
+  if (!isWasmUrl && !isWasmSource(wasmOpt)) {
     throw TypeError('start opts.wasm must be a URL, string, BufferSource, or WebAssembly.Module')
   }
   const fixedHeight = surface.dataset.height && surface.dataset.height !== 'auto'
