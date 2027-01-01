@@ -38,4 +38,4 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 - `win-release-readme.md`, `win-release-smoke.sh`, `win-release-targets.tsv` — Windows release packaging and smoke tests
 - `stage-compiler-share-test.sh` — offline checks for release metadata parity, `build-linux-compiler-release.sh` PGO controls, and workflow snippets (`share/` staging lives in `blood-dev stage-compiler-share`)
 - `check-packaged-std.sh`, `smoke-linux-compiler-release.sh` - release smoke checks (the real-package gate lives in `blood-dev ci smoke-real-pkg`)
-- `dev-x64-oracle.sh`, `query-arm64-test.sh` - development backend and incremental query oracles
+- `dev-x64-oracle.sh` - development backend oracle (the arm64 query gate lives in `blood-dev ci query-arm64-test`)
