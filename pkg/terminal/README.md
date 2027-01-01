@@ -25,8 +25,9 @@ VT restoration (zero Windows C).
 | Streaming input decoder | `input.blood`, `input/escape.blood`, `input/replies.blood`, `input/stream.blood` | `Event`, `Event.types`, `Event.printable_scalar`, `Event.at_us_key`, `KeyBind`, `Event.binding`, `InputMode`, `InputForm`, `RawProtocol`, `ResetMode`, `Decoder`, `Decoder.Options`, `decoder`, `next_event`, `next_event_at`, `decoder_deadline`, `decoder_expire`, `decoder_compact`, `InputStream`, `input_stream`, `decode`, `decode_host_report`, `note_host_resize`, `compact_input`, `write_probe`, `write_kitty_keyboard` |
 | Host and cross-thread wake | `host.blood`, `wake.blood`, `win_console.blood` | `Host`, `HostOptions`, `Winsize`, `Modes`, `Host.open`, `host_open_fds`, `Host.read`, `Host.read_from`, `Host.write`, `Host.apply`, `Host.size`, `Host.close`, `Host.set_inline_rows`, `Host.set_cursor_shape`, `Host.set_cursor_color`, `Host.set_progress`, `clip_seq`, `RunOptions`, `run_options`, `StepClock`, `WakeChannel`, `Waker` |
 
-`scroll.blood` runs row-hash scroll-band detection inside `diff` (skipped when fewer than 3 rows
-changed) so single-row list scrolls move the band instead of rewriting every row. Package working
+`scroll.blood` runs row-hash scroll-band detection inside `diff` when `Encoder.hard_scroll` is
+enabled (disabled by `encoder_inline`), at least 3 rows exist and changed, and scrolling is cheaper
+than repainting, so list scrolls can move the band instead of rewriting every row. Package working
 notes and mode-pairing invariants live in [`AGENTS.md`](AGENTS.md); unit and conformance suites
 live in `*_tests.blood`.
 
@@ -75,9 +76,14 @@ Note that `cell_text`, `cell_width`, and `cell_style` carry `requires col < g.co
   (`TermWakeCtlSys`, `std.os.Libc`), hand `ch.waker()` (`Waker`, needing only the `shareable`
   `TermWakeSys`) to background workers, push work to a `std.sync.Channel` before calling
   `Waker.wake()`, and drain after `WakeChannel.wait` or `WakeChannel.wait_host` returns. When
-  `wait_host` returns `WAIT_RESIZE`, the resize notification has already been drained, so query
-  `h.size()` directly rather than expecting `Host.read` to rediscover it. Close with
-  `WakeChannel.close(move ch)`. Unsupported targets such as Wasm return `-ENOSYS`.
+  `wait_host` returns `WAIT_RESIZE` (or `WAIT_RESIZE | WAIT_RESUMED` on POSIX `SIGCONT`), those
+  notifications have already been drained and `Host.read` will not rediscover them: query `h.size()`
+  and call `Screen.fit` when both dimensions are non-zero, and whenever `WAIT_RESUMED` is set (even
+  at an unchanged or zero size), also call `redraw(mut u.grid, mut u.enc)` and
+  `u.enc.note_resume()`, set `u.drawn = .None`, and call `inline_area(mut u.enc, u.rows.to_u64())`
+  when `u.inline != 0` so the next `Screen.present` repaints a cleared alternate screen or
+  re-reserves the inline area. Close with `WakeChannel.close(move ch)`. Unsupported targets such as
+  Wasm return `-ENOSYS`.
 
 ## Input decoding and untrusted text
 
@@ -90,9 +96,12 @@ Note that `cell_text`, `cell_width`, and `cell_style` carry `requires col < g.co
   associated text.
 - **Capability replies:** `Screen` applies incoming probe replies automatically. Standalone
   `Decoder` / `InputStream` callers should prefer `Caps.apply_decoded` (before compacting the input
-  buffer) for full framed-reply coverage (XTVERSION, DECRPM, XTGETTCAP, OSC 99/1337/7501,
-  DA1/Sixel, XTSMGRAPHICS, Kitty keyboard flags, CPR, and Kitty graphics APC; see also
-  `parse_kitty_apc_reply`). `Caps.apply_event` handles only the decoded-event subset (XTVERSION,
+  buffer) for framed-reply coverage (XTVERSION, DECRPM, XTGETTCAP, OSC 99/1337/7501, DA1/Sixel,
+  XTSMGRAPHICS, Kitty keyboard flags, CPR, and Kitty graphics APC; see also
+  `parse_kitty_apc_reply`); raise `Decoder.Options.max_string_bytes` above the 128-byte default (for
+  example to `4096`, since overflowed frames are rejected) and set `InputForm.expect_cpr = true`
+  while awaiting a CPR so non-private `CSI row ; col R` is marked as a CPR instead of being treated
+  as a key or rejected. `Caps.apply_event` handles only the decoded-event subset (XTVERSION,
   DECRPM, KittyFlags, Truecolor, and DA1, without raw build strings, raw OSC/APC replies, or DA1
   Sixel parameters), while `Caps.apply_reply_raw` expects one complete, already framed and
   caller-gated `ESC`-prefixed reply.
@@ -113,7 +122,7 @@ identity while keeping explicit overrides; `caps_from_remote_env()` (and
 
 | Variable | Effect |
 |---|---|
-| `TERM`, `COLORTERM` | Base color depth (`dumb` selects `Mono`; `truecolor`/`24bit`, `-direct`, or local `WT_SESSION` selects `Truecolor`; `256color` selects `C256`; otherwise `C16`) and terminal hints |
+| `TERM`, `COLORTERM` | Base color depth (`dumb` selects `Mono`; GNU screen caps at `C256` unless forced; else `truecolor`/`24bit`, `-direct`, or local `WT_SESSION` selects `Truecolor`; `256color` selects `C256`; otherwise `C16`) and terminal hints |
 | `NO_COLOR` | Non-empty selects `std.sys.ColorDepth.Mono` (empty does not disable color) |
 | `BLOOD_TERM_TRUECOLOR`, `OPENTUI_FORCE_TRUECOLOR` | When set to `1` or case-insensitive `true` (not `0`), forces `Truecolor` (including inside GNU screen, where `in_screen` otherwise caps at `C256`), still yielding to `NO_COLOR` and `TERM=dumb` |
 | `BLOOD_TERM_GLYPHS` | Overrides `Glyphs` (`octant`, `block`, or `ascii`, case-insensitive); otherwise `Ascii` for `TERM=dumb`, `Octant` for Ghostty, libghostty, Kitty, and WezTerm, else `Block` |
@@ -121,7 +130,7 @@ identity while keeping explicit overrides; `caps_from_remote_env()` (and
 | `FORCE_HYPERLINK`, `OPENTUI_FORCE_EXPLICIT_WIDTH` | Overrides OSC 8 hyperlink and explicit-width support |
 | `OPENTUI_GRAPHICS`, `OPENTUI_IMAGE_PROTOCOL` | Controls graphics disablement and `ImageProtocol` (`auto`, `kitty`, `sixel`, `blocks`) |
 | `OPENTUI_NOTIFICATIONS`, `OPENTUI_NOTIFICATION_PROTOCOL` | Overrides desktop notification support and `NotifyProto` |
-| `TMUX`, `STY`, `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID` | Multiplexer detection (`Mux`) |
+| `TMUX`, `STY`, `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID` | Multiplexer detection (`Mux`); when `remote = true`, `TMUX` and `ZELLIJ*` do not select `Mux.Tmux` or `Mux.Zellij`, though retained `TMUX` (and `ZELLIJ*` in `caps_from_env`) still keeps `TERM=screen*` from being classified as GNU screen when `STY` is unset, and `STY` still selects `Mux.Screen` |
 | `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `TERM_FEATURES`, `WT_SESSION`, `VHS_RECORD`, `VTE_VERSION`, `XTERM_VERSION`, `KONSOLE_VERSION`, `TERMUX_VERSION`, `ALACRITTY_SOCKET`, `ALACRITTY_LOG` | Local emulator identity and version hints (ignored when `remote = true`) |
 | `BLOOD_TERM_CLOCK` | Read by `run_options()`; `step` enables `RunOptions.step_clock` |
 
