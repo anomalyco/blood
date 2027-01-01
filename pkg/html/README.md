@@ -442,6 +442,7 @@ if tree.find_first(0, "textarea") is .Some(textarea_id) {
   closes stay inside their HTML5 scope boundaries (`li`/`dt`/`dd` stop at special containers,
   table tags stop at their enclosing `table`/`tr`/section boundary), so nested tables stay nested
   and `li` directly inside `menu`/`nav`/`section`/`td` stays nested rather than escaping.
+  End tags other than `</template>` never close elements outside the nearest open `table`.
   Per-frame scope masks keep implied closing O(1) when no target is open and amortized O(1) per
   popped frame. Void elements follow the shared WHATWG §13.1.2 `HTML_VOID_TAGS` list.
 - `script`, `style`, `iframe`, `xmp`, `noembed`, and `noframes` are raw text elements: their
