@@ -1,0 +1,726 @@
+/// Standalone LLVM IR emitter for simplified-ABI `extern "C"` reverse-thunk wrappers and
+/// `drop`/`clone` glue backing `blood build --emit staticlib|cdylib --emit-rust <DIR>`.
+///
+/// LLVM-only (matching `--emit staticlib` and `--emit cdylib`, since `compiler/asm/native/` builds
+/// `LinkKind.Executable` dev images only). Every exported wrapper uses only `ptr`, `i8..i64`,
+/// `float`/`double`, and `void` and reuses [[export_framed_wrapper]] so traps are caught at the
+/// boundary via `blood_last_trap_code` and never unwind or `_longjmp` across Rust frames.
+namespace compiler
+
+/// Target C-ABI return-value extension attribute prefix (`"signext "` / `"zeroext "` / `""`) for
+/// narrow integer and boolean reverse-thunk returns (shared with `ForeignThunk` callbacks).
+priv fn ft_cb_ret_ext(target: LlvmTarget, scalar: BirScalar) -> str {
+    let ext = c_extension_for(target, scalar)
+    if ext.len() > 0u64 { "$ext " } else { "" }
+}
+
+/// Simplified-ABI lowering shape of one Blood parameter in a `Rust -> Blood` reverse thunk.
+@derive(Eq, Copy)
+pub enum RustExportParam {
+    /// Zero-sized `()`: contributes no C parameter.
+    Unit
+    /// `bool` by value (`i8` `0`/`1`).
+    BoolVal
+    /// `i8..i64`, `u8..u64`, `f32`, or `f64` by value.
+    ScalarVal { scalar: BirScalar }
+    /// Fieldless enum by value as its discriminant scalar.
+    EnumTagVal { scalar: BirScalar }
+    /// `mut bool` (`ptr` to 1-byte `0`/`1`).
+    BoolPtr
+    /// `mut <scalar>` or `mut <fieldless enum>` (`ptr`).
+    ScalarPtr { scalar: BirScalar }
+    /// `view str`, `[T]`, `view [T]`, or `mut [T]` passed as `(ptr, usize)`.
+    SlicePair { writable: bool }
+    /// Read-borrowed 24-byte Blood `str` passed as `(ptr, usize)` and staged as a zero-copy
+    /// `STR_CAP_BORROWED` header (or empty SSO when `len == 0`) so `.clone()` copies deeply.
+    BorrowedStr
+    /// Thin `view T` or `mut T` passed directly as `ptr`.
+    ThinRef { writable: bool }
+    /// Blood struct or `[T; N]` passed by address (`Read`, `Inout`, or `Move`).
+    PlacePtr { writable: bool }
+}
+
+/// Payload shape of a `Rust -> Blood` return value (or `Option`/`Result` variant payload).
+@derive(Eq, Copy)
+pub enum RustExportLeaf {
+    Unit
+    Bool
+    Scalar { scalar: BirScalar }
+    EnumTag { scalar: BirScalar }
+    /// Thin `view T` / `mut T` (`ptr`).
+    ThinRef
+    /// `view str`, `[T]`, `view [T]`, or `mut [T]` (`#[repr(C)] { ptr, len: u64 }`, 16B/align 8).
+    SlicePair
+    /// Owned Blood `str` (24B), struct, or `[T; N]` written directly into an out-pointer.
+    Direct { ty: u32 }
+}
+
+/// Simplified-ABI lowering shape of a `Rust -> Blood` reverse thunk's return value.
+@derive(Eq, Copy)
+pub enum RustExportRet {
+    Leaf(RustExportLeaf)
+    /// `std.Option<T>`: returns `i8` (`0 = None`, `1 = Some`) + trailing `out_0: ptr`.
+    OptionEnum { def: u32, some: RustExportLeaf }
+    /// `std.Result<T, E>`: returns `i8` (`0 = Ok`, `1 = Err`) + trailing `out_0: ptr, out_1: ptr`.
+    ResultEnum { def: u32, ok: RustExportLeaf, err: RustExportLeaf }
+}
+
+/// One exported Blood function wrapped by a simplified-ABI `extern "C"` reverse thunk.
+pub struct RustExportFnSpec {
+    pub def: u32
+    pub c_sym: str
+    pub fn_sym: str
+    pub params: Vec<RustExportParam>
+    pub ret: RustExportRet
+}
+
+/// Optional `extern "C"` `drop` and two-pointer `clone(dst, src)` thunks for one owning Blood type.
+pub struct RustExportGlueSpec {
+    pub ty: u32
+    pub drop_sym: Option<str>
+    pub clone_sym: Option<str>
+}
+
+/// Complete specification for [[emit_rust_export_module]].
+pub struct RustExportIrSpec {
+    pub target_triple: str
+    pub rt_mode: RtMode = RtMode.Library
+    pub static_lib: bool = false
+    pub trap: TrapMode = TrapMode.Blame
+    pub frame_pointer: FramePointer = FramePointer.NonLeaf
+    pub sanitizer: Sanitizer = Sanitizer.None
+    pub target_attrs: TargetCpuAttrs = TargetCpuAttrs {}
+    pub fns: Vec<RustExportFnSpec> = []
+    pub glue: Vec<RustExportGlueSpec> = []
+    pub rt_syms: Vec<(u32, UnitSym)> = []
+    pub nominal_labels: Map<LayoutHash, str> = Map.new()
+}
+
+priv fn re_copy_bytes(mut body: str, dst: str, src: str, size: u64, align: u64) {
+    if size == 0u64 { return }
+    let al = if align == 0u64 { 1u64 } else { align }
+    body.push("  call void @llvm.memcpy.p0.p0.i64(ptr align $al $dst, ptr align $al $src, i64 $size, i1 false)\n")
+}
+
+priv fn re_write_leaf_from_cell(
+    mut body: str,
+    m: BirModule,
+    mut memo: EmitMemo,
+    leaf: RustExportLeaf,
+    src_ptr: str,
+    out_ptr: str,
+    tag: str,
+) {
+    let pb = ptr_bytes(memo.abi.ptr)
+    match leaf {
+        .Unit => ()
+        .Bool => {
+            body.push("  %relb_$tag = load i8, ptr $src_ptr, align 1\n")
+            body.push("  store i8 %relb_$tag, ptr $out_ptr, align 1\n")
+        }
+        .Scalar { scalar } | .EnumTag { scalar } => {
+            let lty = llvm_scalar(scalar)
+            let al = scalar_layout(scalar).align
+            body.push("  %rels_$tag = load $lty, ptr $src_ptr, align $al\n")
+            body.push("  store $lty %rels_$tag, ptr $out_ptr, align $al\n")
+        }
+        .ThinRef => {
+            body.push("  %relp_$tag = load ptr, ptr $src_ptr, align $pb\n")
+            body.push("  store ptr %relp_$tag, ptr $out_ptr, align $pb\n")
+        }
+        .SlicePair => {
+            body.push("  %relsp_$tag = load ptr, ptr $src_ptr, align $pb\n")
+            body.push("  %relslp_$tag = getelementptr inbounds i8, ptr $src_ptr, i64 8\n")
+            body.push("  %relsl_$tag = load i64, ptr %relslp_$tag, align 8\n")
+            body.push("  store ptr %relsp_$tag, ptr $out_ptr, align $pb\n")
+            body.push("  %relolp_$tag = getelementptr inbounds i8, ptr $out_ptr, i64 8\n")
+            body.push("  store i64 %relsl_$tag, ptr %relolp_$tag, align 8\n")
+        }
+        .Direct { ty } => {
+            let sa = type_size_align(m, mut memo.abi, ty)
+            re_copy_bytes(mut body, out_ptr, src_ptr, sa.size, sa.align)
+        }
+    }
+}
+
+/// Emit the `fastcc` call to `fn_sym` and store its result into a canonical in-memory cell
+/// `%rbuf` (or directly into `direct_out` when `RetAbi.Sret` and `direct_out` is `.Some`).
+priv fn re_call_into_cell(
+    mut body: str,
+    mut t: Tramp,
+    m: BirModule,
+    mut memo: EmitMemo,
+    f: BirFunction,
+    abi: FnAbi,
+    fn_sym: str,
+    move call_args: Vec<str>,
+    direct_out: Option<str>,
+) -> str fails { BodyGap } {
+    let rsa = type_size_align(m, mut memo.abi, f.return_type)
+    let pw = target_ptr_width(t.target)
+    match abi.ret {
+        .Scalar { value: av } => {
+            let lty = llvm_value_ty(av)
+            body.push("  %r = call fastcc $lty $fn_sym(${c_join(call_args)})\n")
+            if direct_out is .Some(dst) {
+                push_abi_store(mut body, plain_frame(), av, "%r", dst, rsa.size, rsa.align, "%re_rs")
+                return dst.clone()
+            }
+            let av_sz = tramp_abi_value_bytes(av, pw)?
+            let sz = if rsa.size > av_sz { rsa.size } else { av_sz }
+            let alloc_sz = if sz == 0u64 { 1u64 } else { sz }
+            let al = if rsa.align > 8u64 { rsa.align } else { 8u64 }
+            tramp_alloca(mut t, "%rbuf", "[$alloc_sz x i8]", alloc_sz, al)?
+            push_abi_store(mut body, plain_frame(), av, "%r", "%rbuf", rsa.size, al, "%re_rs")
+            "%rbuf"
+        }
+        .Coerced => {
+            let ra = coerced_align(m, mut memo.abi, f.return_type)
+            let al = if ra > 8u64 { ra } else { 8u64 }
+            tramp_alloca(mut t, "%rbuf", WORD_PAIR_TY, 16u64, al)?
+            body.push("  %rv = call fastcc { i64, i64 } $fn_sym(${c_join(call_args)})\n")
+            body.push("  store { i64, i64 } %rv, ptr %rbuf, align $al\n")
+            if direct_out is .Some(dst) {
+                re_copy_bytes(mut body, dst, "%rbuf", rsa.size, rsa.align)
+                return dst.clone()
+            }
+            "%rbuf"
+        }
+        .Sret { ty, size, align } => {
+            let lty = llvm_ty(m, mut memo, ty)
+            let al = if align == 0u64 { 1u64 } else { align }
+            let dst = match direct_out {
+                .Some(out_p) if size > 0u64 => out_p.clone()
+                _ => {
+                    let base_sz = if rsa.size > size { rsa.size } else { size }
+                    let alloc_sz = if base_sz == 0u64 { 1u64 } else { base_sz }
+                    tramp_alloca(mut t, "%rbuf", "[$alloc_sz x i8]", alloc_sz, al)?
+                    "%rbuf"
+                }
+            }
+            push_front(mut call_args, render_sret_arg(lty, al, SretAccess.Blood, dst))
+            body.push("  call fastcc void $fn_sym(${c_join(call_args)})\n")
+            dst
+        }
+    }
+}
+
+/// Decode a two-variant `Option` or `Result` stored at `cell` into its `i8` variant tag (`0` or
+/// `1`) and copy the active variant's payload into `out0` / `out1`.
+priv fn re_decode_two_variant(
+    mut body: str,
+    m: BirModule,
+    mut memo: EmitMemo,
+    ret_ty: u32,
+    def: u32,
+    cell: str,
+    arm0: Option<RustExportLeaf>,
+    out0: str,
+    arm1: Option<RustExportLeaf>,
+    out1: str,
+) -> str fails { BodyGap } {
+    let layout = enum_layout(m, mut memo.abi, def)
+        ?? fail BodyGap { reason: "rust_export: missing enum layout" }
+    let pb = ptr_bytes(memo.abi.ptr)
+    let is_niche = false
+    match layout.encoding {
+        .Fieldless | .Tagged => {
+            let tty = llvm_scalar(layout.tag)
+            let tal = scalar_layout(layout.tag).align
+            body.push("  %re_tv = load $tty, ptr $cell, align $tal\n")
+            body.push("  %re_is0 = icmp eq $tty %re_tv, 0\n")
+        }
+        .Niche { niche } => {
+            is_niche = true
+            let np = if niche.offset == 0u64 {
+                cell.clone()
+            } else {
+                body.push("  %re_np = getelementptr inbounds i8, ptr $cell, i64 ${niche.offset}\n")
+                "%re_np"
+            }
+            if is_ptr_niche(layout) {
+                body.push("  %re_nv = load ptr, ptr $np, align $pb\n")
+                body.push("  %re_is_unit = icmp eq ptr %re_nv, null\n")
+            } else {
+                let nty = llvm_scalar(niche.scalar)
+                let nal = scalar_layout(niche.scalar).align
+                body.push("  %re_nv = load $nty, ptr $np, align $nal\n")
+                body.push("  %re_is_unit = icmp eq $nty %re_nv, ${niche.first}\n")
+            }
+            if niche.dataful_variant == 1u32 {
+                body.push("  %re_is0 = icmp eq i1 %re_is_unit, true\n")
+            } else {
+                body.push("  %re_is0 = xor i1 %re_is_unit, true\n")
+            }
+        }
+        .Uninhabited => fail BodyGap { reason: "rust_export: uninhabited enum return" }
+    }
+    body.push("  br i1 %re_is0, label %re_v0, label %re_v1\n")
+    body.push("re_v0:\n")
+    if arm0 is .Some(lf0) {
+        let off0 = if is_niche {
+            0u64
+        } else {
+            variant_field_offset(m, mut memo.abi, ret_ty, 0u32, 0u64) ?? 0u64
+        }
+        let sp0 = if off0 == 0u64 {
+            cell.clone()
+        } else {
+            body.push("  %re_p0 = getelementptr inbounds i8, ptr $cell, i64 $off0\n")
+            "%re_p0"
+        }
+        re_write_leaf_from_cell(mut body, m, mut memo, lf0, sp0, out0, "v0")
+    }
+    body.push("  br label %re_vd\n")
+    body.push("re_v1:\n")
+    if arm1 is .Some(lf1) {
+        let off1 = if is_niche {
+            0u64
+        } else {
+            variant_field_offset(m, mut memo.abi, ret_ty, 1u32, 0u64) ?? 0u64
+        }
+        let sp1 = if off1 == 0u64 {
+            cell.clone()
+        } else {
+            body.push("  %re_p1 = getelementptr inbounds i8, ptr $cell, i64 $off1\n")
+            "%re_p1"
+        }
+        re_write_leaf_from_cell(mut body, m, mut memo, lf1, sp1, out1, "v1")
+    }
+    body.push("  br label %re_vd\n")
+    body.push("re_vd:\n")
+    body.push("  %re_tag = select i1 %re_is0, i8 0, i8 1\n")
+    "%re_tag"
+}
+
+priv fn re_emit_one_fn(
+    m: BirModule,
+    mut e: Emit,
+    target: LlvmTarget,
+    spec: RustExportIrSpec,
+    fs: RustExportFnSpec,
+    mut need_anon: bool,
+) -> str fails { BodyGap } {
+    let rrow = fn_row_or_gap(e.memo.abi.functions, fs.def)?
+    let f = m.functions[rrow].function
+    let abi = for_function(m, mut e.memo.abi, f)
+    if fs.params.len() != f.params.len() || fs.params.len() != abi.params.len() {
+        fail BodyGap { reason: "rust_export: param arity mismatch for ${fs.c_sym}" }
+    }
+    let pw = target_ptr_width(target)
+    let is_p32 = pw is PtrWidth.B32
+    let pal = ptr_bytes(pw)
+    let sz_ty = if is_p32 { "i32" } else { "i64" }
+    let t = Tramp {
+        allocas: "",
+        site_fn: "@.blood_re_anon",
+        target,
+        trap_abort: spec.trap is TrapMode.Abort,
+    }
+    let c_params: Vec<str> = []
+    let call_args: Vec<str> = []
+    let body = ""
+
+    for j in 0..fs.params.len() {
+        let pa = abi.params[j]
+        let ty = f.params[j].ty
+        match fs.params[j] {
+            .Unit => match pa {
+                .Scalar { value: av } => {
+                    let lty = llvm_value_ty(av)
+                    call_args.push(if lty == "i8" { "i8 0" } else { "$lty zeroinitializer" })
+                }
+                _ => {
+                    tramp_alloca(mut t, "%pu$j", "i8", 1u64, 1u64)?
+                    call_args.push("ptr nonnull %pu$j")
+                }
+            }
+            .BoolVal => {
+                c_params.push("${c_incoming_scalar_param_for(target, .U8)} %p$j")
+                body.push("  %pb$j = icmp ne i8 %p$j, 0\n")
+                call_args.push("i1 %pb$j")
+            }
+            .ScalarVal { scalar } => {
+                c_params.push("${c_incoming_scalar_param_for(target, scalar)} %p$j")
+                call_args.push("${llvm_scalar(scalar)} %p$j")
+            }
+            .EnumTagVal { scalar } => {
+                let lty = llvm_scalar(scalar)
+                let sl = scalar_layout(scalar)
+                c_params.push("${c_incoming_scalar_param_for(target, scalar)} %p$j")
+                match pa {
+                    .Scalar { value: av } => call_args.push("${llvm_value_ty(av)} %p$j")
+                    .RefPtr { align, .. } => {
+                        tramp_alloca(mut t, "%pe$j", lty, sl.size, sl.align)?
+                        body.push("  store $lty %p$j, ptr %pe$j, align ${sl.align}\n")
+                        call_args.push("ptr nonnull readonly align $align %pe$j")
+                    }
+                    _ => fail BodyGap { reason: "rust_export: unexpected enum tag ABI for ${fs.c_sym}" }
+                }
+            }
+            .BoolPtr => {
+                c_params.push("ptr %p$j")
+                call_args.push("ptr nonnull align 1 %p$j")
+            }
+            .ScalarPtr { scalar } => {
+                let al = scalar_layout(scalar).align
+                c_params.push("ptr %p$j")
+                call_args.push("ptr nonnull align $al %p$j")
+            }
+            .SlicePair { writable } => {
+                c_params.push("ptr %p${j}_ptr")
+                c_params.push("$sz_ty %p${j}_len")
+                let len64 = if is_p32 {
+                    body.push("  %pl$j = zext i32 %p${j}_len to i64\n")
+                    "%pl$j"
+                } else {
+                    "%p${j}_len"
+                }
+                match pa {
+                    .UnpackedSlice { elem_align, access, .. } => {
+                        let attr = if writable || access.is_writable() {
+                            "ptr align $elem_align"
+                        } else {
+                            "ptr readonly align $elem_align"
+                        }
+                        call_args.push("$attr %p${j}_ptr")
+                        call_args.push("i64 $len64")
+                    }
+                    .RefPtr { align, .. } => {
+                        let al = if align > 8u64 { align } else { 8u64 }
+                        tramp_alloca(mut t, "%ps$j", "[16 x i8]", 16u64, al)?
+                        body.push("  store ptr %p${j}_ptr, ptr %ps$j, align $pal\n")
+                        body.push("  %psl$j = getelementptr inbounds i8, ptr %ps$j, i64 8\n")
+                        body.push("  store i64 $len64, ptr %psl$j, align 8\n")
+                        call_args.push("ptr nonnull align $al %ps$j")
+                    }
+                    .Scalar { value: av } => {
+                        let lty = llvm_value_ty(av)
+                        body.push("  %psi0_$j = insertvalue $lty poison, ptr %p${j}_ptr, 0\n")
+                        body.push("  %psi1_$j = insertvalue $lty %psi0_$j, i64 $len64, 1\n")
+                        call_args.push("$lty %psi1_$j")
+                    }
+                    _ => fail BodyGap { reason: "rust_export: unexpected slice ABI for ${fs.c_sym}" }
+                }
+            }
+            .BorrowedStr => {
+                c_params.push("ptr %p${j}_ptr")
+                c_params.push("$sz_ty %p${j}_len")
+                let len64 = if is_p32 {
+                    body.push("  %pl$j = zext i32 %p${j}_len to i64\n")
+                    "%pl$j"
+                } else {
+                    "%p${j}_len"
+                }
+                let empty_cap = SSO_TAG_BASE << SSO_TAG_SHIFT
+                let borrow_cap = std.rt.STR_CAP_BORROWED
+                tramp_alloca(mut t, "%pstr$j", "[24 x i8]", 24u64, 8u64)?
+                body.push("  %ps_z$j = icmp eq i64 $len64, 0\n")
+                body.push("  %ps_cap$j = select i1 %ps_z$j, i64 $empty_cap, i64 $borrow_cap\n")
+                body.push("  store ptr %p${j}_ptr, ptr %pstr$j, align $pal\n")
+                body.push("  %ps_lp$j = getelementptr inbounds i8, ptr %pstr$j, i64 8\n")
+                body.push("  store i64 $len64, ptr %ps_lp$j, align 8\n")
+                body.push("  %ps_cp$j = getelementptr inbounds i8, ptr %pstr$j, i64 16\n")
+                body.push("  store i64 %ps_cap$j, ptr %ps_cp$j, align 8\n")
+                let arg = trampoline_cell_ptr(mut body, mut t, m, mut e.memo.abi, pa, ty, j, "%pstr$j", 24u64, 8u64)?
+                call_args.push(arg)
+            }
+            .ThinRef { .. } => {
+                c_params.push("ptr %p$j")
+                match pa {
+                    .RefPtr { via: .ThinView, align, .. } => {
+                        let al = if align == 0u64 { 1u64 } else { align }
+                        call_args.push("ptr nonnull align $al %p$j")
+                    }
+                    .Scalar { .. } => call_args.push("ptr %p$j")
+                    .RefPtr { align, .. } => {
+                        let al = if align == 0u64 { pal } else { align }
+                        tramp_alloca(mut t, "%pr$j", "ptr", pal, pal)?
+                        body.push("  store ptr %p$j, ptr %pr$j, align $pal\n")
+                        call_args.push("ptr nonnull align $al %pr$j")
+                    }
+                    _ => fail BodyGap { reason: "rust_export: unexpected thin ref ABI for ${fs.c_sym}" }
+                }
+            }
+            .PlacePtr { .. } => {
+                c_params.push("ptr %p$j")
+                let sa = type_size_align(m, mut e.memo.abi, ty)
+                let al = if sa.align == 0u64 { 1u64 } else { sa.align }
+                let arg = trampoline_cell_ptr(mut body, mut t, m, mut e.memo.abi, pa, ty, j, "%p$j", sa.size, al)?
+                call_args.push(arg)
+            }
+        }
+    }
+
+    if abi.caller_site {
+        need_anon = true
+        call_args.push("ptr nonnull @.blood_re_anon")
+        call_args.push("i32 -1")
+    }
+
+    let ret_ext: str = match fs.ret {
+        .Leaf(.Bool) | .OptionEnum { .. } | .ResultEnum { .. } => ft_cb_ret_ext(target, .U8)
+        .Leaf(.Scalar { scalar }) | .Leaf(.EnumTag { scalar }) => if is_float(scalar) { "" } else { ft_cb_ret_ext(target, scalar) }
+        _ => ""
+    }
+    let (c_ret, ret_inst, trap_zero): (str, str, Vec<str>) = match fs.ret {
+        .Leaf(lf) => match lf {
+            .Unit => {
+                let _ = re_call_into_cell(mut body, mut t, m, mut e.memo, f, abi, fs.fn_sym, move call_args, .None)?
+                ("void", "ret void", ["ret void"])
+            }
+            .Bool => {
+                body.push("  %r = call fastcc i1 ${fs.fn_sym}(${c_join(call_args)})\n")
+                body.push("  %rb = zext i1 %r to i8\n")
+                ("i8", "ret i8 %rb", ["ret i8 0"])
+            }
+            .Scalar { scalar } | .EnumTag { scalar } => {
+                let lty = llvm_scalar(scalar)
+                let z = if is_float(scalar) { "0.0" } else { "0" }
+                if abi.ret is .Scalar { value: av } && llvm_value_ty(av) == lty {
+                    body.push("  %r = call fastcc $lty ${fs.fn_sym}(${c_join(call_args)})\n")
+                    (lty.clone(), "ret $lty %r", ["ret $lty $z"])
+                } else {
+                    let cell = re_call_into_cell(mut body, mut t, m, mut e.memo, f, abi, fs.fn_sym, move call_args, .None)?
+                    let al = scalar_layout(scalar).align
+                    body.push("  %rs = load $lty, ptr $cell, align $al\n")
+                    (lty.clone(), "ret $lty %rs", ["ret $lty $z"])
+                }
+            }
+            .ThinRef => {
+                if abi.ret is .Scalar { value: av } && llvm_value_ty(av) == "ptr" {
+                    body.push("  %r = call fastcc ptr ${fs.fn_sym}(${c_join(call_args)})\n")
+                    ("ptr", "ret ptr %r", ["ret ptr null"])
+                } else {
+                    let cell = re_call_into_cell(mut body, mut t, m, mut e.memo, f, abi, fs.fn_sym, move call_args, .None)?
+                    body.push("  %rp = load ptr, ptr $cell, align $pal\n")
+                    ("ptr", "ret ptr %rp", ["ret ptr null"])
+                }
+            }
+            .SlicePair => {
+                c_params.push("ptr %out_0")
+                let cell = re_call_into_cell(mut body, mut t, m, mut e.memo, f, abi, fs.fn_sym, move call_args, .None)?
+                re_write_leaf_from_cell(mut body, m, mut e.memo, .SlicePair, cell, "%out_0", "ret")
+                ("void", "ret void", ["ret void"])
+            }
+            .Direct { .. } => {
+                c_params.push("ptr %out_0")
+                let _ = re_call_into_cell(mut body, mut t, m, mut e.memo, f, abi, fs.fn_sym, move call_args, .Some("%out_0"))?
+                ("void", "ret void", ["ret void"])
+            }
+        }
+        .OptionEnum { def, some } => {
+            c_params.push("ptr %out_0")
+            let cell = re_call_into_cell(mut body, mut t, m, mut e.memo, f, abi, fs.fn_sym, move call_args, .None)?
+            let tv = re_decode_two_variant(mut body, m, mut e.memo, f.return_type, def, cell, .None, "", .Some(some), "%out_0")?
+            ("i8", "ret i8 $tv", ["ret i8 0"])
+        }
+        .ResultEnum { def, ok, err } => {
+            c_params.push("ptr %out_0")
+            c_params.push("ptr %out_1")
+            let cell = re_call_into_cell(mut body, mut t, m, mut e.memo, f, abi, fs.fn_sym, move call_args, .None)?
+            let tv = re_decode_two_variant(mut body, m, mut e.memo, f.return_type, def, cell, .Some(ok), "%out_0", .Some(err), "%out_1")?
+            ("i8", "ret i8 $tv", ["ret i8 0"])
+        }
+    }
+
+    let dll = export_dll_storage(target, spec.rt_mode, fs.c_sym, spec.static_lib)
+    let header = "define ${dll}ccc ${ret_ext}$c_ret @${fs.c_sym}(${c_join(c_params)}) #0"
+    let firewall = cdylib_firewall(spec.rt_mode, target, spec.trap)
+    let use_xframe = export_uses_xframe(target, spec.rt_mode, spec.trap, ExportEh.None)
+    export_framed_wrapper(
+        mut e, target, pw,
+        ExportFrameSpec {
+            header,
+            allocas: t.allocas,
+            body,
+            rt_mode: spec.rt_mode,
+            firewall,
+            eh: ExportEh.None,
+            track_arena: true,
+            use_xframe,
+        },
+        move ret_inst,
+        move trap_zero,
+    )
+}
+
+/// Emit a complete, self-contained LLVM IR module containing every reverse-thunk wrapper and
+/// `drop`/`clone` thunk requested in `spec`.
+pub fn emit_rust_export_module(m: BirModule, spec: RustExportIrSpec) -> str fails { BodyGap } {
+    let target = target_from_triple(spec.target_triple)
+        ?? fail BodyGap { reason: "rust_export: unknown target ${spec.target_triple}" }
+    let pw = target_ptr_width(target)
+    let es = empty_emit_syms("rust_export")
+    for lh in spec.nominal_labels.keys_view() {
+        if spec.nominal_labels.lookup(lh) is .Some(lbl) {
+            record_nominal_label(mut es.nominal_labels, lh, lbl)
+        }
+    }
+    let memo = unit_emit_memo_for(m, target, move es)
+    memo.arena_drops = .Some(true)
+    begin_tracking(mut memo, target)
+    for (rdef, sym) in spec.rt_syms {
+        memo.syms.fn_syms.insert(rdef, sym.raw.clone())
+    }
+    for fs in spec.fns {
+        memo.syms.fn_syms.insert(fs.def, fs.fn_sym.clone())
+    }
+    populate_nominal_layouts(m, mut memo)
+    populate_result_enum_tags(m, mut memo)?
+
+    let shard_md = ShardMetadata {}
+    let md = begin_shard_metadata(mut shard_md, LocateMode.Off, .None, true)
+    let e = Emit {
+        memo,
+        md: move md,
+        traps: trap_table(),
+        glue: [],
+        flags: unit_flags(),
+        bounds: BoundsPolicy.Checked,
+    }
+    e.traps.trap = spec.trap
+
+    let bodies = ""
+    let need_anon = false
+    let roots: Vec<u32> = []
+    let decl_defs: Set<u32> = Set.new()
+    let callee_decls = ""
+
+    for fs in spec.fns {
+        let rrow = fn_row_or_gap(e.memo.abi.functions, fs.def)?
+        let f = m.functions[rrow].function
+        roots.push(f.return_type)
+        for p in f.params { roots.push(p.ty) }
+        if decl_defs.insert(fs.def) {
+            let fabi = for_function(m, mut e.memo.abi, f)
+            push_fn_declare(mut callee_decls, m, mut e.memo, fabi, f.return_type, fs.fn_sym, f.cold)
+        }
+        bodies.push(re_emit_one_fn(m, mut e, target, spec, fs, mut need_anon)?)
+    }
+
+    let glue_ids: Vec<u32> = []
+    let glue_ops: Vec<std.Flags8<TypeGlueOp>> = []
+    let glue_idx = GlueInternIndex {}
+    for gs in spec.glue {
+        if owns_buf(m, gs.ty, mut e.memo.abi) {
+            let _ = intern_glue_indexed(mut glue_ids, mut glue_ops, mut glue_idx, m, mut e.memo.abi, gs.ty, std.Flags8.all<TypeGlueOp>())
+            roots.push(gs.ty)
+        }
+    }
+    let tags = unit_glue_tags_in(m, e.memo, glue_ids)?
+    let tag_by_ty: Map<u32, str> = Map.new()
+    for i in 0..glue_ids.len() {
+        tag_by_ty.insert(glue_ids[i], tags[i].clone())
+        roots.push(glue_ids[i])
+    }
+    let firewall = cdylib_firewall(spec.rt_mode, target, spec.trap)
+    let use_xframe = export_uses_xframe(target, spec.rt_mode, spec.trap, ExportEh.None)
+    for gs in spec.glue {
+        let tag_opt = tag_by_ty.get_view(gs.ty)
+        if gs.drop_sym is .Some(ds) {
+            let dll = export_dll_storage(target, spec.rt_mode, ds, spec.static_lib)
+            let hdr = "define ${dll}ccc void @$ds(ptr %p) #0"
+            let dbody = match tag_opt {
+                .Some(tag) => "  call void @__blood_drop_$tag(ptr nonnull %p)\n"
+                .None => ""
+            }
+            bodies.push(export_framed_wrapper(
+                mut e, target, pw,
+                ExportFrameSpec { header: hdr, allocas: "", body: dbody, rt_mode: spec.rt_mode, firewall, eh: .None, track_arena: true, use_xframe },
+                "ret void", ["ret void"],
+            ))
+        }
+        if gs.clone_sym is .Some(cs) {
+            let dll = export_dll_storage(target, spec.rt_mode, cs, spec.static_lib)
+            let hdr = "define ${dll}ccc void @$cs(ptr %dst, ptr %src) #0"
+            let sa = type_size_align(m, mut e.memo.abi, gs.ty)
+            let cbody = ""
+            let use_two_ptr = has_inline_foreign_clone(m, gs.ty, mut e.memo.abi)
+            match tag_opt {
+                .Some(tag) => {
+                    if use_two_ptr {
+                        cbody.push("  call void @__blood_clone_$tag(ptr nonnull %dst, ptr nonnull %src)\n")
+                    } else {
+                        re_copy_bytes(mut cbody, "%dst", "%src", sa.size, sa.align)
+                        cbody.push("  call void @__blood_retain_$tag(ptr nonnull %dst)\n")
+                    }
+                }
+                .None => re_copy_bytes(mut cbody, "%dst", "%src", sa.size, sa.align)
+            }
+            bodies.push(export_framed_wrapper(
+                mut e, target, pw,
+                ExportFrameSpec { header: hdr, allocas: "", body: cbody, rt_mode: spec.rt_mode, firewall, eh: .None, track_arena: true, use_xframe },
+                "ret void", ["ret void"],
+            ))
+        }
+    }
+
+    let glue_text = ""
+    if glue_ids.len() > 0u64 {
+        let seen_glue: Set<str> = Set.new()
+        let gdefs = emit_layout_glue_group(m, mut e.memo, glue_ids, tags, [], [], target, mut seen_glue)?
+        push_glue_text(mut glue_text, gdefs)
+        for rt in m.runtime {
+            if rt.name == "std.rt.buf_flush" || rt.name == "std.rt.arena_alloc" || rt.name == "std.rt.arena_release" { continue }
+            if !decl_defs.insert(rt.def) { continue }
+            let rrow = fn_row_or_gap(e.memo.abi.functions, rt.def)?
+            let rf = m.functions[rrow].function
+            roots.push(rf.return_type)
+            for p in rf.params { roots.push(p.ty) }
+            let rabi = for_function(m, mut e.memo.abi, rf)
+            push_fn_declare(mut callee_decls, m, mut e.memo, rabi, rf.return_type, memo_fn_symbol(m, e.memo, rt.def)?, rf.cold)
+        }
+    }
+
+    let rows: Vec<EmitRow> = []
+    let rt_decls = runtime_decls_for_target(spec.rt_mode, target)
+    push_tracked_rt_decl_rows(mut rows, rt_decls, tracked_meta(e.memo), pw)?
+    let rt_decl_end = rows.len()
+    let c_decls = base_unit_c_decls_for(target)
+    let _ = push_foreign_glue_decl_rows(mut c_decls, m, mut e.memo.abi, glue_ids, [])?
+    sort_and_dedup(mut c_decls)?
+    for s in c_decls {
+        let dup = s.kind is .Declare && (for ri in 0u64..rt_decl_end {
+            if rows[ri].kind is .Declare && rows[ri].key == s.key { break true }
+        } else { false })
+        if !dup { rows.push(s.clone()) }
+    }
+    let pre_sites = rows.len()
+    if e.traps.sites.len() > 0u64 {
+        for s in sorted_defs(e.traps.sites) {
+            let dup = s.kind is .Declare && (for ri in 0u64..pre_sites {
+                if rows[ri].kind is .Declare && rows[ri].key == s.key { break true }
+            } else { false })
+            if !dup { rows.push(s.clone()) }
+        }
+    }
+    let typedefs = ""
+    push_unit_typedefs(mut typedefs, m, mut e.memo, roots, [], [])?
+    let attr_rows: Vec<EmitRow> = []
+    push_unit_attr_rows(
+        mut attr_rows,
+        unit_unwind_for(target, false, spec.rt_mode),
+        target,
+        LocateMode.Off,
+        spec.target_attrs,
+        spec.sanitizer,
+        spec.frame_pointer,
+    )
+
+    let out = ""
+    push_target_header(mut out, target, spec.target_triple)
+    out.push("\n")
+    out.push(rows_text(rows))
+    out.push(typedefs)
+    out.push(callee_decls)
+    if need_anon {
+        out.push("@.blood_re_anon = private unnamed_addr constant [1 x i8] zeroinitializer, align 1\n")
+    }
+    out.push("\n")
+    out.push(bodies)
+    out.push(glue_text)
+    out.push(rows_text(attr_rows))
+    finish_shard_metadata(mut shard_md, mut e.md, .Commit)
+    out
+}

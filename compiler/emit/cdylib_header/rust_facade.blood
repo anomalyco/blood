@@ -1,0 +1,1420 @@
+/// Safe, idiomatic, stable-Rust facade crate generator (`Cargo.toml`, `build.rs`, `src/lib.rs`)
+/// and reverse-thunk object compiler for `blood build --emit staticlib|cdylib --emit-rust <DIR>`.
+///
+/// LLVM-only (matching `--emit staticlib` and `--emit cdylib`). Enforces:
+/// - **Frozen borrow contracts:** every exported function returning a borrow (directly or inside
+///   `Option`/`Result`) MUST declare an explicit `from { ... }` ceiling (`SigFromRow` with
+///   `root: .Result`); Rust lifetimes are never inferred from an unpinned `FactsSig`.
+/// - **No owned `linear` values:** Blood `linear` (`!Discard`) types cannot cross into Rust by
+///   ownership (Rust's `core::mem::forget` is safe).
+/// - **Exact inline layouts:** exported Blood structs emit `#[repr(C)]` / `#[repr(C, align(N))]`
+///   with fields in Blood's actual `struct_plan` offset order, `priv` fields hidden behind
+///   `MaybeUninit<u8>`, and compile-time `size_of`/`align_of`/`offset_of!` assertions.
+/// - **Separate allocators & no cross-boundary unwind:** owning affine structs and `BloodStr`
+///   implement `Drop` (and `Clone` when cloneable) via simplified-ABI reverse thunks guarded by
+///   Blood's trap firewall; wrappers check `blood_last_trap_code()` and panic only in Rust after
+///   the `extern "C"` call has returned.
+namespace blood.emit
+
+/// One exported Blood function root supplied by the driver to [[build_rust_facade]].
+pub struct RustExportRoot {
+    pub lin: blood.ingest.Lineage
+    pub rust_name: str
+    pub display_name: str
+    pub param_names: Vec<str>
+    pub from_rows: Vec<blood.SigFromRow>
+    pub explicit_target: bool = false
+}
+
+/// Inputs describing the generated Rust facade crate and its reverse-thunk IR module.
+pub struct RustFacadeInput {
+    pub crate_name: str
+    pub kind: blood.drive_core.LinkKind
+    pub rt_prefix: str
+    pub trap: compiler.TrapMode = compiler.TrapMode.Blame
+    pub frame_pointer: compiler.FramePointer = compiler.FramePointer.NonLeaf
+    pub sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
+    pub roots: Vec<RustExportRoot> = []
+    pub consts: Vec<HeaderConst> = []
+    pub nominal_labels: Map<blood.link.LayoutId, str> = Map.new()
+}
+
+/// Generated Rust facade crate sources (except `build.rs`, rendered via
+/// [[render_rust_facade_build_rs]] once the output library path is resolved), reverse-thunk LLVM
+/// IR, and the sorted list of exported `blood_ex_*` C symbol names.
+pub struct RustFacadeOutput {
+    pub cargo_toml: str
+    pub lib_rs: str
+    pub ir: str
+    pub export_syms: Vec<str>
+}
+
+/// Compilation parameters for [[compile_rust_export_object]].
+pub struct RustExportCompileOpts {
+    pub purpose: blood.drive_core.EmitPurpose
+    pub kind: blood.drive_core.LinkKind
+    pub cc_path: str
+    pub objs_dir: str
+    pub emitter: compiler.UnitEmitterId
+    pub sanitizer: compiler.Sanitizer
+    pub knobs: blood.drive_core.BuildKnobs
+}
+
+@derive(Eq, Copy)
+priv enum RfBorrowKind { Owned, Shared, Mutable }
+
+priv struct RfLeafPlan {
+    priv ir: compiler.RustExportLeaf
+    priv rust_ty: str
+    priv borrow: RfBorrowKind
+    priv is_str_view: bool = false
+    priv is_slice: bool = false
+    priv is_thin_ref: bool = false
+    priv is_enum_tag: bool = false
+    priv enum_tag_ty: str = ""
+    priv slice_elem_ty: str = ""
+}
+
+priv enum RfRetPlan {
+    Leaf(RfLeafPlan)
+    Option { def: u32, some: RfLeafPlan }
+    Result { def: u32, ok: RfLeafPlan, err: RfLeafPlan }
+}
+
+priv struct RfParamPlan {
+    priv name: str
+    priv ir: compiler.RustExportParam
+    priv rust_ty: str
+    priv is_borrow: bool
+    priv is_mut_borrow: bool
+    priv is_move_val: bool
+    priv is_copy_by_val_ptr: bool
+    priv is_enum_val: bool
+    priv enum_tag_ty: str = ""
+}
+
+priv struct RfFnPlan {
+    priv rust_name: str
+    priv c_sym: str
+    priv params: Vec<RfParamPlan>
+    priv ret: RfRetPlan
+    priv needs_lt: bool
+    priv lt_params: Vec<bool>
+}
+
+priv struct RfTypeState {
+    priv m: compiler.BirModule
+    priv memo: compiler.AbiMemo
+    priv row_to_lh: Map<u32, blood.link.LayoutId>
+    priv name_by_lh: Map<blood.link.LayoutId, str>
+    priv rust_name_by_def: Map<u32, str>
+    priv used_names: Set<str>
+    priv emitted_defs: Set<u32>
+    priv visiting_defs: Set<u32>
+    priv type_blocks: Vec<str>
+    priv extern_decls: Vec<str>
+    priv glue: Vec<compiler.RustExportGlueSpec>
+    priv export_syms: Vec<str>
+    priv str_ty: Option<u32> = .None
+    priv needs_blood_str: bool = false
+}
+
+priv fn rf_gap(item: str, reason: str) -> EmitFault {
+    EmitFault.BodyGap { item: item.clone(), reason: reason.clone() }
+}
+
+priv fn rf_is_rust_kw(s: str) -> bool {
+    s == "as" || s == "async" || s == "await" || s == "break" || s == "const" || s == "continue"
+        || s == "dyn" || s == "else" || s == "enum" || s == "extern" || s == "false" || s == "fn"
+        || s == "for" || s == "gen" || s == "if" || s == "impl" || s == "in" || s == "let"
+        || s == "loop" || s == "match" || s == "mod" || s == "move" || s == "mut" || s == "pub"
+        || s == "ref" || s == "return" || s == "static" || s == "struct" || s == "trait"
+        || s == "true" || s == "type" || s == "unsafe" || s == "use" || s == "where" || s == "while"
+        || s == "abstract" || s == "become" || s == "box" || s == "do" || s == "final"
+        || s == "macro" || s == "override" || s == "priv" || s == "try" || s == "typeof"
+        || s == "unsized" || s == "virtual" || s == "yield"
+}
+
+priv fn rf_ident(raw: str, fallback: str) -> str {
+    let base = if raw == "" || raw == "_" { fallback.clone() } else { raw.clone() }
+    let out = std.text.with_capacity(base.len())
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' {
+            out.push(base[i..i + 1u64])
+        } else {
+            out.push("_")
+        }
+    }
+    if out.len() == 0u64 || (out.byte(0u64) >= '0' && out.byte(0u64) <= '9') {
+        out = "b_$out"
+    }
+    if out == "self" || out == "Self" || out == "super" || out == "crate" {
+        return "${out}_"
+    }
+    if rf_is_rust_kw(out) { "r#$out" } else { out }
+}
+
+priv fn rf_c_ident(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' {
+            out.push(raw[i..i + 1u64])
+        } else {
+            out.push("_")
+        }
+    }
+    if out.len() == 0u64 { "item" } else { out }
+}
+
+priv fn rf_scalar_rust(s: compiler.BirScalar) -> Option<str> {
+    match s {
+        .I8 => .Some("i8")
+        .I16 => .Some("i16")
+        .I32 => .Some("i32")
+        .I64 => .Some("i64")
+        .U8 => .Some("u8")
+        .U16 => .Some("u16")
+        .U32 => .Some("u32")
+        .U64 => .Some("u64")
+        .F32 => .Some("f32")
+        .F64 => .Some("f64")
+        .F16 => .None
+    }
+}
+
+priv fn rf_align_up(off: u64, align: u64) -> u64 {
+    let al = if align == 0u64 { 1u64 } else { align }
+    let rem = off % al
+    if rem == 0u64 { off } else { off + (al - rem) }
+}
+
+/// Whether `ty` transitively reaches a Blood `linear` (`!Discard`) struct or enum on an owning path.
+priv fn rf_has_linear(st: RfTypeState, ty: u32, mut seen: Set<u32>) -> bool {
+    if ty.to_u64() >= st.m.types.len() || !seen.insert(ty) { return false }
+    match st.m.types[ty.to_u64()] {
+        .Array { elem, len } => len > 0u32 && rf_has_linear(st, elem, mut seen)
+        .Tuple { items } => for it in items { if rf_has_linear(st, it, mut seen) { break true } } else { false }
+        .Buf { elem } => rf_has_linear(st, elem, mut seen)
+        .Struct { def } => {
+            let .Some(si) = compiler.memo_struct_row(st.memo, def) else { return true }
+            let s = st.m.structs[si.to_u64()]
+            if s.linear { return true }
+            for f in s.fields { if rf_has_linear(st, f.ty, mut seen) { break true } } else { false }
+        }
+        .Enum { def } => {
+            let .Some(ei) = compiler.memo_enum_row(st.memo, def) else { return true }
+            let e = st.m.enums[ei.to_u64()]
+            if e.linear { return true }
+            for v in e.variants {
+                for f in v.fields { if rf_has_linear(st, f.ty, mut seen) { return true } }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether `ty` transitively contains a borrow handle (`View`, `Mut`, `Slice`) or callable.
+priv fn rf_has_borrow_or_fn(st: RfTypeState, ty: u32, mut seen: Set<u32>) -> bool {
+    if ty.to_u64() >= st.m.types.len() || !seen.insert(ty) { return false }
+    match st.m.types[ty.to_u64()] {
+        .View { .. } | .Mut { .. } | .Slice { .. } | .Fn { .. } | .Closure { .. } => true
+        .Array { elem, .. } | .Buf { elem } => rf_has_borrow_or_fn(st, elem, mut seen)
+        .Tuple { items } => for it in items { if rf_has_borrow_or_fn(st, it, mut seen) { break true } } else { false }
+        .Struct { def } => {
+            let .Some(si) = compiler.memo_struct_row(st.memo, def) else { return true }
+            let s = st.m.structs[si.to_u64()]
+            for f in s.fields { if rf_has_borrow_or_fn(st, f.ty, mut seen) { break true } } else { false }
+        }
+        .Enum { def } => {
+            let .Some(ei) = compiler.memo_enum_row(st.memo, def) else { return true }
+            let e = st.m.enums[ei.to_u64()]
+            for v in e.variants {
+                for f in v.fields { if rf_has_borrow_or_fn(st, f.ty, mut seen) { return true } }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn rf_leaf_name(full: str) -> str {
+    let last: Option<u64> = .None
+    for i in 0..full.len() {
+        if full.byte(i) == '.' { last = .Some(i) }
+    }
+    match last {
+        .Some(at) => full[at + 1u64..full.len()].clone()
+        .None => full.clone()
+    }
+}
+
+priv fn rf_alloc_type_name(mut st: RfTypeState, def: u32) -> str {
+    if st.rust_name_by_def.get_cloned(def) is .Some(n) { return n }
+    let raw = match st.row_to_lh.get_cloned(def) {
+        .Some(lh) => match st.name_by_lh.get_cloned(lh) {
+            .Some(full) => rf_leaf_name(full)
+            .None => "BloodType$def"
+        }
+        .None => "BloodType$def"
+    }
+    let base = rf_ident(raw, "BloodType$def")
+    let cand = base.clone()
+    let n: u64 = 2u64
+    while !st.used_names.insert(cand.clone()) {
+        cand = "${base}_$n"
+        n += 1u64
+    }
+    st.rust_name_by_def.insert(def, cand.clone())
+    cand
+}
+
+priv fn rf_ensure_blood_str(mut st: RfTypeState, ty: u32) {
+    if st.needs_blood_str { return }
+    st.needs_blood_str = true
+    st.str_ty = .Some(ty)
+    let ds = "blood_ex_drop_str"
+    let cs = "blood_ex_clone_str"
+    st.glue.push(compiler.RustExportGlueSpec { ty, drop_sym: .Some(ds.clone()), clone_sym: .Some(cs.clone()) })
+    st.extern_decls.push("    fn $ds(p: *mut u8);\n")
+    st.extern_decls.push("    fn $cs(dst: *mut u8, src: *const u8);\n")
+    st.export_syms.push(ds)
+    st.export_syms.push(cs)
+}
+
+/// Ensure a fieldless enum is emitted and return `(rust_name, tag_scalar)`.
+priv fn rf_ensure_fieldless_enum(mut st: RfTypeState, def: u32, item: str) -> (str, compiler.BirScalar) fails { EmitFault } {
+    let .Some(ei) = compiler.memo_enum_row(st.memo, def) else {
+        fail rf_gap(item, "missing enum definition for --emit-rust")
+    }
+    let e = st.m.enums[ei.to_u64()].clone()
+    if e.linear {
+        fail rf_gap(item, "Blood `linear` enum cannot cross into Rust by ownership")
+    }
+    if e.variants.len() == 0u64 {
+        fail rf_gap(item, "uninhabited enum cannot be exported via --emit-rust")
+    }
+    for v in e.variants {
+        if v.fields.len() != 0u64 {
+            fail rf_gap(item, "payload enum (other than Option/Result returns) is not yet supported by --emit-rust")
+        }
+    }
+    let .Some(el) = compiler.enum_layout(st.m, mut st.memo, def) else {
+        fail rf_gap(item, "cannot compute enum layout for --emit-rust")
+    }
+    let .Some(tag_rs) = rf_scalar_rust(el.tag) else {
+        fail rf_gap(item, "unsupported enum discriminant scalar for --emit-rust")
+    }
+    let name = rf_alloc_type_name(mut st, def)
+    if st.emitted_defs.insert(def) {
+        let blk = "#[repr($tag_rs)]\n#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]\npub enum $name {\n"
+        for vi in 0..e.variants.len() {
+            let vn = rf_ident(e.variants[vi].name, "V$vi")
+            blk.push("    $vn = $vi,\n")
+        }
+        blk.push("}\n")
+        blk.push("const _: () = assert!(::core::mem::size_of::<$name>() == ${el.total.size}usize);\n")
+        blk.push("const _: () = assert!(::core::mem::align_of::<$name>() == ${el.total.align}usize);\n\n")
+        st.type_blocks.push(move blk)
+    }
+    (name, el.tag)
+}
+
+/// Try to render a layout-identical Rust type for an exposed `pub` struct field.
+priv fn rf_try_field_ty(mut st: RfTypeState, ty: u32, item: str) -> Option<str> fails { EmitFault } {
+    if ty.to_u64() >= st.m.types.len() { return .None }
+    match st.m.types[ty.to_u64()] {
+        .Bool => .Some("bool")
+        .Scalar { scalar, .. } => rf_scalar_rust(scalar)
+        .Array { elem, len } => {
+            let .Some(et) = rf_try_field_ty(mut st, elem, item)? else { return .None }
+            .Some("[$et; ${len}usize]")
+        }
+        .Struct { def } => {
+            let .Some(si) = compiler.memo_struct_row(st.memo, def) else { return .None }
+            let s = st.m.structs[si.to_u64()]
+            if s.repr is .Union | .Foreign || s.linear { return .None }
+            if !s.copy { return .None }
+            let (nm, _) = rf_ensure_struct(mut st, ty, def, item)?
+            .Some(nm)
+        }
+        .Enum { def } => {
+            let .Some(ei) = compiler.memo_enum_row(st.memo, def) else { return .None }
+            let e = st.m.enums[ei.to_u64()]
+            let fieldless = e.variants.len() > 0u64 && (for v in e.variants {
+                if v.fields.len() != 0u64 { break false }
+            } else { true })
+            if !fieldless || e.linear { return .None }
+            let (nm, _) = rf_ensure_fieldless_enum(mut st, def, item)?
+            .Some(nm)
+        }
+        _ => .None
+    }
+}
+
+/// Ensure a Blood struct is emitted as a `#[repr(C)]` Rust struct in Blood's actual `struct_plan`
+/// offset order with `const` layout assertions, `Drop`, and `Clone`. Returns `(rust_name, is_copy)`.
+priv fn rf_ensure_struct(mut st: RfTypeState, ty: u32, def: u32, item: str) -> (str, bool) fails { EmitFault } {
+    let .Some(si) = compiler.memo_struct_row(st.memo, def) else {
+        fail rf_gap(item, "missing struct definition for --emit-rust")
+    }
+    let s = st.m.structs[si.to_u64()].clone()
+    let lin_seen: Set<u32> = Set.new()
+    if s.linear || rf_has_linear(st, ty, mut lin_seen) {
+        fail rf_gap(item, "Blood `linear` struct cannot cross into Rust by ownership (Rust's mem::forget is safe)")
+    }
+    if s.repr is .Union {
+        fail rf_gap(item, "@repr(C, union) struct is not supported by --emit-rust")
+    }
+    if s.repr is .Foreign {
+        fail rf_gap(item, "re-exporting an imported foreign Rust struct via --emit-rust is not yet supported")
+    }
+    let br_seen: Set<u32> = Set.new()
+    if rf_has_borrow_or_fn(st, ty, mut br_seen) {
+        fail rf_gap(item, "struct containing a borrow (`view`/`mut`/slice) or callable cannot yet be exported via --emit-rust")
+    }
+    let name = rf_alloc_type_name(mut st, def)
+    let is_copy = s.copy && !s.interior_mut && !compiler.owns_buf(st.m, ty, mut st.memo)
+    if st.emitted_defs.contains(def) { return (name, is_copy) }
+    if !st.visiting_defs.insert(def) {
+        fail rf_gap(item, "recursive inline struct cannot be exported via --emit-rust")
+    }
+    let .Some(plan) = compiler.struct_plan(st.m, mut st.memo, def) else {
+        fail rf_gap(item, "cannot compute struct layout for `$name`")
+    }
+    let owns = compiler.owns_buf(st.m, ty, mut st.memo)
+    let can_clone = owns && !s.interior_mut && !compiler.has_uncloneable_foreign_or_unknown(st.m, ty, mut st.memo)
+
+    // Visit fields in Blood's actual memory-offset order (`plan.order` or identity).
+    let nf = s.fields.len()
+    let order: Vec<u64> = if plan.order.len() == nf {
+        plan.order.clone()
+    } else {
+        [i for i in 0..nf]
+    }
+    let field_lines: Vec<str> = []
+    let asserts: Vec<str> = []
+    let cursor: u64 = 0u64
+    let pad_idx: u64 = 0u64
+    let priv_idx: u64 = 0u64
+    let has_hidden = false
+    let max_field_align: u64 = 1u64
+    let used_names: std.BTreeSet<str> = std.BTreeSet.new()
+    for fi in 0..nf {
+        if !s.fields[fi].private {
+            let _ = used_names.insert(rf_ident(s.fields[fi].name, "f$fi"))
+        }
+    }
+
+    for pos in 0..nf {
+        let fi = order[pos]
+        let f = s.fields[fi]
+        let off = plan.offsets[fi]
+        let fsa = compiler.type_size_align(st.m, mut st.memo, f.ty)
+        let fal = if fsa.align == 0u64 { 1u64 } else { fsa.align }
+        let exposed: Option<str> = if !f.private && !s.interior_mut && fsa.size > 0u64 {
+            rf_try_field_ty(mut st, f.ty, item)?
+        } else {
+            .None
+        }
+        match exposed {
+            .Some(rty) => {
+                let nat = rf_align_up(cursor, fal)
+                if off > nat {
+                    let gap = off - cursor
+                    let pn = rf_fresh_field_name("_pad$pad_idx", mut used_names)
+                    field_lines.push("    $pn: [::core::mem::MaybeUninit<u8>; ${gap}usize],\n")
+                    pad_idx += 1u64
+                    has_hidden = true
+                }
+                let fname = rf_ident(f.name, "f$fi")
+                field_lines.push("    pub $fname: $rty,\n")
+                asserts.push("const _: () = assert!(::core::mem::offset_of!($name, $fname) == ${off}usize);\n")
+                if fal > max_field_align { max_field_align = fal }
+                cursor = off + fsa.size
+            }
+            .None => {
+                has_hidden = true
+                if off > cursor {
+                    let gap = off - cursor
+                    let pn = rf_fresh_field_name("_pad$pad_idx", mut used_names)
+                    field_lines.push("    $pn: [::core::mem::MaybeUninit<u8>; ${gap}usize],\n")
+                    pad_idx += 1u64
+                    cursor = off
+                }
+                if fsa.size > 0u64 {
+                    let vn = rf_fresh_field_name("_priv$priv_idx", mut used_names)
+                    if s.interior_mut {
+                        field_lines.push("    $vn: ::core::cell::UnsafeCell<[::core::mem::MaybeUninit<u8>; ${fsa.size}usize]>,\n")
+                    } else {
+                        field_lines.push("    $vn: [::core::mem::MaybeUninit<u8>; ${fsa.size}usize],\n")
+                    }
+                    priv_idx += 1u64
+                    cursor = off + fsa.size
+                }
+            }
+        }
+    }
+    let nat_end = rf_align_up(cursor, plan.total.align)
+    if plan.total.size > nat_end {
+        let tail = plan.total.size - cursor
+        let tn = rf_fresh_field_name("_tail_pad", mut used_names)
+        field_lines.push("    $tn: [::core::mem::MaybeUninit<u8>; ${tail}usize],\n")
+        has_hidden = true
+    } else if has_hidden && plan.total.size > cursor {
+        let tail = plan.total.size - cursor
+        let tn = rf_fresh_field_name("_tail_pad", mut used_names)
+        field_lines.push("    $tn: [::core::mem::MaybeUninit<u8>; ${tail}usize],\n")
+    }
+    if owns || s.interior_mut {
+        // Prevent Rust literal construction of owning/interior-mut Blood structs and keep them
+        // conservatively `!Send + !Sync` unless a future marker pass proves thread safety.
+        let mn = rf_fresh_field_name("_blood_marker", mut used_names)
+        field_lines.push("    $mn: ::core::marker::PhantomData<*mut ()>,\n")
+    } else if has_hidden && field_lines.len() == 0u64 {
+        let pn = rf_fresh_field_name("_priv", mut used_names)
+        field_lines.push("    $pn: [u8; 0],\n")
+    }
+
+    let repr_attr = if plan.total.align > max_field_align {
+        "#[repr(C, align(${plan.total.align}))]\n"
+    } else {
+        "#[repr(C)]\n"
+    }
+    let blk = repr_attr
+    if is_copy {
+        if !has_hidden {
+            blk.push("#[derive(Copy, Clone, Debug, PartialEq)]\n")
+        } else {
+            blk.push("#[derive(Copy, Clone)]\n")
+        }
+    }
+    blk.push("pub struct $name {\n")
+    for fl in field_lines { blk.push(fl) }
+    blk.push("}\n")
+    blk.push("const _: () = assert!(::core::mem::size_of::<$name>() == ${plan.total.size}usize);\n")
+    blk.push("const _: () = assert!(::core::mem::align_of::<$name>() == ${plan.total.align}usize);\n")
+    for a in asserts { blk.push(a) }
+
+    if owns {
+        let ctag = rf_c_ident(name)
+        let ds = "blood_ex_drop_${def}_$ctag"
+        let cs_opt: Option<str> = if can_clone { .Some("blood_ex_clone_${def}_$ctag") } else { .None }
+        st.extern_decls.push("    fn $ds(p: *mut u8);\n")
+        st.export_syms.push(ds.clone())
+        blk.push("impl ::core::ops::Drop for $name {\n")
+        blk.push("    fn drop(&mut self) {\n")
+        blk.push("        unsafe { __blood_ffi::$ds(::core::ptr::from_mut(self).cast::<u8>()); }\n")
+        blk.push("    }\n")
+        blk.push("}\n")
+        if cs_opt is .Some(cs) {
+            st.extern_decls.push("    fn $cs(dst: *mut u8, src: *const u8);\n")
+            st.export_syms.push(cs.clone())
+            blk.push("impl ::core::clone::Clone for $name {\n")
+            blk.push("    fn clone(&self) -> Self {\n")
+            blk.push("        let mut __out = ::core::mem::MaybeUninit::<Self>::uninit();\n")
+            blk.push("        unsafe {\n")
+            blk.push("            __blood_ffi::$cs(__out.as_mut_ptr().cast::<u8>(), ::core::ptr::from_ref(self).cast::<u8>());\n")
+            blk.push("            __blood_check_trap();\n")
+            blk.push("            __out.assume_init()\n")
+            blk.push("        }\n")
+            blk.push("    }\n")
+            blk.push("}\n")
+        }
+        st.glue.push(compiler.RustExportGlueSpec { ty, drop_sym: .Some(ds), clone_sym: cs_opt })
+    }
+    blk.push("\n")
+    let _ = st.visiting_defs.remove(def)
+    let _ = st.emitted_defs.insert(def)
+    st.type_blocks.push(move blk)
+    (name, is_copy)
+}
+
+/// Lower an inline-safe element type (for slices, arrays, and thin `view`/`mut` refs).
+/// Returns `(rust_ty, is_copy)`.
+priv fn rf_inline_ty(mut st: RfTypeState, ty: u32, item: str) -> (str, bool) fails { EmitFault } {
+    if ty.to_u64() >= st.m.types.len() { fail rf_gap(item, "type index out of bounds") }
+    match st.m.types[ty.to_u64()] {
+        .Bool => ("bool", true)
+        .Scalar { scalar, .. } => {
+            let .Some(rs) = rf_scalar_rust(scalar) else { fail rf_gap(item, "f16 is not supported by --emit-rust") }
+            (rs, true)
+        }
+        .Array { elem, len } => {
+            let (et, ec) = rf_inline_ty(mut st, elem, item)?
+            ("[$et; ${len}usize]", ec)
+        }
+        .Struct { def } => rf_ensure_struct(mut st, ty, def, item)?
+        .Enum { def } => {
+            let (nm, _) = rf_ensure_fieldless_enum(mut st, def, item)?
+            (nm, true)
+        }
+        _ => fail rf_gap(item, "unsupported inline type in --emit-rust signature")
+    }
+}
+
+priv fn rf_plan_leaf(mut st: RfTypeState, ty: u32, lt: str, item: str) -> RfLeafPlan fails { EmitFault } {
+    if ty.to_u64() >= st.m.types.len() { fail rf_gap(item, "return type index out of bounds") }
+    let lin_seen: Set<u32> = Set.new()
+    if rf_has_linear(st, ty, mut lin_seen) {
+        fail rf_gap(item, "Blood `linear` value cannot cross into Rust by ownership")
+    }
+    match st.m.types[ty.to_u64()] {
+        .Unit => RfLeafPlan { ir: .Unit, rust_ty: "()", borrow: .Owned }
+        .Bool => RfLeafPlan { ir: .Bool, rust_ty: "bool", borrow: .Owned }
+        .Scalar { scalar, .. } => {
+            let .Some(rs) = rf_scalar_rust(scalar) else { fail rf_gap(item, "f16 return is not supported by --emit-rust") }
+            RfLeafPlan { ir: .Scalar { scalar }, rust_ty: rs, borrow: .Owned }
+        }
+        .Str => {
+            rf_ensure_blood_str(mut st, ty)
+            RfLeafPlan { ir: .Direct { ty }, rust_ty: "BloodStr", borrow: .Owned }
+        }
+        .Slice { elem } => {
+            let (et, _) = rf_inline_ty(mut st, elem, item)?
+            RfLeafPlan { ir: .SlicePair, rust_ty: "&$lt [$et]", borrow: .Shared, is_slice: true, slice_elem_ty: et }
+        }
+        .View { elem } => {
+            if elem.to_u64() >= st.m.types.len() { fail rf_gap(item, "view elem out of bounds") }
+            match st.m.types[elem.to_u64()] {
+                .Str => RfLeafPlan { ir: .SlicePair, rust_ty: "&$lt str", borrow: .Shared, is_str_view: true }
+                .Slice { elem: se } => {
+                    let (et, _) = rf_inline_ty(mut st, se, item)?
+                    RfLeafPlan { ir: .SlicePair, rust_ty: "&$lt [$et]", borrow: .Shared, is_slice: true, slice_elem_ty: et }
+                }
+                _ => {
+                    let (et, _) = rf_inline_ty(mut st, elem, item)?
+                    RfLeafPlan { ir: .ThinRef, rust_ty: "&$lt $et", borrow: .Shared, is_thin_ref: true, slice_elem_ty: et }
+                }
+            }
+        }
+        .Mut { elem } => {
+            if elem.to_u64() >= st.m.types.len() { fail rf_gap(item, "mut elem out of bounds") }
+            match st.m.types[elem.to_u64()] {
+                .Slice { elem: se } => {
+                    let (et, _) = rf_inline_ty(mut st, se, item)?
+                    RfLeafPlan { ir: .SlicePair, rust_ty: "&$lt mut [$et]", borrow: .Mutable, is_slice: true, slice_elem_ty: et }
+                }
+                _ => {
+                    let (et, _) = rf_inline_ty(mut st, elem, item)?
+                    RfLeafPlan { ir: .ThinRef, rust_ty: "&$lt mut $et", borrow: .Mutable, is_thin_ref: true, slice_elem_ty: et }
+                }
+            }
+        }
+        .Array { .. } | .Struct { .. } => {
+            let (rt, _) = rf_inline_ty(mut st, ty, item)?
+            RfLeafPlan { ir: .Direct { ty }, rust_ty: rt, borrow: .Owned }
+        }
+        .Enum { def } => {
+            let (nm, sc) = rf_ensure_fieldless_enum(mut st, def, item)?
+            let tag_rs = rf_scalar_rust(sc) ?? "u8"
+            RfLeafPlan { ir: .EnumTag { scalar: sc }, rust_ty: nm, borrow: .Owned, is_enum_tag: true, enum_tag_ty: tag_rs }
+        }
+        _ => fail rf_gap(item, "unsupported return type for --emit-rust")
+    }
+}
+
+priv fn rf_ret_borrow(ret: RfRetPlan) -> RfBorrowKind {
+    match ret {
+        .Leaf(l) => l.borrow
+        .Option { some, .. } => some.borrow
+        .Result { ok, err, .. } => {
+            if ok.borrow is .Mutable || err.borrow is .Mutable { .Mutable }
+            else if ok.borrow is .Shared || err.borrow is .Shared { .Shared }
+            else { .Owned }
+        }
+    }
+}
+
+priv fn rf_plan_param(
+    mut st: RfTypeState,
+    p: compiler.BirParam,
+    move name: str,
+    in_from: bool,
+    item: str,
+) -> RfParamPlan fails { EmitFault } {
+    let ty = p.ty
+    let conv = p.convention
+    let lt_pfx = if in_from { "'a " } else { "" }
+    if ty.to_u64() >= st.m.types.len() { fail rf_gap(item, "param type index out of bounds") }
+    let lin_seen: Set<u32> = Set.new()
+    if rf_has_linear(st, ty, mut lin_seen) {
+        fail rf_gap(item, "Blood `linear` parameter `$name` cannot cross into Rust by ownership")
+    }
+    match st.m.types[ty.to_u64()] {
+        .Unit => {
+            if conv is .Inout { fail rf_gap(item, "mut () parameter is unsupported in --emit-rust") }
+            RfParamPlan { name, ir: .Unit, rust_ty: "()", is_borrow: false, is_mut_borrow: false, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+        }
+        .Bool => {
+            if conv is .Inout {
+                RfParamPlan { name, ir: .BoolPtr, rust_ty: "&${lt_pfx}mut bool", is_borrow: true, is_mut_borrow: true, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+            } else {
+                RfParamPlan { name, ir: .BoolVal, rust_ty: "bool", is_borrow: false, is_mut_borrow: false, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+            }
+        }
+        .Scalar { scalar, .. } => {
+            let .Some(rs) = rf_scalar_rust(scalar) else { fail rf_gap(item, "f16 parameter is unsupported in --emit-rust") }
+            if conv is .Inout {
+                RfParamPlan { name, ir: .ScalarPtr { scalar }, rust_ty: "&${lt_pfx}mut $rs", is_borrow: true, is_mut_borrow: true, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+            } else {
+                RfParamPlan { name, ir: .ScalarVal { scalar }, rust_ty: rs, is_borrow: false, is_mut_borrow: false, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+            }
+        }
+        .Str => {
+            if conv is .Read {
+                RfParamPlan { name, ir: .BorrowedStr, rust_ty: "&${lt_pfx}str", is_borrow: true, is_mut_borrow: false, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+            } else if conv is .Move {
+                rf_ensure_blood_str(mut st, ty)
+                RfParamPlan { name, ir: .PlacePtr { writable: true }, rust_ty: "BloodStr", is_borrow: false, is_mut_borrow: false, is_move_val: true, is_copy_by_val_ptr: false, is_enum_val: false }
+            } else {
+                fail rf_gap(item, "`mut str` parameter `$name` is unsupported in --emit-rust")
+            }
+        }
+        .Slice { elem } => {
+            if conv is .Move { fail rf_gap(item, "`move` slice parameter is unsupported in --emit-rust") }
+            let (et, _) = rf_inline_ty(mut st, elem, item)?
+            let w = conv is .Inout
+            let rt = if w { "&${lt_pfx}mut [$et]" } else { "&${lt_pfx}[$et]" }
+            RfParamPlan { name, ir: .SlicePair { writable: w }, rust_ty: rt, is_borrow: true, is_mut_borrow: w, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+        }
+        .View { elem } => {
+            if conv is .Inout { fail rf_gap(item, "`mut view` parameter is unsupported in --emit-rust") }
+            match st.m.types[elem.to_u64()] {
+                .Str => RfParamPlan { name, ir: .SlicePair { writable: false }, rust_ty: "&${lt_pfx}str", is_borrow: true, is_mut_borrow: false, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+                .Slice { elem: se } => {
+                    let (et, _) = rf_inline_ty(mut st, se, item)?
+                    RfParamPlan { name, ir: .SlicePair { writable: false }, rust_ty: "&${lt_pfx}[$et]", is_borrow: true, is_mut_borrow: false, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+                }
+                _ => {
+                    let (et, _) = rf_inline_ty(mut st, elem, item)?
+                    RfParamPlan { name, ir: .ThinRef { writable: false }, rust_ty: "&${lt_pfx}$et", is_borrow: true, is_mut_borrow: false, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+                }
+            }
+        }
+        .Mut { elem } => match st.m.types[elem.to_u64()] {
+            .Slice { elem: se } => {
+                let (et, _) = rf_inline_ty(mut st, se, item)?
+                RfParamPlan { name, ir: .SlicePair { writable: true }, rust_ty: "&${lt_pfx}mut [$et]", is_borrow: true, is_mut_borrow: true, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+            }
+            _ => {
+                let (et, _) = rf_inline_ty(mut st, elem, item)?
+                RfParamPlan { name, ir: .ThinRef { writable: true }, rust_ty: "&${lt_pfx}mut $et", is_borrow: true, is_mut_borrow: true, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+            }
+        }
+        .Enum { def } => {
+            let (nm, sc) = rf_ensure_fieldless_enum(mut st, def, item)?
+            let tag_rs = rf_scalar_rust(sc) ?? "u8"
+            if conv is .Inout {
+                RfParamPlan { name, ir: .ScalarPtr { scalar: sc }, rust_ty: "&${lt_pfx}mut $nm", is_borrow: true, is_mut_borrow: true, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+            } else {
+                RfParamPlan { name, ir: .EnumTagVal { scalar: sc }, rust_ty: nm, is_borrow: false, is_mut_borrow: false, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: true, enum_tag_ty: tag_rs }
+            }
+        }
+        .Struct { .. } | .Array { .. } => {
+            let (rt, is_copy) = rf_inline_ty(mut st, ty, item)?
+            match conv {
+                .Inout => RfParamPlan { name, ir: .PlacePtr { writable: true }, rust_ty: "&${lt_pfx}mut $rt", is_borrow: true, is_mut_borrow: true, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+                .Move => RfParamPlan { name, ir: .PlacePtr { writable: true }, rust_ty: rt, is_borrow: false, is_mut_borrow: false, is_move_val: true, is_copy_by_val_ptr: false, is_enum_val: false }
+                .Read => {
+                    if is_copy && !in_from {
+                        RfParamPlan { name, ir: .PlacePtr { writable: false }, rust_ty: rt, is_borrow: false, is_mut_borrow: false, is_move_val: false, is_copy_by_val_ptr: true, is_enum_val: false }
+                    } else {
+                        RfParamPlan { name, ir: .PlacePtr { writable: false }, rust_ty: "&${lt_pfx}$rt", is_borrow: true, is_mut_borrow: false, is_move_val: false, is_copy_by_val_ptr: false, is_enum_val: false }
+                    }
+                }
+            }
+        }
+        _ => fail rf_gap(item, "unsupported parameter type for `$name` in --emit-rust")
+    }
+}
+
+priv fn rf_leaf_slot_ty(lf: RfLeafPlan) -> str {
+    if lf.is_str_view || lf.is_slice { return "__BloodSliceOut" }
+    if lf.is_thin_ref { return if lf.borrow is .Mutable { "*mut u8" } else { "*const u8" } }
+    if lf.is_enum_tag { return lf.enum_tag_ty.clone() }
+    match lf.ir {
+        .Unit => "u8"
+        .Bool => "u8"
+        _ => lf.rust_ty.clone()
+    }
+}
+
+priv fn rf_leaf_read_expr(lf: RfLeafPlan, slot_var: str) -> str {
+    if lf.is_str_view {
+        return "let __s = $slot_var.assume_init(); if __s.len == 0 { \"\" } else { ::core::str::from_utf8_unchecked(::core::slice::from_raw_parts(__s.ptr, __s.len as usize)) }"
+    }
+    if lf.is_slice {
+        if lf.borrow is .Mutable {
+            return "let __s = $slot_var.assume_init(); if __s.len == 0 { &mut [] } else { ::core::slice::from_raw_parts_mut(__s.ptr.cast_mut().cast::<${lf.slice_elem_ty}>(), __s.len as usize) }"
+        }
+        return "let __s = $slot_var.assume_init(); if __s.len == 0 { &[] } else { ::core::slice::from_raw_parts(__s.ptr.cast::<${lf.slice_elem_ty}>(), __s.len as usize) }"
+    }
+    if lf.is_thin_ref {
+        if lf.borrow is .Mutable {
+            return "&mut *$slot_var.assume_init().cast::<${lf.slice_elem_ty}>()"
+        }
+        return "&*$slot_var.assume_init().cast::<${lf.slice_elem_ty}>()"
+    }
+    if lf.is_enum_tag {
+        return "::core::mem::transmute::<${lf.enum_tag_ty}, ${lf.rust_ty}>($slot_var.assume_init())"
+    }
+    match lf.ir {
+        .Unit => "()"
+        .Bool => "$slot_var.assume_init() != 0u8"
+        _ => "$slot_var.assume_init()"
+    }
+}
+
+priv fn rf_render_fn(fp: RfFnPlan, mut ext: str, mut out: str) {
+    let c_decls: Vec<str> = []
+    let rs_params: Vec<str> = []
+    let c_args: Vec<str> = []
+    let prep = ""
+    for i in 0..fp.params.len() {
+        let p = fp.params[i]
+        rs_params.push("${p.name}: ${p.rust_ty}")
+        match p.ir {
+            .Unit => prep.push("    let _ = ${p.name};\n")
+            .BoolVal => { c_decls.push("p$i: u8"); c_args.push("u8::from(${p.name})") }
+            .ScalarVal { scalar } => {
+                let s = rf_scalar_rust(scalar) ?? "u64"
+                c_decls.push("p$i: $s")
+                c_args.push(p.name.clone())
+            }
+            .EnumTagVal { .. } => {
+                c_decls.push("p$i: ${p.enum_tag_ty}")
+                c_args.push("${p.name} as ${p.enum_tag_ty}")
+            }
+            .BoolPtr | .ScalarPtr { .. } => {
+                c_decls.push("p$i: *mut u8")
+                c_args.push("::core::ptr::from_mut(${p.name}).cast::<u8>()")
+            }
+            .SlicePair { writable } => {
+                if writable {
+                    c_decls.push("p${i}_ptr: *mut u8")
+                    c_decls.push("p${i}_len: usize")
+                    prep.push("    let __len$i = ${p.name}.len();\n")
+                    c_args.push("${p.name}.as_mut_ptr().cast::<u8>()")
+                    c_args.push("__len$i")
+                } else {
+                    c_decls.push("p${i}_ptr: *const u8")
+                    c_decls.push("p${i}_len: usize")
+                    c_args.push("${p.name}.as_ptr().cast::<u8>()")
+                    c_args.push("${p.name}.len()")
+                }
+            }
+            .BorrowedStr => {
+                c_decls.push("p${i}_ptr: *const u8")
+                c_decls.push("p${i}_len: usize")
+                c_args.push("${p.name}.as_ptr()")
+                c_args.push("${p.name}.len()")
+            }
+            .ThinRef { writable } => {
+                if writable {
+                    c_decls.push("p$i: *mut u8")
+                    c_args.push("::core::ptr::from_mut(${p.name}).cast::<u8>()")
+                } else {
+                    c_decls.push("p$i: *const u8")
+                    c_args.push("::core::ptr::from_ref(${p.name}).cast::<u8>()")
+                }
+            }
+            .PlacePtr { writable } => {
+                if p.is_move_val {
+                    c_decls.push("p$i: *mut u8")
+                    prep.push("    let mut __mv$i = ::core::mem::ManuallyDrop::new(${p.name});\n")
+                    c_args.push("::core::ptr::from_mut(&mut *__mv$i).cast::<u8>()")
+                } else if p.is_copy_by_val_ptr {
+                    c_decls.push("p$i: *const u8")
+                    c_args.push("::core::ptr::from_ref(&${p.name}).cast::<u8>()")
+                } else if writable {
+                    c_decls.push("p$i: *mut u8")
+                    c_args.push("::core::ptr::from_mut(${p.name}).cast::<u8>()")
+                } else {
+                    c_decls.push("p$i: *const u8")
+                    c_args.push("::core::ptr::from_ref(${p.name}).cast::<u8>()")
+                }
+            }
+        }
+    }
+
+    let (c_ret, rs_ret): (str, str) = match fp.ret {
+        .Leaf(lf) => match lf.ir {
+            .Unit => ("", "")
+            .Bool => (" -> u8", " -> bool")
+            .Scalar { scalar } => {
+                let s = rf_scalar_rust(scalar) ?? "u64"
+                (" -> $s", " -> ${lf.rust_ty}")
+            }
+            .EnumTag { .. } => (" -> ${lf.enum_tag_ty}", " -> ${lf.rust_ty}")
+            .ThinRef => {
+                let pt = if lf.borrow is .Mutable { "*mut u8" } else { "*const u8" }
+                (" -> $pt", " -> ${lf.rust_ty}")
+            }
+            .SlicePair | .Direct { .. } => {
+                c_decls.push("out_0: *mut u8")
+                ("", " -> ${lf.rust_ty}")
+            }
+        }
+        .Option { some, .. } => {
+            c_decls.push("out_0: *mut u8")
+            (" -> u8", " -> ::core::option::Option<${some.rust_ty}>")
+        }
+        .Result { ok, err, .. } => {
+            c_decls.push("out_0: *mut u8")
+            c_decls.push("out_1: *mut u8")
+            (" -> u8", " -> ::core::result::Result<${ok.rust_ty}, ${err.rust_ty}>")
+        }
+    }
+
+    ext.push("    fn ${fp.c_sym}(${std.text.join(c_decls, ", ")})$c_ret;\n")
+    let lt_gen = if fp.needs_lt { "<'a>" } else { "" }
+    out.push("#[inline(always)]\n")
+    out.push("pub fn ${fp.rust_name}$lt_gen(${std.text.join(rs_params, ", ")})$rs_ret {\n")
+    out.push(prep)
+    match fp.ret {
+        .Leaf(lf) => match lf.ir {
+            .Unit => {
+                out.push("    unsafe { __blood_ffi::${fp.c_sym}(${std.text.join(c_args, ", ")}); __blood_check_trap(); }\n")
+            }
+            .Bool => {
+                out.push("    unsafe { let __r = __blood_ffi::${fp.c_sym}(${std.text.join(c_args, ", ")}); __blood_check_trap(); __r != 0u8 }\n")
+            }
+            .Scalar { .. } => {
+                out.push("    unsafe { let __r = __blood_ffi::${fp.c_sym}(${std.text.join(c_args, ", ")}); __blood_check_trap(); __r }\n")
+            }
+            .EnumTag { .. } => {
+                out.push("    unsafe { let __r = __blood_ffi::${fp.c_sym}(${std.text.join(c_args, ", ")}); __blood_check_trap(); ::core::mem::transmute::<${lf.enum_tag_ty}, ${lf.rust_ty}>(__r) }\n")
+            }
+            .ThinRef => {
+                let deref = if lf.borrow is .Mutable {
+                    "&mut *__r.cast::<${lf.slice_elem_ty}>()"
+                } else {
+                    "&*__r.cast::<${lf.slice_elem_ty}>()"
+                }
+                out.push("    unsafe { let __r = __blood_ffi::${fp.c_sym}(${std.text.join(c_args, ", ")}); __blood_check_trap(); $deref }\n")
+            }
+            .SlicePair | .Direct { .. } => {
+                let sty = rf_leaf_slot_ty(lf)
+                c_args.push("__out0.as_mut_ptr().cast::<u8>()")
+                out.push("    let mut __out0 = ::core::mem::MaybeUninit::<$sty>::uninit();\n")
+                out.push("    unsafe {\n")
+                out.push("        __blood_ffi::${fp.c_sym}(${std.text.join(c_args, ", ")});\n")
+                out.push("        __blood_check_trap();\n")
+                out.push("        ${rf_leaf_read_expr(lf, "__out0")}\n")
+                out.push("    }\n")
+            }
+        }
+        .Option { some, .. } => {
+            let sty = rf_leaf_slot_ty(some)
+            c_args.push("__out0.as_mut_ptr().cast::<u8>()")
+            out.push("    let mut __out0 = ::core::mem::MaybeUninit::<$sty>::uninit();\n")
+            out.push("    unsafe {\n")
+            out.push("        let __tag = __blood_ffi::${fp.c_sym}(${std.text.join(c_args, ", ")});\n")
+            out.push("        __blood_check_trap();\n")
+            out.push("        if __tag == 0u8 { ::core::option::Option::None } else { ::core::option::Option::Some({ ${rf_leaf_read_expr(some, "__out0")} }) }\n")
+            out.push("    }\n")
+        }
+        .Result { ok, err, .. } => {
+            let oty = rf_leaf_slot_ty(ok)
+            let ety = rf_leaf_slot_ty(err)
+            c_args.push("__out0.as_mut_ptr().cast::<u8>()")
+            c_args.push("__out1.as_mut_ptr().cast::<u8>()")
+            out.push("    let mut __out0 = ::core::mem::MaybeUninit::<$oty>::uninit();\n")
+            out.push("    let mut __out1 = ::core::mem::MaybeUninit::<$ety>::uninit();\n")
+            out.push("    unsafe {\n")
+            out.push("        let __tag = __blood_ffi::${fp.c_sym}(${std.text.join(c_args, ", ")});\n")
+            out.push("        __blood_check_trap();\n")
+            out.push("        if __tag == 0u8 { ::core::result::Result::Ok({ ${rf_leaf_read_expr(ok, "__out0")} }) } else { ::core::result::Result::Err({ ${rf_leaf_read_expr(err, "__out1")} }) }\n")
+            out.push("    }\n")
+        }
+    }
+    out.push("}\n\n")
+}
+
+priv fn rf_render_blood_str() -> str {
+    let shift = compiler.SSO_TAG_SHIFT
+    let mask = compiler.SSO_TAG_KIND_MASK
+    let base = compiler.SSO_TAG_BASE
+    let lmask = compiler.SSO_LEN_MASK
+    let out = ""
+    out.push("/// Owned, inline 24-byte Blood `str` (23-byte SSO, static, or Blood-heap buffer).\n")
+    out.push("/// Keeps Blood's and Rust's allocators separate; borrow via `as_str()` or `Deref<Target = str>`.\n")
+    out.push("#[repr(C, align(8))]\n")
+    out.push("pub struct BloodStr {\n")
+    out.push("    _bytes: [::core::mem::MaybeUninit<u8>; 24],\n")
+    out.push("    _marker: ::core::marker::PhantomData<*mut ()>,\n")
+    out.push("}\n")
+    out.push("const _: () = assert!(::core::mem::size_of::<BloodStr>() == 24usize);\n")
+    out.push("const _: () = assert!(::core::mem::align_of::<BloodStr>() == 8usize);\n")
+    out.push("impl BloodStr {\n")
+    out.push("    #[inline]\n")
+    out.push("    pub fn as_str(&self) -> &str {\n")
+    out.push("        unsafe {\n")
+    out.push("            let base_ptr = self._bytes.as_ptr().cast::<u8>();\n")
+    out.push("            let cap = ::core::ptr::read(base_ptr.add(16).cast::<u64>());\n")
+    out.push("            let tag = cap >> ${shift}u32;\n")
+    out.push("            if (tag & ${mask}u64) == ${base}u64 {\n")
+    out.push("                let len = (tag & ${lmask}u64) as usize;\n")
+    out.push("                ::core::str::from_utf8_unchecked(::core::slice::from_raw_parts(base_ptr, len))\n")
+    out.push("            } else {\n")
+    out.push("                let len = ::core::ptr::read(base_ptr.add(8).cast::<u64>()) as usize;\n")
+    out.push("                if len == 0 { \"\" } else {\n")
+    out.push("                    let ptr = ::core::ptr::read(base_ptr.cast::<*const u8>());\n")
+    out.push("                    ::core::str::from_utf8_unchecked(::core::slice::from_raw_parts(ptr, len))\n")
+    out.push("                }\n")
+    out.push("            }\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out.push("impl ::core::ops::Deref for BloodStr { type Target = str; #[inline] fn deref(&self) -> &str { self.as_str() } }\n")
+    out.push("impl ::core::fmt::Display for BloodStr { fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { f.write_str(self.as_str()) } }\n")
+    out.push("impl ::core::fmt::Debug for BloodStr { fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { ::core::fmt::Debug::fmt(self.as_str(), f) } }\n")
+    out.push("impl ::core::cmp::PartialEq<str> for BloodStr { fn eq(&self, other: &str) -> bool { self.as_str() == other } }\n")
+    out.push("impl ::core::cmp::PartialEq<&str> for BloodStr { fn eq(&self, other: &&str) -> bool { self.as_str() == *other } }\n")
+    out.push("impl ::core::cmp::PartialEq for BloodStr { fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() } }\n")
+    out.push("impl ::core::cmp::Eq for BloodStr {}\n")
+    out.push("impl ::core::ops::Drop for BloodStr { fn drop(&mut self) { unsafe { __blood_ffi::blood_ex_drop_str(::core::ptr::from_mut(self).cast::<u8>()); } } }\n")
+    out.push("impl ::core::clone::Clone for BloodStr {\n")
+    out.push("    fn clone(&self) -> Self {\n")
+    out.push("        let mut __out = ::core::mem::MaybeUninit::<Self>::uninit();\n")
+    out.push("        unsafe { __blood_ffi::blood_ex_clone_str(__out.as_mut_ptr().cast::<u8>(), ::core::ptr::from_ref(self).cast::<u8>()); __blood_check_trap(); __out.assume_init() }\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+    out
+}
+
+priv fn rf_render_const(c: HeaderConst) -> str {
+    let name = rf_ident(c.c_name, "CONST")
+    match c.ty {
+        .Bool => "pub const $name: bool = ${if c.magnitude != 0u64 { "true" } else { "false" }};\n"
+        .Int { signed, bits } => {
+            let pfx = if signed { "i" } else { "u" }
+            let ty = "$pfx$bits"
+            if signed && c.negative {
+                if bits == 64u32 && c.magnitude == 9223372036854775808u64 {
+                    "pub const $name: i64 = i64::MIN;\n"
+                } else {
+                    "pub const $name: $ty = -${c.magnitude}$ty;\n"
+                }
+            } else {
+                "pub const $name: $ty = ${c.magnitude}$ty;\n"
+            }
+        }
+    }
+}
+
+priv fn rf_rust_quote(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 2u64)
+    out.push("\"")
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '"' {
+            if i > start { out.push(s[start..i]) }
+            if b == '\\' { out.push("\\\\") } else { out.push("\\\"") }
+            start = i + 1u64
+        }
+    }
+    if s.len() > start { out.push(s[start..s.len()]) }
+    out.push("\"")
+    out
+}
+
+priv fn rf_fresh_field_name(base: str, mut used: std.BTreeSet<str>) -> str {
+    if used.insert(base.clone()) { return base.clone() }
+    let k: u64 = 0u64
+    loop {
+        let cand = "${base}_$k"
+        if used.insert(cand.clone()) { return cand }
+        k += 1u64
+    }
+}
+
+priv fn rf_ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    std.text.eq_ignore_ascii_case(s[s.len() - suffix.len()..s.len()], suffix)
+}
+
+/// Render `build.rs` for a generated `--emit-rust` crate pointing at the built library file
+/// `abs_lib_path`, preserving filesystem roots (`/` and `C:\`), normalizing `\\?\UNC\` to `\\`,
+/// and emitting `+verbatim` when `abs_lib_path`'s filename is not in canonical linker form.
+pub fn render_rust_facade_build_rs(
+    abs_lib_path: str,
+    kind: blood.drive_core.LinkKind,
+    target_triple: str,
+) -> str {
+    let clean = if abs_lib_path.starts_with("\\\\?\\UNC\\") {
+        "\\\\${abs_lib_path[8u64..abs_lib_path.len()]}"
+    } else if abs_lib_path.starts_with("\\\\?\\") {
+        abs_lib_path[4u64..abs_lib_path.len()].clone()
+    } else {
+        abs_lib_path.clone()
+    }
+    let sep: Option<u64> = .None
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b == '/' || b == '\\' { sep = .Some(i) }
+    }
+    let (dir, leaf) = match sep {
+        .Some(at) => {
+            let parent = if at == 0u64 {
+                clean[0u64..1u64].clone()
+            } else if at == 2u64 && clean.byte(1u64) == ':' {
+                clean[0u64..3u64].clone()
+            } else {
+                clean[0u64..at].clone()
+            }
+            (parent, clean[at + 1u64..clean.len()].clone())
+        }
+        .None => (".", clean.clone())
+    }
+    let is_static = kind is blood.drive_core.LinkKind.StaticLib
+    let is_win = target_triple.contains("-windows-")
+    let link_kind = if is_static { "static" } else { "dylib" }
+    let (stem, verbatim): (str, bool) = if is_win {
+        if rf_ends_with_ci(leaf, ".lib") && leaf.len() > 4u64 {
+            (leaf[0u64..leaf.len() - 4u64].clone(), false)
+        } else if !is_static && rf_ends_with_ci(leaf, ".dll") && leaf.len() > 4u64 {
+            (leaf[0u64..leaf.len() - 4u64].clone(), false)
+        } else {
+            (leaf.clone(), true)
+        }
+    } else if is_static && leaf.starts_with("lib") && leaf.ends_with(".a") && leaf.len() > 5u64 {
+        (leaf[3u64..leaf.len() - 2u64].clone(), false)
+    } else if !is_static && leaf.starts_with("lib") && leaf.ends_with(".dylib") && leaf.len() > 9u64 {
+        (leaf[3u64..leaf.len() - 6u64].clone(), false)
+    } else if !is_static && leaf.starts_with("lib") && leaf.ends_with(".so") && leaf.len() > 6u64 {
+        (leaf[3u64..leaf.len() - 3u64].clone(), false)
+    } else {
+        (leaf.clone(), true)
+    }
+    let link_spec = if verbatim { "$link_kind:+verbatim=$stem" } else { "$link_kind=$stem" }
+    let out = "fn main() {\n"
+    out.push("    println!(\"cargo:rerun-if-changed={}\", ${rf_rust_quote(clean)});\n")
+    out.push("    println!(\"cargo:rustc-link-search=native={}\", ${rf_rust_quote(dir)});\n")
+    out.push("    println!(\"cargo:rustc-link-lib={}\", ${rf_rust_quote(link_spec)});\n")
+    if is_static {
+        if target_triple.ends_with("-windows-msvc") {
+            for lib in ["bcrypt", "ws2_32", "userenv", "ntdll", "synchronization", "advapi32", "shell32", "legacy_stdio_definitions"] {
+                out.push("    println!(\"cargo:rustc-link-lib=$lib\");\n")
+            }
+        } else if target_triple.contains("-linux-") {
+            for lib in ["pthread", "dl", "m"] {
+                out.push("    println!(\"cargo:rustc-link-lib=$lib\");\n")
+            }
+        }
+    }
+    out.push("}\n")
+    out
+}
+
+/// Build the Rust facade crate (`Cargo.toml`, `src/lib.rs`) and its simplified-ABI reverse-thunk
+/// LLVM IR module for `prog`.
+pub fn build_rust_facade(
+    prog: blood.query.ClosedBundle,
+    inp: RustFacadeInput,
+) -> RustFacadeOutput fails { EmitFault } {
+    let target = compiler.target_from_triple(prog.target)
+        ?? fail EmitFault.InvalidTarget { target: prog.target.clone() }
+    if compiler.target_is_wasm(target) {
+        fail rf_gap("--emit-rust", "--emit-rust is not supported for WebAssembly targets")
+    }
+    let const_by_hash = Map.with_capacity<blood.Hash, blood.link.UnitId>(prog.consts.len())
+    for c in prog.consts { const_by_hash.insert(c.baked.def, c.id) }
+    let label_pairs = emit_program_labels(prog, 1u64)
+    let labels = Map.with_capacity<blood.link.UnitId, str>(label_pairs.len())
+    for (uid, lbl) in move label_pairs { labels.insert(uid, move lbl) }
+
+    let unit_by_content: Map<blood.Hash, u64> = Map.with_capacity(prog.units.len())
+    for i in 0..prog.units.len() { unit_by_content.insert(prog.units[i].content, i) }
+
+    let shim = entry_shim_new()
+    let placed: Set<u32> = Set.new()
+    let cache: Map<blood.link.UnitId, ResolvedCallee> = Map.new()
+    let root_defs: Vec<(u64, u32, str)> = []
+    for ri in 0..inp.roots.len() {
+        let r = inp.roots[ri]
+        let ch = blood.DefSubject.id(blood.query.inst_bound(r.lin))
+        let .Some(ui) = unit_by_content.get_cloned(ch) else { continue }
+        let uid = prog.units[ui].id
+        let def = entry_unit_row(mut shim, uid)
+        if placed.insert(def) {
+            let rc = emit_resolve_callee_with(prog, ui, const_by_hash, mut cache)?
+            let stub = emit_entry_stub(def, rc, prog.nominals, mut shim)?
+            shim.module.functions.push(stub)
+        }
+        let fn_sym = emit_unit_syms(uid, labels)?.fn_sym.raw.clone()
+        root_defs.push((ri, def, fn_sym))
+    }
+    let rt_syms: Vec<(u32, compiler.UnitSym)> = []
+    for r in prog.runtime {
+        let rdef = entry_unit_row(mut shim, prog.units[r.unit_index].id)
+        if placed.insert(rdef) {
+            let rrc = emit_resolve_callee_with(prog, r.unit_index, const_by_hash, mut cache)?
+            let rstub = emit_entry_stub(rdef, rrc, prog.nominals, mut shim)?
+            shim.module.functions.push(rstub)
+        }
+        shim.module.runtime.push(compiler.BirName { def: rdef, name: r.name.clone() })
+        rt_syms.push((rdef, emit_unit_syms(r.id, labels)?.fn_sym))
+    }
+
+    let row_to_lh: Map<u32, blood.link.LayoutId> = Map.new()
+    for lh in shim.layout_rows.keys_view() {
+        if shim.layout_rows.get_cloned(lh) is .Some(row) { row_to_lh.insert(row, lh) }
+    }
+    let module = entry_shim_module(shim)?
+    let struct_labels: Map<compiler.LayoutHash, str> = Map.new()
+    if inp.nominal_labels.len() > 0u64 {
+        for lh in shim.layout_rows.keys_view() {
+            if inp.nominal_labels.lookup(lh) is .Some(lbl)
+                && shim.layout_rows.lookup(lh) is .Some(row)
+                && row.to_u64() < module.refs.len()
+                && module.refs[row.to_u64()] is compiler.BirRef.Layout { id: slh }
+            {
+                compiler.record_nominal_label(mut struct_labels, slh, lbl)
+            }
+        }
+    }
+    let name_by_lh: Map<blood.link.LayoutId, str> = Map.new()
+    for h in prog.def_rows.keys_view() {
+        if prog.def_rows.get_cloned(h) is .Some(r) && r.to_u64() < prog.sigs.names.len() {
+            name_by_lh.insert(blood.link.layout_id_content(h), blood.ingest.vis_label(prog.sigs.names[r.to_u64()]))
+        }
+    }
+
+    let memo = compiler.abi_memo_for(module, target)
+    let used_names: Set<str> = Set.new()
+    let _ = used_names.insert("BloodStr")
+    let _ = used_names.insert("ThreadGuard")
+    let st = RfTypeState {
+        m: module,
+        memo,
+        row_to_lh,
+        name_by_lh,
+        rust_name_by_def: Map.new(),
+        used_names,
+        emitted_defs: Set.new(),
+        visiting_defs: Set.new(),
+        type_blocks: [],
+        extern_decls: [],
+        glue: [],
+        export_syms: [],
+    }
+
+    let fn_plans: Vec<RfFnPlan> = []
+    let ir_fns: Vec<compiler.RustExportFnSpec> = []
+    let used_fn_names: Set<str> = Set.new()
+    for idx in 0..root_defs.len() {
+        let (ri, def, fn_sym) = root_defs[idx]
+        let root = inp.roots[ri]
+        let f_opt: Option<compiler.BirFunction> = for fe in st.m.functions {
+            if fe.function.def == def { break .Some(fe.function.clone()) }
+        } else { .None }
+        let .Some(f) = f_opt else { continue }
+        if f.fails is .Some(_) {
+            if root.explicit_target { fail rf_gap(root.display_name, "fallible (`fails`) function is not yet supported by --emit-rust") }
+            continue
+        }
+        // Check explicit `from` rows (refuse `Param` escapes; capture `Result` ceiling).
+        let res_from: Option<Vec<u32>> = .None
+        for row in root.from_rows {
+            match row.root {
+                .Result => {
+                    let ps: Vec<u32> = [o.param for o in row.origins]
+                    res_from = .Some(move ps)
+                }
+                .Param { .. } => {
+                    fail rf_gap(root.display_name, "exported function `${root.display_name}` with parameter-escape `from` contract is not yet supported by --emit-rust")
+                }
+                .Callback { .. } => ()
+            }
+        }
+        let ret_lt = match res_from {
+            .Some(ps) if ps.len() == 0u64 => "'static"
+            _ => "'a"
+        }
+        let ret_plan: RfRetPlan = match st.m.types[f.return_type.to_u64()] {
+            .Enum { def: edef } => {
+                let .Some(ei) = compiler.memo_enum_row(st.memo, edef) else {
+                    fail rf_gap(root.display_name, "missing return enum definition")
+                }
+                let e = st.m.enums[ei.to_u64()].clone()
+                if compiler.is_bir_option(e) {
+                    let some = rf_plan_leaf(mut st, e.variants[1u64].fields[0u64].ty, ret_lt, root.display_name)?
+                    .Option { def: edef, some }
+                } else if compiler.is_bir_result(e) {
+                    let ok = rf_plan_leaf(mut st, e.variants[0u64].fields[0u64].ty, ret_lt, root.display_name)?
+                    let err = rf_plan_leaf(mut st, e.variants[1u64].fields[0u64].ty, ret_lt, root.display_name)?
+                    .Result { def: edef, ok, err }
+                } else {
+                    .Leaf(rf_plan_leaf(mut st, f.return_type, ret_lt, root.display_name)?)
+                }
+            }
+            _ => .Leaf(rf_plan_leaf(mut st, f.return_type, ret_lt, root.display_name)?)
+        }
+        let rb = rf_ret_borrow(ret_plan)
+        let lt_params = Vec.filled(f.params.len(), false)
+        let needs_lt = false
+        if !(rb is .Owned) {
+            let .Some(origins) = res_from else {
+                fail rf_gap(
+                    root.display_name,
+                    "exported borrow-returning function `${root.display_name}` must declare an explicit `from { ... }` ceiling (Rust lifetimes are never inferred from an unpinned body)",
+                )
+            }
+            if origins.len() == 0u64 && rb is .Mutable {
+                fail rf_gap(root.display_name, "exported function `${root.display_name}` cannot return a `'static` mutable borrow")
+            }
+            for pi in origins {
+                if pi.to_u64() >= f.params.len() {
+                    fail rf_gap(root.display_name, "`from` references out-of-range parameter $pi")
+                }
+                lt_params[pi.to_u64()] = true
+                needs_lt = true
+            }
+        }
+        let p_plans: Vec<RfParamPlan> = Vec.with_capacity(f.params.len())
+        let ir_params: Vec<compiler.RustExportParam> = Vec.with_capacity(f.params.len())
+        for pi in 0..f.params.len() {
+            let raw_pn = if pi < root.param_names.len() { root.param_names[pi].clone() } else { "" }
+            let pn = rf_ident(raw_pn, "p$pi")
+            let pp = rf_plan_param(mut st, f.params[pi], move pn, lt_params[pi], root.display_name)?
+            if lt_params[pi] && !pp.is_borrow {
+                fail rf_gap(root.display_name, "`from` names non-borrowed parameter `${pp.name}` in `${root.display_name}`")
+            }
+            if lt_params[pi] && rb is .Mutable && !pp.is_mut_borrow {
+                fail rf_gap(root.display_name, "mutable borrow return in `${root.display_name}` names non-mutable `from` parameter `${pp.name}`")
+            }
+            ir_params.push(pp.ir)
+            p_plans.push(move pp)
+        }
+        let rname = rf_ident(root.rust_name, "fn_$idx")
+        if !used_fn_names.insert(rname.clone()) {
+            fail rf_gap(root.display_name, "duplicate exported Rust function name `$rname` in --emit-rust")
+        }
+        let c_sym = "blood_ex_fn_${idx}_${rf_c_ident(root.rust_name)}"
+        let ir_ret: compiler.RustExportRet = match ret_plan {
+            .Leaf(l) => .Leaf(l.ir)
+            .Option { def: ed, some } => .OptionEnum { def: ed, some: some.ir }
+            .Result { def: ed, ok, err } => .ResultEnum { def: ed, ok: ok.ir, err: err.ir }
+        }
+        st.export_syms.push(c_sym.clone())
+        ir_fns.push(compiler.RustExportFnSpec { def, c_sym: c_sym.clone(), fn_sym: fn_sym.clone(), params: ir_params, ret: ir_ret })
+        fn_plans.push(RfFnPlan { rust_name: rname, c_sym, params: p_plans, ret: ret_plan, needs_lt, lt_params })
+    }
+
+    let hooks = blood.drive_core.cdylib_host_hooks_for(inp.rt_prefix)
+    let h_enter = if hooks.len() > 0u64 { hooks[0u64].clone() } else { "blood_thread_enter" }
+    let h_leave = if hooks.len() > 1u64 { hooks[1u64].clone() } else { "blood_thread_leave" }
+    let h_code = if hooks.len() > 2u64 { hooks[2u64].clone() } else { "blood_last_trap_code" }
+    let h_msg = if hooks.len() > 3u64 { hooks[3u64].clone() } else { "blood_last_trap_msg" }
+
+    let ext = "mod __blood_ffi {\n    unsafe extern \"C\" {\n"
+    ext.push("        pub(super) fn $h_enter() -> i32;\n")
+    ext.push("        pub(super) fn $h_leave();\n")
+    ext.push("        pub(super) fn $h_code() -> i32;\n")
+    ext.push("        pub(super) fn $h_msg() -> *const ::core::ffi::c_char;\n")
+    let raw_ext = ""
+    for d in st.extern_decls { raw_ext.push(d) }
+    let fn_text = ""
+    for fp in fn_plans { rf_render_fn(fp, mut raw_ext, mut fn_text) }
+    for line in raw_ext.split("\n") {
+        let t = std.text.trim(line)
+        if t != "" { ext.push("        pub(super) $t\n") }
+    }
+    ext.push("    }\n}\n\n")
+
+    let lib_rs = "// Generated by `blood build --emit-rust`. Do not edit.\n"
+    lib_rs.push("#![allow(warnings, clippy::all)]\n\n")
+    lib_rs.push("#[repr(C)]\n#[derive(Copy, Clone)]\nstruct __BloodSliceOut { ptr: *const u8, len: u64 }\n")
+    lib_rs.push("const _: () = assert!(::core::mem::size_of::<__BloodSliceOut>() == 16usize);\n")
+    lib_rs.push("const _: () = assert!(::core::mem::align_of::<__BloodSliceOut>() == 8usize);\n\n")
+    lib_rs.push(ext)
+    lib_rs.push("#[inline]\nfn __blood_check_trap() {\n")
+    lib_rs.push("    let code = unsafe { __blood_ffi::$h_code() };\n")
+    lib_rs.push("    if code != 0 {\n")
+    lib_rs.push("        let msg = unsafe {\n")
+    lib_rs.push("            let p = __blood_ffi::$h_msg();\n")
+    lib_rs.push("            if p.is_null() { \"\" } else { ::core::ffi::CStr::from_ptr(p).to_str().unwrap_or(\"<non-utf8>\") }\n")
+    lib_rs.push("        };\n")
+    lib_rs.push("        panic!(\"blood trap (code {code}): {msg}\");\n")
+    lib_rs.push("    }\n}\n\n")
+    lib_rs.push("/// RAII guard attaching a Rust-spawned OS thread to Blood's thread-local runtime and\n")
+    lib_rs.push("/// flushing/releasing its arena and buffer cache on drop.\n")
+    lib_rs.push("pub struct ThreadGuard { _marker: ::core::marker::PhantomData<*mut ()> }\n")
+    lib_rs.push("impl ThreadGuard {\n")
+    lib_rs.push("    pub fn enter() -> Self {\n")
+    lib_rs.push("        unsafe { let _ = __blood_ffi::$h_enter(); }\n")
+    lib_rs.push("        Self { _marker: ::core::marker::PhantomData }\n")
+    lib_rs.push("    }\n}\n")
+    lib_rs.push("impl ::core::ops::Drop for ThreadGuard {\n")
+    lib_rs.push("    fn drop(&mut self) { unsafe { __blood_ffi::$h_leave(); } }\n}\n\n")
+
+    for c in inp.consts { lib_rs.push(rf_render_const(c)) }
+    if inp.consts.len() > 0u64 { lib_rs.push("\n") }
+    if st.needs_blood_str { lib_rs.push(rf_render_blood_str()) }
+    for tb in st.type_blocks { lib_rs.push(tb) }
+    lib_rs.push(fn_text)
+
+    let cname = rf_c_ident(inp.crate_name)
+    let cargo_toml = "[package]\nname = \"$cname\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\nbuild = \"build.rs\"\n\n[workspace]\n\n[lib]\npath = \"src/lib.rs\"\n"
+
+    let ir_spec = compiler.RustExportIrSpec {
+        target_triple: prog.target.clone(),
+        rt_mode: prog.rt_mode,
+        static_lib: inp.kind is blood.drive_core.LinkKind.StaticLib,
+        trap: inp.trap,
+        frame_pointer: inp.frame_pointer,
+        sanitizer: inp.sanitizer,
+        fns: ir_fns,
+        glue: st.glue,
+        rt_syms,
+        nominal_labels: struct_labels,
+    }
+    let ir = try { compiler.emit_rust_export_module(st.m, ir_spec)? } catch {
+        compiler.BodyGap { reason } => fail rf_gap("--emit-rust", reason)
+    }
+    let export_syms = st.export_syms
+    export_syms.sort()
+    RustFacadeOutput { cargo_toml, lib_rs, ir, export_syms }
+}
+
+/// Compile a generated `--emit-rust` reverse-thunk LLVM IR module into an object file inside
+/// `opts.objs_dir`, matching the build's `cc` identity, LTO, sanitizer, and frame-pointer flags.
+pub fn compile_rust_export_object(
+    target_triple: str,
+    ir: str,
+    opts: RustExportCompileOpts,
+) -> str needs { std.os.Libc } fails { EmitFault } {
+    let cc = cc_identity_from_digest(emit_cc_digest_for_build(
+        opts.cc_path, target_triple, opts.purpose, opts.kind, opts.sanitizer, opts.knobs,
+    )?)
+    let fp = opts.knobs.frame_pointer ?? compiler.FramePointer.NonLeaf
+    let eff_emitter = compiler.unit_emitter_id_frame_pointer(
+        compiler.unit_emitter_id_sanitizer(opts.emitter, opts.sanitizer), fp,
+    )
+    let cfg = EmitConfig {
+        purpose: opts.purpose,
+        emitter: eff_emitter,
+        cc,
+        cc_path: opts.cc_path.clone(),
+        host_cache: .None,
+    }
+    let bytes_hex = emit_bytes_hex(ir)
+    let unit = EmittedUnit {
+        name: "rust_export",
+        ir: ir.clone(),
+        key: blood.Hash.def(blood.zero_hash()),
+        bytes_hex,
+        shared: [],
+    }
+    let mini = EmitPlan { target: target_triple.clone(), units: [unit], hits: 0, renders: 1 }
+    let objs_fd: std.os.DirFd = emit_ensure_real_dir(opts.objs_dir)?
+    defer std.os.DirFd.close_quiet(move objs_fd)
+    let compiled = compile_objects(mini, cfg, opts.objs_dir)?
+    let obj_key = compiled.unit_keys[0u64]
+    blob_path(opts.objs_dir, BlobKind.Obj, obj_key)
+}
