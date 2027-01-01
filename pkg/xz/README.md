@@ -114,10 +114,11 @@ bound**: caller input storage, returned vectors, and total process memory are no
 `inspect_block(input: [u8], block: BlockInfo) -> BlockDetail fails { InspectError }` parses one
 block's header and check field metadata; `block` is expected to come from `inspect`, while bounds
 are still validated against `input`. It reports header size/CRC, `has_compressed_size` /
-`has_uncompressed_size` (with `all_sizes_present` true when both are stored), compressed size,
-decoded filters (`FilterInfo.Lzma2 { dict_size }`, `FilterInfo.Delta { distance }`, or
-`FilterInfo.Bcj { kind, start_offset }`), liblzma filter-chain spelling, payload check value hex
-(`check_value: Option<str>`, `.None` when there is no check), minimum XZ Utils version, and
+`has_uncompressed_size`, compressed size, decoded filters (`FilterInfo.Lzma2 { dict_size }`,
+`FilterInfo.Delta { distance }`, or `FilterInfo.Bcj { kind, start_offset }`), liblzma
+filter-chain spelling, payload check value hex (`check_value: Option<str>`, `.None` when there
+is no check; CRC32/CRC64 are little-endian integers printed as fixed-width hex, while SHA-256 and
+other sizes use stream byte order), minimum XZ Utils version, and
 `memusage: Option<u64>` (decoder memory accounting, `.None` when the chain shape is invalid).
 Like `xz --list`, metadata inspection accepts block chains that would be refused by decoding
 (for example a misaligned BCJ start) and reports their metadata.
