@@ -53,7 +53,7 @@ blood pkg add ../local-lib # workspace member
 blood pkg remove NAME [--test] [--dry-run] # prunes grants
 blood pkg update [NAME] [--dry-run] [--offline]
 blood pkg lock [--offline]
-blood pkg fetch [--offline]
+blood pkg fetch [--dry-run] [--offline] # --dry-run: package.lock deps only, not Ffi.archives
 blood pkg why NAME
 blood pkg info NAME # package.lock/workspace only
 ```
