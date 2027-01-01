@@ -44,7 +44,7 @@ fn on(mut s: Counter, move msg: Msg) -> tui.Action {
 
 ## Tests and `pkg/terminal`
 
-- `TestApp.new`/`new_mono`, `draw`, `press`, `click`, `feed_bytes`, `text`, `tui.golden_diff`; `lint_layout`, `audit_frame`, `audit_focus` (off render path).
+- `TestApp.new`/`new_mono`, `draw`, `press`, `click`, `feed_bytes`, `text`, `tui.golden_diff`; `rt.lint_layout`, `rt.audit_frame`, `audit_focus` (off render path).
 - `terminal.Screen.new(look, cols, rows)`; `u.keys_from_start()` before each read; drain `u.read_event(input)` until `Event.None`; `u.wait_deadline(app_deadline)`. `u.present(rev)` fills `u.out` (returns bytes, `0` if unchanged); pass to `h.show(mut u, bytes)` every turn. `terminal.has_term_hazard(s)`, `terminal.sanitize(s)`.
 
 See also: `pkg/tui/README.md`, `pkg/tui/INTERFACE.md`, `blood guide ui`

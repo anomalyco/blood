@@ -1,6 +1,6 @@
 # `pkg/tui` — Package Interface (`tui`, `tui.kit`, `tui.engine`)
 
-`pkg/tui` exposes three namespaces: `tui` (core types, `View`, `Runtime`, input, `VList`, commands, canvas helpers, test harness), `tui.kit` (themed reusable widgets), and `tui.engine` (low-level slab, layout, focus, rasterizer; also reached through `Runtime` query helpers such as `hit_node_at` and `node_kind`).
+`pkg/tui` exposes three namespaces: `tui` (core types, `View`, `Runtime`, input, `VList`, commands, canvas helpers, test harness), `tui.kit` (themed reusable widgets), and `tui.engine` (low-level slab, layout, focus, rasterizer; also reached through `Runtime` query helpers such as `node_kind`).
 
 ## Package contract
 - `package.blood`: `caps: [.Env]`, `test_caps: [.Clock, .Scheduler]`.
@@ -34,9 +34,9 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
   `rect` and `inner_rect`).
 - `commands.blood` — `KeyChord`, `CommandSpec`, chord matching and fuzzy command filtering.
 - `vlist.blood` — `VList` (exact `i64`-row Fenwick tree), `Seek`, `VisibleRange`.
-- `runtime.blood`, `engine/{host,settle}.blood` (both declare `namespace tui`) — `Action`, `RunConfig`, `Runtime<Msg>`, `open_host`, and `run` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
+- `runtime.blood`, `engine/{host,settle}.blood` (both declare `namespace tui`) — `Action`, `Hit`, `RunConfig`, `Runtime<Msg>` (incl. `hit_at`, `click_in`), `open_host`, and `run` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
 - `input.blood` — `KeyEvent`, `InputAction`, `EditKind`, `InputEdit`, `TextInputState` over `ui.doc.Document`, `TextInputOptions`, `text_input`, `text_input_themed`.
-- `harness.blood` — `TestApp<Msg>`, `LayoutIssue`, `AuditIssue`, `golden_diff`, `lint_layout`, `audit_frame`, `audit_focus`.
+- `harness.blood` — `TestApp<Msg>`, `LayoutIssue`, `AuditIssue`, `golden_diff`, `Runtime.lint_layout`, `Runtime.audit_frame`, `audit_focus`.
 
 ## Reusable widgets (`namespace tui.kit`)
 - `kit/chrome.blood` — `KeyHint`, `TabItem`, `emit_title`, `resolve_panel_box`, `resolve_card_box`, `panel`, `card`, `status_bar`, `key_hints`, `tabs`. `panel` and `card` take defaulted `layout = .{}` options matching `View.*`.
