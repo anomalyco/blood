@@ -124,6 +124,18 @@ priv struct RollbackReload {
 
 priv enum RollbackProbe { Unchanged, Reload(RollbackReload) }
 
+@derive(Copy, Eq)
+priv enum RollbackWant {
+    Shared,
+    Exclusive,
+}
+
+@derive(Copy)
+priv enum RollbackPass {
+    Done(bool),
+    Retry,
+}
+
 priv fn probe_rollback_locked(mut p: Pager, main: FileRef, want_exclusive: bool) -> RollbackProbe needs { std.sys.Fs } fails { Error } {
     let .Some(cur_st) = regular_stat(p.files.path)? else { fail Error.Busy }
     if !has_file_identity(cur_st) { fail Error.Io }
@@ -205,13 +217,42 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
     }
     if in_transaction(p) || p.edits.live is .Some || p.edits.heads.count != 0 { fail Error.Transaction }
     let deadline = guard_deadline(p)
+    let wait = GUARD_WAIT_MIN_NS
+    let want: RollbackWant = if want_exclusive { .Exclusive } else { .Shared }
+    loop {
+        let outcome = refresh_rollback_pass(mut p, main, want, deadline)?
+        match outcome {
+            .Done(reloaded) => return reloaded,
+            .Retry => {
+                if deadline == 0 { fail Error.Busy }
+                let now = std.perf.now_ns()
+                if now >= deadline { fail Error.Busy }
+                let nap = std.num.min(deadline - now, wait)
+                guard_backoff_sleep(nap)
+                wait = std.num.min(wait * 2, GUARD_WAIT_MAX_NS)
+            }
+        }
+    }
+}
+
+/// Release the rollback main lock; close main when the advisory unlock fails
+/// so the kernel drops the range lock before Pager.close.
+priv fn release_rollback_main_fd(mut p: Pager) needs { std.sys.Fs } {
+    release_rollback_main_lock(mut p, true)
+    if !(p.main_lock is .None) { poison_lost_main(mut p) }
+}
+
+priv fn refresh_rollback_pass(
+    mut p: Pager, main: FileRef, want: RollbackWant, deadline: u64,
+) -> RollbackPass needs { std.sys.Fs } fails { Error } {
+    let want_exclusive = want is .Exclusive
     acquire_rollback_from_idle(mut p, main, want_exclusive, deadline)?
     let probed = try probe_rollback_locked(mut p, main, want_exclusive)
     let info = match probed {
-        .Ok(.Unchanged) => return false,
+        .Ok(.Unchanged) => return .Done(false),
         .Ok(.Reload(r)) => r,
         .Err(e) => {
-            release_rollback_main_lock(mut p, true)
+            release_rollback_main_fd(mut p)
             fail e
         }
     }
@@ -227,7 +268,7 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
     if opened is .Err(e) {
         close_slot(mut new_journal)
         close_slot(mut new_wal)
-        release_rollback_main_lock(mut p, true)
+        release_rollback_main_fd(mut p)
         fail e
     }
     let had_shm = p.files.shm is .Some
@@ -239,32 +280,12 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
     let wal_guard: Guard = .Watch
     let wal_watch_excl = false
     if info.is_now_wal {
-        if p.main_lock is .Exclusive {
-            let down = try guard_try_downgrade_main_shared(main.slot)
-            let down_err: Option<Error> = match down {
-                .Ok(true) => .None,
-                .Ok(false) => .Some(Error.Busy),
-                .Err(e) => .Some(e),
-            }
-            if down_err is .Some(e) {
-                close_slot(mut p.files.journal)
-                close_slot(mut p.files.wal)
-                p.files.journal = old_journal
-                p.files.wal = old_wal
-                p.phase = .Poisoned
-                release_rollback_main_lock(mut p, true)
-                fail e
-            }
-            p.main_lock = .Shared
-            p.read_lock_held = true
-        }
         let old_guard = p.lease.guard
         let old_access = p.lease.access
         let old_made_shm = p.files.made_shm
         let old_shm_rw = p.files.shm_rw
         let old_main_lock = p.main_lock
         let old_read_lock = p.read_lock_held
-        let wait = GUARD_WAIT_MIN_NS
         let cur_shm = info.shm
         let watch_excl = false
         let pinned_res: Result<Guard, Error> = try {
@@ -328,24 +349,6 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
                 }
                 match step {
                     .Ok(g) => { got = g; break }
-                    .Err(.Busy) => {
-                        if !had_shm {
-                            close_slot(mut p.files.shm)
-                            p.files.made_shm = false
-                            p.files.shm_rw = false
-                        }
-                        p.files.recovered = false
-                        p.lease.guard = .Watch
-                        p.read_lock_held = false
-                        if deadline == 0 { fail Error.Busy }
-                        let now = std.perf.now_ns()
-                        if now >= deadline { fail Error.Busy }
-                        let nap = std.num.min(deadline - now, wait)
-                        guard_backoff_sleep(nap)
-                        wait = std.num.min(wait * 2, GUARD_WAIT_MAX_NS)
-                        cur_shm = regular_stat(p.files.shm_name)?
-                        if cur_shm is .Some(next_s) { guard_shm_stat_distinct(p.files, next_s)? }
-                    }
                     .Err(e) => fail e,
                 }
             }
@@ -355,6 +358,39 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
             .Ok(g) => {
                 wal_guard = g
                 wal_watch_excl = watch_excl
+                if p.main_lock is .Exclusive {
+                    let down = try guard_try_downgrade_main_shared(main.slot)
+                    let down_err: Option<Error> = match down {
+                        .Ok(true) => .None,
+                        .Ok(false) => .Some(Error.Busy),
+                        .Err(e) => .Some(e),
+                    }
+                    if down_err is .Some(e) {
+                        if g is .Live(pin) {
+                            if p.files.shm is .Some(shm) {
+                                let read = GUARD_WAL_READ_LOCK + read_lock_index(pin.slot)
+                                guard_unlock_with_dms(shm.slot, read, 1)
+                            }
+                        }
+                        if !had_shm {
+                            close_slot(mut p.files.shm)
+                            p.files.made_shm = old_made_shm
+                            p.files.shm_rw = old_shm_rw
+                        }
+                        close_slot(mut p.files.journal)
+                        close_slot(mut p.files.wal)
+                        p.files.journal = old_journal
+                        p.files.wal = old_wal
+                        p.files.recovered = old_recovered
+                        p.lease.guard = old_guard
+                        p.lease.access = old_access
+                        p.read_lock_held = old_read_lock
+                        p.phase = .Poisoned
+                        release_rollback_main_fd(mut p)
+                        fail e
+                    }
+                    p.main_lock = .Shared
+                }
             }
             .Err(e) => {
                 if !had_shm {
@@ -371,7 +407,11 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
                 p.lease.access = old_access
                 p.main_lock = if watch_excl { .Exclusive } else { old_main_lock }
                 p.read_lock_held = if watch_excl { false } else { old_read_lock }
-                release_rollback_main_lock(mut p, watch_excl)
+                release_rollback_main_fd(mut p)
+                if e is .Busy {
+                    if p.phase is .Poisoned { fail Error.Io }
+                    return .Retry
+                }
                 fail e
             }
         }
@@ -419,7 +459,7 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
         p.read_lock_held = false
         fail e
     }
-    true
+    .Done(true)
 }
 
 priv fn poison_refresh(mut p: Pager) needs { std.sys.Fs } {
