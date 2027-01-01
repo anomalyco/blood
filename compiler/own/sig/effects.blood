@@ -1,0 +1,854 @@
+/// Canonical owned-value foreign-ownership walker and generic `Drops` / `Clones` effect
+/// propagation (`SlotBoundKind` domain 3) for `types/classify.blood`, `sig/summary.blood`,
+/// `sig/reach.blood`, `sig/closure.blood`, and `crossing.blood`.
+///
+/// Pure-Blood generic bodies stay pure (`host_reach == 0`, `deterministic == true`) and record
+/// `Drops`/`Clones` on the type parameters they may drop or clone. Instantiating with a pure
+/// Blood type adds nothing; instantiating with a `StructRepr.Foreign` type carrying `needs_drop`
+/// or `clone_thunk` charges `Cap.Ffi` and clears `deterministic`, `worker_sync`, and `total`.
+namespace blood.own;
+
+priv const OWN_EFFECT_VISIT_LIMIT: u64 = 4096u64
+
+/// Transitive owned-value foreign-struct summary for one type (crosses `buf<T>`, non-empty arrays,
+/// tuples, structs, enums, and `Refined`; stops at `view`/`mut`/slice/`fn`/closure and `[T; 0]`).
+@derive(Copy, Eq)
+priv struct ForeignFacts {
+    priv has_drop: bool = false
+    priv has_clone: bool = false
+    priv has_own: bool = false
+}
+
+/// Which ownership effect a site may invoke on a type.
+@derive(Copy, Eq)
+priv enum OwnEffectKind { Drop, Clone, Both }
+
+@inline
+priv fn own_effect_drops(k: OwnEffectKind) -> bool { k is .Drop | .Both }
+@inline
+priv fn own_effect_clones(k: OwnEffectKind) -> bool { k is .Clone | .Both }
+@inline
+priv fn own_effect_of_bound(k: blood.SlotBoundKind) -> OwnEffectKind {
+    if k.may_drop() && k.may_clone() { .Both }
+    else if k.may_drop() { .Drop }
+    else { .Clone }
+}
+
+/// Whether `env` contains any `StructRepr.Foreign` (or `foreign: .Some`) struct signature.
+priv fn env_has_foreign_struct(env: blood.Sigs) -> bool {
+    for i in 0..env.sig_count() {
+        let sig = env.sig_view(i)
+        if sig.node is blood.SigNode.Struct { repr, foreign, .. }
+            && (repr is blood.StructRepr.Foreign || foreign is .Some)
+        {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct OwnedWalkCtx {
+    priv dh: blood.Hash
+    priv types: view blood.Types
+    priv env: view blood.Sigs
+    priv grants: Option<view TypeGrants> = .None
+    priv collect_params: bool = false
+    priv check_dropck: bool = false
+    priv stop_on_dropck: bool = false
+}
+
+priv struct OwnedWalkOut {
+    priv facts: ForeignFacts = ForeignFacts {}
+    priv params: Vec<u32> = []
+    priv has_dropck_param: bool = false
+    priv unresolved: bool = false
+    priv visits: u64 = 0u64
+}
+
+@inline
+priv fn owned_walk_done(ctx: OwnedWalkCtx, out: OwnedWalkOut) -> bool {
+    if ctx.stop_on_dropck && (out.has_dropck_param || out.unresolved) { return true }
+    !ctx.collect_params && !ctx.check_dropck
+        && out.facts.has_drop && out.facts.has_clone && out.facts.has_own
+}
+
+/// Single cycle-safe, depth- and visit-bounded walk over owned-value edges of `(home, ty)`.
+priv fn tm_walk_owned_value(
+    ctx: OwnedWalkCtx, mut m: TypeMemo, home: u32, ty: blood.TyId,
+    depth: u32, mut seen: Vec<u32>, mut out: OwnedWalkOut,
+) {
+    if owned_walk_done(ctx, out) { return }
+    if depth >= MAX_TYPE_DEPTH || out.visits >= OWN_EFFECT_VISIT_LIMIT {
+        out.unresolved = true
+        return
+    }
+    out.visits += 1u64
+    let a = try { tm_arg(ctx.dh, ctx.types, ctx.env, 0u32, m, home, ty)? }
+        catch { blood.Unsupported { .. } => { out.unresolved = true; return } }
+    let node = try { tm_node(ctx.dh, ctx.types, ctx.env, 0u32, m, a.home, a.ty)? }
+        catch { blood.Unsupported { .. } => { out.unresolved = true; return } }
+    match node {
+        .Unit | .Never | .Bool | .Int | .Float | .Simd | .Str
+        | .View | .Mut | .Slice | .Fn | .Closure => ()
+        .Infer => out.unresolved = true
+        .Param { index } => {
+            if a.home == 0u32 {
+                if ctx.collect_params && !out.params.contains(index) { out.params.push(index) }
+                if ctx.check_dropck && ctx.grants is .Some(gr) {
+                    if !tg_copy(gr, index) && !tg_linear(gr, index) && !tg_storable(gr, index) {
+                        out.has_dropck_param = true
+                    }
+                }
+            } else {
+                out.unresolved = true
+            }
+        }
+        .Buf { elem } => tm_walk_owned_value(ctx, mut m, a.home, elem, depth + 1u32, mut seen, mut out)
+        .Array { elem, len } => {
+            if len > 0u32 {
+                tm_walk_owned_value(ctx, mut m, a.home, elem, depth + 1u32, mut seen, mut out)
+            }
+        }
+        .Tuple { items } => {
+            for it in items {
+                tm_walk_owned_value(ctx, mut m, a.home, it, depth + 1u32, mut seen, mut out)
+                if owned_walk_done(ctx, out) { break }
+            }
+        }
+        .Named | .Variant => {
+            let id = try { tm_open(ctx.dh, ctx.types, ctx.env, 0u32, mut m, a)? }
+                catch { blood.Unsupported { .. } => { out.unresolved = true; return } }
+            if seen.contains(id) { return }
+            let ki = id.to_u64()
+            let TypeTable.Sig { row } = m.keys[ki].table else { out.unresolved = true; return }
+            let r = row.to_u64()
+            if r >= ctx.env.sig_count() { out.unresolved = true; return }
+            // `nominal_shell_facts` marks every foreign struct (and transitive wrapper) with
+            // `SHELL_NEEDS_FIELDS`, and stripped shells are closed and param-free.
+            if ctx.env.shell(r) is .Some(_) { return }
+            let sig = ctx.env.sig_view(r)
+            if m.keys[ki].args.len() != sig.generics.len() { out.unresolved = true; return }
+            let scope = m.keys[ki].scope
+            seen.push(id)
+            match sig.node {
+                .Struct { fields, ownership, repr, foreign, .. } => {
+                    if foreign is .Some(spec) {
+                        if spec.needs_drop { out.facts.has_drop = true }
+                        if spec.clone_thunk { out.facts.has_clone = true }
+                        if !ownership.is_copy() { out.facts.has_own = true }
+                    } else if repr is .Foreign {
+                        out.unresolved = true
+                    }
+                    for f in fields {
+                        if owned_walk_done(ctx, out) { break }
+                        tm_walk_owned_value(ctx, mut m, id, f.ty, depth + 1u32, mut seen, mut out)
+                    }
+                    if foreign is .Some(spec) && spec.has_private_fields && !owned_walk_done(ctx, out) {
+                        let nargs = m.keys[ki].args.len()
+                        for ai in 0..nargs {
+                            let arg = m.keys[ki].args[ai]
+                            tm_walk_owned_value(ctx, mut m, arg.home, arg.ty, depth + 1u32, mut seen, mut out)
+                            if owned_walk_done(ctx, out) { break }
+                        }
+                    }
+                }
+                .Enum { variants, .. } => {
+                    for vi in 0..variants.len() {
+                        if !(scope is .Any || (scope is .One { index: v } && v == vi)) { continue }
+                        for f in variants[vi].fields {
+                            if owned_walk_done(ctx, out) { break }
+                            tm_walk_owned_value(ctx, mut m, id, f.ty, depth + 1u32, mut seen, mut out)
+                        }
+                        if owned_walk_done(ctx, out) { break }
+                    }
+                }
+                .Refined { base, .. } => {
+                    tm_walk_owned_value(ctx, mut m, id, base, depth + 1u32, mut seen, mut out)
+                }
+                _ => out.unresolved = true
+            }
+        }
+    }
+}
+
+/// Transitive owned-value foreign facts for `(home, ty)`. Fails closed on unresolved rows (callers
+/// invoke this only when `BF_HAS_FOREIGN` is set or `env_has_foreign_struct(env)` holds).
+priv fn tm_foreign_facts(
+    dh: blood.Hash, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, home: u32, ty: blood.TyId,
+) -> ForeignFacts {
+    let ctx = OwnedWalkCtx { dh, types, env }
+    let seen: Vec<u32> = []
+    let out = OwnedWalkOut {}
+    tm_walk_owned_value(ctx, mut m, home, ty, 0u32, mut seen, mut out)
+    if out.unresolved {
+        ForeignFacts { has_drop: true, has_clone: true, has_own: true }
+    } else {
+        out.facts
+    }
+}
+
+/// Whether `(home, ty)` owns an open body `TyNode.Param` that is neither `std.Copy`, `linear`,
+/// nor `std.Storable` (so instantiating it with a borrowing foreign-drop type requires `dropck`).
+priv fn tm_has_dropck_param(
+    grants: TypeGrants, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, home: u32, ty: blood.TyId,
+) -> bool {
+    let ctx = OwnedWalkCtx {
+        dh: grants.def_hash, types, env, grants: .Some(grants),
+        check_dropck: true, stop_on_dropck: true,
+    }
+    let seen: Vec<u32> = []
+    let out = OwnedWalkOut {}
+    tm_walk_owned_value(ctx, mut m, home, ty, 0u32, mut seen, mut out)
+    out.has_dropck_param || out.unresolved
+}
+
+/// Charges `effect` (`Drop`, `Clone`, or `Both`) on `(home, ty)`: records `Drops`/`Clones`
+/// `SlotBound`s for owned non-`Copy` (and non-`linear` for `Drops`) body type parameters, and
+/// sets `foreign_hit = true` when a concrete foreign drop/clone thunk is reached.
+priv fn sg_charge_own_effect_in(
+    grants: TypeGrants, types: blood.Types, env: blood.Sigs, mut m: TypeMemo,
+    home: u32, ty: blood.TyId, effect: OwnEffectKind, env_foreign: bool,
+    mut bounds: Vec<blood.SlotBound>, mut foreign_hit: bool,
+) {
+    let ctx = OwnedWalkCtx { dh: grants.def_hash, types, env, collect_params: true }
+    let seen: Vec<u32> = []
+    let out = OwnedWalkOut {}
+    tm_walk_owned_value(ctx, mut m, home, ty, 0u32, mut seen, mut out)
+    let drops = own_effect_drops(effect)
+    let clones = own_effect_clones(effect)
+    if (drops && out.facts.has_drop) || (clones && out.facts.has_clone) || (out.unresolved && env_foreign) {
+        foreign_hit = true
+    }
+    for index in out.params {
+        if tg_copy(grants, index) { continue }
+        if drops && !tg_linear(grants, index) {
+            note_slot_bound(mut bounds, blood.SlotBound { slot: index, kind: .Drops })
+        }
+        if clones {
+            note_slot_bound(mut bounds, blood.SlotBound { slot: index, kind: .Clones })
+        }
+    }
+}
+
+/// Shared mutable accumulator for `sg_collect_own_effects`.
+priv struct OwnEffectAcc {
+    priv grants: TypeGrants
+    priv memo: TypeMemo
+    priv env_foreign: Option<bool> = .None
+    priv foreign_hit: bool = false
+    priv bounds: Vec<blood.SlotBound> = []
+}
+
+priv fn own_acc_env_foreign(mut acc: OwnEffectAcc, env: blood.Sigs) -> bool {
+    match acc.env_foreign {
+        .Some(v) => v
+        .None => {
+            let v = env_has_foreign_struct(env)
+            acc.env_foreign = .Some(v)
+            v
+        }
+    }
+}
+
+priv fn sg_charge_body_ty(
+    types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>,
+    ty: blood.TyId, effect: OwnEffectKind, mut acc: OwnEffectAcc,
+) {
+    let ti = blood.Ordinal.index(ty)
+    if ti < type_own.len() {
+        let own = type_own[ti]
+        if !own.has_foreign_drop && !own.has_foreign_clone && !own.has_param && own.kind_refused is .None {
+            return
+        }
+        if own_effect_drops(effect) && own.has_foreign_drop { acc.foreign_hit = true }
+        if own_effect_clones(effect) && own.has_foreign_clone { acc.foreign_hit = true }
+        if !own.has_param && own.kind_refused is .None { return }
+        let ef = if own.kind_refused is .Some { own_acc_env_foreign(mut acc, env) } else { false }
+        sg_charge_own_effect_in(acc.grants, types, env, mut acc.memo, 0u32, ty, effect, ef, mut acc.bounds, mut acc.foreign_hit)
+        return
+    }
+    let ef = own_acc_env_foreign(mut acc, env)
+    sg_charge_own_effect_in(acc.grants, types, env, mut acc.memo, 0u32, ty, effect, ef, mut acc.bounds, mut acc.foreign_hit)
+}
+
+@inline
+priv fn sig_has_own_effect_bound(s: blood.FactsSig) -> bool {
+    s.slot_bounds.any(|b| b.kind.is_own_effect())
+}
+
+/// Charges `is_own_effect()` bounds published by concrete `Evidence.Impl` rows (and nested `inner`
+/// rows) against their substituted type arguments.
+priv fn sg_charge_evidence_effects(
+    types: blood.Types, ev_table: Vec<blood.Evidence>, env: blood.Sigs,
+    slot_sigs: Vec<Option<blood.FactsSig>>, type_own: Vec<TypeOwn>,
+    evidence: Vec<blood.EvidenceId>, n: u32, mut acc: OwnEffectAcc,
+) fails { blood.Unsupported } {
+    if evidence.len() == 0u64 { return }
+    let em = blood.EvidenceMemo.new<u8>()
+    for ev in evidence {
+        let _ = sg_charge_evidence_one(types, ev_table, env, slot_sigs, type_own, ev, 0u32, n, mut em, mut acc)?
+    }
+}
+
+priv fn sg_charge_evidence_one(
+    types: blood.Types, ev_table: Vec<blood.Evidence>, env: blood.Sigs,
+    slot_sigs: Vec<Option<blood.FactsSig>>, type_own: Vec<TypeOwn>,
+    ev: blood.EvidenceId, depth: u32, n: u32,
+    mut em: blood.EvidenceMemo<u8>, mut acc: OwnEffectAcc,
+) -> u32 fails { blood.Unsupported } {
+    let i = evidence_impl_idx(ev_table.len(), n, ev, depth)?
+    let blood.Evidence.Impl { slot, args, inner } = ev_table[i] else { return 0u32 }
+    match em.enter(i, depth, MAX_TYPE_DEPTH) {
+        .Hit { height, .. } => return height
+        .OverDepth => fail sg_malformed(n)
+        .Miss => ()
+    }
+    if impl_evidence_slot(env, slot) is .Some(si) && si < slot_sigs.len() && slot_sigs[si] is .Some(cs) {
+        for b in cs.slot_bounds {
+            if !b.kind.is_own_effect() { continue }
+            let bi = b.slot.to_u64()
+            if bi < args.len() {
+                sg_charge_body_ty(types, env, type_own, args[bi], own_effect_of_bound(b.kind), mut acc)
+            } else if args.len() != 0u64 {
+                fail sg_gap(n, .Generics)
+            }
+        }
+    }
+    let height = 0u32
+    for child in inner {
+        let ch = sg_charge_evidence_one(types, ev_table, env, slot_sigs, type_own, child, depth + 1u32, n, mut em, mut acc)?
+        if ch + 1u32 > height { height = ch + 1u32 }
+    }
+    em.finish(i, 0u8, height)
+    height
+}
+
+/// Whether `op` consumes `temp` as an owning value (transferring drop responsibility away).
+priv fn sg_op_consumes_temp(
+    g: blood.cfg.Cfg, mode: ModeResult, oracle: CalleeOracle, id: blood.cfg.OpId, temp: blood.cfg.TempId,
+) -> bool {
+    let oi = blood.Ordinal.index(id)
+    match g.ops.rows[oi] {
+        .Fill { src, .. } => src == temp
+        .Make { shape, parts, .. } => !(shape is .Repeat) && parts.contains(temp)
+        .Read { site, .. } | .Bind { site, .. } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= mode.releases.len() || mode.releases[ui] != blood.Release.Take { return false }
+            let pl = g.place_view(g.uses.rows[ui].place)
+            pl.steps.len() == 0u64 && pl.root == (blood.cfg.Root.Temp { temp })
+        }
+        .Call { args, .. } => {
+            for ai in 0..args.len() {
+                if args[ai] is .Temp { temp: t } && t == temp
+                    && check_arg_binder(g, oracle, id, ai, args.len()) == blood.Binder.Move
+                {
+                    return true
+                }
+            }
+            false
+        }
+        .Intrinsic { row, args, .. } => match row {
+            .BufPush | .BufPushWithinCap => args.len() > 1u64 && args[1] is .Temp { temp: t } && t == temp
+            .BufSet => args.len() > 2u64 && args[2] is .Temp { temp: t } && t == temp
+            .BufFilled | .RegionSliceNew => args.len() > 1u64 && args[1] is .Temp { temp: t } && t == temp
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether `temp` is definitely consumed in block `bi` starting at op index `from` (or handed off
+/// by `Return`, `Raise`, or an unconditional `Goto`'s `edge_args`).
+priv fn sg_temp_consumed_from(
+    g: blood.cfg.Cfg, mode: ModeResult, oracle: CalleeOracle, bi: u64, from: u64, temp: blood.cfg.TempId,
+) -> bool {
+    let blk = g.blocks.rows[bi]
+    for k in from..blk.ops.len() {
+        if sg_op_consumes_temp(g, mode, oracle, blk.ops[k], temp) { return true }
+    }
+    match blk.term {
+        .Return { value } | .Raise { value, .. } => value == temp
+        .Goto { .. } => blk.edge_args.any(|ea| ea.args.contains(temp))
+        _ => false
+    }
+}
+
+/// Whether `dst` defined by `blk.ops[pos]` in block `bi` is an owned temp that may be dropped
+/// without being consumed.
+priv fn sg_op_owned_temp(
+    g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, id: blood.cfg.OpId,
+) -> Option<blood.cfg.TempId> {
+    let oi = blood.Ordinal.index(id)
+    match g.ops.rows[oi] {
+        .Read { dst, site } => {
+            let ui = blood.Ordinal.index(site)
+            let rel = if ui < mode.releases.len() { mode.releases[ui] } else { blood.Release.Read }
+            if rel is .Take | .Copy { .Some(dst) } else { .None }
+        }
+        .Fill { dst, .. } => {
+            let pl = g.place_view(dst)
+            if pl.steps.len() == 0u64 && pl.root is .Temp { temp } {
+                let ti = blood.Ordinal.index(temp)
+                if ti < mode.temp_mode.len() && mode.temp_mode[ti] is ValMode.Own { .Some(temp) } else { .None }
+            } else { .None }
+        }
+        .Make { dst, .. } => .Some(dst)
+        .Call { dst, .. } => {
+            let ti = blood.Ordinal.index(dst)
+            let ty_i = blood.Ordinal.index(g.temps.rows[ti])
+            let is_fo = ty_i < d.type_own.len() && d.type_own[ty_i].has_foreign_own
+            if is_fo || (ti < mode.temp_mode.len() && mode.temp_mode[ti] is ValMode.Own) { .Some(dst) } else { .None }
+        }
+        .Intrinsic { dst, row, .. } => {
+            if flow_borrowing_intrinsic(row) || row is .SliceSplitAtMut { return .None }
+            if row is .BufGet && domains_buf_holder(d, id) is .None {
+                let ti = blood.Ordinal.index(dst)
+                return if ti < mode.temp_mode.len() && mode.temp_mode[ti] is ValMode.Own { .Some(dst) } else { .None }
+            }
+            .Some(dst)
+        }
+        _ => .None
+    }
+}
+
+priv fn sg_charge_intrinsic_effects(
+    g: blood.cfg.Cfg, types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>,
+    row: blood.intrinsics.IntrinsicId, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>,
+    is_holder_set: bool, mut acc: OwnEffectAcc,
+) {
+    match row {
+        .BufSet => if !is_holder_set && args.len() > 0u64 {
+            if g.type_node(sg_arg_ty(g, args[0])) is .Some(.Buf { elem }) {
+                sg_charge_body_ty(types, env, type_own, elem, .Drop, mut acc)
+            }
+        }
+        .BufTruncate | .BufDropFrom | .BufDropFromDiscard => if args.len() > 0u64 {
+            if g.type_node(sg_arg_ty(g, args[0])) is .Some(.Buf { elem }) {
+                sg_charge_body_ty(types, env, type_own, elem, .Drop, mut acc)
+            }
+        }
+        .BufFilled | .RegionSliceNew => {
+            let elem: Option<blood.TyId> = match g.type_node(g.temp_ty(dst)) {
+                .Some(.Buf { elem } | .Slice { elem }) => .Some(elem)
+                _ => if args.len() > 1u64 { .Some(sg_arg_ty(g, args[1])) } else { .None }
+            }
+            if elem is .Some(ety) {
+                sg_charge_body_ty(types, env, type_own, ety, .Both, mut acc)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn sg_charge_callee_bounds(
+    types: blood.Types, env: blood.Sigs, type_own: Vec<TypeOwn>,
+    sig: blood.FactsSig, type_args: Vec<blood.TyId>, oi: u32, mut acc: OwnEffectAcc,
+) fails { blood.Unsupported } {
+    if type_args.len() == 0u64 { return }
+    for b in sig.slot_bounds {
+        if !b.kind.is_own_effect() { continue }
+        let bi = b.slot.to_u64()
+        if bi >= type_args.len() { fail sg_gap(oi, .Generics) }
+        sg_charge_body_ty(types, env, type_own, type_args[bi], own_effect_of_bound(b.kind), mut acc)
+    }
+}
+
+/// Conservative ownership-effect scan of a `Cfg` without `ModeResult`/`FlowResult` (used for
+/// nested closure bodies and `cfg_host_reach` synthetic layer-step graphs). Never charges a plain
+/// `view` parameter read, while covering every way an owned value can be created, moved, cloned,
+/// overwritten, or passed to a generic callee with `Drops`/`Clones` bounds.
+priv fn sg_scan_cfg_own_effects(
+    root: blood.cfg.Cfg, body: blood.cfg.Cfg, env: blood.Sigs,
+    slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>,
+    group_sigs: Vec<Option<blood.FactsSig>>, mut cl_seen: Vec<u8>,
+    n: u32, mut acc: OwnEffectAcc,
+) fails { blood.Unsupported } {
+    let has_param = body.types.nodes.any(|tn| tn is .Param)
+    let ef = own_acc_env_foreign(mut acc, env)
+    if !has_param && !ef {
+        // Still recurse into nested closures in case a child holds a `Param` or foreign type.
+        for op in body.ops.rows {
+            match op {
+                .Closure { closure, .. } => sg_closure_own_effects_in(root, env, slot_sigs, self_sig, group_sigs, closure, mut cl_seen, n, mut acc)?
+                .Intrinsic { closure: .Some(closure), .. } => sg_closure_own_effects_in(root, env, slot_sigs, self_sig, group_sigs, closure, mut cl_seen, n, mut acc)?
+                _ => ()
+            }
+        }
+        return
+    }
+    // Each closure has its own `Types` table, so use a fresh `TypeMemo` scoped to `body.types`.
+    let sub = OwnEffectAcc {
+        grants: type_grants(body.header.hash, body.types, env, body.evidence, body.header.linear_params),
+        memo: type_memo_new(),
+        env_foreign: .Some(ef),
+    }
+    // Preserve enclosing `Copy`/`linear` grants on shared outer type parameters.
+    for i in 0..acc.grants.copy_params.len() {
+        if acc.grants.copy_params[i] { ctx_grant(mut sub.grants.copy_params, i.to_u32()) }
+    }
+    for i in 0..acc.grants.linear_params.len() {
+        if acc.grants.linear_params[i] { ctx_grant(mut sub.grants.linear_params, i.to_u32()) }
+    }
+    let no_own: Vec<TypeOwn> = []
+    let pc = std.num.min(body.header.param_count.to_u64(), body.locals.rows.len())
+    for i in 0..pc {
+        if body.locals.rows[i].binder is blood.Binder.Move {
+            sg_charge_body_ty(body.types, env, no_own, body.locals.rows[i].ty, .Drop, mut sub)
+        }
+    }
+    for u in body.uses.rows {
+        let pty = body.places.rows[blood.Ordinal.index(u.place)].ty
+        if u.how is blood.cfg.Use.Copy {
+            sg_charge_body_ty(body.types, env, no_own, pty, .Clone, mut sub)
+            // Charge `Drop` on a copied value unless it directly feeds a `Return` in the same block.
+            let uoi = blood.Ordinal.index(u.op)
+            let direct_ret = uoi < body.ops.rows.len()
+                && body.ops.rows[uoi] is .Read { dst, .. }
+                && body.blocks.rows.any(|blk| blk.ops.contains(u.op) && blk.term is .Return { value } && value == dst)
+            if !direct_ret {
+                sg_charge_body_ty(body.types, env, no_own, pty, .Drop, mut sub)
+            }
+        } else if u.how is blood.cfg.Use.Move {
+            sg_charge_body_ty(body.types, env, no_own, pty, .Drop, mut sub)
+        }
+    }
+    for blk in body.blocks.rows {
+        if blk.term is .Fallible { failures, .. } {
+            for c in failures {
+                sg_charge_body_ty(body.types, env, no_own, body.temp_ty(c.error), .Drop, mut sub)
+            }
+        }
+    }
+    for op in body.ops.rows {
+        match op {
+            .Fill { dst, .. } => {
+                let pl = body.place_view(dst)
+                let is_mut_p = pl.root is .Local { local }
+                    && blood.Ordinal.index(local) < pc
+                    && body.locals.rows[blood.Ordinal.index(local)].binder is .Mut
+                if pl.steps.len() > 0u64 || is_mut_p {
+                    sg_charge_body_ty(body.types, env, no_own, pl.ty, .Drop, mut sub)
+                }
+            }
+            .Make { dst, shape, parts } => {
+                if shape is .Repeat && parts.len() > 0u64 {
+                    sg_charge_body_ty(body.types, env, no_own, body.temp_ty(parts[0]), .Both, mut sub)
+                } else {
+                    sg_charge_body_ty(body.types, env, no_own, body.temp_ty(dst), .Drop, mut sub)
+                }
+            }
+            .Call { dst, callee, type_args, evidence, .. } => {
+                sg_charge_body_ty(body.types, env, no_own, body.temp_ty(dst), .Drop, mut sub)
+                match callee {
+                    .Slot { slot } => if slot.to_u64() < slot_sigs.len() && slot_sigs[slot.to_u64()] is .Some(cs) {
+                        sg_charge_callee_bounds(body.types, env, no_own, cs, type_args, n, mut sub)?
+                    }
+                    .SelfRef => if self_sig is .Some(cs) {
+                        sg_charge_callee_bounds(body.types, env, no_own, cs, type_args, n, mut sub)?
+                    }
+                    .Member { index } => if index.to_u64() < group_sigs.len() && group_sigs[index.to_u64()] is .Some(cs) {
+                        sg_charge_callee_bounds(body.types, env, no_own, cs, type_args, n, mut sub)?
+                    }
+                    _ => ()
+                }
+                sg_charge_evidence_effects(body.types, body.evidence, env, slot_sigs, no_own, evidence, n, mut sub)?
+            }
+            .Intrinsic { dst, row, args, closure, .. } => {
+                sg_charge_intrinsic_effects(body, body.types, env, no_own, row, dst, args, false, mut sub)
+                if !flow_borrowing_intrinsic(row) && !(row is .SliceSplitAtMut | .BufGet | .BufNew) {
+                    sg_charge_body_ty(body.types, env, no_own, body.temp_ty(dst), .Drop, mut sub)
+                }
+                if closure is .Some(ci) {
+                    sg_closure_own_effects_in(root, env, slot_sigs, self_sig, group_sigs, ci, mut cl_seen, n, mut acc)?
+                }
+            }
+            .Closure { closure, .. } => {
+                sg_closure_own_effects_in(root, env, slot_sigs, self_sig, group_sigs, closure, mut cl_seen, n, mut acc)?
+            }
+            _ => ()
+        }
+    }
+    for sc in body.spliced_calls {
+        sg_charge_evidence_effects(body.types, body.evidence, env, slot_sigs, no_own, sc.evidence, n, mut sub)?
+    }
+    if sub.foreign_hit { acc.foreign_hit = true }
+    for b in sub.bounds { note_slot_bound(mut acc.bounds, b) }
+}
+
+priv fn sg_closure_own_effects_in(
+    root: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>,
+    self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>,
+    ci: blood.ClosureId, mut seen: Vec<u8>, n: u32, mut acc: OwnEffectAcc,
+) fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(ci)
+    if i >= root.closures.rows.len() || i >= seen.len() || seen[i] == 1u8 { fail sg_malformed(n) }
+    if seen[i] == 2u8 { return }
+    seen[i] = 1u8
+    sg_scan_cfg_own_effects(root, root.closures.rows[i].body, env, slot_sigs, self_sig, group_sigs, mut seen, n, mut acc)?
+    seen[i] = 2u8
+}
+
+/// Folds ownership effects from a closure in `cl_tbl` (used by `sig/closure.blood` when
+/// `body.closures` was drained or replaced by empty placeholders). Returns `true` if a concrete
+/// foreign drop/clone thunk was reached.
+priv fn sg_closure_own_effects(
+    cl_tbl: blood.cfg.Cfg, env: blood.Sigs, oracle: CalleeOracle,
+    ci: blood.ClosureId, mut seen: Vec<u8>, n: u32, mut bounds: Vec<blood.SlotBound>,
+) -> bool fails { blood.Unsupported } {
+    let acc = OwnEffectAcc {
+        grants: type_grants(cl_tbl.header.hash, cl_tbl.types, env, cl_tbl.evidence, cl_tbl.header.linear_params),
+        memo: type_memo_new(),
+    }
+    sg_closure_own_effects_in(cl_tbl, env, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs, ci, mut seen, n, mut acc)?
+    for b in acc.bounds { note_slot_bound(mut bounds, b) }
+    acc.foreign_hit
+}
+
+/// `Cap.Ffi` bit when `body` (without ownership solving, e.g. `cfg_host_reach`) may invoke a
+/// concrete foreign drop or clone thunk; `0` immediately when `env` has no foreign structs.
+priv fn sg_cfg_foreign_host_reach(
+    root: blood.cfg.Cfg, body: blood.cfg.Cfg, env: blood.Sigs,
+    slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>,
+    group_sigs: Vec<Option<blood.FactsSig>>, n: u32,
+) -> u32 fails { blood.Unsupported } {
+    if !env_has_foreign_struct(env) { return 0u32 }
+    let acc = OwnEffectAcc {
+        grants: type_grants(body.header.hash, body.types, env, body.evidence, body.header.linear_params),
+        memo: type_memo_new(),
+        env_foreign: .Some(true),
+    }
+    let seen = Vec.filled(root.closures.rows.len(), 0u8)
+    sg_scan_cfg_own_effects(root, body, env, slot_sigs, self_sig, group_sigs, mut seen, n, mut acc)?
+    if acc.foreign_hit { blood.Cap.Ffi.bit() } else { 0u32 }
+}
+
+/// Collects `Drops`/`Clones` `SlotBound`s into `bounds` for a solved body and returns `true` when
+/// any reachable drop or clone (direct, via a generic callee's `slot_bounds`, via `Evidence.Impl`,
+/// or inside a reachable closure) hits a concrete `StructRepr.Foreign` drop or clone thunk.
+priv fn sg_collect_own_effects(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult,
+    flow: FlowResult, oracle: CalleeOracle, mut bounds: Vec<blood.SlotBound>,
+) -> bool fails { blood.Unsupported } {
+    let any_ty = d.type_own.any(|o| o.has_foreign_drop || o.has_foreign_clone || o.has_param || o.kind_refused is .Some)
+    let any_cl = g.closures.rows.len() > 0u64
+    if !any_ty && !any_cl { return false }
+    let any_callee = any_ty && (oracle.summaries.any(|s| sig_has_own_effect_bound(s))
+        || oracle.slot_sigs.any(|os| os is .Some(s) && sig_has_own_effect_bound(s)))
+    // `d.types` is lazily seeded from `g.types` only when a leaf imports a `Sig`-table type.
+    let use_d_types = d.types.nodes.len() > g.types.nodes.len()
+    let body_types = if use_d_types { d.types } else { g.types }
+    let acc = OwnEffectAcc {
+        grants: type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params),
+        memo: type_memo_new(),
+    }
+    let n = g.ops.rows.len().to_u32()
+    // 1. Scope-aware forward may-init over drop-relevant leaves.
+    let nleaves = d.leaves.len()
+    let ow = (nleaves + 63u64) / 64u64
+    let init = if any_ty && ow > 0u64 {
+        let in_place = mode_in_place_borrow_locals(g, d, mode)
+        let tracked = Vec.filled(ow, 0u64)
+        let owned = Vec.filled(ow, 0u64)
+        for li in 0..nleaves {
+            let leaf = d.leaves[li]
+            if !leaf.frees() { continue }
+            let .Some(rl) = leaf.root_local else { continue }
+            let rli = rl.to_u64()
+            if rli >= d.local_root_cap.len() { continue }
+            let cap = d.local_root_cap[rli]
+            if cap == RootCap.ReadOnly { continue }
+            if rli < in_place.len() && in_place[rli] { continue }
+            let ti = blood.Ordinal.index(leaf.ty)
+            if ti >= d.type_own.len() { continue }
+            let own = d.type_own[ti]
+            if own.has_foreign_drop || (own.has_param && !own.implicit_copy && !own.linear) || own.kind_refused is .Some {
+                own_set(mut tracked, 0u64, li)
+                if cap == RootCap.Owned { own_set(mut owned, 0u64, li) }
+            }
+        }
+        solve_scope_drop_init(g, d, mode, move tracked, move owned)
+    } else {
+        ScopeDropInit {}
+    }
+    let cur = ScopeInitBits { bits: if init.active { Vec.filled(ow, 0u64) } else { [] } }
+    let cl_seen: Vec<u8> = if any_cl { Vec.filled(g.closures.rows.len(), 0u8) } else { [] }
+    // 2. Spliced `@inline` call evidence.
+    if any_callee {
+        for sc in g.spliced_calls {
+            sg_charge_evidence_effects(body_types, g.evidence, env, oracle.slot_sigs, d.type_own, sc.evidence, n, mut acc)?
+        }
+    }
+    // 3. Reachable blocks: drops, clones, owned temps, calls, evidence, closures.
+    for bid in mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        let blk = g.blocks.rows[b]
+        if init.active {
+            for k in 0..ow { cur.bits[k] = init.entry[b * ow + k] }
+        }
+        if any_ty {
+            for bp in blk.params {
+                let ti = blood.Ordinal.index(bp.temp)
+                if ti < mode.temp_mode.len() && mode.temp_mode[ti] is ValMode.Own
+                    && !sg_temp_consumed_from(g, mode, oracle, b, 0u64, bp.temp)
+                {
+                    sg_charge_body_ty(body_types, env, d.type_own, g.temp_ty(bp.temp), .Drop, mut acc)
+                }
+            }
+        }
+        let olen = blk.ops.len()
+        for pos in 0..olen {
+            let id = blk.ops[pos]
+            let oi = blood.Ordinal.index(id)
+            // Explicit or mode-chosen clones on use sites acquired/consumed at `id`.
+            if any_ty {
+                let t_lo = d.op_touch_off[oi].to_u64()
+                let t_hi = d.op_touch_off[oi + 1u64].to_u64()
+                for ti in t_lo..t_hi {
+                    if d.op_touches[ti].operand is .Site { site } {
+                        let ui = blood.Ordinal.index(site)
+                        let u = g.uses.rows[ui]
+                        if u.op != id { continue }
+                        let rel = if ui < mode.releases.len() { mode.releases[ui] } else { blood.Release.Read }
+                        if u.how is .Copy || rel is .Copy {
+                            let pty = g.places.rows[blood.Ordinal.index(u.place)].ty
+                            let pti = blood.Ordinal.index(pty)
+                            if pti >= d.type_own.len() || !d.type_own[pti].implicit_copy {
+                                sg_charge_body_ty(body_types, env, d.type_own, pty, .Clone, mut acc)
+                            }
+                        }
+                    }
+                }
+            }
+            if init.active { scope_init_apply_takes(g, d, mode, id, mut cur) }
+            match g.ops.rows[oi] {
+                .Fill { dst, .. } => {
+                    if any_ty {
+                        let path = flow_path(g, d, dst)
+                        let pi = blood.Ordinal.index(path)
+                        let dty = g.places.rows[blood.Ordinal.index(dst)].ty
+                        if d.tree.paths[pi].has_element || d.tree.paths[pi].has_deref {
+                            let act = flow.store_actions.get(id) ?? blood.cfg.StoreAction.ReplaceOld
+                            if d.tree.paths[pi].has_deref || act == .ReplaceOld {
+                                sg_charge_body_ty(body_types, env, d.type_own, dty, .Drop, mut acc)
+                            }
+                        } else if init.active && scope_init_overwrites_any(d, cur.bits, init.tracked, path) {
+                            sg_charge_body_ty(body_types, env, d.type_own, dty, .Drop, mut acc)
+                        }
+                        if init.active { flow_mark_fill_standing(g, d, mut cur, path) }
+                    }
+                }
+                .Bind { local, .. } => {
+                    if init.active && flow_root(d, .Local { local }) is .Some(into) {
+                        if scope_init_overwrites_any(d, cur.bits, init.tracked, into) {
+                            sg_charge_body_ty(body_types, env, d.type_own, g.local_of(local).ty, .Drop, mut acc)
+                        }
+                        StandingSink.set_full(mut cur, g, d, into, STANDING_FULL)
+                    }
+                }
+                .ScopeEnd { locals } => {
+                    if init.active {
+                        for local in locals {
+                            let rli = blood.Ordinal.index(local)
+                            if rli + 1u64 >= d.local_leaf_off.len() { continue }
+                            let lo = d.local_leaf_off[rli].to_u64()
+                            let hi = d.local_leaf_off[rli + 1u64].to_u64()
+                            for k in lo..hi {
+                                let li = d.local_leaf_ids[k].to_u64()
+                                if own_bit(init.owned, 0u64, li) && own_bit(cur.bits, 0u64, li) {
+                                    sg_charge_body_ty(body_types, env, d.type_own, d.leaves[li].ty, .Drop, mut acc)
+                                }
+                            }
+                        }
+                        scope_init_clear_locals(d, init.owned, locals, mut cur.bits)
+                    }
+                }
+                .Make { shape: .Repeat, parts, .. } => {
+                    if any_ty && parts.len() > 0u64 {
+                        sg_charge_body_ty(body_types, env, d.type_own, g.temp_ty(parts[0]), .Both, mut acc)
+                    }
+                }
+                .Call { type_args, evidence, .. } => {
+                    if any_callee {
+                        let si = oracle_sig_idx(oracle, oi)
+                        if si != std.u32.MAX {
+                            sg_charge_callee_bounds(body_types, env, d.type_own, oracle.summaries[si.to_u64()], type_args, oi.to_u32(), mut acc)?
+                        }
+                        sg_charge_evidence_effects(body_types, g.evidence, env, oracle.slot_sigs, d.type_own, evidence, oi.to_u32(), mut acc)?
+                    }
+                }
+                .Intrinsic { dst, row, args, closure, .. } => {
+                    if any_ty {
+                        let is_hs = row is .BufSet && d.buf_holders.any(|w| w.set == id)
+                        sg_charge_intrinsic_effects(g, body_types, env, d.type_own, row, dst, args, is_hs, mut acc)
+                        if row is .BufGet && domains_buf_holder(d, id) is .None {
+                            let dti = blood.Ordinal.index(dst)
+                            if dti < mode.temp_mode.len() && mode.temp_mode[dti] is ValMode.Own {
+                                sg_charge_body_ty(body_types, env, d.type_own, g.temp_ty(dst), .Clone, mut acc)
+                            }
+                        }
+                    }
+                    if any_cl && closure is .Some(ci) {
+                        sg_closure_own_effects_in(g, env, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs, ci, mut cl_seen, oi.to_u32(), mut acc)?
+                    }
+                }
+                .Closure { closure, captures, .. } => {
+                    if any_ty {
+                        for cap in captures {
+                            let ui = blood.Ordinal.index(cap)
+                            if ui < mode.releases.len() && mode.releases[ui] is .Take {
+                                let pty = g.places.rows[blood.Ordinal.index(g.uses.rows[ui].place)].ty
+                                sg_charge_body_ty(body_types, env, d.type_own, pty, .Drop, mut acc)
+                            }
+                        }
+                    }
+                    if any_cl {
+                        sg_closure_own_effects_in(g, env, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs, closure, mut cl_seen, oi.to_u32(), mut acc)?
+                    }
+                }
+                _ => ()
+            }
+            if init.active { scope_init_mask(mut cur.bits, init.tracked) }
+            if any_ty && sg_op_owned_temp(g, d, mode, id) is .Some(dst) {
+                let dty = g.temp_ty(dst)
+                let dti = blood.Ordinal.index(dty)
+                let relevant = dti >= d.type_own.len()
+                    || d.type_own[dti].has_foreign_drop
+                    || (d.type_own[dti].has_param && !d.type_own[dti].implicit_copy && !d.type_own[dti].linear)
+                    || d.type_own[dti].kind_refused is .Some
+                if relevant {
+                    let consumed = if pos + 1u64 == olen && blk.term is .Fallible { ok, .. } {
+                        // A fallible call's `dst` is produced only on the `ok` edge.
+                        let ok_i = blood.Ordinal.index(ok)
+                        ok_i < g.blocks.rows.len() && sg_temp_consumed_from(g, mode, oracle, ok_i, 0u64, dst)
+                    } else {
+                        sg_temp_consumed_from(g, mode, oracle, b, pos + 1u64, dst)
+                    }
+                    if !consumed {
+                        sg_charge_body_ty(body_types, env, d.type_own, dty, .Drop, mut acc)
+                    }
+                }
+            }
+        }
+        if any_ty && blk.term is .Fallible { failures, .. } {
+            for c in failures {
+                let ci = blood.Ordinal.index(c.to)
+                if ci >= g.blocks.rows.len() || !sg_temp_consumed_from(g, mode, oracle, ci, 0u64, c.error) {
+                    sg_charge_body_ty(body_types, env, d.type_own, g.temp_ty(c.error), .Drop, mut acc)
+                }
+            }
+        }
+        if init.active && mode_is_exit_term(blk.term) {
+            for k in 0..ow {
+                let rem = cur.bits[k] & init.owned[k]
+                while rem != 0u64 {
+                    let li = k * 64u64 + rem.trailing_zeros()
+                    rem = rem & (rem - 1u64)
+                    sg_charge_body_ty(body_types, env, d.type_own, d.leaves[li].ty, .Drop, mut acc)
+                }
+            }
+        }
+    }
+    for b in acc.bounds { note_slot_bound(mut bounds, b) }
+    acc.foreign_hit
+}
