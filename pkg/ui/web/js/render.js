@@ -25,7 +25,7 @@ export const isUrlObject = v => {
 export function normalizeRendererOptions(opts = {}) {
   const backend = opts?.backend !== undefined ? opts.backend : 'auto'
   if (backend !== 'auto' && backend !== 'canvas2d') {
-    throw RangeError(`Invalid renderer backend: ${String(backend)}`)
+    throw RangeError("opts.backend must be 'auto' or 'canvas2d'")
   }
   const wgslUrl = opts?.wgslUrl
   if (wgslUrl !== undefined && typeof wgslUrl !== 'string' && !isUrlObject(wgslUrl)) {
@@ -968,6 +968,10 @@ function subscribeDeviceLost(device, listener) {
 
 export async function renderer(back, fail, overlay = null, opts = {}) {
   const { backend, wgslUrl, device: borrowedDevice } = normalizeRendererOptions(opts)
+  const onReplaceCanvas = opts?.onReplaceCanvas
+  if (onReplaceCanvas !== undefined && typeof onReplaceCanvas !== 'function') {
+    throw TypeError('opts.onReplaceCanvas must be a function')
+  }
   if (backend === 'auto' && typeof navigator !== 'undefined' && navigator.gpu) {
     const ownsDevice = borrowedDevice === undefined
     let device = null
@@ -1180,15 +1184,15 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
       console.warn('Using Canvas 2D:', err?.message ?? String(err))
     }
   }
-  const canvas = back.cloneNode()
-  back.replaceWith(canvas)
-  const ctx = canvas.getContext('2d')
-  let ovCtx = null
-  if (overlay) {
-    const ovCanvas = overlay.cloneNode()
-    overlay.replaceWith(ovCanvas)
-    ovCtx = ovCanvas.getContext('2d')
+  const replaceCanvas = orig => {
+    const next = orig.cloneNode()
+    orig.replaceWith(next)
+    onReplaceCanvas?.(orig, next)
+    return next
   }
+  const canvas = replaceCanvas(back)
+  const ctx = canvas.getContext('2d')
+  const ovCtx = overlay ? replaceCanvas(overlay).getContext('2d') : null
   let overlayDirty = false
   let baseDirty = false
   const draw = (frame, w, h, scale, targets = null) => {
