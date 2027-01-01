@@ -1,6 +1,6 @@
 # `pkg/tui` — Package Interface (`tui`, `tui.kit`, `tui.engine`)
 
-`pkg/tui` exposes three namespaces: `tui` (core types, `View`, `Runtime`, input, `VList`, commands, canvas helpers, test harness), `tui.kit` (themed reusable widgets), and `tui.engine` (low-level slab, layout, focus, rasterizer; also reached through `paint_with_canvas` callbacks and `Runtime` query helpers such as `hit_node_at` and `node_kind`).
+`pkg/tui` exposes three namespaces: `tui` (core types, `View`, `Runtime`, input, `VList`, commands, canvas helpers, test harness), `tui.kit` (themed reusable widgets), and `tui.engine` (low-level slab, layout, focus, rasterizer; also reached through `Runtime` query helpers such as `hit_node_at` and `node_kind`).
 
 ## Package contract
 - `package.blood`: `caps: [.Env]`, `test_caps: [.Clock, .Scheduler]`.
@@ -9,7 +9,7 @@
 - Strictly free of `pkg/ui`, `unsafe`, `@intrinsic("rt_`, and floating-point layout coordinates. Layout is whole-cell integer.
 
 ## Closure Rule
-1. Every container builder accepting a closure is `@inline`, takes `body: (mut View<Msg>) -> ()`, and closes its token with `defer` so early returns cannot leak open scopes. `paint_with_canvas` and `render_with_canvas` take `draw` and `after_paint` directly.
+1. Every container builder accepting a closure is `@inline`, takes `body: (mut View<Msg>) -> ()`, and closes its token with `defer` so early returns cannot leak open scopes. `paint_with_canvas` and `render_with_canvas` take `draw: (mut View<Msg>) -> ()` and `after_paint: (PaintPass, mut terminal.Grid) -> ()` directly.
 2. Reusable container widgets (`panel`, `card`, `modal`, `table_row`) call `let g = v.open_*(...); defer v.end(move g); ...; body(mut v)` directly, without forwarding or wrapping `body` in another inline closure.
 
 ## Zero-Alloc Text & Theme Rule
@@ -30,8 +30,8 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
 - `style.blood`, `theme.blood` — typed sizing (`Sizing`, `Align`, `Justify`, `Anchor`, `Axis`, `Border`, `Insets`), `Style`/`Box`/`Scroll`/`Overlay`, leaf `*Options`, `InkPen`, and pre-resolved non-`Copy` `Theme`.
 - `view.blood` - `View<Msg>` builder; linear `Group`/`RichGroup`/`IdScope`; transparent unkeyed `box`/`row`/`col` and explicit `box_keyed`/`row_keyed`/`col_keyed`, `scroll`, `overlay`, `rich`, `push_key`/`pop_scope`, `keyed` (all keyed builders accept `K: std.Hash`), `with_theme`, plus matching `open_*`/`open_*_keyed` and `end`/`end_rich` closers.
 - `leaves.blood` — `()`-returning leaves with trailing defaulted options: `text`, `text_with_suffix`, `text_untrusted`, `span`, `link_span`, `spacer`, `divider`, `button`, `badge`, `progress`, `canvas`, `input_box`, `input_span`; handlers `on_click`, `on_hover`, `on_backdrop_click`.
-- `canvas.blood` - visible-rect and canvas helpers (`node_visible_rect`, `canvas_area*`,
-  `canvas_origin`, `paint_canvas`, `paint_each_canvas`).
+- `canvas.blood` - custom canvas painting types (`Canvas`, `PaintLayer`, `PaintPass` with
+  `rect` and `inner_rect`).
 - `commands.blood` — `KeyChord`, `CommandSpec`, chord matching and fuzzy command filtering.
 - `vlist.blood` — `VList` (exact `i64`-row Fenwick tree), `Seek`, `VisibleRange`.
 - `runtime.blood`, `engine/{host,settle}.blood` (both declare `namespace tui`) — `Action`, `RunConfig`, `Runtime<Msg>`, `open_host`, and `run` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
@@ -48,5 +48,5 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
 - `engine/packed.blood`, `engine/slab.blood` — 16-byte `TuiStyle` and packed enums; SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `NodeKind`, `RichSpan`, `Hit`, slot tables.
 - `engine/{metrics,measure,flex,place,hit}.blood` — `layout(decl, cols, rows, mut laid)` and `hit_test(decl, laid, col, row) -> Option<Hit>`.
 - `engine/{scratch,text,widgets,raster,surface}.blood` - rasterizer (`PaintScratch`, `paint*`,
-  `paint_overlays*`); `namespace tui` canvas helpers live in `canvas.blood`.
+  `paint_overlays*`); `namespace tui` canvas pass types live in `canvas.blood`.
 - `engine/focus.blood` — `FocusState`, focus traversal, collapsed-focus sync, overlay focus traps (`active_trap*`).
