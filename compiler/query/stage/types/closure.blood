@@ -621,23 +621,15 @@ priv enum QtImplMode { Eager, Demand }
 @derive(Copy, Eq)
 priv enum QtDemandAction { Load, Verify }
 
+/// Whether a closure may admit foreign private impls for stored-`SigValue` owners. Enabled only
+/// for body checks that pass `row_vis`/`row_pkgs` to `compiler/check` (never header-only checks).
+@derive(Copy, Eq)
+priv enum QtOwnerPriv { Off, Body }
+
 @derive(Copy, Eq, std.Hash)
 priv struct QtImplKey {
     priv origin: blood.NominalOrigin
     priv head: ImplHead
-}
-
-@derive(Copy, Eq, std.Hash)
-priv struct QtLayerImplKey {
-    priv pkg_idx: u32
-    priv origin: blood.NominalOrigin
-    priv head: ImplHead
-}
-
-@derive(Copy, Eq, std.Hash)
-priv struct QtLayerTraitKey {
-    priv pkg_idx: u32
-    priv origin: blood.NominalOrigin
 }
 
 /// Cap on in-place demand-driven impl retry rounds before widening `QtImplMode` to `.Eager`.
@@ -695,17 +687,15 @@ priv struct QtClosure {
     priv probed_impls: Set<QtImplKey> = Set.new()
     /// Traits queried with `ImplDemandHead.All`, mapped to the `heads` prefix already probed.
     priv full_impl_traits: Map<blood.NominalOrigin, u64> = Map.new()
-    /// Enabled only for body checks that pass `row_vis`/`row_pkgs` to `compiler/check` (never
-    /// header-only checks, which omit `row_vis` and cannot contain `provide` blocks).
-    priv probe_layer_priv: bool = false
-    /// Foreign packages owning a loaded stateful `Layer` (`state` or `cleanups`), plus their
-    /// private-impl probe state, kept strictly separate from `probed_impls` and `full_impl_traits`.
-    priv layer_pkgs: Set<str> = Set.new()
-    priv layer_probed: Set<QtLayerImplKey> = Set.new()
-    priv layer_full_traits: Map<QtLayerTraitKey, u64> = Map.new()
-    /// Per-`layer_pkgs` index `(probed_traits, probed_heads)` in `.Eager` mode, so a newly
-    /// discovered foreign layer (or a `.Demand -> .Eager` widening) sweeps earlier traits/heads.
-    priv layer_eager_done: Vec<(u64, u64)> = []
+    priv owner_priv: QtOwnerPriv = .Off
+    /// Foreign packages owning a loaded row with stored call or constructor `SigValue`s.
+    priv owner_pkgs: Set<str> = Set.new()
+    /// Subset of `owner_pkgs` whose private impls are admitted during `qt_probe` (all of
+    /// `owner_pkgs` in `.Eager`; only `scope_row`-demanded packages in `.Demand`).
+    priv active_owner_pkgs: Set<str> = Set.new()
+    /// Foreign candidates rejected by `qt_id_visible` in already-probed buckets, grouped by
+    /// canonical `DefName.pkg` so each `(trait, head)` bucket is read at most once.
+    priv held_priv: Map<str, Vec<blood_core.DefId>> = Map.new()
     /// Row cursor `qt_sweep` reached, so in-place demand retries sweep only newly added rows.
     priv sweep_cursor: u64 = 0
     priv methods: Map<CandidateBucket, Vec<blood_core.DefId>> = Map.new()
@@ -752,7 +742,6 @@ priv fn qt_probe<R: blood_core.Reads + FrontReads>(
     head_key: blood_core.ContentDigest,
     mut w: QtClosure,
     action: QtDemandAction = .Load,
-    layer_pkg: Option<u32> = .None,
 ) -> bool fails { blood_core.ReadFault } {
     let bucket = CandidateBucket.Impl { trait_origin: origin, head: head_key }
     let waiting: Option<blood_core.ReadFault> = .None
@@ -761,9 +750,13 @@ priv fn qt_probe<R: blood_core.Reads + FrontReads>(
         if w.tail_ids.contains(cand) { continue }
         if w.base.len() != 0 && v.at.get_cloned(cand) is .Some(existing) && w.base.contains(existing) { continue }
         try {
-            let visible = match layer_pkg {
-                .None => qt_id_visible(mut v, mut ctx, cand, .Some(head), .Some(origin), mut w)?
-                .Some(pi) => qt_id_layer_private(mut ctx, cand, pi, mut w)?
+            let caller_vis = qt_id_visible(mut v, mut ctx, cand, .Some(head), .Some(origin), mut w)?
+            let visible = if caller_vis {
+                true
+            } else if w.owner_priv is .Body && w.scope is .Pkg {
+                qt_probe_foreign_priv(mut ctx, cand, mut w)?
+            } else {
+                false
             }
             if visible {
                 match action {
@@ -782,90 +775,109 @@ priv fn qt_probe<R: blood_core.Reads + FrontReads>(
     found
 }
 
-/// Register the defining package of a foreign stateful `Layer` row and return its index in
-/// `w.layer_pkgs`, or `.None` when the scope is `.All`/`.StdOnly`, the row is not a stateful
-/// layer, or it belongs to the caller's own package.
-priv fn qt_record_layer_row<R: blood_core.Reads + FrontReads>(
-    mut v: SigsView, mut ctx: R, row: u64, mut w: QtClosure,
-) -> Option<u32> fails { blood_core.ReadFault } {
-    if !w.probe_layer_priv || w.scope is .All | .StdOnly { return .None }
-    if row >= v.env.sig_count() || row >= v.env.lineages.len() { return .None }
-    let stateful = {
-        let sig = v.env.sig_view(row)
-        sig.node is .Layer { state, cleanups, .. } && (state.len() != 0 || cleanups.len() != 0)
-    }
-    if !stateful { return .None }
-    let .Some(lin) = qt_lineage(v.env.lineages[row]) else { return .None }
-    let .Some(name) = qt_read_name(mut ctx, as_id(lin))? else { return .None }
-    if qt_scope_same_pkg(mut v, mut ctx, w.scope, name.pkg)? { return .None }
-    let existing: Option<u32> = {
-        let items = w.layer_pkgs.items_view()
-        for i in 0..items.len() {
-            if items[i] == name.pkg { break .Some(i.to_u32()) }
-        } else { .None }
-    }
-    if existing is .Some(idx) { return .Some(idx) }
-    let idx = w.layer_pkgs.len().to_u32()
-    let _ = w.layer_pkgs.insert(name.pkg)
-    w.layer_eager_done.push((0u64, 0u64))
-    .Some(idx)
+@inline
+priv fn qt_value_needs_owner_scope(val: blood.SigValue) -> bool {
+    val is .Call | .AssertMessage | .MakeStruct | .MakeEnum
 }
 
-/// Canonical lexicographic order of `w.layer_pkgs` indices so recorded bucket reads stay
-/// deterministic across worker counts.
-priv fn qt_layer_pkg_order(w: QtClosure) -> Vec<u32> {
-    let items = w.layer_pkgs.items_view()
-    let n = items.len()
-    let order: Vec<u32> = [i.to_u32() for i in 0..n]
-    for i in 1..n {
-        let cur = order[i]
-        let j = i
-        while j > 0 && items[cur.to_u64()] < items[order[j - 1].to_u64()] {
-            order[j] = order[j - 1]
-            j -= 1
-        }
-        order[j] = cur
-    }
-    order
-}
-
-/// Whether `id` is a private impl declared in `w.layer_pkgs[pkg_idx]`, leaving `qt_id_visible*`
-/// untouched. `compiler/check` filters `row_vis == .Private` rows by `row_pkgs` so these rows are
-/// visible only inside that layer's own `let` or cleanup steps.
-priv fn qt_id_layer_private<R: blood_core.Reads + FrontReads>(
-    mut ctx: R, id: blood_core.DefId, pkg_idx: u32, mut w: QtClosure,
+priv fn qt_cand_is_private<R: FrontReads>(
+    mut ctx: R, id: blood_core.DefId, label: str, mut w: QtClosure,
 ) -> bool fails { blood_core.ReadFault } {
-    let .Some(name) = qt_read_name(mut ctx, id)? else { return false }
-    if name.pkg != w.layer_pkgs.items_view()[pkg_idx.to_u64()] { return false }
-    blood.ingest.vis_is_private(name.label)
+    blood.ingest.vis_is_private(label)
         || (qt_peek_private(mut ctx, id, mut w)? is .Some(true))
 }
 
-priv fn qt_sweep_layer_eager<R: blood_core.Reads + FrontReads>(
+/// Handle a candidate rejected by `qt_id_visible` during a single-pass `qt_probe`, leaving
+/// `qt_id_visible*` untouched. Admits private impls of already-active owner packages immediately;
+/// otherwise retains `cand` under its canonical `DefName.pkg` without peeking its signature.
+priv fn qt_probe_foreign_priv<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, cand: blood_core.DefId, mut w: QtClosure,
+) -> bool fails { blood_core.ReadFault } {
+    let .Some(name) = qt_read_name(mut ctx, cand)? else { return false }
+    if w.active_owner_pkgs.contains(name.pkg) {
+        return qt_cand_is_private(mut ctx, cand, name.label, mut w)?
+    }
+    w.held_priv.push_entry(move name.pkg, cand)
+    false
+}
+
+/// Register the canonical `DefName.pkg` of a foreign row carrying stored call or constructor
+/// `SigValue`s, returning `.None` when disabled, same-package, untrusted `std`, or without such
+/// values.
+priv fn qt_record_owner_row<R: blood_core.Reads + FrontReads>(
+    mut v: SigsView, mut ctx: R, row: u64, mut w: QtClosure,
+) -> Option<str> fails { blood_core.ReadFault } {
+    if !(w.owner_priv is .Body && w.scope is .Pkg) { return .None }
+    if row >= v.env.sig_count() || row >= v.env.lineages.len() { return .None }
+    let has_stored = {
+        let sig = v.env.sig_view(row)
+        sig.values.any({ val => qt_value_needs_owner_scope(val) })
+    }
+    if !has_stored { return .None }
+    let .Some(lin) = qt_lineage(v.env.lineages[row]) else { return .None }
+    let .Some(name) = qt_read_name(mut ctx, as_id(lin))? else { return .None }
+    if qt_scope_same_pkg(mut v, mut ctx, w.scope, name.pkg)? { return .None }
+    if name.pkg == "std" && !v.is_std_trusted(mut ctx)? { return .None }
+    let _ = w.owner_pkgs.insert(name.pkg.clone())
+    .Some(move name.pkg)
+}
+
+/// Activate `pkg` and drain any private candidates previously retained in `w.held_priv[pkg]`.
+/// `compiler/check` enforces exact `PackageId` visibility via `env.row_vis` and `env.row_pkgs`.
+priv fn qt_activate_owner_pkg<R: blood_core.Reads + FrontReads>(
     mut v: SigsView,
     mut ctx: R,
-    traits: u64,
-    heads: u64,
+    pkg: str,
+    action: QtDemandAction,
+    mut w: QtClosure,
+    mut waiting: Option<blood_core.ReadFault>,
+) -> bool fails { blood_core.ReadFault } {
+    if w.active_owner_pkgs.contains(pkg) { return false }
+    let found = false
+    let retry: Vec<blood_core.DefId> = []
+    if w.held_priv.remove(pkg) is .Some(cands) {
+        for cand in cands {
+            if w.tail_ids.contains(cand) { continue }
+            if w.base.len() != 0 && v.at.get_cloned(cand) is .Some(ex) && w.base.contains(ex) {
+                continue
+            }
+            try {
+                let .Some(name) = qt_read_name(mut ctx, cand)? else { continue }
+                if !qt_cand_is_private(mut ctx, cand, name.label, mut w)? { continue }
+                match action {
+                    .Load => {
+                        let old_rows = v.edges.len()
+                        let old_tail = w.tail.len()
+                        qt_take_row(mut v, mut ctx, cand, mut w)?
+                        if v.edges.len() > old_rows || w.tail.len() > old_tail { found = true }
+                    }
+                    .Verify => { found = true }
+                }
+            } catch { fault => { retry.push(cand); record_need(mut ctx, mut waiting, fault)? } }
+        }
+    }
+    if retry.len() != 0 {
+        w.held_priv.insert(pkg.clone(), move retry)
+    } else {
+        let _ = w.active_owner_pkgs.insert(pkg.clone())
+    }
+    found
+}
+
+/// Activate every pending foreign owner package in sorted `DefName.pkg` order for deterministic
+/// reads across worker counts.
+priv fn qt_activate_pending_owners<R: blood_core.Reads + FrontReads>(
+    mut v: SigsView,
+    mut ctx: R,
     mut w: QtClosure,
     mut waiting: Option<blood_core.ReadFault>,
 ) fails { blood_core.ReadFault } {
-    let order = qt_layer_pkg_order(w)
-    for pi in order {
-        let (done_t, done_h) = w.layer_eager_done[pi.to_u64()]
-        if done_t == traits && done_h == heads { continue }
-        for ti in 0..traits {
-            let origin = w.traits.items_view()[ti]
-            let old = ti < done_t
-            let start = if old { done_h } else { 0u64 }
-            let end = if old { heads } else { heads + 1 }
-            for hi in start..end {
-                let h = if hi == heads { ImplHead.Wildcard } else { w.heads.items_view()[hi] }
-                if w.layer_probed.contains(QtLayerImplKey { pkg_idx: pi, origin, head: h }) { continue }
-                let hk = if hi == heads { qt_wildcard_key(mut ctx, mut w) } else { qt_head_key_at(mut ctx, mut w, hi) }
-                let _ = qt_probe_one_demand(mut v, mut ctx, origin, h, hk, .Load, mut w, mut waiting, .Some(pi))?
-            }
-        }
-        if waiting is .None { w.layer_eager_done[pi.to_u64()] = (traits, heads) }
+    let pending: Vec<str> = [
+        p.clone() for p in w.owner_pkgs.items_view() if !w.active_owner_pkgs.contains(p)
+    ]
+    pending.sort()
+    for pkg in pending {
+        let _ = qt_activate_owner_pkg(mut v, mut ctx, pkg, .Load, mut w, mut waiting)?
     }
 }
 
@@ -1029,12 +1041,6 @@ priv fn qt_sweep<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, 
         if sig.node is .Trait { origin, .. } && blood.marker_trait_origin(origin) is .None && qt_lineage(v.env.lineages[cursor]) is .Some(_) {
             let _ = w.traits.insert(origin)
         }
-        let is_stateful_layer = w.probe_layer_priv && !(w.scope is .All | .StdOnly)
-            && sig.node is .Layer { state, cleanups, .. }
-            && (state.len() != 0 || cleanups.len() != 0)
-        if is_stateful_layer {
-            try { let _ = qt_record_layer_row(mut v, mut ctx, cursor, mut w)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
-        }
         let n = v.edges[cursor].len()
         for j in 0..n {
             let .Some(lin) = v.edges[cursor][j] else { continue }
@@ -1042,8 +1048,12 @@ priv fn qt_sweep<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, 
         }
         let vals_sig = v.env.sig_view(cursor)
         let count = vals_sig.values.len()
+        let has_stored_owner = false
         for j in 0..count {
             let val_sig = v.env.sig_view(cursor)
+            if !has_stored_owner && qt_value_needs_owner_scope(val_sig.values[j]) {
+                has_stored_owner = true
+            }
             let path: Option<blood.SlotPath> = match val_sig.values[j] {
                 .Call { callee, .. } => .Some(callee.clone())
                 .Const { path } => .Some(path.clone())
@@ -1052,6 +1062,11 @@ priv fn qt_sweep<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, 
             }
             let .Some(sp) = path else { continue }
             try { qt_value_row(mut v, mut ctx, cursor, sp, mut w)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+        if has_stored_owner && w.owner_priv is .Body && w.scope is .Pkg {
+            try {
+                let _ = qt_record_owner_row(mut v, mut ctx, cursor, mut w)?
+            } catch { fault => record_need(mut ctx, mut waiting, fault)? }
         }
         cursor = cursor + 1
     }
@@ -1077,33 +1092,12 @@ priv fn qt_sweep<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, 
                 if waiting is .None { w.full_impl_traits.insert(origin, heads) }
             }
         }
-        if w.layer_full_traits.len() != 0 {
-            let order = qt_layer_pkg_order(w)
-            let lfn = w.layer_full_traits.len()
-            let lentries: Vec<(QtLayerTraitKey, u64)> = Vec.with_capacity(lfn)
-            {
-                let ks = w.layer_full_traits.keys_view()
-                let vs = w.layer_full_traits.values_view()
-                for pi in order {
-                    for i in 0..lfn {
-                        if ks[i].pkg_idx == pi { lentries.push((ks[i], vs[i])) }
-                    }
-                }
-            }
-            for entry in lentries {
-                let (lk, prev) = entry
-                for hi in prev..heads {
-                    let h = w.heads.items_view()[hi]
-                    if h == .Wildcard { continue }
-                    let hk = qt_head_key_at(mut ctx, mut w, hi)
-                    let _ = qt_probe_one_demand(mut v, mut ctx, lk.origin, h, hk, .Load, mut w, mut waiting, .Some(lk.pkg_idx))?
-                }
-                if waiting is .None { w.layer_full_traits.insert(lk, heads) }
-            }
-        }
         w.probed_heads = heads
         if waiting is .Some(fault) { fail fault }
         return
+    }
+    if w.owner_priv is .Body && w.owner_pkgs.len() > w.active_owner_pkgs.len() {
+        qt_activate_pending_owners(mut v, mut ctx, mut w, mut waiting)?
     }
     // Each sweep extends a rectangle of trait origins by receiver heads.
     // Existing traits need only the new columns. A new trait needs all
@@ -1124,9 +1118,6 @@ priv fn qt_sweep<R: blood_core.Reads + FrontReads>(mut v: SigsView, mut ctx: R, 
     }
     w.probed_heads = heads
     w.probed_traits = traits
-    if w.layer_pkgs.len() != 0 {
-        qt_sweep_layer_eager(mut v, mut ctx, traits, heads, mut w, mut waiting)?
-    }
     if waiting is .Some(fault) { fail fault }
 }
 
@@ -1152,19 +1143,12 @@ priv fn qt_probe_one_demand<R: blood_core.Reads + FrontReads>(
     action: QtDemandAction,
     mut w: QtClosure,
     mut waiting: Option<blood_core.ReadFault>,
-    layer_pkg: Option<u32> = .None,
 ) -> bool fails { blood_core.ReadFault } {
-    let seen = match layer_pkg {
-        .None => w.probed_impls.contains(QtImplKey { origin, head })
-        .Some(pkg_idx) => w.layer_probed.contains(QtLayerImplKey { pkg_idx, origin, head })
-    }
-    if seen { return false }
+    let key = QtImplKey { origin, head }
+    if w.probed_impls.contains(key) { return false }
     try {
-        let found = qt_probe(mut v, mut ctx, origin, head, head_key, mut w, action, layer_pkg)?
-        match layer_pkg {
-            .None => { let _ = w.probed_impls.insert(QtImplKey { origin, head }) }
-            .Some(pkg_idx) => { let _ = w.layer_probed.insert(QtLayerImplKey { pkg_idx, origin, head }) }
-        }
+        let found = qt_probe(mut v, mut ctx, origin, head, head_key, mut w, action)?
+        let _ = w.probed_impls.insert(key)
         found
     } catch { fault => { record_need(mut ctx, mut waiting, fault)?; false } }
 }
@@ -1189,20 +1173,21 @@ priv fn qt_probe_impl_demands<R: blood_core.Reads + FrontReads>(
         if tr >= v.env.sig_count() { continue }
         let .Trait { origin, .. } = v.env.sig_view(tr).node else { continue }
         if blood.marker_trait_origin(origin) is .Some(_) { continue }
-        let layer_pkg: Option<u32> = match d.scope_row {
-            .Some(sr) => try { qt_record_layer_row(mut v, mut ctx, sr.to_u64(), mut w)? } catch { fault => { record_need(mut ctx, mut waiting, fault)?; .None } }
-            .None => .None
+        if d.scope_row is .Some(sr) {
+            let pkg: Option<str> = try {
+                qt_record_owner_row(mut v, mut ctx, sr.to_u64(), mut w)?
+            } catch { fault => { record_need(mut ctx, mut waiting, fault)?; .None } }
+            if pkg is .Some(p)
+                && qt_activate_owner_pkg(mut v, mut ctx, p, action, mut w, mut waiting)?
+            {
+                found_new = true
+            }
         }
         match qt_demand_head(v, d.head) {
-            .Some(h) => if h != .Wildcard {
-                let need_pub = !w.probed_impls.contains(QtImplKey { origin, head: h })
-                let need_layer = layer_pkg is .Some(pi) && !w.layer_probed.contains(QtLayerImplKey { pkg_idx: pi, origin, head: h })
-                if need_pub || need_layer {
+            .Some(h) => {
+                if h != .Wildcard && !w.probed_impls.contains(QtImplKey { origin, head: h }) {
                     let hk = FrontReads.head_key(mut ctx, h)
-                    if need_pub && qt_probe_one_demand(mut v, mut ctx, origin, h, hk, action, mut w, mut waiting)? {
-                        found_new = true
-                    }
-                    if need_layer && qt_probe_one_demand(mut v, mut ctx, origin, h, hk, action, mut w, mut waiting, layer_pkg)? {
+                    if qt_probe_one_demand(mut v, mut ctx, origin, h, hk, action, mut w, mut waiting)? {
                         found_new = true
                     }
                 }
@@ -1218,29 +1203,11 @@ priv fn qt_probe_impl_demands<R: blood_core.Reads + FrontReads>(
                     }
                 }
                 if waiting is .None { w.full_impl_traits.insert(origin, heads_len) }
-                if layer_pkg is .Some(pi) {
-                    let lk = QtLayerTraitKey { pkg_idx: pi, origin }
-                    let lprev = w.layer_full_traits.get_cloned(lk) ?? 0u64
-                    for hi in lprev..heads_len {
-                        let h = w.heads.items_view()[hi]
-                        if h == .Wildcard { continue }
-                        let hk = qt_head_key_at(mut ctx, mut w, hi)
-                        if qt_probe_one_demand(mut v, mut ctx, origin, h, hk, action, mut w, mut waiting, .Some(pi))? {
-                            found_new = true
-                        }
-                    }
-                    if waiting is .None { w.layer_full_traits.insert(lk, heads_len) }
-                }
             }
         }
-        let need_wpub = !w.probed_impls.contains(QtImplKey { origin, head: .Wildcard })
-        let need_wlayer = layer_pkg is .Some(pi) && !w.layer_probed.contains(QtLayerImplKey { pkg_idx: pi, origin, head: .Wildcard })
-        if need_wpub || need_wlayer {
+        if !w.probed_impls.contains(QtImplKey { origin, head: .Wildcard }) {
             let wk = qt_wildcard_key(mut ctx, mut w)
-            if need_wpub && qt_probe_one_demand(mut v, mut ctx, origin, .Wildcard, wk, action, mut w, mut waiting)? {
-                found_new = true
-            }
-            if need_wlayer && qt_probe_one_demand(mut v, mut ctx, origin, .Wildcard, wk, action, mut w, mut waiting, layer_pkg)? {
+            if qt_probe_one_demand(mut v, mut ctx, origin, .Wildcard, wk, action, mut w, mut waiting)? {
                 found_new = true
             }
         }
