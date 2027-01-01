@@ -87,9 +87,12 @@ function makeDemoWasm(overrides = {}) {
     win.close()
     assert.deepEqual(closes, [7n])
 
-    // 0n and async (Promise-returning) openers reject without allocating.
+    // 0n, non-safe-integer, and async (incl. rejecting) openers reject without unhandled rejections.
     await assert.rejects(() => openWindow(mod, 100, 50, false, { open: () => 0n }), /Failed to open window/)
-    await assert.rejects(() => openWindow(mod, 100, 50, false, { open: async () => 1n }), TypeError)
+    for (const bad of [async () => 1n, async () => { throw Error('late') }, () => 1.5, () => Infinity]) {
+      await assert.rejects(() => openWindow(mod, 100, 50, false, { open: bad }), TypeError)
+    }
+    await new Promise(r => setImmediate(r))
 
     // RuntimeError from opts.open runs through callExport and decodes __blood_last_trap_ptr.
     const trapFake = makeFakeWasm({
@@ -273,9 +276,15 @@ function makeDemoWasm(overrides = {}) {
       assert.deepEqual(fetches, [])
       assert.equal(surface.listeners.get('wheel')?.size ?? 0, 0)
     })
-    await withHost({ wheel: 'none' }, { wasm: new URL('https://example.invalid/demo.wasm') }, ({ fetches }) => {
-      assert.deepEqual(fetches, ['https://example.invalid/demo.wasm'])
-    })
+    for (const [wasm, want] of [
+      ['custom/demo.wasm', 'custom/demo.wasm'],
+      [new URL('https://example.invalid/demo.wasm'), 'https://example.invalid/demo.wasm'],
+    ]) {
+      await withHost({ wheel: 'none' }, { wasm }, ({ surface, fetches }) => {
+        assert.deepEqual(fetches, [want])
+        assert.equal(surface.listeners.get('wheel')?.size ?? 0, 0)
+      })
+    }
 
     // wheel: 'focused' ignores wheel while unfocused and dispatches when focus is inside.
     await withHost({}, { wasm: mod, wheel: 'focused', captureScroll: true }, ({ doc, body, surface, btn, fake }) => {
