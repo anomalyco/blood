@@ -2302,7 +2302,8 @@ uint64_t blood_ui_capabilities(void) {
     caps |= UI_CAP_A11Y;
 #endif
 #if UI_LINUX_HAS_TEXT_INPUT
-    caps |= UI_CAP_IME;
+    // Only the Wayland backend wires text-input-unstable-v3; X11 and headless have no IME.
+    if (wl && *wl) caps |= UI_CAP_IME;
 #endif
     return caps;
 #endif
