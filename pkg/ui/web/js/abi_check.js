@@ -143,6 +143,7 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(abi.FLAG_HAS_FOCUS_VALUE, surfConsts.get('FLAG_HAS_FOCUS_VALUE'))
   assert.equal(abi.FLAG_MODAL, surfConsts.get('FLAG_MODAL'))
   assert.equal(abi.FLAG_UNCHANGED, surfConsts.get('FLAG_UNCHANGED'))
+  assert.equal(abi.FLAG_DRAGGING, surfConsts.get('FLAG_DRAGGING'))
   assert.equal(abi.SURFACE_VISIBLE, surfConsts.get('SURFACE_VISIBLE'))
   assert.equal(abi.SURFACE_OVERLAY, surfConsts.get('SURFACE_OVERLAY'))
   assert.equal(abi.CTRL_OVERLAY, surfConsts.get('CTRL_OVERLAY'))

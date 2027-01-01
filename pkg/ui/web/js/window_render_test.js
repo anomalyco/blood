@@ -3,7 +3,7 @@
 // (also imported by `tools/ui-preview/replay.js`).
 import assert from 'node:assert/strict'
 import {
-  ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, SURFACE_VISIBLE, SURFACE_OVERLAY,
+  ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, FLAG_DRAGGING, SURFACE_VISIBLE, SURFACE_OVERLAY,
   CTRL_OVERLAY, ROLE, EV, A11Y, A11Y_FLAG, A11Y_ACT, SURFACE, HEADER, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY,
   QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
   RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP,
@@ -4943,6 +4943,56 @@ await withGpuTextureUsage(async () => {
     })
     assert.equal(vv.listeners.get('resize')?.size ?? 0, 0)
     assert.equal(seenSurface.listeners.get('focusin')?.size ?? 0, 0)
+  }
+
+  // Touch-scroll integration: touch-action reflects resolved captureScroll and restores on stop(),
+  // swipe emits EV.blur + EV.scroll (no EV.up), and FLAG_DRAGGING keeps EV.move.
+  {
+    let seen = null
+    await runHost({
+      startOpts: { captureScroll: true },
+      setupSurface: s => { s.style.touchAction = 'pan-y' },
+    }, async ({ surface, fake, setScrollMax }) => {
+      seen = surface
+      assert.equal(surface.style.touchAction, 'pinch-zoom')
+      setScrollMax(200)
+      const tp = (over = {}) => ({ pointerType: 'touch', pointerId: 1, button: 0, isPrimary: true, target: surface, clientX: 60, clientY: 80, preventDefault() {}, ...over })
+      fake.calls.steps.length = 0
+      emitEvent(surface, 'pointerdown', tp({ timeStamp: 10 }))
+      emitEvent(surface, 'pointermove', tp({ clientY: 50, timeStamp: 26 }))
+      emitEvent(surface, 'pointerup', tp({ clientY: 50, timeStamp: 30 }))
+      emitEvent(surface, 'pointerleave', tp({ timeStamp: 31 }))
+      assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.a, s.b]), [
+        [EV.down, 50 * 16, 60 * 16],
+        [EV.blur, 0, 0],
+        [EV.scroll, 0, -30 * 16],
+        [EV.move, -16, -16],
+      ])
+      // FLAG_DRAGGING prevents scroll hijack.
+      fake.headerState.flags = FLAG_RING | FLAG_DRAGGING
+      fake.calls.steps.length = 0
+      emitEvent(surface, 'pointerdown', tp({ pointerId: 2, timeStamp: 40 }))
+      emitEvent(surface, 'pointermove', tp({ pointerId: 2, clientY: 40, timeStamp: 50 }))
+      emitEvent(surface, 'pointerup', tp({ pointerId: 2, clientY: 40, timeStamp: 60 }))
+      assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.a, s.b]), [
+        [EV.down, 50 * 16, 60 * 16],
+        [EV.move, 50 * 16, 20 * 16],
+        [EV.up, 50 * 16, 20 * 16],
+        [EV.move, -16, -16],
+      ])
+    })
+    assert.equal(seen.style.touchAction, 'pan-y')
+    // opts.captureScroll: false overrides data-capture-scroll="true".
+    await runHost({ startOpts: { captureScroll: false }, dataCaptureScroll: 'true' }, async ({ surface }) => {
+      assert.equal(surface.style.touchAction, undefined)
+    })
+    // Unset inline touchAction is deleted again on stop().
+    let unsetSeen = null
+    await runHost({ dataCaptureScroll: 'true' }, async ({ surface }) => {
+      unsetSeen = surface
+      assert.equal(surface.style.touchAction, 'pinch-zoom')
+    })
+    assert.equal(unsetSeen.style.touchAction, undefined)
   }
 
   await runHost({}, async ({ hDoc, body, html, surface, hAccess, hOv, extBtn, extLink, extArea, extInp, extDiv, fake, winObj, triggerResize, setScrollMax }) => {
@@ -10342,6 +10392,7 @@ await withGpuTextureUsage(async () => {
     const f1 = win.step(1)
     assert.equal(totalReads(), 6)
     assert.equal(f1.unchanged, true)
+    assert.equal(f1.dragging, false)
     assert.equal(f1.quads[0], 0x11)
     assert.equal(f1.runs[0].text, 'hello')
     assert.equal(f1.controls[0].name, 'ok')
@@ -10350,7 +10401,7 @@ await withGpuTextureUsage(async () => {
 
     // Matching FLAG_UNCHANGED skips all pulls and reuses views/decoded arrays while updating scalars.
     quadByte = 0x22
-    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_RING | FLAG_MODAL | FLAG_ANIMATING
+    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_RING | FLAG_MODAL | FLAG_ANIMATING | FLAG_DRAGGING
     fake.headerState.focusRev = 4n
     extra.anchor = 3; extra.caret = 5; extra.glass = 2; extra.glyph = 3
     const f2 = win.step(2)
@@ -10365,6 +10416,7 @@ await withGpuTextureUsage(async () => {
     assert.deepEqual(f2.selection, [3, 5])
     assert.equal(f2.ring, true)
     assert.equal(f2.modal, true)
+    assert.equal(f2.dragging, true)
     assert.equal(f2.wakeup.kind, 'now')
     assert.equal(f2.glassLayers, 2)
     assert.equal(f2.glyphLayers, 3)
@@ -10384,10 +10436,13 @@ await withGpuTextureUsage(async () => {
     assert.equal(f3.runs, f1.runs)
     assert.equal(f3.controls, f1.controls)
 
-    // memory.grow inside step_surface also refreshes borrowed views with zero pulls.
+    // memory.grow inside step_surface also refreshes borrowed views with zero pulls;
+    // clearing FLAG_DRAGGING on FLAG_UNCHANGED updates dragging without re-pulling.
+    fake.headerState.flags &= ~FLAG_DRAGGING
     growInStep = true
     const f4 = win.step(4)
     assert.equal(totalReads(), 6)
+    assert.equal(f4.dragging, false)
     assert.notEqual(f4.quads, f3.quads)
     assert.equal(f4.quads.buffer, fake.memory.buffer)
     assert.equal(f4.quads[0], 0x11)
@@ -10460,10 +10515,11 @@ await withGpuTextureUsage(async () => {
     assert.equal(totalReads(), before19 + 6)
 
     // FLAG_QUIT suppresses FLAG_UNCHANGED and does not populate the cache.
-    fake.headerState.flags = FLAG_QUIT | FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE
+    fake.headerState.flags = FLAG_QUIT | FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_DRAGGING
     const fq = win.step(20)
     assert.equal(fq.quit, true)
     assert.equal(fq.unchanged, false)
+    assert.equal(fq.dragging, false)
     assert.equal(totalReads(), before19 + 12)
     fake.headerState.flags = FLAG_UNCHANGED
     win.step(21)
