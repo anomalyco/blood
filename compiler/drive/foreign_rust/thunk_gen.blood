@@ -1,0 +1,556 @@
+/// Deterministic Cargo bridge-crate (`Cargo.toml` and `src/lib.rs`) generator for imported Rust
+/// crates.
+///
+/// Emits a single aggregated `staticlib` crate (`blood_rs_bridge`) with `panic = "abort"` in both
+/// `dev` and `release` profiles, compile-time `size_of`/`align_of`/`offset_of!` assertions for
+/// every active imported ADT, and `#[unsafe(no_mangle)] pub unsafe extern "C"` drop, clone, and
+/// simplified-ABI function thunks (never `#[inline]`, so symbols remain exported in the archive
+/// while optional cross-language ThinLTO can still inline them across the boundary).
+namespace blood.drive
+
+/// Normalized, deduplicated Rust crate dependency rendered into `blood_rs_bridge/Cargo.toml`.
+@derive(Eq, bind.Pack)
+pub struct ResolvedRustDep {
+    pub name: str
+    pub alias: str
+    pub version: str
+    /// Normalized absolute path using `/` separators (empty for registry-only dependencies).
+    pub abs_path: str
+    pub features: Vec<str>
+    pub default_features: bool
+}
+
+/// Escape a string as a TOML basic string literal (`"..."`), rejecting control bytes.
+priv fn tg_toml_quote(s: str) -> str fails { ForeignRustFault } {
+    let out = std.text.with_capacity(s.len() + 2u64)
+    out.push("\"")
+    let run_start: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail fr_invalid("TOML string contains control byte")
+        }
+        if b == '\\' || b == '"' {
+            if i > run_start { out.push(s[run_start..i]) }
+            if b == '\\' { out.push("\\\\") } else { out.push("\\\"") }
+            run_start = i + 1u64
+        }
+    }
+    if s.len() > run_start { out.push(s[run_start..s.len()]) }
+    out.push("\"")
+    out
+}
+
+/// Render `blood_rs_bridge/Cargo.toml` for `deps` (expected strictly sorted by `alias`).
+priv fn render_bridge_cargo_toml(deps: [ResolvedRustDep], pkg_name: str = "blood_rs_bridge") -> str fails { ForeignRustFault } {
+    if !fr_is_ident(pkg_name) { fail fr_invalid("invalid bridge package name") }
+    let out = std.text.with_capacity(512u64 + deps.len() * 128u64)
+    out.push("[package]\n")
+    out.push("name = \"$pkg_name\"\n")
+    out.push("version = \"0.0.0\"\n")
+    out.push("edition = \"2024\"\n")
+    out.push("publish = false\n\n")
+    out.push("[workspace]\n\n")
+    out.push("[lib]\n")
+    out.push("name = \"$pkg_name\"\n")
+    out.push("path = \"src/lib.rs\"\n")
+    out.push("crate-type = [\"staticlib\"]\n\n")
+    out.push("[profile.dev]\n")
+    out.push("panic = \"abort\"\n\n")
+    out.push("[profile.release]\n")
+    out.push("panic = \"abort\"\n\n")
+    out.push("[dependencies]\n")
+    for d in deps {
+        out.push(d.alias)
+        out.push(" = { package = ")
+        out.push(tg_toml_quote(d.name)?)
+        if d.version != "" {
+            out.push(", version = ")
+            out.push(tg_toml_quote(d.version)?)
+        }
+        if d.abs_path != "" {
+            out.push(", path = ")
+            out.push(tg_toml_quote(d.abs_path)?)
+        }
+        if !d.default_features {
+            out.push(", default-features = false")
+        }
+        if d.features.len() > 0u64 {
+            out.push(", features = [")
+            for fi in 0..d.features.len() {
+                if fi > 0u64 { out.push(", ") }
+                out.push(tg_toml_quote(d.features[fi])?)
+            }
+            out.push("]")
+        }
+        out.push(" }\n")
+    }
+    out
+}
+
+/// Render the minimal probe `src/lib.rs` used during `cargo check` and `blood-rustc extract` so
+/// every direct root crate is loaded into `rustc`'s `TyCtxt` under its mount alias.
+priv fn render_bridge_probe_rs(deps: [ResolvedRustDep]) -> str {
+    let out = std.text.with_capacity(64u64 + deps.len() * 32u64)
+    out.push("#![allow(unused_extern_crates)]\n")
+    for d in deps {
+        out.push("extern crate ")
+        out.push(d.alias)
+        out.push(";\n")
+    }
+    out
+}
+
+priv fn tg_field_ident(name: str) -> str {
+    if fr_is_rust_keyword(name) { "r#$name" } else { name.clone() }
+}
+
+priv fn tg_scalar_rust(s: RustThunkScalar) -> str {
+    match s {
+        .I8 => "i8"
+        .I16 => "i16"
+        .I32 => "i32"
+        .I64 => "i64"
+        .Isize => "isize"
+        .U8 => "u8"
+        .U16 => "u16"
+        .U32 => "u32"
+        .U64 => "u64"
+        .Usize => "usize"
+        .F32 => "f32"
+        .F64 => "f64"
+    }
+}
+
+priv fn tg_scalar_c(s: RustThunkScalar, ptr_bits: u16) -> str {
+    match s {
+        .Isize => if ptr_bits == 32u16 { "i32" } else { "i64" }
+        .Usize => if ptr_bits == 32u16 { "u32" } else { "u64" }
+        _ => tg_scalar_rust(s)
+    }
+}
+
+/// Render a validated `::`-separated Rust path with a leading `::` and `r#`-escaped Rust 2024
+/// keyword segments (e.g. `demo::type` -> `::demo::r#type`).
+priv fn tg_rust_path(rust_path: str) -> str {
+    let out = std.text.with_capacity(rust_path.len() + 8u64)
+    for seg in rust_path.split("::") {
+        out.push("::")
+        out.push(tg_field_ident(seg))
+    }
+    out
+}
+
+priv fn tg_adt_ty(rust_path: str, lifetimes: u32, lt_name: str) -> str {
+    let out = tg_rust_path(rust_path)
+    if lifetimes > 0u32 {
+        out.push("<")
+        for i in 0u32..lifetimes {
+            if i > 0u32 { out.push(", ") }
+            out.push(lt_name)
+        }
+        out.push(">")
+    }
+    out
+}
+
+priv fn tg_inline_ty(art: ForeignArtifact, ty: RustThunkInline, lt_name: str) -> str fails { ForeignRustFault } {
+    let cur: str = match ty.base {
+        .Unit => "()"
+        .Bool => "bool"
+        .Scalar(s) => tg_scalar_rust(s)
+        .Adt { def, lifetimes } => {
+            let .Some(li) = foreign_find_layout(art, def) else {
+                fail fr_invalid("thunk_gen: missing layout row for referenced ADT")
+            }
+            tg_adt_ty(art.layouts[li].rust_path, lifetimes, lt_name)
+        }
+    }
+    let k = ty.dims.len()
+    while k > 0u64 {
+        k -= 1u64
+        cur = "[$cur; ${ty.dims[k]}usize]"
+    }
+    cur
+}
+
+priv fn tg_mark_inline(ty: RustThunkInline, mut active: std.BTreeSet<RustDefKey>, mut work: Vec<RustDefKey>) {
+    if ty.base is .Adt { def, .. } && active.insert(def) {
+        work.push(def)
+    }
+}
+
+priv fn tg_mark_leaf(leaf: RustThunkLeaf, mut active: std.BTreeSet<RustDefKey>, mut work: Vec<RustDefKey>) {
+    match leaf {
+        .Direct { ty } => tg_mark_inline(ty, mut active, mut work)
+        .SliceRef { elem, .. } | .ThinRef { elem, .. } => tg_mark_inline(elem, mut active, mut work)
+        .Unit | .Bool | .Scalar(_) | .StrRef => ()
+    }
+}
+
+/// Collect the exact set of `ForeignLayoutRow` ADTs that are publicly exported or transitively
+/// referenced by an emitted function thunk or active ADT field (excluding unreachable transitive
+/// types such as unstable `std::alloc::Global` mentioned only inside refused generic `Vec<T>`).
+priv fn tg_active_adts(snap: ForeignSnapshot) -> std.BTreeSet<RustDefKey> {
+    let active: std.BTreeSet<RustDefKey> = std.BTreeSet.new()
+    let work: Vec<RustDefKey> = []
+    for e in snap.interface.exports {
+        if e.is_type_owner && foreign_find_layout(snap.artifact, e.target) is .Some(_) {
+            if active.insert(e.target) { work.push(e.target) }
+        }
+    }
+    for ft in snap.artifact.fn_thunks {
+        for p in ft.params {
+            match p {
+                .SliceRef { elem, .. } => tg_mark_inline(elem, mut active, mut work)
+                .ByVal { ty } | .Ref { ty, .. } => tg_mark_inline(ty, mut active, mut work)
+                .Tuple { items } => for it in items { tg_mark_inline(it, mut active, mut work) }
+                .Unit | .Bool | .Scalar(_) | .StrRef => ()
+            }
+        }
+        match ft.ret {
+            .Leaf(l) => tg_mark_leaf(l, mut active, mut work)
+            .Tuple { items } => for it in items { tg_mark_inline(it, mut active, mut work) }
+            .Option { some } => tg_mark_leaf(some, mut active, mut work)
+            .Result { ok, err } => {
+                tg_mark_leaf(ok, mut active, mut work)
+                tg_mark_leaf(err, mut active, mut work)
+            }
+        }
+    }
+    loop {
+        let cur = work.pop() ?? break
+        let .Some(ii) = foreign_find_item(snap.interface, cur) else { continue }
+        if snap.interface.items[ii].body is .Adt { edges, .. } {
+            for edge in edges {
+                if edge is .Rust(dk) && active.insert(dk) { work.push(dk) }
+            }
+        }
+    }
+    active
+}
+
+priv fn tg_push_c_params(ft: ForeignFnThunk, ptr_bits: u16, mut decls: Vec<str>, mut names: Vec<str>) {
+    for i in 0..ft.params.len() {
+        match ft.params[i] {
+            .Unit => ()
+            .Bool => { decls.push("p$i: u8"); names.push("p$i") }
+            .Scalar(s) => { decls.push("p$i: ${tg_scalar_c(s, ptr_bits)}"); names.push("p$i") }
+            .StrRef => {
+                decls.push("p${i}_ptr: *const u8"); names.push("p${i}_ptr")
+                decls.push("p${i}_len: usize"); names.push("p${i}_len")
+            }
+            .SliceRef { mutable, .. } => {
+                let pt = if mutable { "*mut u8" } else { "*const u8" }
+                decls.push("p${i}_ptr: $pt"); names.push("p${i}_ptr")
+                decls.push("p${i}_len: usize"); names.push("p${i}_len")
+            }
+            .ByVal { .. } => { decls.push("p$i: *const u8"); names.push("p$i") }
+            .Ref { mutable, .. } => {
+                let pt = if mutable { "*mut u8" } else { "*const u8" }
+                decls.push("p$i: $pt"); names.push("p$i")
+            }
+            .Tuple { items } => {
+                for k in 0..items.len() {
+                    decls.push("p${i}_${k}: *const u8")
+                    names.push("p${i}_${k}")
+                }
+            }
+        }
+    }
+    match ft.ret {
+        .Leaf(l) => match l {
+            .Direct { .. } | .StrRef | .SliceRef { .. } => {
+                decls.push("out_0: *mut u8"); names.push("out_0")
+            }
+            .Unit | .Bool | .Scalar(_) | .ThinRef { .. } => ()
+        }
+        .Tuple { items } => {
+            for k in 0..items.len() {
+                decls.push("out_${k}: *mut u8")
+                names.push("out_${k}")
+            }
+        }
+        .Option { .. } => { decls.push("out_0: *mut u8"); names.push("out_0") }
+        .Result { .. } => {
+            decls.push("out_0: *mut u8"); names.push("out_0")
+            decls.push("out_1: *mut u8"); names.push("out_1")
+        }
+    }
+}
+
+priv fn tg_c_ret(ret: RustThunkRet, ptr_bits: u16) -> str {
+    match ret {
+        .Leaf(l) => match l {
+            .Bool => " -> u8"
+            .Scalar(s) => " -> ${tg_scalar_c(s, ptr_bits)}"
+            .ThinRef { mutable, .. } => if mutable { " -> *mut u8" } else { " -> *const u8" }
+            .Unit | .Direct { .. } | .StrRef | .SliceRef { .. } => ""
+        }
+        .Tuple { .. } => ""
+        .Option { .. } | .Result { .. } => " -> u8"
+    }
+}
+
+priv fn tg_read_inline_expr(art: ForeignArtifact, ty: RustThunkInline, ptr_expr: str) -> str fails { ForeignRustFault } {
+    if ty.dims.len() == 0u64 {
+        match ty.base {
+            .Unit => return "{ let _ = $ptr_expr; () }"
+            .Bool => return "(::core::ptr::read($ptr_expr) != 0u8)"
+            _ => ()
+        }
+    }
+    let rty = tg_inline_ty(art, ty, "'a")?
+    "blood_rs_read_val::<$rty>($ptr_expr)"
+}
+
+priv fn tg_write_inline_stmt(ty: RustThunkInline, out_var: str, val_var: str, ptr_bits: u16) -> str {
+    if ty.dims.len() == 0u64 {
+        match ty.base {
+            .Unit => return "let _ = ($out_var, $val_var);"
+            .Bool => return "::core::ptr::write($out_var, u8::from($val_var));"
+            .Scalar(s) => {
+                let ct = tg_scalar_c(s, ptr_bits)
+                return "::core::ptr::write($out_var.cast::<$ct>(), $val_var as $ct);"
+            }
+            .Adt { .. } => ()
+        }
+    }
+    "blood_rs_write_val($out_var, $val_var);"
+}
+
+priv fn tg_write_leaf_stmt(leaf: RustThunkLeaf, out_var: str, val_var: str, ptr_bits: u16) -> str {
+    match leaf {
+        .Unit => "let _ = ($out_var, $val_var);"
+        .Bool => "::core::ptr::write($out_var, u8::from($val_var));"
+        .Scalar(s) => {
+            let ct = tg_scalar_c(s, ptr_bits)
+            "::core::ptr::write($out_var.cast::<$ct>(), $val_var as $ct);"
+        }
+        .Direct { ty } => tg_write_inline_stmt(ty, out_var, val_var, ptr_bits)
+        .StrRef => "blood_rs_write_slice_out($out_var, $val_var.as_ptr(), $val_var.len());"
+        .SliceRef { mutable, .. } => {
+            if mutable {
+                "let __len = $val_var.len(); blood_rs_write_slice_out($out_var, $val_var.as_mut_ptr().cast::<u8>(), __len);"
+            } else {
+                "blood_rs_write_slice_out($out_var, $val_var.as_ptr().cast::<u8>(), $val_var.len());"
+            }
+        }
+        .ThinRef { mutable, .. } => {
+            if mutable {
+                "::core::ptr::write($out_var.cast::<*mut u8>(), ::core::ptr::from_mut($val_var).cast::<u8>());"
+            } else {
+                "::core::ptr::write($out_var.cast::<*const u8>(), ::core::ptr::from_ref($val_var).cast::<u8>());"
+            }
+        }
+    }
+}
+
+priv fn tg_emit_fn_thunk(art: ForeignArtifact, ft: ForeignFnThunk, ptr_bits: u16, mut out: str) fails { ForeignRustFault } {
+    let decls: Vec<str> = []
+    let names: Vec<str> = []
+    tg_push_c_params(ft, ptr_bits, mut decls, mut names)
+    let ret_sig = tg_c_ret(ft.ret, ptr_bits)
+    let decl_str = std.text.join(decls, ", ")
+    let name_str = std.text.join(names, ", ")
+
+    out.push("#[unsafe(no_mangle)]\n")
+    out.push("pub unsafe extern \"C\" fn ${ft.thunk_sym}($decl_str)$ret_sig {\n")
+    // A single local non-'static lifetime `'a` satisfies every `'l1: 'l2` outlives bound and
+    // invariant `&'a mut T<'a>` slot (inputs constrained to `'static` are rejected during lowering)
+    // without fabricating `'static` references.
+    out.push("    #[inline(always)]\n")
+    out.push("    unsafe fn __call<'a>($decl_str)$ret_sig {\n")
+    out.push("        unsafe {\n")
+    let call_args: Vec<str> = Vec.with_capacity(ft.params.len())
+    for i in 0..ft.params.len() {
+        let av = "a$i"
+        match ft.params[i] {
+            .Unit => out.push("            let $av = ();\n")
+            .Bool => out.push("            let $av: bool = p$i != 0u8;\n")
+            .Scalar(s) => {
+                let rt = tg_scalar_rust(s)
+                out.push("            let $av: $rt = p$i as $rt;\n")
+            }
+            .StrRef => out.push("            let $av: &'a str = blood_rs_str_in(p${i}_ptr, p${i}_len);\n")
+            .SliceRef { elem, mutable } => {
+                let et = tg_inline_ty(art, elem, "'a")?
+                if mutable {
+                    out.push("            let $av: &'a mut [$et] = blood_rs_slice_mut_in::<$et>(p${i}_ptr, p${i}_len);\n")
+                } else {
+                    out.push("            let $av: &'a [$et] = blood_rs_slice_in::<$et>(p${i}_ptr, p${i}_len);\n")
+                }
+            }
+            .ByVal { ty } => {
+                let expr = tg_read_inline_expr(art, ty, "p$i")?
+                out.push("            let $av = $expr;\n")
+            }
+            .Ref { ty, mutable } => {
+                let rt = tg_inline_ty(art, ty, "'a")?
+                if mutable {
+                    out.push("            let $av: &'a mut $rt = blood_rs_ref_mut::<$rt>(p$i);\n")
+                } else {
+                    out.push("            let $av: &'a $rt = blood_rs_ref::<$rt>(p$i);\n")
+                }
+            }
+            .Tuple { items } => {
+                out.push("            let $av = (")
+                for k in 0..items.len() {
+                    if k > 0u64 { out.push(", ") }
+                    out.push(tg_read_inline_expr(art, items[k], "p${i}_${k}")?)
+                }
+                if items.len() == 1u64 { out.push(",") }
+                out.push(");\n")
+            }
+        }
+        call_args.push(av)
+    }
+    let args_str = std.text.join(call_args, ", ")
+    out.push("            let __r = ${tg_rust_path(ft.rust_path)}($args_str);\n")
+    match ft.ret {
+        .Leaf(l) => match l {
+            .Unit => out.push("            let _ = __r;\n")
+            .Bool => out.push("            u8::from(__r)\n")
+            .Scalar(s) => {
+                let ct = tg_scalar_c(s, ptr_bits)
+                out.push("            __r as $ct\n")
+            }
+            .ThinRef { mutable, .. } => {
+                if mutable {
+                    out.push("            ::core::ptr::from_mut(__r).cast::<u8>()\n")
+                } else {
+                    out.push("            ::core::ptr::from_ref(__r).cast::<u8>()\n")
+                }
+            }
+            .Direct { .. } | .StrRef | .SliceRef { .. } => {
+                out.push("            ")
+                out.push(tg_write_leaf_stmt(l, "out_0", "__r", ptr_bits))
+                out.push("\n")
+            }
+        }
+        .Tuple { items } => {
+            out.push("            let (")
+            for k in 0..items.len() {
+                if k > 0u64 { out.push(", ") }
+                out.push("__r$k")
+            }
+            if items.len() == 1u64 { out.push(",") }
+            out.push(") = __r;\n")
+            for k in 0..items.len() {
+                out.push("            ")
+                out.push(tg_write_inline_stmt(items[k], "out_$k", "__r$k", ptr_bits))
+                out.push("\n")
+            }
+        }
+        .Option { some } => {
+            out.push("            match __r {\n")
+            out.push("                ::core::option::Option::None => { let _ = out_0; 0u8 }\n")
+            out.push("                ::core::option::Option::Some(__v) => { ")
+            out.push(tg_write_leaf_stmt(some, "out_0", "__v", ptr_bits))
+            out.push(" 1u8 }\n")
+            out.push("            }\n")
+        }
+        .Result { ok, err } => {
+            out.push("            match __r {\n")
+            out.push("                ::core::result::Result::Ok(__v) => { let _ = out_1; ")
+            out.push(tg_write_leaf_stmt(ok, "out_0", "__v", ptr_bits))
+            out.push(" 0u8 }\n")
+            out.push("                ::core::result::Result::Err(__e) => { let _ = out_0; ")
+            out.push(tg_write_leaf_stmt(err, "out_1", "__e", ptr_bits))
+            out.push(" 1u8 }\n")
+            out.push("            }\n")
+        }
+    }
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("    unsafe { __call($name_str) }\n")
+    out.push("}\n\n")
+}
+
+/// Render `blood_rs_bridge/src/lib.rs` for a validated [[ForeignSnapshot]].
+priv fn render_bridge_lib_rs(snap: ForeignSnapshot) -> str fails { ForeignRustFault } {
+    let ptr_bits = snap.interface.pointer_width_bits
+    let out = std.text.with_capacity(4096u64 + snap.artifact.fn_thunks.len() * 256u64)
+    out.push("// Generated by Blood for FfiKind.ForeignThunk Rust interop. Do not edit.\n")
+    out.push("#![allow(warnings, clippy::all)]\n\n")
+    out.push("#[repr(C)]\n")
+    out.push("pub struct BloodSliceOut {\n")
+    out.push("    pub ptr: *const u8,\n")
+    out.push("    pub len: u64,\n")
+    out.push("}\n")
+    out.push("const _: () = assert!(::core::mem::size_of::<BloodSliceOut>() == 16usize);\n")
+    out.push("const _: () = assert!(::core::mem::align_of::<BloodSliceOut>() == 8usize);\n\n")
+    out.push("#[inline(always)]\n")
+    out.push("unsafe fn blood_rs_str_in<'a>(ptr: *const u8, len: usize) -> &'a str {\n")
+    out.push("    if len == 0 { \"\" } else { unsafe { ::core::str::from_utf8_unchecked(::core::slice::from_raw_parts(ptr, len)) } }\n")
+    out.push("}\n\n")
+    out.push("#[inline(always)]\n")
+    out.push("unsafe fn blood_rs_slice_in<'a, T>(ptr: *const u8, len: usize) -> &'a [T] {\n")
+    out.push("    if len == 0 { &[] } else if ::core::mem::size_of::<T>() == 0 { unsafe { ::core::slice::from_raw_parts(::core::ptr::NonNull::<T>::dangling().as_ptr(), len) } } else { unsafe { ::core::slice::from_raw_parts(ptr.cast::<T>(), len) } }\n")
+    out.push("}\n\n")
+    out.push("#[inline(always)]\n")
+    out.push("unsafe fn blood_rs_slice_mut_in<'a, T>(ptr: *mut u8, len: usize) -> &'a mut [T] {\n")
+    out.push("    if len == 0 { &mut [] } else if ::core::mem::size_of::<T>() == 0 { unsafe { ::core::slice::from_raw_parts_mut(::core::ptr::NonNull::<T>::dangling().as_ptr(), len) } } else { unsafe { ::core::slice::from_raw_parts_mut(ptr.cast::<T>(), len) } }\n")
+    out.push("}\n\n")
+    out.push("#[inline(always)]\n")
+    out.push("unsafe fn blood_rs_write_slice_out(out: *mut u8, ptr: *const u8, len: usize) {\n")
+    out.push("    unsafe { ::core::ptr::write(out.cast::<BloodSliceOut>(), BloodSliceOut { ptr, len: len as u64 }); }\n")
+    out.push("}\n\n")
+    out.push("#[inline(always)]\n")
+    out.push("unsafe fn blood_rs_read_val<T>(ptr: *const u8) -> T {\n")
+    out.push("    if ::core::mem::size_of::<T>() == 0 { unsafe { ::core::ptr::read(::core::ptr::NonNull::<T>::dangling().as_ptr()) } } else { unsafe { ::core::ptr::read(ptr.cast::<T>()) } }\n")
+    out.push("}\n\n")
+    out.push("#[inline(always)]\n")
+    out.push("unsafe fn blood_rs_write_val<T>(out: *mut u8, val: T) {\n")
+    out.push("    if ::core::mem::size_of::<T>() == 0 { ::core::mem::forget(val); } else { unsafe { ::core::ptr::write(out.cast::<T>(), val); } }\n")
+    out.push("}\n\n")
+    out.push("#[inline(always)]\n")
+    out.push("unsafe fn blood_rs_ref<'a, T>(ptr: *const u8) -> &'a T {\n")
+    out.push("    if ::core::mem::size_of::<T>() == 0 { unsafe { &*::core::ptr::NonNull::<T>::dangling().as_ptr() } } else { unsafe { &*ptr.cast::<T>() } }\n")
+    out.push("}\n\n")
+    out.push("#[inline(always)]\n")
+    out.push("unsafe fn blood_rs_ref_mut<'a, T>(ptr: *mut u8) -> &'a mut T {\n")
+    out.push("    if ::core::mem::size_of::<T>() == 0 { unsafe { &mut *::core::ptr::NonNull::<T>::dangling().as_ptr() } } else { unsafe { &mut *ptr.cast::<T>() } }\n")
+    out.push("}\n\n")
+
+    let active = tg_active_adts(snap)
+    for row in snap.artifact.layouts {
+        if !active.contains(row.def) { continue }
+        let ty = tg_adt_ty(row.rust_path, row.lifetime_count, "'static")
+        out.push("const _: () = assert!(::core::mem::size_of::<$ty>() == ${row.spec.size}usize);\n")
+        out.push("const _: () = assert!(::core::mem::align_of::<$ty>() == ${row.spec.align}usize);\n")
+        if foreign_find_item(snap.interface, row.def) is .Some(ii) {
+            if snap.interface.items[ii].body is .Adt { exposed_fields, .. } {
+                for fi in 0..exposed_fields.len() {
+                    let fname = tg_field_ident(exposed_fields[fi])
+                    let foff = row.spec.field_offsets[fi]
+                    out.push("const _: () = assert!(::core::mem::offset_of!($ty, $fname) == ${foff}usize);\n")
+                }
+            }
+        }
+        if row.spec.drop_sym is .Some(ds) {
+            out.push("#[unsafe(no_mangle)]\n")
+            out.push("pub unsafe extern \"C\" fn $ds(p: *mut u8) {\n")
+            out.push("    unsafe {\n")
+            out.push("        let q = if ::core::mem::size_of::<$ty>() == 0 { ::core::ptr::NonNull::<$ty>::dangling().as_ptr() } else { p.cast::<$ty>() };\n")
+            out.push("        ::core::ptr::drop_in_place(q);\n")
+            out.push("    }\n")
+            out.push("}\n")
+        }
+        if row.spec.clone_sym is .Some(cs) {
+            out.push("#[unsafe(no_mangle)]\n")
+            out.push("pub unsafe extern \"C\" fn $cs(dst: *mut u8, src: *const u8) {\n")
+            out.push("    unsafe {\n")
+            out.push("        let v = ::core::clone::Clone::clone(blood_rs_ref::<$ty>(src));\n")
+            out.push("        blood_rs_write_val(dst, v);\n")
+            out.push("    }\n")
+            out.push("}\n")
+        }
+        out.push("\n")
+    }
+
+    for ft in snap.artifact.fn_thunks {
+        tg_emit_fn_thunk(snap.artifact, ft, ptr_bits, mut out)?
+    }
+    out
+}
