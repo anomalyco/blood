@@ -361,6 +361,7 @@ export async function openWindow(bytes, width, height, reduced) {
           ring: !!(flags & FLAG_RING),
           modal: !quit && !!(flags & FLAG_MODAL),
           unchanged,
+          planesReused: canReuse,
           pointerCapture: !quit && !!(flags & FLAG_POINTER_CAPTURE),
           wakeup: decodeWakeup(flags, deadlineNs),
           focus,

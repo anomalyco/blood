@@ -3636,8 +3636,14 @@ await withGpuTextureUsage(async () => {
           if (kind === EV.scroll && !(fake.headerState.flags & FLAG_UNCHANGED)) scrollY += 10
           return prevStep(h, nowNs, kind, mods, a, b, headerPtr)
         }
+        let overrideQuads = null
         const prevQuads = fake.exports.read_surface_quads
         fake.exports.read_surface_quads = (h, ptr, cap) => {
+          if (overrideQuads !== null) {
+            const fn = overrideQuads
+            overrideQuads = null
+            return fn(cap)
+          }
           const n = prevQuads(h, ptr, cap)
           if (n > 0) new DataView(fake.memory.buffer, ptr, STRIDE.quad).setFloat32(QUAD.rect + 4, -scrollY, true)
           return n
@@ -3939,6 +3945,62 @@ await withGpuTextureUsage(async () => {
         move()
         flushRaf()
         assert.equal(backClears, perPaint)
+
+        // FLAG_UNCHANGED retries that re-pull planes (short/over read or count mismatch) repaint.
+        {
+          const savedQuads = hostFrame.quads
+          assert.ok(savedQuads.length >= STRIDE.quad)
+          overrideQuads = () => 0
+          try {
+            // Dirty short read paints and leaves the snapshot uncached.
+            backClears = 0
+            nextFlags = [0]
+            move()
+            flushRaf()
+            assert.equal(backClears, perPaint)
+            // FLAG_UNCHANGED over-read retry re-pulls and repaints, still uncached.
+            backClears = 0
+            overrideQuads = cap => cap + 1
+            fake.headerState.flags = FLAG_UNCHANGED
+            move()
+            flushRaf()
+            assert.equal(backClears, perPaint)
+            // FLAG_UNCHANGED complete retry re-pulls, repaints, and restores the cache.
+            backClears = 0
+            move()
+            flushRaf()
+            assert.equal(backClears, perPaint)
+            // Next matching FLAG_UNCHANGED reuses the cache without repainting.
+            backClears = 0
+            move()
+            assert.equal(backClears, 0)
+            assert.equal(rafs.size, 0)
+            // Plane-count mismatch under FLAG_UNCHANGED also re-pulls and repaints.
+            hostFrame.quads = new Uint8Array(0)
+            move()
+            flushRaf()
+            assert.equal(backClears, perPaint)
+            backClears = 0
+            hostFrame.quads = savedQuads
+            move()
+            flushRaf()
+            assert.equal(backClears, perPaint)
+            backClears = 0
+            move()
+            assert.equal(backClears, 0)
+            assert.equal(rafs.size, 0)
+            // Short-read move + unchanged scroll retry repaints once without preventing default scroll.
+            overrideQuads = () => 0
+            nextFlags = [0, FLAG_UNCHANGED]
+            assert.equal(wheel(), false)
+            assert.equal(backClears, 0)
+            flushRaf()
+            assert.equal(backClears, perPaint)
+          } finally {
+            overrideQuads = null
+            hostFrame.quads = savedQuads
+          }
+        }
 
         // Teardown cancels a pending paint rAF and a stale callback is a no-op.
         backClears = 0
@@ -10431,6 +10493,7 @@ await withGpuTextureUsage(async () => {
     const f1 = win.step(1)
     assert.equal(totalReads(), 6)
     assert.equal(f1.unchanged, true)
+    assert.equal(f1.planesReused, false)
     assert.equal(f1.pointerCapture, false)
     assert.equal(f1.quads[0], 0x11)
     assert.equal(f1.runs[0].text, 'hello')
@@ -10444,6 +10507,7 @@ await withGpuTextureUsage(async () => {
     fake.headerState.focusRev = 4n
     extra.anchor = 3; extra.caret = 5; extra.glass = 2; extra.glyph = 3
     const f2 = win.step(2)
+    assert.deepEqual([f2.unchanged, f2.planesReused], [true, true])
     assert.equal(totalReads(), 6)
     assert.equal(f2.quads, f1.quads)
     assert.equal(f2.text, f1.text)
@@ -10466,6 +10530,7 @@ await withGpuTextureUsage(async () => {
     assert.equal(win.edit(2.5, 7n, EDIT_OP.select, 0, 0, ''), true)
     assert.equal(fake.calls.edits.at(-1).basis, 4n)
     const f3 = win.step(3)
+    assert.deepEqual([f3.unchanged, f3.planesReused], [true, true])
     assert.equal(totalReads(), 6)
     assert.notEqual(f3.quads, f2.quads)
     assert.equal(f3.quads.buffer, fake.memory.buffer)
@@ -10480,6 +10545,7 @@ await withGpuTextureUsage(async () => {
     fake.headerState.flags &= ~FLAG_POINTER_CAPTURE
     growInStep = true
     const f4 = win.step(4)
+    assert.deepEqual([f4.unchanged, f4.planesReused], [true, true])
     assert.equal(totalReads(), 6)
     assert.equal(f4.pointerCapture, false)
     assert.notEqual(f4.quads, f3.quads)
@@ -10499,12 +10565,14 @@ await withGpuTextureUsage(async () => {
     fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE
     fake.headerState.focusValueAt = 0
     const f6 = win.step(6)
+    assert.deepEqual([f6.unchanged, f6.planesReused], [true, false])
     assert.equal(totalReads(), 18)
     assert.equal(f6.focusValue, 'hello')
 
     fake.headerState.quads = 2
     quadByte = 0x33
     const f7 = win.step(7)
+    assert.deepEqual([f7.unchanged, f7.planesReused], [true, false])
     assert.equal(totalReads(), 24)
     assert.equal(f7.count, 2)
     assert.equal(f7.quads[0], 0x33)
@@ -10512,28 +10580,36 @@ await withGpuTextureUsage(async () => {
     // Short and over reads are not cached; next FLAG_UNCHANGED step retries until complete.
     fake.headerState.flags = FLAG_HAS_FOCUS_VALUE
     quadReturn = () => 1
-    assert.equal(win.step(8).count, 1)
+    const f8 = win.step(8)
+    assert.equal(f8.count, 1)
+    assert.deepEqual([f8.unchanged, f8.planesReused], [false, false])
     assert.equal(totalReads(), 30)
     fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE
     quadReturn = cap => cap + 1
-    assert.equal(win.step(9).count, 0)
+    const f9 = win.step(9)
+    assert.equal(f9.count, 0)
+    assert.deepEqual([f9.unchanged, f9.planesReused], [true, false])
     assert.equal(totalReads(), 36)
-    assert.equal(win.step(10).count, 2)
+    const f10 = win.step(10)
+    assert.equal(f10.count, 2)
+    assert.deepEqual([f10.unchanged, f10.planesReused], [true, false])
     assert.equal(totalReads(), 42)
-    assert.equal(win.step(11).count, 2)
+    const f11 = win.step(11)
+    assert.equal(f11.count, 2)
+    assert.deepEqual([f11.unchanged, f11.planesReused], [true, true])
     assert.equal(totalReads(), 42)
 
     // Rejected step, bad ABI, failed alloc, and invalid focus-value range all drop the cache.
     stepOk = 0
     assert.throws(() => win.step(12), /Surface rejected frame/)
     stepOk = 1
-    win.step(13)
+    { const f = win.step(13); assert.deepEqual([f.unchanged, f.planesReused], [true, false]) }
     assert.equal(totalReads(), 48)
 
     fake.headerState.abi = ABI_VERSION + 1
     assert.throws(() => win.step(14), /Unsupported ui_web ABI version/)
     fake.headerState.abi = ABI_VERSION
-    win.step(15)
+    { const f = win.step(15); assert.deepEqual([f.unchanged, f.planesReused], [true, false]) }
     assert.equal(totalReads(), 54)
 
     // Grow quads past initial cap (16) and fail alloc after blood_free clears plane.ptr.
@@ -10542,6 +10618,7 @@ await withGpuTextureUsage(async () => {
     assert.throws(() => win.step(16), /Wasm allocation failed/)
     fake.headerState.quads = 2
     const f17 = win.step(17)
+    assert.deepEqual([f17.unchanged, f17.planesReused], [true, false])
     assert.equal(totalReads(), 60)
     assert.equal(f17.count, 2)
     assert.equal(f17.quads.byteLength, 2 * STRIDE.quad)
@@ -10550,18 +10627,20 @@ await withGpuTextureUsage(async () => {
     assert.throws(() => win.step(18), /Invalid focus value range/)
     fake.headerState.focusValueLen = 5
     const before19 = totalReads()
-    assert.equal(win.step(19).focusValue, 'hello')
+    const f19 = win.step(19)
+    assert.deepEqual([f19.unchanged, f19.planesReused], [true, false])
+    assert.equal(f19.focusValue, 'hello')
     assert.equal(totalReads(), before19 + 6)
 
     // FLAG_QUIT suppresses FLAG_UNCHANGED and does not populate the cache.
     fake.headerState.flags = FLAG_QUIT | FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_POINTER_CAPTURE
     const fq = win.step(20)
     assert.equal(fq.quit, true)
-    assert.equal(fq.unchanged, false)
+    assert.deepEqual([fq.unchanged, fq.planesReused], [false, false])
     assert.equal(fq.pointerCapture, false)
     assert.equal(totalReads(), before19 + 12)
     fake.headerState.flags = FLAG_UNCHANGED
-    win.step(21)
+    { const f = win.step(21); assert.deepEqual([f.unchanged, f.planesReused], [true, false]) }
     assert.equal(totalReads(), before19 + 18)
 
     win.close()
