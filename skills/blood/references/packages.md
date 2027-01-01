@@ -160,10 +160,10 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 |---|---|---|
 | `ui` | native windows on macOS, Linux and Windows, plus iOS, Android and the web | `ffi` |
 | `ui.app` | runs a desktop `ui` app | `ffi` (via dep) |
-| `ui.desktop` | file dialogs, links, dock badges and notifications on macOS; dialogs and links on Windows | `ffi` |
+| `ui.desktop` | file dialogs, links, file reveal and clipboard files/PNG on macOS and Windows; dock badges, notifications and Keychain credentials on macOS (stub on Linux) | `ffi` |
 | `ui.terminal` | a terminal pane for `ui` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `ffi` |
-| `ui.android` | the Android and browser hosts | `ffi` (via dep) |
-| `ui.web` | the Android and browser hosts | pure |
+| `ui.android` | the Android host | `ffi` (via dep) |
+| `ui.web` | the browser host | pure |
 | `tui` | full-screen and inline terminal apps | `Env`, `ffi` |
 | `terminal` | terminal screens, input decoding and drawing, under `tui` | `Env`, `ffi` |
 | `vt` | a terminal emulator without a window | pure |
