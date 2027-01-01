@@ -1,6 +1,8 @@
 /// std.gen: property-test generation over `std.Tape` through the `@prelude` `std.Gen` service.
 /// Each draw locks one shared, replayable choice stream, so nested `Gen.*` calls, `std.draw`,
-/// and `std.sim` layers can share `std.Gen` across `fork` tasks.
+/// and `std.sim.Trigger.fire` can share `std.Gen` across `fork` tasks. Among `std.sim` APIs,
+/// only `std.sim.Trigger.fire` draws from `std.Gen` so far; existing `SimRandom`, `SimNet`,
+/// and `Env`'s `SimFs` crash/fault helpers still draw from `std.sim.TapeCtrl`.
 ///
 /// Usage is lexically scoped through `provide`, because Blood closures bind services where they
 /// are written (never from a callee-side `provide`). Use `std.Gen.Memory(h)` with
@@ -62,16 +64,25 @@ priv enum GenMode {
 priv struct GenInner {
     priv tape: std.Tape,
     priv observations: Vec<std.gen.Observation>,
+    priv always_index: std.Map<str, u64>,
+    priv sometimes_index: std.Map<str, u64>,
     priv mode: GenMode,
     priv failed: bool,
     priv rejected: bool,
 }
 
 priv fn gen_new_inner(move tape: std.Tape, mode: GenMode) -> GenInner {
-    let rejected = tape.rejected
+    let owned = move tape
+    let rejected = owned.rejected
+    if rejected && (mode is .Record | .TrapFail) {
+        // Mirror a pre-set `tape.rejected = true` into the VM host harness tape.
+        owned.reject()
+    }
     GenInner {
-        tape: move tape,
+        tape: move owned,
         observations: [],
+        always_index: std.Map.new<str, u64>(),
+        sometimes_index: std.Map.new<str, u64>(),
         mode,
         failed: false,
         rejected,
@@ -83,7 +94,15 @@ priv fn gen_empty_inner(mode: GenMode) -> GenInner {
 }
 
 priv fn gen_outcome_of(move inner: GenInner) -> std.gen.Outcome {
-    let GenInner { tape, observations, mode: _, failed: _, rejected: _ } = move inner
+    let GenInner {
+        tape,
+        observations,
+        always_index: _,
+        sometimes_index: _,
+        mode: _,
+        failed: _,
+        rejected: _,
+    } = move inner
     std.gen.Outcome { tape: move tape, observations: move observations, poisoned: false }
 }
 
@@ -187,11 +206,14 @@ pub fn std.gen.close_into(move h: std.gen.Handle, mut tape: std.Tape) -> Vec<std
 
 /// Consumes `h`, releases its shared reference, and returns the final [[std.gen.Outcome]].
 ///
-/// Never traps on a poisoned mutex: when a trap unwound mid-draw under `RtMode.Library`, returns
+/// Assumes all scoped tasks borrowing `h` have joined before `close` runs (enforced for
+/// [[std.Gen.Memory]] by lexical borrowing and `move h`). Never traps on a poisoned mutex:
+/// when a trap unwound mid-draw under `RtMode.Library`, returns
 /// `Outcome { tape: std.tape.fresh(0), observations: [], poisoned: true }`. When the mutex is
-/// not poisoned and another strong reference survived (for example, an unwind skipped a
-/// reference release outside the lock), locks and swaps out the final tape and observations,
-/// drops this handle's reference, and returns `poisoned: false`.
+/// not poisoned and `strong_count > 1`, the extra reference is assumed to come from a skipped
+/// release on unwind, so checking `is_poisoned` before locking does not race a live user.
+/// In that case `close` locks and swaps out the final tape and observations, drops this
+/// handle's reference, and returns `poisoned: false`.
 pub fn std.gen.close(move h: std.gen.Handle) -> std.gen.Outcome {
     let std.gen.Handle { state } = move h
     let poisoned = std.sync.Shared.with<std.sync.Mutex<GenInner>, bool>(state, { m =>
@@ -290,6 +312,9 @@ priv fn gen_sync_tape_reject(mut st: GenInner) -> Option<GenMode> {
     match st.mode {
         .Record | .TrapFail => {
             st.rejected = true
+            // Call `Tape.reject` so the VM mirrors a direct `tape.rejected = true` write
+            // into its host harness tape, matching native trial-close checks.
+            st.tape.reject()
             .None
         }
         .Seeded | .Fixed => {
@@ -300,30 +325,37 @@ priv fn gen_sync_tape_reject(mut st: GenInner) -> Option<GenMode> {
 }
 
 priv fn gen_record_obs(
-    mut obs: Vec<std.gen.Observation>,
+    mut st: GenInner,
     kind: std.gen.Observation.Kind,
     label: str,
     cond: bool,
     detail: str,
 ) {
-    for elem in mut obs {
-        if elem.kind == kind && elem.label == label {
-            let first_fail = !cond && elem.held && (kind is .Always)
-            elem.seen = elem.seen.saturating_add(1u64)
-            if cond {
-                elem.hits = elem.hits.saturating_add(1u64)
-            }
-            match kind {
-                .Always => { elem.held = elem.held && cond }
-                .Sometimes => { elem.held = elem.held || cond }
-            }
-            if first_fail {
-                elem.detail = detail.clone()
-            }
-            return
-        }
+    let existing = match kind {
+        .Always => st.always_index.get_cloned_str(label),
+        .Sometimes => st.sometimes_index.get_cloned_str(label),
     }
-    obs.push(std.gen.Observation {
+    if existing is .Some(idx) {
+        let first_fail = !cond && st.observations[idx].held && (kind is .Always)
+        st.observations[idx].seen = st.observations[idx].seen.saturating_add(1u64)
+        if cond {
+            st.observations[idx].hits = st.observations[idx].hits.saturating_add(1u64)
+        }
+        match kind {
+            .Always => { st.observations[idx].held = st.observations[idx].held && cond }
+            .Sometimes => { st.observations[idx].held = st.observations[idx].held || cond }
+        }
+        if first_fail {
+            st.observations[idx].detail = detail.clone()
+        }
+        return
+    }
+    let idx = st.observations.len()
+    match kind {
+        .Always => st.always_index.insert_str_view(label, idx),
+        .Sometimes => st.sometimes_index.insert_str_view(label, idx),
+    }
+    st.observations.push(std.gen.Observation {
         label: label.clone(),
         kind,
         seen: 1u64,
@@ -339,7 +371,7 @@ priv fn gen_record_always(label: str, cond: bool, detail: str) -> bool needs { s
         match st.mode {
             .Record => {
                 if !st.rejected {
-                    gen_record_obs(mut st.observations, .Always, label, cond, detail)
+                    gen_record_obs(mut st, .Always, label, cond, detail)
                     if !cond { st.failed = true }
                 }
                 false
@@ -348,7 +380,7 @@ priv fn gen_record_always(label: str, cond: bool, detail: str) -> bool needs { s
                 if st.rejected {
                     false
                 } else {
-                    gen_record_obs(mut st.observations, .Always, label, cond, detail)
+                    gen_record_obs(mut st, .Always, label, cond, detail)
                     if !cond { st.failed = true }
                     !cond
                 }
@@ -425,20 +457,7 @@ pub fn std.Gen.one_in(n: u64) -> bool needs { std.Gen } requires n >= 2 {
 /// length draw via `std.Tape.uint_span` and marks each byte as a shrink span when the drawn
 /// length exceeds `lo` (so deleting a span never drops below `lo`).
 pub fn std.Gen.bytes(lo: u64, hi: u64) -> Vec<u8> needs { std.Gen } requires lo <= hi {
-    gen_tape({ mut t =>
-        let len_slot = t.at
-        let n = t.uint_span(lo, hi)
-        let mark_spans = n > lo
-        let out = Vec.with_capacity<u8>(n)
-        for _: u64 in 0u64..n {
-            let start = t.at
-            out.push(std.Draw.draw<u8>(mut t))
-            if mark_spans {
-                t.mark(len_slot, start)
-            }
-        }
-        out
-    })
+    gen_tape({ mut t => draw_bytes_range(mut t, lo, hi) })
 }
 
 /// Picks one element of `xs` uniformly from the active trial's tape (choice `0` is `xs[0]`).
@@ -542,7 +561,7 @@ pub fn std.Gen.sometimes(label: str, cond: bool) needs { std.Gen } {
         match st.mode {
             .Record | .TrapFail => {
                 if !st.rejected {
-                    gen_record_obs(mut st.observations, .Sometimes, label, cond, "")
+                    gen_record_obs(mut st, .Sometimes, label, cond, "")
                 }
             }
             .Seeded | .Fixed => (),
@@ -590,9 +609,9 @@ pub fn std.Gen.require_ok<T, E: std.Show>(label: str, move r: Result<T, E>) -> O
 /// Do not re-enter the same `std.Gen` instance or block/yield inside `draw`: calling `Gen.*` on
 /// the same instance traps on mutex re-entry, and blocking stalls other fibers (a nested
 /// `provide` of a distinct [[std.Gen.Memory]] handle uses a separate mutex). A `tape.reject()`
-/// inside `draw` (including before a `fails` exit) follows the same first-recorded-wins and
-/// standalone-trap rules as [[std.Gen.reject]]; clearing `tape.rejected` after a recorded
-/// rejection has no effect.
+/// or `tape.rejected = true` inside `draw` (including before a `fails` exit) follows the same
+/// first-recorded-wins and standalone-trap rules as [[std.Gen.reject]]; clearing
+/// `tape.rejected` after a recorded rejection has no effect.
 pub fn std.Gen.from<T: std.Storable>(draw: (mut std.Tape) -> T from {} fails E) -> T
     needs { std.Gen } fails E
 {
@@ -626,7 +645,7 @@ pub fn std.Gen.vec<T>(max: u64, elem: () -> T fails E) -> Vec<T> needs { std.Gen
 /// Draws an inclusive count `n` in `lo..=hi`, releases the mutex, and calls `each(i)` for each
 /// `i` in `0..n` so `each` may call `Gen.*`, yield, or `fork`. Marks each iteration's draws as
 /// one shrink span (including on a `fails` exit) when `n > lo`.
-pub fn std.Gen.repeat(lo: u64, hi: u64, each: (u64) -> () fails E)
+pub fn std.Gen.repeat(lo: u64, hi: u64, each: u64 -> () fails E)
     needs { std.Gen } fails E requires lo <= hi
 {
     let (len_slot, n) = gen_draw_len(lo, hi)
