@@ -1128,7 +1128,7 @@ export async function start(opts = {}) {
         bloodPointerMode = false
         frame = ui.step(now, ev.key, 0, 0, 0)
         preQuit = !!frame.quit
-        if (!preQuit && !frame.unchanged) needsPaint = true
+        if (!preQuit && !frame.planesReused) needsPaint = true
       }
       lastStepNow = now
       if (!preQuit) frame = ui.step(now, type, mods, a, b)
@@ -1138,7 +1138,7 @@ export async function start(opts = {}) {
         teardown()
         return null
       }
-      if (!frame.unchanged) needsPaint = true
+      if (!frame.planesReused) needsPaint = true
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
       if (deferCommit) {
