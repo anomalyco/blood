@@ -5996,19 +5996,19 @@ static void ps_plan_clear(DamagePlan *p) { memset(p, 0, sizeof(*p)); }
 static void ps_plan_full(DamagePlan *p, uint32_t slot) {
     ps_plan_clear(p);
     p->kind = UI_DAMAGE_PLAN_FULL;
-    p->surf_slot = slot;
+    p->surface_slot = slot;
     p->dirty_ratio = 1.0f;
 }
 static void ps_plan_skip(DamagePlan *p) {
     ps_plan_clear(p);
     p->kind = UI_DAMAGE_PLAN_SKIP;
     p->flags = UI_DAMAGE_FLAG_SKIP;
-    p->surf_slot = 0xFFFFFFFFu;
+    p->surface_slot = 0xFFFFFFFFu;
 }
 static void ps_plan_fallback(DamagePlan *p) {
     ps_plan_clear(p);
     p->kind = UI_DAMAGE_PLAN_FALLBACK;
-    p->surf_slot = 0xFFFFFFFFu;
+    p->surface_slot = 0xFFFFFFFFu;
 }
 static void ps_post_pass_noop(void *ctx, void *dev, void *cb, void *tex,
                               uint32_t w_pt, uint32_t h_pt, float scale) {
@@ -6020,9 +6020,9 @@ static void ps_plan_partial(DamagePlan *p, uint32_t slot, uint32_t flags,
     ps_plan_clear(p);
     p->kind = UI_DAMAGE_PLAN_PARTIAL;
     p->flags = flags;
-    p->surf_slot = slot;
+    p->surface_slot = slot;
     if (n > 8u) n = 8u;
-    p->draw_n = n;
+    p->draw_count = n;
     for (uint32_t i = 0; i < n; i++) {
         p->draw_rects[i] = (DamageRect){
             ps_px(rects[i].x0, scale), ps_px(rects[i].y0, scale),
@@ -6031,19 +6031,19 @@ static void ps_plan_partial(DamagePlan *p, uint32_t slot, uint32_t flags,
     }
     p->dirty_ratio = 0.1f;
 }
-static void ps_plan_scroll(DamagePlan *p, uint32_t slot, int32_t dy_px, PsPtRect rgn,
+static void ps_plan_scroll(DamagePlan *p, uint32_t slot, int32_t dy_px, PsPtRect region,
                            const PsPtRect *rects, uint32_t n, float scale) {
     ps_plan_clear(p);
     p->kind = UI_DAMAGE_PLAN_SCROLL;
     p->flags = UI_DAMAGE_FLAG_SCROLL;
-    p->surf_slot = slot;
+    p->surface_slot = slot;
     p->dy = dy_px;
-    p->rgn = (DamageRect){
-        ps_px(rgn.x0, scale), ps_px(rgn.y0, scale),
-        ps_px(rgn.x1, scale), ps_px(rgn.y1, scale)
+    p->region = (DamageRect){
+        ps_px(region.x0, scale), ps_px(region.y0, scale),
+        ps_px(region.x1, scale), ps_px(region.y1, scale)
     };
     if (n > 8u) n = 8u;
-    p->draw_n = n;
+    p->draw_count = n;
     for (uint32_t i = 0; i < n; i++) {
         p->draw_rects[i] = (DamageRect){
             ps_px(rects[i].x0, scale), ps_px(rects[i].y0, scale),
@@ -6368,12 +6368,12 @@ static bool verify_persist_live(void) {
     DamageConfig cfg = { 0 };
     uint64_t c0bad = ui_metal_frame_damage_config(m, 0u, NULL);
     uint64_t c0ok = ui_metal_frame_damage_config(m, 0u, &cfg);
-    if (c0bad != 0uLL || c0ok != 1uLL) printf("persist_damage_diag live cfg bad=%llu ok=%llu slot=%u dims=%ux%u\n", (unsigned long long)c0bad, (unsigned long long)c0ok, cfg.target_slot, cfg.target_w_px, cfg.target_h_px);
+    if (c0bad != 0uLL || c0ok != 1uLL) printf("persist_damage_diag live cfg bad=%llu ok=%llu slot=%u dims=%ux%u\n", (unsigned long long)c0bad, (unsigned long long)c0ok, cfg.target_slot, cfg.target_width_px, cfg.target_height_px);
     ok = ok && c0bad == 0uLL && c0ok == 1uLL;
-    if (!(cfg.target_w_px == 240u && cfg.target_h_px == 160u && cfg.target_slot < 3u)) printf("persist_damage_diag live cfg2 slot=%u dims=%ux%u\n", cfg.target_slot, cfg.target_w_px, cfg.target_h_px);
-    ok = ok && cfg.target_w_px == 240u && cfg.target_h_px == 160u && cfg.target_slot < 3u;
+    if (!(cfg.target_width_px == 240u && cfg.target_height_px == 160u && cfg.target_slot < 3u)) printf("persist_damage_diag live cfg2 slot=%u dims=%ux%u\n", cfg.target_slot, cfg.target_width_px, cfg.target_height_px);
+    ok = ok && cfg.target_width_px == 240u && cfg.target_height_px == 160u && cfg.target_slot < 3u;
     float vw = 0.0f, vh = 0.0f, sc = 0.0f;
-    vw = cfg.viewport_w_pt; vh = cfg.viewport_h_pt; sc = cfg.scale;
+    vw = cfg.viewport_width_pt; vh = cfg.viewport_height_pt; sc = cfg.scale;
     if (!(vw == 120.0f && vh == 80.0f && sc == 2.0f)) printf("persist_damage_diag live floats vw=%f vh=%f sc=%f\n", vw, vh, sc);
     ok = ok && vw == 120.0f && vh == 80.0f && sc == 2.0f;
 
@@ -6631,7 +6631,7 @@ static bool verify_persist_shell(void) {
     if (!h) return false;
     DamageConfig cfg = { 0 };
     bool ok = blood_ui_frame_damage_config(h, 0u, &cfg, 1uLL) == 1uLL &&
-        cfg.target_slot < 3u && cfg.target_w_px > 0u && cfg.target_h_px > 0u;
+        cfg.target_slot < 3u && cfg.target_width_px > 0u && cfg.target_height_px > 0u;
     ui_shell_test_seed_flags(h, 0u, true, false, false);
     ok = ok && blood_ui_frame_damage_config(h, 0u, &cfg, 1uLL) == 0uLL;
     PsFrame f;

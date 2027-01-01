@@ -7303,8 +7303,9 @@ static uint32_t persist_host_guards(UiMetal *m, bool sync_hint) {
     if (ready_pending || m->icon_upload_n > 0u || m->icon_atlas_prev != nil ||
         m->icon_frame_uploads > 0u)
         guards |= UI_DAMAGE_GUARD_PENDING_ICON;
-    if (m->frame_direct_upload || m->glyph_blit_n > 0u)
-        guards |= UI_DAMAGE_GUARD_SHAPED_GLYPH;
+    // Free-slot glyph uploads (direct replaceRegion or staged atlas blits) only add new texels and
+    // never change existing IOSurface pixels; the atlas reset/growth/overflow guards below cover
+    // every case that invalidates cached presentation.
     if (m->atlas_prev != nil || m->color_atlas_prev != nil || m->icon_atlas_prev != nil ||
         m->atlas_needs_clear || m->color_atlas_needs_clear || m->atlas_overflowed ||
         m->frame_atlas_reset || m->frame_overflow_mask != 0u || m->frame_dropped_glyphs > 0u ||
@@ -7343,11 +7344,11 @@ uint64_t ui_metal_frame_damage_config(UiMetal *m, uint32_t flags, DamageConfig *
     bool sync_hint = (flags & (uint32_t)UI_PRESENT_SYNC_TX) != 0u;
     uint32_t guards = persist_host_guards(m, sync_hint);
     out->target_slot = (uint32_t)tslot;
-    out->target_w_px = pw;
-    out->target_h_px = ph;
+    out->target_width_px = pw;
+    out->target_height_px = ph;
     out->guards = guards;
-    out->viewport_w_pt = (float)m->width_pt;
-    out->viewport_h_pt = (float)m->height_pt;
+    out->viewport_width_pt = (float)m->width_pt;
+    out->viewport_height_pt = (float)m->height_pt;
     out->scale = m->scale;
     out->reserved = 0u;
     return 1uLL;
@@ -8304,7 +8305,7 @@ static uint64_t ui_metal_render_frame_impl(
         bool plan_given = persist_requested && !persist_test_force && plan_ptr && plan_len == 1uLL;
         if (plan_given) {
             persist_plan = plan_ptr[0];
-            if (persist_plan.draw_n > UI_DAMAGE_MAX_RECTS) plan_given = false;
+            if (persist_plan.draw_count > UI_DAMAGE_MAX_RECTS) plan_given = false;
         }
         if (plan_given && persist_state_early &&
             !atomic_load_explicit(&persist_state_early->cancelled, memory_order_acquire) &&
@@ -8321,12 +8322,15 @@ static uint64_t ui_metal_render_frame_impl(
                 m->surf_valid[(uint32_t)m->surf_last_slot];
             if (persist_plan.kind == UI_DAMAGE_PLAN_SKIP) {
                 bool sync_pending = sync_transaction && persist_sync_pending_present(m);
-                if (!post_unsafe && !sync_pending && prev_ok) {
+                // Staged glyph blits reach the atlas only through the command buffer, so a skip
+                // that returns before encoding one would leave stale glyph slots.
+                bool glyph_blits_pending = m->glyph_blit_n > 0u;
+                if (!post_unsafe && !sync_pending && !glyph_blits_pending && prev_ok) {
                     persist_skip_now = true;
                 } else {
                     int32_t tslot = persist_pick_surface(m, m->surf_last_slot);
                     if (tslot >= 0 && m->surf[(uint32_t)tslot].tex) {
-                        persist_plan.surf_slot = (uint32_t)tslot;
+                        persist_plan.surface_slot = (uint32_t)tslot;
                         persist_plan.kind = UI_DAMAGE_PLAN_FULL;
                         persist_planned = true;
                         persist_promote_full = true;
@@ -8335,7 +8339,7 @@ static uint64_t ui_metal_render_frame_impl(
             } else if (persist_plan.kind == UI_DAMAGE_PLAN_FULL ||
                        persist_plan.kind == UI_DAMAGE_PLAN_PARTIAL ||
                        persist_plan.kind == UI_DAMAGE_PLAN_SCROLL) {
-                uint32_t tslot = persist_plan.surf_slot;
+                uint32_t tslot = persist_plan.surface_slot;
                 bool slot_ok = tslot < UI_SURF_RING && m->surf[tslot].tex && m->surf[tslot].surf &&
                     atomic_load_explicit(&persist_state_early->slot_state[tslot], memory_order_acquire) == UI_SURF_IDLE &&
                     atomic_load_explicit(&persist_state_early->displayed_slot, memory_order_acquire) != (int32_t)tslot &&
@@ -8358,7 +8362,7 @@ static uint64_t ui_metal_render_frame_impl(
                             persist_planned = true;
                         } else {
                             persist_plan.kind = UI_DAMAGE_PLAN_FULL;
-                            persist_plan.draw_n = 0u;
+                            persist_plan.draw_count = 0u;
                             persist_planned = true;
                             persist_promote_full = true;
                         }
@@ -8411,7 +8415,7 @@ static uint64_t ui_metal_render_frame_impl(
         id<MTLTexture> overlay_tex = nil;
 #if TARGET_OS_OSX
         if (persist_planned)
-            target_tex = m->surf[persist_plan.surf_slot].tex;
+            target_tex = m->surf[persist_plan.surface_slot].tex;
         if (!persist_planned) {
 #endif
         if (use_offscreen) {
@@ -8607,8 +8611,8 @@ static uint64_t ui_metal_render_frame_impl(
                     if (!pblit) {
                         pblit_ok = false;
                     } else {
-                        UiDrawRect reg = { persist_plan.rgn.x0, persist_plan.rgn.y0,
-                                           persist_plan.rgn.x1, persist_plan.rgn.y1 };
+                        UiDrawRect reg = { persist_plan.region.x0, persist_plan.region.y0,
+                                           persist_plan.region.x1, persist_plan.region.y1 };
                         if (!persist_scroll_blit(pblit, prev_tex, target_tex, reg, persist_plan.dy,
                                                  m->surf_w, m->surf_h)) pblit_ok = false;
                         [pblit endEncoding];
@@ -8622,7 +8626,7 @@ static uint64_t ui_metal_render_frame_impl(
                     UiDrawBoundsSet pbound;
                     persist_build_bounds(m, &lf, slot, m->surf_w, m->surf_h, &pbound);
                     pblit_ok = encode_persist_partial(m, cb, target_tex, &lf, &pbound,
-                                                      persist_plan.draw_rects, persist_plan.draw_n,
+                                                      persist_plan.draw_rects, persist_plan.draw_count,
                                                       m->surf_w, m->surf_h);
                 }
             }
@@ -8723,7 +8727,7 @@ static uint64_t ui_metal_render_frame_impl(
         UiMetalAsyncState *astate = m->async_state;
 #if TARGET_OS_OSX
         UiSurfState *persist_state = persist_planned ? m->surf_state : nil;
-        uint32_t persist_slot = persist_planned ? persist_plan.surf_slot : 0u;
+        uint32_t persist_slot = persist_planned ? persist_plan.surface_slot : 0u;
         uint64_t persist_frame_seq = 0uLL;
         uint64_t persist_gen = 0uLL;
         uint64_t persist_token = 0uLL;

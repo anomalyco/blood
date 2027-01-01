@@ -2,6 +2,9 @@
 // MacUnsafeHost native texture binding, optional Metal post-pass hook, a11y_mac.m, and metal_mac.m.
 #pragma once
 #include "../ui_host_abi.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -94,7 +97,7 @@ uint64_t ui_metal_gpu_fence(UiMetal *m, uint64_t token);
 #define UI_METAL_FRAME_SYNC            (1u << 0)
 #define UI_METAL_FRAME_OFFSCREEN       (1u << 1)
 #define UI_METAL_FRAME_NO_GLYPH_BUDGET (1u << 2)
-#if TARGET_OS_OSX
+#if defined(__APPLE__) && TARGET_OS_OSX
 // Standard opaque window with no glass/frost, sidebar vibrancy, panel/overlay chrome, or
 // active overlay layer. Set by shell_mac.m only on the main thread outside live resize.
 #define UI_METAL_FRAME_OPAQUE          (1u << 3)
@@ -145,7 +148,7 @@ bool     ui_metal_screenshot(UiMetal *m, const char *path);
 uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap);
 void     ui_metal_destroy(UiMetal *m);
 
-#if TARGET_OS_OSX
+#if defined(__APPLE__) && TARGET_OS_OSX
 uint64_t ui_metal_frame_damage_config(UiMetal *m, uint32_t flags, DamageConfig *out);
 uint64_t ui_metal_render_frame_plan(
     UiMetal *m, const QuadInst *quads, uint32_t quad_count, const TriInst *tris, uint32_t tri_count,
