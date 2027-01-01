@@ -107,6 +107,7 @@ export function makeMockDom({ moveBefore = false, getContext = null } = {}) {
     const classes = new Set()
     const listeners = new Map()
     const node = {
+      nodeType: 1,
       tagName: tag.toUpperCase(),
       get id() { return _id },
       set id(v) {
@@ -216,6 +217,7 @@ export function makeMockDom({ moveBefore = false, getContext = null } = {}) {
         const copy = makeEl(tag, _id)
         copy.attrs = { ...node.attrs }
         copy.style = { ...node.style }
+        for (const c of classes) copy.classList.add(c)
         return copy
       },
       replaceWith(other) {
