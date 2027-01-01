@@ -11,8 +11,8 @@ Operations declare only `needs { http.Client, crypto.Crypto, std.sys.Clock }` (o
 `finish_put` / `finish_part`). Provide backend layers at the entry point: `crypto.awslc.Sys`,
 `crypto.awslc.Live` and `tls.awslc.Sys`, `tls.awslc.Live` for real apps (with `allow_ffi: true`,
 trusted native code), or `crypto.Unaudited` and `tls.Unaudited` for tests. The package never opens
-sockets directly; `package.blood` lists the sibling capabilities solely to satisfy its `http`
-dependency ceiling.
+sockets directly and declares only `caps: [.Clock]` alongside the capability-free `http` contract
+package.
 
 ## Usage
 
