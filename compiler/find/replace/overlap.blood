@@ -1,0 +1,712 @@
+/// Order-independent same-span pattern specificity and straddling-overlap rejection for
+/// `blood.find.plan_bound`.
+///
+/// Release migration folding sorts `.Replace` rules lexicographically by `pattern` (where `'$'`
+/// sorts before `'['`), so same-span conflicts cannot rely on rule order. When multiple rules match
+/// the exact same `(lo, hi)` span in one definition row, a unique rule whose pattern is strictly
+/// more specific than every other matching rule wins; equivalent or incomparable patterns still
+/// fail `RewriteWhy.Overlap`. When a rule's candidate at `(lo, hi)` was skipped, refused, or
+/// unprintable, any winning edit that is not strictly more specific than it is suppressed so a
+/// general rule never overwrites a guarded match.
+namespace blood.find;
+
+/// Upper bound on recursive node visits per `pattern_subsumes` call so hand-built DAG `Pattern`
+/// values cannot cause exponential traversal.
+priv const MAX_SUBSUME_STEPS: u64 = 65_536u64
+
+/// Three-valued subsumption verdict. `Unknown` covers conservative undecided cases (typed hole vs
+/// non-hole, shifted `..$xs` splits, differing `recv_dot`, single-statement `Pat.Run`, and
+/// non-trivial repeated-hole bindings), depth/budget exhaustion, and malformed or unsatisfiable
+/// `Pattern` nodes so an undecided reverse check never produces a false strict-specificity win.
+@derive(Copy, Eq)
+priv enum SubsumeResult {
+    Yes
+    No
+    Unknown
+}
+
+/// How an occurrence of a pattern hole constrains its call-argument convention in `holes_agree`.
+@derive(Copy)
+priv enum HoleConv {
+    /// Not an unconstrained call-argument position (no `matched_conv` recorded).
+    Unrecorded
+    /// Unconstrained call-argument position with a fixed convention in the specific pattern.
+    Fixed { conv: std.meta.Convention }
+    /// Unconstrained call-argument position with an unconstrained convention in the specific one.
+    Open
+}
+
+@derive(Copy)
+priv struct BoundHole {
+    priv pat: PatId
+    priv conv: HoleConv
+}
+
+
+@derive(Copy, Eq)
+priv enum SubsumeSeqKind {
+    Call { recv_dot: bool }
+    Seq
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct EditMetaKey {
+    priv rule: u64
+    priv from: u64
+    priv to: u64
+    priv expr: u64
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct RowSpanKey {
+    priv row: u64
+    priv from: u64
+    priv to: u64
+}
+
+priv struct SubsumeEnv {
+    priv holes: Map<str, BoundHole> = Map.new()
+    priv rests: Map<str, Vec<PatArg>> = Map.new()
+    priv gen_hole_tys: Map<str, Vec<str>> = Map.new()
+    priv spec_hole_tys: Map<str, Vec<str>> = Map.new()
+    priv depth: u64 = 0u64
+    priv budget: u64 = 0u64
+    priv unknown: bool = false
+}
+
+priv fn mark_unknown(mut env: SubsumeEnv) -> bool {
+    env.unknown = true
+    false
+}
+
+priv fn tick_subsume(mut env: SubsumeEnv) -> bool {
+    if env.depth > MAX_PATTERN_DEPTH || env.budget == 0u64 { return mark_unknown(mut env) }
+    env.budget -= 1u64
+    true
+}
+
+priv fn enter_subsume(mut env: SubsumeEnv) -> bool {
+    if !tick_subsume(mut env) { return false }
+    env.depth += 1u64
+    true
+}
+
+priv fn target_ids_subset(sub: [RefTarget], sup: [RefTarget], mut env: SubsumeEnv) -> bool {
+    if sub.len() == 0u64 { return mark_unknown(mut env) }
+    if sub.len() > 8u64 && sup.len() > 8u64 {
+        let set = Set.new<blood_core.DefId>()
+        for u in sup { let _ = set.insert(u.id) }
+        for t in sub { if !set.contains(t.id) { return false } }
+        return true
+    }
+    for t in sub {
+        let hit = for u in sup { if u.id == t.id { break true } } else { false }
+        if !hit { return false }
+    }
+    true
+}
+
+priv fn target_stems_subset(sub: [RefTarget], sup: [RefTarget], mut env: SubsumeEnv) -> bool {
+    if sub.len() == 0u64 { return mark_unknown(mut env) }
+    if sub.len() > 8u64 && sup.len() > 8u64 {
+        let set = Set.new<blood.Hash>()
+        for u in sup { let _ = set.insert(u.stem) }
+        for t in sub { if !set.contains(t.stem) { return false } }
+        return true
+    }
+    for t in sub {
+        let hit = for u in sup { if u.stem == t.stem { break true } } else { false }
+        if !hit { return false }
+    }
+    true
+}
+
+/// `callee_is` checks `id` for direct and followed open-dot calls and `stem` for pinned open-dot
+/// calls, so call-target subsumption requires both projections to be subsets.
+priv fn call_targets_subset(sub: [RefTarget], sup: [RefTarget], mut env: SubsumeEnv) -> bool {
+    target_ids_subset(sub, sup, mut env) && target_stems_subset(sub, sup, mut env)
+}
+
+
+priv fn strs_subset(sub: [str], sup: [str]) -> bool {
+    if sub.len() > 8u64 && sup.len() > 8u64 {
+        let set = Set.new<str>()
+        for u in sup { let _ = set.insert(u.clone()) }
+        for s in sub { if !set.contains(s) { return false } }
+        return true
+    }
+    for s in sub {
+        let hit = for u in sup { if u == s { break true } } else { false }
+        if !hit { return false }
+    }
+    true
+}
+
+priv fn intersect_strs(a: [str], b: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.len() > 8u64 && b.len() > 8u64 {
+        let set = Set.new<str>()
+        for s in b { let _ = set.insert(s.clone()) }
+        for s in a { if set.contains(s) { out.push(s.clone()) } }
+        return out
+    }
+    for s in a {
+        let hit = for u in b { if u == s { break true } } else { false }
+        if hit { out.push(s.clone()) }
+    }
+    out
+}
+
+/// Mirror `hole_types_agree`, which enforces every non-empty `Pat.Hole.ty` across all of `p.nodes`
+/// against every capture sharing that hole name (so `f($x: u64, $x)` and `f($a: u64, $a: u64)`
+/// have the same effective type constraint and stay equivalent).
+priv fn collect_hole_types(p: Pattern) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for n in p.nodes {
+        if n is .Hole { name, ty } && ty.len() > 0u64 {
+            match out.remove(name) {
+                .None => out.insert(name.clone(), ty.clone())
+                .Some(prev) => out.insert(name.clone(), intersect_strs(prev.view_of(), ty.view_of()))
+            }
+        }
+    }
+    out
+}
+
+priv fn seq_access_ok(access: Option<std.meta.Convention>) -> bool {
+    match access {
+        .None | .Some(.Read) => true
+        .Some(_) => false
+    }
+}
+
+priv fn access_subsumes(
+    kind: SubsumeSeqKind,
+    gen: Option<std.meta.Convention>,
+    spec: Option<std.meta.Convention>,
+    mut env: SubsumeEnv,
+) -> bool {
+    if kind is .Seq {
+        // `List` and `Tuple` synthesize `.Read` for every item, so `.None` and `.Some(.Read)` match
+        // identically; any other convention on a hand-built pattern is unsatisfiable.
+        if !seq_access_ok(gen) || !seq_access_ok(spec) { return mark_unknown(mut env) }
+        return true
+    }
+    match (gen, spec) {
+        (.None, _) => true
+        (.Some(ga), .Some(sa)) => conv_eq(ga, sa)
+        (.Some(_), .None) => false
+    }
+}
+
+priv fn type_arg_subsumes(
+    gen: Pattern, gi: PatTyId, spec: Pattern, si: PatTyId, mut env: SubsumeEnv,
+) -> bool {
+    let gidx = gi.raw.to_u64()
+    let sidx = si.raw.to_u64()
+    if gidx >= gen.types.len() || sidx >= spec.types.len() { return mark_unknown(mut env) }
+    if !enter_subsume(mut env) { return false }
+    let ok = match (gen.types[gidx], spec.types[sidx]) {
+        (.Unit, .Unit) | (.Bool, .Bool) | (.Str, .Str) => true
+        (.Scalar { kind: gk }, .Scalar { kind: sk }) => gk == sk
+        (.Named { targets: gt, args: ga }, .Named { targets: st, args: sa }) =>
+            target_ids_subset(st.view_of(), gt.view_of(), mut env)
+                && type_arg_list_subsumes(gen, ga.view_of(), spec, sa.view_of(), mut env)
+        (.Slice { elem: ge }, .Slice { elem: se })
+        | (.Buf { elem: ge }, .Buf { elem: se })
+        | (.View { elem: ge }, .View { elem: se }) =>
+            type_arg_subsumes(gen, ge, spec, se, mut env)
+        (.Array { elem: ge, len: gl }, .Array { elem: se, len: sl }) =>
+            gl == sl && type_arg_subsumes(gen, ge, spec, se, mut env)
+        (.Tuple { items: ga }, .Tuple { items: sa }) =>
+            type_arg_list_subsumes(gen, ga.view_of(), spec, sa.view_of(), mut env)
+        _ => false
+    }
+    env.depth -= 1u64
+    ok
+}
+
+priv fn type_arg_list_subsumes(
+    gen: Pattern, ga: [PatTyId], spec: Pattern, sa: [PatTyId], mut env: SubsumeEnv,
+) -> bool {
+    if ga.len() != sa.len() { return false }
+    for i in 0..ga.len() {
+        if !type_arg_subsumes(gen, ga[i], spec, sa[i], mut env) { return false }
+    }
+    true
+}
+
+/// Conservative check that two sub-patterns of `spec` always match expressions with identical
+/// canonical printed text (used only when `gen` repeats a hole name). `.Ref`, `.Variant` (whose
+/// candidate skips may differ in explicit `type_args`), and `.Call` return `Unknown` rather than
+/// risking either a false match or a false `No`.
+priv fn spec_nodes_always_equal(spec: Pattern, a: PatId, b: PatId, mut env: SubsumeEnv) -> bool {
+    let ai = a.raw.to_u64()
+    let bi = b.raw.to_u64()
+    if ai >= spec.nodes.len() || bi >= spec.nodes.len() { return mark_unknown(mut env) }
+    if !enter_subsume(mut env) { return false }
+    let ok = match (spec.nodes[ai], spec.nodes[bi]) {
+        (.Hole { name: na, .. }, .Hole { name: nb, .. }) => na == nb
+        (.Hole, _) | (_, .Hole) => false
+        (.Lit { text: ta }, .Lit { text: tb }) => ta == tb
+        (.Field { base: ba, name: na }, .Field { base: bb, name: nb }) =>
+            na == nb && spec_nodes_always_equal(spec, ba, bb, mut env)
+        (.Propagate { operand: oa }, .Propagate { operand: ob }) =>
+            spec_nodes_always_equal(spec, oa, ob, mut env)
+        (.List { items: ia }, .List { items: ib })
+        | (.Tuple { items: ia }, .Tuple { items: ib }) =>
+            spec_seq_always_equal(spec, ia.view_of(), ib.view_of(), mut env)
+        _ => mark_unknown(mut env)
+    }
+    env.depth -= 1u64
+    ok
+}
+
+priv fn spec_seq_always_equal(
+    spec: Pattern, a: [PatArg], b: [PatArg], mut env: SubsumeEnv,
+) -> bool {
+    if a.len() != b.len() {
+        let .Some(ar) = sole_rest_index(spec, a) else { return mark_unknown(mut env) }
+        let .Some(br) = sole_rest_index(spec, b) else { return mark_unknown(mut env) }
+        return if ar == a.len() && br == b.len() { false } else { mark_unknown(mut env) }
+    }
+    for i in 0..a.len() {
+        if !seq_access_ok(a[i].access) || !seq_access_ok(b[i].access) {
+            return mark_unknown(mut env)
+        }
+        let ai = a[i].pat.raw.to_u64()
+        let bi = b[i].pat.raw.to_u64()
+        if ai >= spec.nodes.len() || bi >= spec.nodes.len() { return mark_unknown(mut env) }
+        match (spec.nodes[ai], spec.nodes[bi]) {
+            (.Rest { name: na }, .Rest { name: nb }) => if na != nb { return false }
+            (.Rest, _) | (_, .Rest) => return mark_unknown(mut env)
+            _ => if !spec_nodes_always_equal(spec, a[i].pat, b[i].pat, mut env) { return false }
+        }
+    }
+    true
+}
+
+priv fn hole_convs_always_agree(spec: Pattern, prev: BoundHole, cur: BoundHole) -> bool {
+    match (prev.conv, cur.conv) {
+        (.Unrecorded, _) | (_, .Unrecorded) => true
+        (.Fixed { conv: ca }, .Fixed { conv: cb }) => conv_eq(ca, cb)
+        (.Open, .Open) => {
+            // Two unconstrained call-arg slots are guaranteed to agree only when `spec` itself
+            // binds the same repeated hole at both unconstrained positions.
+            let pi = prev.pat.raw.to_u64()
+            let ci = cur.pat.raw.to_u64()
+            pi < spec.nodes.len() && ci < spec.nodes.len()
+                && spec.nodes[pi] is .Hole { name: pn, .. }
+                && spec.nodes[ci] is .Hole { name: cn, .. }
+                && pn == cn
+        }
+        _ => false
+    }
+}
+
+priv fn check_hole_type_subsume(
+    env: SubsumeEnv, g_name: str, spec: Pattern, sidx: u64,
+) -> SubsumeResult {
+    let .Some(g_ty) = env.gen_hole_tys.get_view(g_name) else { return .Yes }
+    if g_ty.len() == 0u64 { return .Unknown }
+    let .Hole { name: s_name, .. } = spec.nodes[sidx] else { return .Unknown }
+    let .Some(s_ty) = env.spec_hole_tys.get_view(s_name) else { return .No }
+    if s_ty.len() == 0u64 { return .Unknown }
+    if strs_subset(s_ty.view_of(), g_ty.view_of()) { .Yes } else { .No }
+}
+
+priv fn bind_hole_subsume(
+    name: str, spec: Pattern, si: PatId, conv: HoleConv, mut env: SubsumeEnv,
+) -> bool {
+    let sidx = si.raw.to_u64()
+    if sidx >= spec.nodes.len() { return mark_unknown(mut env) }
+    if spec.nodes[sidx] is .Rest | .Run { return mark_unknown(mut env) }
+    match check_hole_type_subsume(env, name, spec, sidx) {
+        .Yes => ()
+        .No => return false
+        .Unknown => return mark_unknown(mut env)
+    }
+    if env.rests.contains(name) { return mark_unknown(mut env) }
+    let cur = BoundHole { pat: si, conv }
+    match env.holes.get_cloned(name) {
+        .None => { env.holes.insert(name.clone(), cur); true }
+        .Some(prev) => {
+            if !hole_convs_always_agree(spec, prev, cur) { return false }
+            if !spec_nodes_always_equal(spec, prev.pat, si, mut env) { return false }
+            if prev.conv is .Unrecorded && !(cur.conv is .Unrecorded) {
+                env.holes.insert(name.clone(), cur)
+            }
+            true
+        }
+    }
+}
+
+/// Index of the sole `Pat.Rest` in `items` (or `items.len()` if none); `.None` when an entry is
+/// out of bounds or a hand-built pattern contains two or more `Pat.Rest` items.
+priv fn sole_rest_index(p: Pattern, items: [PatArg]) -> Option<u64> {
+    let found = items.len()
+    for i in 0..items.len() {
+        let idx = items[i].pat.raw.to_u64()
+        if idx >= p.nodes.len() { return .None }
+        if p.nodes[idx] is .Rest {
+            if found < items.len() { return .None }
+            found = i
+        }
+    }
+    .Some(found)
+}
+
+priv fn arg_hole_conv(
+    kind: SubsumeSeqKind,
+    pos: u64,
+    g_access: Option<std.meta.Convention>,
+    s_access: Option<std.meta.Convention>,
+) -> HoleConv {
+    if g_access is .Some { return .Unrecorded }
+    match kind {
+        .Seq => .Unrecorded
+        .Call { recv_dot } => {
+            if recv_dot && pos == 0u64 { return .Unrecorded }
+            match s_access {
+                .Some(c) => .Fixed { conv: c }
+                .None => .Open
+            }
+        }
+    }
+}
+
+priv fn bind_rest_subsume(
+    name: str, spec: Pattern, move slice: Vec<PatArg>, mut env: SubsumeEnv,
+) -> bool {
+    if env.holes.contains(name) || env.gen_hole_tys.contains(name) {
+        return mark_unknown(mut env)
+    }
+    let .Some(prev) = env.rests.remove(name) else {
+        env.rests.insert(name.clone(), move slice)
+        return true
+    }
+    // `holes_agree` checks `convs_eq` and `code_of` over the full spliced span (where a sibling
+    // `>` item in `print_list` can wrap an earlier `<` item in parens), so only prove equality
+    // when both slices are empty or the exact same single `Pat.Rest` hole.
+    let ok = if slice.len() == 0u64 && prev.len() == 0u64 {
+        true
+    } else if slice.len() == 1u64 && prev.len() == 1u64 {
+        let pi = prev[0].pat.raw.to_u64()
+        let ci = slice[0].pat.raw.to_u64()
+        if pi >= spec.nodes.len() || ci >= spec.nodes.len() {
+            mark_unknown(mut env)
+        } else {
+            match (spec.nodes[pi], spec.nodes[ci]) {
+                (.Rest { name: pn }, .Rest { name: cn }) => pn == cn
+                _ => mark_unknown(mut env)
+            }
+        }
+    } else {
+        let pr = sole_rest_index(spec, prev.view_of())
+        let cr = sole_rest_index(spec, slice.view_of())
+        if pr == .Some(prev.len()) && cr == .Some(slice.len()) && prev.len() != slice.len() {
+            false
+        } else {
+            mark_unknown(mut env)
+        }
+    }
+    env.rests.insert(name.clone(), move prev)
+    ok
+}
+
+priv fn args_subsume(
+    gen: Pattern,
+    ga: [PatArg],
+    spec: Pattern,
+    sa: [PatArg],
+    kind: SubsumeSeqKind,
+    mut env: SubsumeEnv,
+) -> bool {
+    if !tick_subsume(mut env) { return false }
+    let .Some(g_rest) = sole_rest_index(gen, ga) else { return mark_unknown(mut env) }
+    let .Some(s_rest) = sole_rest_index(spec, sa) else { return mark_unknown(mut env) }
+    let g_has = g_rest < ga.len()
+    let s_has = s_rest < sa.len()
+    if !g_has {
+        if s_has || ga.len() != sa.len() { return false }
+        for i in 0..ga.len() {
+            if !access_subsumes(kind, ga[i].access, sa[i].access, mut env) { return false }
+            let hc = arg_hole_conv(kind, i, ga[i].access, sa[i].access)
+            if !node_subsumes(gen, ga[i].pat, spec, sa[i].pat, hc, mut env) { return false }
+        }
+        return true
+    }
+    let g_pre = g_rest
+    let g_suf = ga.len() - g_rest - 1u64
+    let s_pre = if s_has { s_rest } else { sa.len() }
+    let s_suf = if s_has { sa.len() - s_rest - 1u64 } else { 0u64 }
+    if s_has {
+        if s_pre < g_pre || s_suf < g_suf {
+            return if s_pre + s_suf < g_pre + g_suf { false } else { mark_unknown(mut env) }
+        }
+    } else if sa.len() < g_pre + g_suf {
+        return false
+    }
+    for i in 0..g_pre {
+        if !access_subsumes(kind, ga[i].access, sa[i].access, mut env) { return false }
+        let hc = arg_hole_conv(kind, i, ga[i].access, sa[i].access)
+        if !node_subsumes(gen, ga[i].pat, spec, sa[i].pat, hc, mut env) { return false }
+    }
+    let mid_end = sa.len() - g_suf
+    if gen.nodes[ga[g_rest].pat.raw.to_u64()] is .Rest { name } {
+        let slice: Vec<PatArg> = [sa[k] for k in g_pre..mid_end]
+        if !bind_rest_subsume(name, spec, move slice, mut env) { return false }
+    }
+    for j in 0..g_suf {
+        let gi = g_rest + 1u64 + j
+        let si = mid_end + j
+        if !access_subsumes(kind, ga[gi].access, sa[si].access, mut env) { return false }
+        // Suffix items after `..$xs` sit at index 0 only when `g_pre == 0` and the rest is empty.
+        let pos = if g_pre == 0u64 && j == 0u64 && !s_has && mid_end == 0u64 { 0u64 } else { 1u64 }
+        let hc = arg_hole_conv(kind, pos, ga[gi].access, sa[si].access)
+        if !node_subsumes(gen, ga[gi].pat, spec, sa[si].pat, hc, mut env) { return false }
+    }
+    true
+}
+
+priv fn node_subsumes(
+    gen: Pattern, gi: PatId, spec: Pattern, si: PatId, conv: HoleConv, mut env: SubsumeEnv,
+) -> bool {
+    let gidx = gi.raw.to_u64()
+    let sidx = si.raw.to_u64()
+    if gidx >= gen.nodes.len() || sidx >= spec.nodes.len() { return mark_unknown(mut env) }
+    if !enter_subsume(mut env) { return false }
+    let ok = match (gen.nodes[gidx], spec.nodes[sidx]) {
+        (.Rest | .Run, _) | (_, .Rest | .Run) => mark_unknown(mut env)
+        (.Hole { name, .. }, _) => bind_hole_subsume(name, spec, si, conv, mut env)
+        (.Lit { text: gt }, .Lit { text: st }) => gt == st
+        (.Ref { targets: gt }, .Ref { targets: st }) =>
+            target_ids_subset(st.view_of(), gt.view_of(), mut env)
+        (
+            .Call { targets: gt, member: gm, args: ga, recv_dot: gr, type_args: gta },
+            .Call { targets: st, member: sm, args: sa, recv_dot: sr, type_args: sta },
+        ) => {
+            // Mirror `match_call_type_args`: empty `type_args` accepts any instantiation as a
+            // candidate (recording `SkipKind.TypeArgs` when non-empty), so `f<u64>($x)` is strictly
+            // more specific than `f($x)`.
+            if gm != sm {
+                false
+            } else if gr != sr {
+                mark_unknown(mut env)
+            } else {
+                call_targets_subset(st.view_of(), gt.view_of(), mut env)
+                    && (gta.len() == 0u64 || type_arg_list_subsumes(gen, gta.view_of(), spec, sta.view_of(), mut env))
+                    && args_subsume(gen, ga.view_of(), spec, sa.view_of(), .Call { recv_dot: gr }, mut env)
+            }
+        }
+        (.Field { base: gb, name: gn }, .Field { base: sb, name: sn }) =>
+            gn == sn && node_subsumes(gen, gb, spec, sb, .Unrecorded, mut env)
+        (.Assign { place: gp, value: gv }, .Assign { place: sp, value: sv }) =>
+            node_subsumes(gen, gp, spec, sp, .Unrecorded, mut env)
+                && node_subsumes(gen, gv, spec, sv, .Unrecorded, mut env)
+        (.Propagate { operand: go }, .Propagate { operand: so })
+        | (.Copy { operand: go }, .Copy { operand: so }) =>
+            node_subsumes(gen, go, spec, so, .Unrecorded, mut env)
+        (.Region { body: gb }, .Region { body: sb }) =>
+            node_subsumes(gen, gb, spec, sb, .Unrecorded, mut env)
+        (.Variant { owner: .Implicit, name: gn }, .Variant { owner: .Implicit, name: sn }) => gn == sn
+        (
+            .Variant { owner: .Named { targets: gt }, name: gn },
+            .Variant { owner: .Named { targets: st }, name: sn },
+        ) => gn == sn && target_ids_subset(st.view_of(), gt.view_of(), mut env)
+        (.List { items: ga }, .List { items: sa })
+        | (.Tuple { items: ga }, .Tuple { items: sa }) =>
+            args_subsume(gen, ga.view_of(), spec, sa.view_of(), .Seq, mut env)
+        _ => false
+    }
+    env.depth -= 1u64
+    ok
+}
+
+/// Sound, conservative check that every candidate expression (or root statement run) matched by
+/// `spec` is also matched by `gen`. Returns `.Unknown` on depth/budget exhaustion or malformed
+/// nodes so ambiguous overlaps stay rejected.
+priv fn pattern_subsumes(gen: Pattern, spec: Pattern) -> SubsumeResult {
+    let gr = gen.root.raw.to_u64()
+    let sr = spec.root.raw.to_u64()
+    if gr >= gen.nodes.len() || sr >= spec.nodes.len() { return .Unknown }
+    let total = std.u64.saturating_add(
+        std.u64.saturating_add(gen.nodes.len(), spec.nodes.len()),
+        std.u64.saturating_add(gen.types.len(), spec.types.len()),
+    )
+    let raw_budget = std.u64.saturating_add(std.u64.saturating_mul(total, 4u64), 64u64)
+    let budget = if raw_budget > MAX_SUBSUME_STEPS { MAX_SUBSUME_STEPS } else { raw_budget }
+    let env = SubsumeEnv {
+        gen_hole_tys: collect_hole_types(gen),
+        spec_hole_tys: collect_hole_types(spec),
+        budget,
+    }
+    let ok = match (gen.nodes[gr], spec.nodes[sr]) {
+        (.Run { stmts: gs }, .Run { stmts: ss }) => {
+            if gs.len() == 0u64 || ss.len() == 0u64 {
+                mark_unknown(mut env)
+            } else if gs.len() != ss.len() {
+                false
+            } else {
+                for i in 0..gs.len() {
+                    if !node_subsumes(gen, gs[i], spec, ss[i], .Unrecorded, mut env) { break false }
+                } else { true }
+            }
+        }
+        (.Run { stmts }, _) | (_, .Run { stmts }) => if stmts.len() <= 1u64 { mark_unknown(mut env) } else { false }
+        _ => node_subsumes(gen, gen.root, spec, spec.root, .Unrecorded, mut env)
+    }
+    if env.unknown { .Unknown } else if ok { .Yes } else { .No }
+}
+
+priv fn pattern_strictly_more_specific(spec: Pattern, gen: Pattern) -> bool {
+    pattern_subsumes(gen, spec) is .Yes && pattern_subsumes(spec, gen) is .No
+}
+
+priv fn cached_strictly_more_specific(
+    rules: [Rule.Bound],
+    spec_ri: u64,
+    gen_ri: u64,
+    mut cache: Map<(u64, u64), bool>,
+) -> bool {
+    if spec_ri == gen_ri { return false }
+    let key = (spec_ri, gen_ri)
+    if cache.get_cloned(key) is .Some(v) { return v }
+    let v = pattern_strictly_more_specific(rules[spec_ri].pattern, rules[gen_ri].pattern)
+    cache.insert(key, v)
+    v
+}
+
+/// Two-pass order-independent tournament over rule indices (`<= 2*(k-1)` comparisons). Because
+/// `pattern_strictly_more_specific` is asymmetric, if a rule strictly beats every other distinct
+/// rule in `cands`, pass 1 must finish on it and pass 2 confirms it (no transitivity needed).
+priv fn pick_unique_most_specific(
+    rules: [Rule.Bound],
+    cands: [u64],
+    mut spec_cache: Map<(u64, u64), bool>,
+) -> Option<u64> {
+    if cands.len() == 0u64 { return .None }
+    let best = cands[0]
+    for i in 1u64..cands.len() {
+        let cand = cands[i]
+        if cand != best && cached_strictly_more_specific(rules, cand, best, mut spec_cache) {
+            best = cand
+        }
+    }
+    for i in 0..cands.len() {
+        let other = cands[i]
+        if other == best { continue }
+        if !cached_strictly_more_specific(rules, best, other, mut spec_cache) { return .None }
+    }
+    .Some(best)
+}
+
+/// Reject any straddling overlap (`prev_lo < lo < prev_hi < hi`) among distinct spans sorted by
+/// `(lo asc, hi desc)`, including straddling outer spans that happen to enclose a third inner edit.
+priv fn reject_straddling_spans(winners: [Edit]) fails { RewriteFault } {
+    let stack: Vec<u64> = []
+    for e in winners {
+        while stack.len() > 0u64 && stack[stack.len() - 1u64] <= e.lo {
+            stack.truncate(stack.len() - 1u64)
+        }
+        if stack.len() > 0u64 && e.hi > stack[stack.len() - 1u64] {
+            fail RewriteFault { why: RewriteWhy.Overlap { symbol: e.symbol.clone() } }
+        }
+        stack.push(e.hi)
+    }
+}
+
+/// Resolve exact-span conflicts across all rules for one `scope.defs` row before
+/// `split_kept_matches` and `loses_comment` run. Returns one surviving `Edit` per unsuppressed
+/// `(lo, hi)` span sorted by `(lo asc, hi desc)` with no straddling overlaps.
+priv fn pick_span_winners(
+    rules: [Rule.Bound],
+    row: u64,
+    move raw: Vec<Edit>,
+    skipped_by_span: Map<RowSpanKey, Vec<u64>>,
+    mut spec_cache: Map<(u64, u64), bool>,
+) -> Vec<Edit> fails { RewriteFault } {
+    if raw.len() == 0u64 { return [] }
+    let order: Vec<u64> = [i for i in 0..raw.len()]
+    order.sort_by { a, b =>
+        let ea = raw[a]
+        let eb = raw[b]
+        ea.lo.cmp(eb.lo).then(eb.hi.cmp(ea.hi)).then(ea.rule.cmp(eb.rule)).then(a.cmp(b))
+    }
+    let winner_idxs: Vec<u64> = []
+    let gi: u64 = 0u64
+    while gi < order.len() {
+        let lo = raw[order[gi]].lo
+        let hi = raw[order[gi]].hi
+        let ge = gi + 1u64
+        while ge < order.len() && raw[order[ge]].lo == lo && raw[order[ge]].hi == hi {
+            ge += 1u64
+        }
+        // Keep the first edit per rule at `(lo, hi)` (matching `split_kept_matches` dedup).
+        let distinct_idxs: Vec<u64> = []
+        let distinct_rules: Vec<u64> = []
+        for k in gi..ge {
+            let ri = order[k]
+            let r = raw[ri].rule
+            if distinct_rules.len() == 0u64 || distinct_rules[distinct_rules.len() - 1u64] != r {
+                distinct_idxs.push(ri)
+                distinct_rules.push(r)
+            }
+        }
+        let sk_key = RowSpanKey { row, from: lo, to: hi }
+        let chosen: Option<u64> = if distinct_rules.len() == 1u64 {
+            .Some(distinct_rules[0])
+        } else {
+            pick_unique_most_specific(rules, distinct_rules.view_of(), mut spec_cache)
+        }
+        match chosen {
+            .Some(best_rule) => {
+                let suppressed = if skipped_by_span.get_view(sk_key) is .Some(sk_rules) {
+                    for sr in sk_rules {
+                        if sr != best_rule
+                            && !cached_strictly_more_specific(rules, best_rule, sr, mut spec_cache)
+                        {
+                            break true
+                        }
+                    } else { false }
+                } else { false }
+                if !suppressed {
+                    for k in 0..distinct_rules.len() {
+                        if distinct_rules[k] == best_rule {
+                            winner_idxs.push(distinct_idxs[k])
+                            break
+                        }
+                    }
+                }
+            }
+            .None => {
+                // If a single skipped/refused rule strictly beats every other skipped rule and
+                // every filled rule at `(lo, hi)` (e.g. a guarded diamond bottom), suppress the
+                // filled rules instead of reporting a spurious `Overlap`; the skip holds `--to`.
+                let shadowed_by_skip = if skipped_by_span.get_view(sk_key) is .Some(sk_rules) {
+                    match pick_unique_most_specific(rules, sk_rules.view_of(), mut spec_cache) {
+                        .Some(sk_best) => for dr in distinct_rules {
+                            if !cached_strictly_more_specific(rules, sk_best, dr, mut spec_cache) {
+                                break false
+                            }
+                        } else { true }
+                        .None => false
+                    }
+                } else { false }
+                if !shadowed_by_skip {
+                    fail RewriteFault { why: RewriteWhy.Overlap { symbol: raw[distinct_idxs[0]].symbol.clone() } }
+                }
+            }
+        }
+        gi = ge
+    }
+    if winner_idxs.len() == 0u64 { return [] }
+    let slots: Vec<Option<Edit>> = [.Some(move e) for e in move raw]
+    let winners: Vec<Edit> = Vec.with_capacity(winner_idxs.len())
+    for wi in winner_idxs {
+        let .Some(e) = std.mem.take(mut slots[wi]) else { continue }
+        winners.push(move e)
+    }
+    reject_straddling_spans(winners.view_of())?
+    winners
+}
