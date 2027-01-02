@@ -276,7 +276,7 @@ pub fn buf_roots_never_static_at(roots: [u32], place: BirPlace, upto: u64) -> bo
 /// every write, at any `Field`/`Variant`-only path, is a `BufNew`, a `BufFilled`, a buffer-free
 /// value, an aggregate or inline enum of those (`MakeStruct`, `MakeTuple`, `MakeArrayRepeat`,
 /// `MakeEnum`; recursive-cell `ConstructRec` stays rejected), or a field/variant extraction from a
-/// fresh non-view aggregate/enum, and that no loan, address or foreign call reaches. A `StorePlace`
+/// fresh non-view aggregate/enum, and that no loan, escaping or writing address (see [[buf_atomic_addr_read_only]]), or foreign call reaches. A `StorePlace`
 /// through a `BirTypeNode.Buf` index (with only `Field`, enum `Variant`, and `Buf`/`Array` `Index`
 /// steps, never `Slice`, `Deref`, or `UnionField`) writes element payload memory without touching
 /// any `Field`/`Variant`-only buffer handle of its root. A parameter slot holds the caller's
@@ -720,7 +720,190 @@ priv fn buf_apply_static_writes(
                 }
             }
         }
+        BirOp.AtomicAddr { dst, place } => {
+            if buf_proved(live, place.root) && !buf_atomic_addr_read_only(f, bt.types, dst, place.root, mut loc) {
+                buf_kill_slot(mut live, mut changed, place.root)
+            }
+        }
         _ => buf_kill_op_slots_with(mut live, mut changed, op, mut loc)
+    }
+}
+
+/// Bounds for [[buf_atomic_addr_read_only]]: fail closed on large bodies so the per-`AtomicAddr`
+/// taint check stays strictly bounded and independent of `live`/`clean` (preserving monotonicity).
+priv const BUF_ADDR_MAX_INSTS: u64 = 256u64
+priv const BUF_ADDR_MAX_ROUNDS: u32 = 16u32
+
+priv fn buf_addr_is_scalar(types: [BirTypeNode], ty: u32) -> bool {
+    let ti = ty.to_u64()
+    ti < types.len && (types[ti] is BirTypeNode.Scalar || types[ti] is BirTypeNode.Bool)
+}
+
+priv fn buf_addr_is_u64(types: [BirTypeNode], ty: u32) -> bool {
+    let ti = ty.to_u64()
+    ti < types.len && types[ti] is BirTypeNode.Scalar { scalar: BirScalar.U64 }
+}
+
+priv fn buf_addr_mark(mut flags: Vec<bool>, idx: u32, mut grew: bool) -> bool {
+    let i = idx.to_u64()
+    if i >= flags.len() { return false }
+    if !flags[i] { flags[i] = true; grew = true }
+    true
+}
+
+priv fn buf_addr_any(flags: Vec<bool>, ids: Vec<u32>) -> bool {
+    for id in ids {
+        let i = id.to_u64()
+        if i < flags.len() && flags[i] { return true }
+    }
+    false
+}
+
+priv fn buf_addr_mark_reg(f: BirFunction, types: [BirTypeNode], mut treg: Vec<bool>, r: u32, mut grew: bool) -> bool {
+    let ri = r.to_u64()
+    ri < f.reg_types.len() && buf_addr_is_u64(types, f.reg_types[ri]) && buf_addr_mark(mut treg, r, mut grew)
+}
+
+priv fn buf_addr_store_ok(
+    f: BirFunction,
+    types: [BirTypeNode],
+    root_slot: u32,
+    place: BirPlace,
+    src: u32,
+    hits: (bool, bool),
+    treg: Vec<bool>,
+    mut tslot: Vec<bool>,
+    mut grew: bool,
+) -> bool {
+    let (hit_r, hit_s) = hits
+    let si = place.root.to_u64()
+    let src_t = src.to_u64() < treg.len() && treg[src.to_u64()]
+    if !place.projections.is_empty() || si >= f.slots.len() || place.root == root_slot {
+        return false
+    }
+    if !src_t {
+        // Untainted whole-slot overwrite of an already-tainted local spill slot.
+        return !hit_r && hit_s
+    }
+    let sl = f.slots[si]
+    !sl.guarded
+        && (sl.kind is BirSlotKind.Local || sl.kind is BirSlotKind.Temp)
+        && buf_addr_is_u64(types, sl.ty)
+        && buf_addr_mark(mut tslot, place.root, mut grew)
+}
+
+/// Propagates address taint across an `OwnershipOp` row that hits `treg` or `tslot`. Only plain
+/// whole-root `u64` spill moves/copies and drops/scope-ends pass; loans, edits, and `BirMem.Through`
+/// fail closed. Both `inst.ownership` and `inst.op` are checked so backends that lower either view
+/// stay covered.
+priv fn buf_addr_own_ok(
+    f: BirFunction,
+    types: [BirTypeNode],
+    root_slot: u32,
+    own: OwnershipOp,
+    hits: (bool, bool),
+    mut treg: Vec<bool>,
+    mut tslot: Vec<bool>,
+    mut grew: bool,
+) -> bool {
+    let (hit_r, hit_s) = hits
+    match own {
+        OwnershipOp.Fill { access: .Root { at }, src }
+        | OwnershipOp.Replace { access: .Root { at }, src } =>
+            buf_addr_store_ok(f, types, root_slot, at, operand_reg(src), hits, treg, mut tslot, mut grew)
+        OwnershipOp.Read { dst: d, access: .Root { at }, .. }
+        | OwnershipOp.Copy { dst: d, access: .Root { at } }
+        | OwnershipOp.Take { dst: d, access: .Root { at } } =>
+            !hit_r && at.projections.is_empty() && buf_addr_mark_reg(f, types, mut treg, d, mut grew)
+        OwnershipOp.CopyReg { dst: d, .. } =>
+            !hit_s && buf_addr_mark_reg(f, types, mut treg, d, mut grew)
+        OwnershipOp.Drop { access: .Root { at }, .. } => !hit_r && at.projections.is_empty()
+        OwnershipOp.DropValue { .. } => !hit_s
+        OwnershipOp.ScopeEnd { .. } | OwnershipOp.End { .. } => !hit_r
+        _ => false
+    }
+}
+
+/// Whether `AtomicAddr { dst, place }` (rooted at `root_slot`) never escapes or writes through the
+/// derived address: every transitive use of `dst` (across `Copy`, integer `Add`/`Sub` with an
+/// untainted offset, and unguarded `Local`/`Temp` `u64` spill slots, including their plain
+/// `OwnershipOp` `Fill`/`Replace`/`Read`/`Copy`/`Take`/`CopyReg`/`Drop`/`ScopeEnd` rows) stops at
+/// a scalar/bool `CellLoad` (e.g. `std.Vec.cap` reading the 24-byte header). Any other read,
+/// terminator use, loan/edit ownership row, or slot mention fails closed.
+priv fn buf_atomic_addr_read_only(
+    f: BirFunction,
+    types: [BirTypeNode],
+    dst: u32,
+    root_slot: u32,
+    mut loc: LocalOperands,
+) -> bool {
+    let nr = f.reg_types.len()
+    if f.blocks.len() > BUF_ADDR_MAX_INSTS || f.slots.len() > BUF_ADDR_MAX_INSTS || nr > BUF_ADDR_MAX_INSTS * 4u64 { return false }
+    if dst.to_u64() >= nr || !buf_addr_is_u64(types, f.reg_types[dst.to_u64()]) { return false }
+    let total: u64 = 0u64
+    for bi in 0..f.blocks.len() {
+        total += f.blocks[bi].insts.len()
+        if total > BUF_ADDR_MAX_INSTS { return false }
+    }
+    let treg: Vec<bool> = Vec.filled(nr, false)
+    let tslot: Vec<bool> = Vec.filled(f.slots.len(), false)
+    treg[dst.to_u64()] = true
+    let rounds: u32 = 0u32
+    loop {
+        if rounds >= BUF_ADDR_MAX_ROUNDS { return false }
+        rounds += 1u32
+        let grew = false
+        for bi in 0..f.blocks.len() {
+            let blk = f.blocks[bi]
+            for ii in 0..blk.insts.len() {
+                let inst = blk.insts[ii]
+                if inst.ownership is Option.Some(own) {
+                    loc.defs.clear(); loc.reads.clear(); loc.slots.clear(); loc.writes.clear()
+                    BirIds.push_locals(own, mut loc)
+                    let ohit_r = buf_addr_any(treg, loc.reads)
+                    let ohit_s = buf_addr_any(tslot, loc.slots)
+                    if (ohit_r || ohit_s)
+                        && !buf_addr_own_ok(f, types, root_slot, own, (ohit_r, ohit_s), mut treg, mut tslot, mut grew)
+                    {
+                        return false
+                    }
+                }
+                loc.defs.clear(); loc.reads.clear(); loc.slots.clear(); loc.writes.clear()
+                BirIds.push_locals(inst.op, mut loc)
+                let hit_r = buf_addr_any(treg, loc.reads)
+                let hit_s = buf_addr_any(tslot, loc.slots)
+                if !hit_r && !hit_s { continue }
+                let ok = match inst.op {
+                    BirOp.Copy { dst: d, .. } => !hit_s && buf_addr_mark_reg(f, types, mut treg, d, mut grew)
+                    BirOp.Binary { dst: d, op, lhs, rhs, .. } => {
+                        let is_off = op is .IntAddChecked | .IntAddWrap | .IntAddNoWrap
+                            | .IntSubChecked | .IntSubWrap | .IntSubNoWrap
+                        let lt = lhs.to_u64() < nr && treg[lhs.to_u64()]
+                        let rt = rhs.to_u64() < nr && treg[rhs.to_u64()]
+                        let is_add = op is .IntAddChecked | .IntAddWrap | .IntAddNoWrap
+                        !hit_s && is_off && ((lt && !rt) || (is_add && rt && !lt))
+                            && buf_addr_mark_reg(f, types, mut treg, d, mut grew)
+                    }
+                    BirOp.CellLoad { dst: val, .. } => {
+                        let vi = val.to_u64()
+                        !hit_s && vi < nr && buf_addr_is_scalar(types, f.reg_types[vi])
+                    }
+                    BirOp.StorePlace { place, src } =>
+                        buf_addr_store_ok(f, types, root_slot, place, src, (hit_r, hit_s), treg, mut tslot, mut grew)
+                    BirOp.LoadPlace { dst: d, place } =>
+                        !hit_r && place.projections.is_empty() && buf_addr_mark_reg(f, types, mut treg, d, mut grew)
+                    BirOp.TakeSlot { dst: d, .. } => !hit_r && buf_addr_mark_reg(f, types, mut treg, d, mut grew)
+                    BirOp.DropSlot { .. } => !hit_r
+                    _ => false
+                }
+                if !ok { return false }
+            }
+            loc.defs.clear(); loc.reads.clear(); loc.slots.clear(); loc.writes.clear()
+            BirIds.push_locals(blk.term, mut loc)
+            if buf_addr_any(treg, loc.reads) || buf_addr_any(tslot, loc.slots) { return false }
+        }
+        if !grew { return true }
+        continue
     }
 }
 
