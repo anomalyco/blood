@@ -113,7 +113,7 @@ A package you fetch gets nothing until you grant it:
 
 - **Direct dependency:** `Dep { caps: [...] }` is all it gets. Its own manifest can only ask for less.
 - **Transitive dependency:** the root manifest needs a `Grant` naming the chain and source, e.g.
-  `Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }`. Only root grants count. A new chain, source, or
+  `Grant { via: ["http.client", "tls"], source: .Blood, caps: [.Fs] }`. Root grants only. A new chain, source, or
   wider request needs a new grant.
 - **C code:** `allow_ffi: true` on the `Dep` or `Grant`. This runs **trusted native code** with all of
   your program's rights. It isn't a sandbox. `ffi.symbols` lists what the package links, so read it first.
