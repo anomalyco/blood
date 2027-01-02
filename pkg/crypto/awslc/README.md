@@ -23,9 +23,9 @@ with `anomaly_awslc_`, `phc-winner-argon2` `20190702` prefixed with `anomaly_arg
   binary.
 - **Capabilities and trust boundary:** `crypto.awslc` declares `caps: [.Random]` for AWS-LC's own
   OS-seeded DRBG (used for ECDSA nonces, RSA-PSS salt, and RSA blinding; `Live` does not add
-  `std.sys.Random` to `needs` and does not obey a mocked `std.sys.Random`). It implements all 19
+  `std.sys.Random` to `needs` and does not obey a mocked `std.sys.Random`). It implements all 41
   `crypto.Crypto` operations (`test_caps: [.Scheduler]` is used only by its own concurrency test),
-  uses zero `std.Unsafe`, and restricts `ffi.symbols` to the 14 `blood_crypto_*` functions. All raw
+  uses zero `std.Unsafe`, and restricts `ffi.symbols` to the 24 `blood_crypto_*` functions. All raw
   operations on `Sys` are `priv fn`. Linking this package executes trusted native C code from
   `crypto_shim.c`, `crypto_asym_shim.c`, `libanomaly_awslc_crypto`, and `libanomaly_argon2` with
   host process privileges; Blood does not sandbox foreign code.
@@ -58,14 +58,21 @@ provide { crypto.awslc.Sys, crypto.awslc.Live } {
 
 | Operation | Native API | Notes |
 | --- | --- | --- |
-| `hmac_sha{256,384,512}` | `HMAC` | Empty key and data supported; `size_t` lengths |
+| `ct_eq` | `CRYPTO_memcmp` | Returns `false` on length mismatch; `true` for two empty slices |
+| `sha{256,384,512}`, `sha1`, `md5` | `SHA256`, `SHA384`, `SHA512`, `SHA1`, `MD5` | One-shot; `sha1` rejects `>= 2^61` B; `sha1`/`md5` are legacy-protocol only |
+| `hmac_sha{1,256,384,512}` | `HMAC` | Empty key and data supported; `size_t` lengths |
+| `hkdf_sha{256,384,512}_{extract,expand_into}` | `HKDF_extract`, `HKDF_expand` | `out.len() <= 255 * HashLen`; `0`-byte expand is a no-op |
 | `pbkdf2_sha256_into` | `PKCS5_PBKDF2_HMAC` | `iterations` in `1..=2_147_483_647` (`INT_MAX`) |
+| `scrypt_into` | `EVP_PBE_scrypt` | `log_n` in `1..=22`, `log_n < 16 * r`, `r * p < 2^30`, checked `max_mem` |
 | `argon2_hash_into` | `argon2_ctx` (`libanomaly_argon2`) | Argon2d/i/id, v`0x13`, `lanes = parallelism`, `threads = 1` |
 | `ed25519_{public_key,sign,verify}` | `ED25519_keypair_from_seed`, `ED25519_sign`, `ED25519_verify` | Stack-only; see strictness note below |
+| `x25519_{public_key,shared_into}` | `X25519_public_from_private`, `X25519` | Rejects all-zero shared secret (`Error.InvalidKey`) and cleanses `out` |
 | `aes_gcm_{seal,open}_into` | `EVP_AEAD_CTX_seal`, `EVP_AEAD_CTX_open_gather` | 12 B nonce, 16 B tag, `size_t` lengths |
+| `chacha20_poly1305_{seal,open}_into` | `EVP_aead_chacha20_poly1305` | 32 B key, 12 B nonce, 16 B tag |
+| `xchacha20_poly1305_{seal,open}_into` | `EVP_aead_xchacha20_poly1305` | 32 B key, 24 B nonce, 16 B tag |
 | `rsa_{public_key,sign,verify}` | `EVP_parse_private_key`, `EVP_DigestSign`, `EVP_DigestVerify` | Strict PKCS#8 DER, `2048..=8192`-bit odd `n`, odd `65537 <= e < 2^33`, PKCS#1 v1.5 and PSS (MGF1 = digest, `salt_len = digest_len`) |
-| `p256_{public_key,sign,verify}` | `EC_POINT_mul`, `EC_POINT_oct2point`, `ECDSA_do_{sign,verify}` | SHA-256, 64 B IEEE P1363 `r \|\| s`, on-curve and non-identity check |
-| `p384_{public_key,sign,verify}` | `EC_POINT_mul`, `EC_POINT_oct2point`, `ECDSA_do_{sign,verify}` | SHA-384, 96 B IEEE P1363 `r \|\| s`, on-curve and non-identity check |
+| `p256_{public_key,sign,verify,ecdh_into}` | `EC_POINT_mul`, `EC_POINT_oct2point`, `ECDSA_do_{sign,verify}`, `ECDH_compute_key` | SHA-256, 64 B IEEE P1363 `r \|\| s`, 32 B ECDH x-coord, on-curve/non-identity check |
+| `p384_{public_key,sign,verify,ecdh_into}` | `EC_POINT_mul`, `EC_POINT_oct2point`, `ECDSA_do_{sign,verify}`, `ECDH_compute_key` | SHA-384, 96 B IEEE P1363 `r \|\| s`, 48 B ECDH x-coord, on-curve/non-identity check |
 
 - **Stateless and thread-safe:** unlike OpenSSL 3, AWS-LC needs no `OSSL_LIB_CTX`, provider
   fetching, or `OPENSSL_CONF` suppression. Every C call clears `ERR_clear_error()` on entry and exit

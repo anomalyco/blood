@@ -3859,6 +3859,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             } else {
                 s->custom_headless = true;
                 s->max_frames = s->live_frame_limit;
+                if (s->max_frames == 0) s->max_frames = 1;
             }
         }
         s->scale = (kind & UI_WINDOW_SCALE_1X) != 0uLL ? 1.0f : 2.0f;

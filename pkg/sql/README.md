@@ -20,6 +20,11 @@ provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
 
 Strings, numbers and other values written as `$name` or `${expr}` inside `sql"..."` are sent to the database as bound parameters. They are never pasted into the SQL text.
 
+Putting a bound value inside SQL quotes, a quoted identifier, a dollar-quote, or a comment (such as
+`interval '$days days'`), or right after an open `$`/`$tag` dollar-quote prefix, fails with
+`sql.Error.Usage` when built or run. Write `$days * interval '1 day'`,
+`make_interval(days => $days)`, or `concat(...)` instead.
+
 ## Add it
 
 `sql` holds the interface. The adapters are separate packages: `sql.sqlite` for SQLite and `sql.pg` for PostgreSQL.

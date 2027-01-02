@@ -97,6 +97,11 @@ static UIView *ensure_clip_view(NSMutableDictionary<NSNumber *, UIView *> *map,
     return cv;
 }
 
+static BOOL should_suppress_glass(void) {
+    return UIAccessibilityIsReduceTransparencyEnabled() ||
+           UIAccessibilityDarkerSystemColorsEnabled();
+}
+
 void BloodApplyGlassEffect(UIVisualEffectView *view,
                            uint8_t style,
                            uint8_t appearance,
@@ -107,7 +112,7 @@ void BloodApplyGlassEffect(UIVisualEffectView *view,
                            BOOL interactive) {
     BOOL isLight = (appearance == BLOOD_IOS_GLASS_APPEARANCE_LIGHT);
     view.overrideUserInterfaceStyle = isLight ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark;
-    BOOL reduceTransparency = UIAccessibilityIsReduceTransparencyEnabled();
+    BOOL reduceTransparency = should_suppress_glass();
     BOOL useTint = hasTint && tint.a > 0u;
     CGFloat tintAlpha = useTint ? (CGFloat)tint.a / 255.0 : 0.0;
     CGFloat radius = isfinite(cornerRadius) ? (CGFloat)fmaxf(cornerRadius, 0.0f) : 0.0;
@@ -132,7 +137,7 @@ void BloodApplyGlassEffect(UIVisualEffectView *view,
             view.cornerConfiguration = corners;
             return;
         }
-        // Keep cornerConfiguration in sync when Reduce Transparency turns on.
+        // Keep cornerConfiguration in sync when glass is suppressed.
         view.cornerConfiguration = corners;
     }
 #else
@@ -140,7 +145,7 @@ void BloodApplyGlassEffect(UIVisualEffectView *view,
     (void)interactive;
 #endif
 
-    // Fallback for Reduce Transparency, iOS < 26, or SDKs older than iOS 26.
+    // Fallback for Reduce Transparency, Increase Contrast, iOS < 26, or older SDKs.
     CGFloat effRadius = capsule ? MIN(view.bounds.size.width, view.bounds.size.height) * 0.5 : radius;
     view.layer.cornerRadius = effRadius;
     view.layer.cornerCurve = kCACornerCurveContinuous;
@@ -384,7 +389,7 @@ UIMenu * _Nullable BloodDecodeMenuWire(NSData * _Nullable wire,
 
 - (void)applySlots:(NSArray<BloodGlassSlot *> *)slots {
     _lastSlots = [slots copy] ?: @[];
-    BOOL reduceTransparency = UIAccessibilityIsReduceTransparencyEnabled();
+    BOOL reduceTransparency = should_suppress_glass();
     BOOL rtChanged = (reduceTransparency != _lastReduceTransparency);
     _lastReduceTransparency = reduceTransparency;
     BOOL useGlassContainer = NO;

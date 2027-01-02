@@ -50,8 +50,9 @@ Three switches find memory bugs (`BLOOD_RT_` prefix):
 | `BLOOD_RT_NOCACHE=1` | System allocator (`leaks`/Instruments; `--asan` implies it on Linux/macOS); 64-bit Linux KDF scratch >=128 KiB may still use `mmap` |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
-Apple apps (incl. simulators, Mac Catalyst) skip these switches; ASan detection stays on,
-and `BLOOD_THREADS` is read only on single-threaded startup.
+Apple apps (incl. simulators, Mac Catalyst) ignore all `BLOOD_RT_*` switches, including
+`BLOOD_RT_LOCKDEP`; ASan detection stays on, and `BLOOD_THREADS` is read only on single-threaded
+startup.
 
 ## CPU
 

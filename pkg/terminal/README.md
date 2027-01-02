@@ -137,7 +137,7 @@ identity while keeping explicit overrides; `caps_from_remote_env()` (and
 
 | Variable | Effect |
 |---|---|
-| `TERM`, `COLORTERM` | Base color depth (`dumb` selects `Mono` unless `FORCE_COLOR` or `CLICOLOR_FORCE` overrides it; GNU screen selects `C256` unless forced; else `truecolor`/`24bit`, `-direct`, or local `WT_SESSION` selects `Truecolor`; `256color` selects `C256`; otherwise `C16`) and terminal hints |
+| `TERM`, `COLORTERM` | Base color depth and terminal hints, matched after trimming ASCII whitespace and ignoring ASCII case (`dumb` selects `Mono` unless `FORCE_COLOR` or `CLICOLOR_FORCE` overrides it; GNU screen selects `C256` unless forced; else `COLORTERM` `truecolor`/`24bit`, `TERM` ending in `-direct`, `TERM` in `xterm-ghostty`/`xterm-kitty`/`wezterm`/`alacritty`, or local `WT_SESSION` selects `Truecolor`; `256color` selects `C256`; otherwise `C16`) |
 | `NO_COLOR` | Non-empty selects `std.sys.ColorDepth.Mono` (empty does not disable color) |
 | `FORCE_COLOR`, `CLICOLOR_FORCE` | When non-empty and not `0`, sets `Env.force_color` (via `std.sys.ColorMode.env_override()`) so `TERM=dumb` falls through to normal color-depth resolution while keeping `Glyphs.Ascii` unless `BLOOD_TERM_GLYPHS` sets a valid override; still yields to non-empty `NO_COLOR` (where `env_override()` returns `.Never`, leaving `Env.force_color` `false`), and `0` does not disable color on non-`dumb` terminals |
 | `BLOOD_TERM_TRUECOLOR`, `OPENTUI_FORCE_TRUECOLOR` | When set to `1` or case-insensitive `true` (not `0`), forces `Truecolor` (including inside GNU screen, where `in_screen` otherwise selects `C256`), still yielding to `NO_COLOR` (and `TERM=dumb` unless `FORCE_COLOR` or `CLICOLOR_FORCE` overrides it) |
@@ -146,7 +146,7 @@ identity while keeping explicit overrides; `caps_from_remote_env()` (and
 | `FORCE_HYPERLINK`, `OPENTUI_FORCE_EXPLICIT_WIDTH` | Overrides OSC 8 hyperlink and explicit-width support |
 | `OPENTUI_GRAPHICS`, `OPENTUI_IMAGE_PROTOCOL` | Controls graphics disablement and `ImageProtocol` (`auto`, `kitty`, `sixel`, `blocks`) |
 | `OPENTUI_NOTIFICATIONS`, `OPENTUI_NOTIFICATION_PROTOCOL` | Overrides desktop notification support and `NotifyProto` |
-| `TMUX`, `STY`, `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID` | Multiplexer detection (`Mux`); when `remote = true`, `TMUX` and `ZELLIJ*` do not select `Mux.Tmux` or `Mux.Zellij`, though retained `TMUX` (and `ZELLIJ*` in `caps_from_env`) still keeps `TERM=screen*` from being classified as GNU screen when `STY` is unset, and `STY` still selects `Mux.Screen` |
+| `TMUX`, `STY`, `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID` | Multiplexer detection (`Mux`); `TMUX` and `STY` must be non-empty (empty values are ignored); when `remote = true`, `TMUX` and `ZELLIJ*` do not select `Mux.Tmux` or `Mux.Zellij`, though retained `TMUX` (and `ZELLIJ*` in `caps_from_env`) still keeps `TERM=screen*` from being classified as GNU screen when `STY` is unset or empty, and non-empty `STY` still selects `Mux.Screen` |
 | `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `TERM_FEATURES`, `WT_SESSION`, `VHS_RECORD`, `VTE_VERSION`, `XTERM_VERSION`, `KONSOLE_VERSION`, `TERMUX_VERSION`, `ALACRITTY_SOCKET`, `ALACRITTY_LOG` | Local emulator identity and version hints (ignored when `remote = true`) |
 | `BLOOD_TERM_CLOCK` | Read by `run_options()`; `step` enables `RunOptions.step_clock` |
 

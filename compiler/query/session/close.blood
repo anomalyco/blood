@@ -209,6 +209,24 @@ priv const CLOSE_PREDECODE_PAR_MIN: u64 = 64
 /// Units per claim: enough that the pool's shared counter stays cold, few enough that one huge
 /// body does not leave the other workers idle at the end.
 priv const CLOSE_PREDECODE_CHUNK: u64 = 64
+/// Minimum key count before close-time demotion considers scanning `cache.rows` once instead of
+/// calling `read_memo_slot` per decoded key (kept separate from `CLOSE_PREDECODE_PAR_MIN`).
+priv const CLOSE_DEMOTE_SCAN_MIN: u64 = 64
+/// Scan non-empty `cache.rows` once instead of calling `read_memo_slot` per decoded key when
+/// `keys.len() * CLOSE_DEMOTE_SCAN_RATIO >= cache.rows.len()` (and `>= CLOSE_DEMOTE_SCAN_MIN`),
+/// avoiding `intern.pack` faults on large closes while keeping small multi-root closes linear.
+priv const CLOSE_DEMOTE_SCAN_RATIO: u64 = 8
+/// Minimum bytes freed in one close-time demotion pass before calling `dag_trim_heap()`.
+priv const CLOSE_DEMOTE_TRIM_MIN_BYTES: u64 = 16 * 1024 * 1024
+
+/// Target at least 4 chunks per worker (capped at `CLOSE_PREDECODE_CHUNK`) so batched 512-unit
+/// decodes stay balanced across 8+ workers without leaving threads idle behind one huge body.
+@inline
+priv fn close_predecode_chunk(count: u64, width: u64) -> u64 {
+    let w = std.num.max<u64>(width, 1u64)
+    let target = count / std.u64.saturating_mul(w, 4u64)
+    std.num.max<u64>(1u64, std.num.min<u64>(CLOSE_PREDECODE_CHUNK, target))
+}
 
 /// The settled rows a close pass is about to lend its recorder, lent read-only to decode workers.
 priv struct CloseDecodeRows {
@@ -272,8 +290,10 @@ priv fn predecode_close_at(job: CloseDecodeJob, idx: u64) -> Option<PredecodedUn
     )
 }
 
-priv fn predecode_close_chunk(job: CloseDecodeJob, chunk_idx: u64, mut chunk: [Option<PredecodedUnit>]) {
-    let base = chunk_idx * CLOSE_PREDECODE_CHUNK
+priv fn predecode_close_chunk(
+    job: CloseDecodeJob, chunk_idx: u64, chunk_len: u64, mut chunk: [Option<PredecodedUnit>],
+) {
+    let base = chunk_idx * chunk_len
     for j in 0..chunk.len() {
         chunk[j] = predecode_close_at(job, base + j)
     }
@@ -288,9 +308,12 @@ priv fn predecode_close_parallel(mut wave: Wave, count: u64, source: CloseDecode
     let job = CloseDecodeJob { rows: std.rt.shared_raw_ptr<CloseDecodeRows>(sh), source }
     let batch = std.buf.slice_mut<Option<PredecodedUnit>>(mut slots.items, 0, count)
     provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
-        std.tasks.par_for_chunks_mut<Option<PredecodedUnit>>(mut batch, CLOSE_PREDECODE_CHUNK, |chunk_idx: u64, mut chunk: [Option<PredecodedUnit>]| {
-            predecode_close_chunk(job, chunk_idx, mut chunk)
-        })
+        let chunk_len = close_predecode_chunk(count, std.tasks.Tasks.width())
+        std.tasks.par_for_chunks_mut<Option<PredecodedUnit>>(
+            mut batch, chunk_len, |chunk_idx: u64, mut chunk: [Option<PredecodedUnit>]| {
+                predecode_close_chunk(job, chunk_idx, chunk_len, mut chunk)
+            },
+        )
     }
     match std.sync.Shared.try_unwrap<CloseDecodeRows>(move sh) {
         Result.Ok(back) => { wave.computed = move back.computed }
@@ -322,12 +345,42 @@ priv fn predecode_close_units(
     index_close_slots(keys, move slots)
 }
 
+@inline
+priv fn should_scan_resident_instance_slots(key_count: u64, row_count: u64) -> bool {
+    row_count != 0 && key_count >= CLOSE_DEMOTE_SCAN_MIN &&
+        std.u64.saturating_mul(key_count, CLOSE_DEMOTE_SCAN_RATIO) >= row_count
+}
+
+/// Index already-loaded `.Instance` memos for `inst_domain` in `cache.rows` when the close is
+/// large relative to `cache.rows.len()`. `ensure_row` only appends to `cache.rows`, so returned
+/// `(row, memo)` indices stay valid across fallback `read_memo_slot` calls.
+priv fn index_resident_instance_slots(
+    cache: Cache, inst_domain: blood_core.DomainDigest, key_count: u64,
+) -> Map<blood_core.Product, (u32, u32)> {
+    if !should_scan_resident_instance_slots(key_count, cache.rows.len()) { return Map.new() }
+    let cap = std.num.min<u64>(key_count, cache.rows.len())
+    let out = Map.with_capacity<blood_core.Product, (u32, u32)>(cap)
+    let max_u32 = std.u32.MAX.to_u64()
+    for r in 0..cache.rows.len() {
+        if r > max_u32 { break }
+        for m in 0..cache.rows[r].memos.len() {
+            if m > max_u32 { break }
+            let probe = cache.rows[r].memos[m].probe
+            if probe.product.phase is .Instance && probe.domain == inst_domain {
+                out.insert(probe.product, (r.to_u32(), m.to_u32()))
+            }
+        }
+    }
+    out
+}
+
 /// Decode distinct resident `Instance` keys, demoting each decoded `Instance.CheckedUnit` into
 /// `wave.lazy_facets` after every `CLOSE_DECODE_BATCH` once `resident_bytes` exceeds
 /// `cache.cache_cap_bytes` and `cache` holds a clean, pinned installed seal. Avoids holding packed
 /// `wave.computed` bodies and decoded `PredecodedUnit`s at once without re-reading answer blocks,
-/// resolving only decoded keys via `read_memo_slot` so repeated closes stay linear in `keys.len()`.
-/// If the optional memo-slot lookup misses or faults, the resident output is kept.
+/// indexing loaded `cache.rows` once on large closes (`should_scan_resident_instance_slots`) to
+/// skip `intern.pack` lookups and falling back to `read_memo_slot` for small closes or unloaded
+/// rows. If the optional memo-slot lookup misses or faults, the resident output is kept.
 priv fn predecode_resident_close_units(
     mut cache: Cache, mut wave: Wave, keys: [DevKey], resident_bytes: u64,
 ) -> ClosePredecoded needs { std.sys.Fs } fails { QueryFault } {
@@ -336,6 +389,7 @@ priv fn predecode_resident_close_units(
     }
     let blocks = cache.graph.blocks.len()
     let inst_domain = wave.domains.at(.Instance)
+    let memo_at = index_resident_instance_slots(cache, inst_domain, keys.len())
     let slots: Vec<Option<PredecodedUnit>> = Vec.with_capacity(keys.len())
     let freed: u64 = 0
     let lo: u64 = 0
@@ -349,8 +403,17 @@ priv fn predecode_resident_close_units(
             slots.push(move slot)
             if ok {
                 let p = chunk[j].instance()
-                let probe = blood_core.Probe { product: p, domain: inst_domain }
-                if (try read_memo_slot(mut cache, probe)) is .Ok(.Some((r, m))) &&
+                let found: Option<(u64, u64)> = match memo_at.get_cloned(p) {
+                    .Some((r, m)) => .Some((r.to_u64(), m.to_u64()))
+                    .None => {
+                        let probe = blood_core.Probe { product: p, domain: inst_domain }
+                        match try read_memo_slot(mut cache, probe) {
+                            .Ok(hit) => hit
+                            .Err(_) => .None
+                        }
+                    }
+                }
+                if found is .Some((r, m)) &&
                     wave.computed.index_of_opt(p) is .Some(idx)
                 {
                     let n = demote_row_facets(
@@ -363,7 +426,7 @@ priv fn predecode_resident_close_units(
         }
         lo = hi
     }
-    if freed != 0 { dag_trim_heap() }
+    if freed >= CLOSE_DEMOTE_TRIM_MIN_BYTES { dag_trim_heap() }
     index_close_slots(keys, move slots)
 }
 
@@ -588,10 +651,13 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
         })
     }
     let raw_buf: Vec<u8> = []
+    let held = HeldBlobBlock {}
     for job in lazy_jobs {
         let addr = BlobRef { block: job.block, start: job.start, len: job.len, digest: job.digest }
         raw_buf.clear()
-        try { blob_bytes(mut cache, addr, mut raw_buf)? } catch { fault => fail QueryFault.Cache(fault) }
+        try { blob_bytes_held(mut cache, mut held, addr, mut raw_buf)? } catch {
+            fault => fail QueryFault.Cache(fault)
+        }
         let out = blood_core.unpacked_within<blood_core.Output>(raw_buf.view_of(), QUERY_UNPACK_LIMIT) ?? fail QueryFault.Cache(.Damaged)
         if !(out.facet is .CheckedUnit) { fail QueryFault.Cache(.Damaged) }
         cache.stats.work.blobs_read += 1
@@ -608,6 +674,7 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
             _ => { open_for_close(mut cache, mut wave, checked_key)? }
         }
     }
+    held = HeldBlobBlock {}
     flush_lazy_close_batch(mut wave, mut raw_batch, mut slots, mut index)?
     (ClosePredecoded { slots: move slots, index, track_reads }, move reads)
 }
