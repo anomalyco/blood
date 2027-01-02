@@ -42,26 +42,48 @@ priv fn lli_lower_fsh(mut f: backend.ir.Func, blk: backend.ir.BlockId, ty: backe
     f.select(blk, is_z, b, comb)
 }
 
-priv fn lli_is_synth_func(m: backend.ir.Module, fid: backend.ir.FuncId) -> bool {
-    (m.funcs[fid.idx()].attrs & backend.ir.FATTR_SYNTH_INTRINSIC) != 0
+priv fn lli_is_synth_func(
+    mod_state: LliModuleState,
+    m: backend.ir.Module,
+    fid: backend.ir.FuncId,
+) -> bool {
+    let idx = fid.idx()
+    if idx < mod_state.synth_func_ids.len() && mod_state.synth_func_ids[idx] {
+        return true
+    }
+    (m.funcs[idx].attrs & backend.ir.FATTR_SYNTH_INTRINSIC) != 0
 }
 
-priv fn lli_find_user_func(m: backend.ir.Module, name: view str) -> Option<backend.ir.FuncId> {
+priv fn lli_find_user_func(
+    mod_state: LliModuleState,
+    m: backend.ir.Module,
+    name: view str,
+) -> Option<backend.ir.FuncId> {
     if m.func_by_name.lookup_str(name) is .Some(fid) {
-        if !lli_is_synth_func(m, fid) { return .Some(fid) }
+        if !lli_is_synth_func(mod_state, m, fid) { return .Some(fid) }
     }
     .None
 }
 
 priv fn lli_find_synth_func(ctx: ImportState, m: backend.ir.Module, base: str) -> Option<backend.ir.FuncId> {
     if ctx.mod_state.synth_funcs.lookup(base) is .Some(fid) {
-        if lli_is_synth_func(m, fid) { return .Some(fid) }
+        if lli_is_synth_func(ctx.mod_state, m, fid) { return .Some(fid) }
     }
     .None
 }
 
 priv fn lli_record_synth_func(mut ctx: ImportState, base: str, fid: backend.ir.FuncId) {
     ctx.mod_state.synth_funcs.insert(base.clone(), fid)
+    let idx = fid.idx()
+    let need = idx + 1
+    let cur_len = ctx.mod_state.synth_func_ids.len()
+    if cur_len < need {
+        ctx.mod_state.synth_func_ids.reserve(need - cur_len)
+        while ctx.mod_state.synth_func_ids.len() < need {
+            ctx.mod_state.synth_func_ids.push(false)
+        }
+    }
+    ctx.mod_state.synth_func_ids[idx] = true
 }
 
 priv fn lli_alloc_synth_name(mut ctx: ImportState, m: backend.ir.Module, base: str) -> str {
@@ -900,10 +922,10 @@ priv fn lli_need_mem_vol_flags(ctx: ImportState, f: backend.ir.Func, v: LliVal, 
 
 @derive(Copy)
 priv struct LliMemArgs {
-    pub dst: backend.ir.Val,
-    pub second: backend.ir.Val,
-    pub len: backend.ir.Val,
-    pub flags: u8,
+    priv dst: backend.ir.Val,
+    priv second: backend.ir.Val,
+    priv len: backend.ir.Val,
+    priv flags: u8,
 }
 
 priv fn lli_decode_mem_args(
@@ -942,14 +964,16 @@ priv fn lli_check_lifetime_slow(
     args: [LliVal],
     arg_tids: [u32],
     arg_imm_mask: u64,
-) -> backend.ir.Val fails { Error } {
+) -> (backend.ir.Val, Option<u64>) fails { Error } {
     let base: str = if is_start { "llvm.lifetime.start" } else { "llvm.lifetime.end" }
     lli_need_void_ret(ctx, ret_tid, name)?
     if args.is_empty() || args.len() > 2 {
         fail lli_malformed(ctx.lex, "$name expects 1 or 2 arguments")
     }
+    let sz_opt: Option<u64> = .None
     let pidx: u64 = if args.len() == 2 {
-        let _ = lli_need_int_imm(ctx, f, args[0], arg_imm_mask, 0, .I64, "size", name)?
+        let sz = lli_need_int_imm(ctx, f, args[0], arg_imm_mask, 0, .I64, "size", name)?
+        sz_opt = .Some(sz)
         1
     } else {
         // LLVM 22+ dropped the i64 size operand on llvm.lifetime.{start,end}.
@@ -957,7 +981,73 @@ priv fn lli_check_lifetime_slow(
     }
     let pv = lli_need_scalar_ty(ctx, f, args[pidx], .Ptr, "ptr", name)?
     lli_need_overload1(ctx, name, base, arg_tids[pidx])?
-    pv
+    (pv, sz_opt)
+}
+
+@derive(Copy, Eq)
+priv enum LliLifetimeRoot {
+    Slot(u32),
+    Disjoint,
+    Unknown,
+}
+
+@derive(Copy, Eq)
+priv enum LliMemResult {
+    Unhandled,
+    Handled,
+    DropLifetime(u32),
+    DropAllLifetimes,
+}
+
+priv fn lli_apply_mem_result(mut fctx: ImportFuncState, res: LliMemResult) -> bool {
+    match res {
+        .Unhandled => false,
+        .Handled => true,
+        .DropLifetime(slot) => {
+            lli_mark_dropped_lt_slot(mut fctx, slot)
+            true
+        }
+        .DropAllLifetimes => {
+            lli_mark_drop_all_lt(mut fctx)
+            true
+        }
+    }
+}
+
+/// Peel up to 32 `Copy`/`Bitcast`/`PtrAdd` hops to classify a lifetime pointer root.
+priv fn lli_lifetime_root(f: backend.ir.Func, pv: backend.ir.Val) -> LliLifetimeRoot {
+    let cur = pv
+    let nvd = f.val_def.len()
+    let ni = f.insts.len()
+    let saw_add = false
+    // 33 inspections allow 32 forwarding hops plus the terminal root node.
+    for _ in 0..33 {
+        if cur.id == backend.ir.NONE || cur.idx() >= nvd { return .Unknown }
+        let rv = f.resolve(cur)
+        if rv.id == backend.ir.NONE || rv.idx() >= nvd { return .Unknown }
+        let d = f.val_def[rv.idx()]
+        if d.kind == .Param {
+            return if d.owner == f.entry.id { .Disjoint } else { .Unknown }
+        }
+        if d.kind != .Inst { return .Unknown }
+        let oi = d.owner.to_u64()
+        if oi >= ni { return .Unknown }
+        let inst = f.insts[oi]
+        match inst.op {
+            .StackAddr => { return .Slot(inst.a) }
+            .GlobalAddr | .FuncAddr | .TlsAddr | .DynAlloca => { return .Disjoint }
+            .Iconst => {
+                return if !saw_add && inst.a == 0 && inst.b == 0 { .Disjoint } else { .Unknown }
+            }
+            .PtrAdd => {
+                saw_add = true
+                cur = backend.ir.Val { id: inst.a }
+            }
+            .Copy | .Bitcast => { cur = backend.ir.Val { id: inst.a } }
+            _ => { return .Unknown }
+        }
+    }
+    .Unknown
 }
 
 priv fn lli_lower_mem_intrinsic(
@@ -970,12 +1060,12 @@ priv fn lli_lower_mem_intrinsic(
     arg_tids: [u32],
     arg_aligns: [u64],
     arg_imm_mask: u64,
-) -> bool fails { Error } {
-    if name.len() < 12 { return false }
+) -> LliMemResult fails { Error } {
+    if name.len() < 12 { return .Unhandled }
     let b5 = name.byte(5)
     if b5 == 'l' {
         let n = name.len()
-        if n < 17 { return false }
+        if n < 17 { return .Unhandled }
         let is_start = false
         let is_p0 = false
         if n == 22 && name == "llvm.lifetime.start.p0" {
@@ -988,40 +1078,69 @@ priv fn lli_lower_mem_intrinsic(
             if b14 == 's' && name.starts_with("llvm.lifetime.start") {
                 is_start = true
             } else if !(b14 == 'e' && name.starts_with("llvm.lifetime.end")) {
-                return false
+                return .Unhandled
             }
         }
         let pv = backend.ir.Val.none()
+        let sz_opt: Option<u64> = .None
         // Inline check for the common 2-arg .p0 form; identical to lli_check_lifetime_slow.
         if is_p0 && ret_tid == LLI_TID_VOID && args.len() == 2 && arg_tids[1] == LLI_TID_PTR && (arg_imm_mask & 1) != 0 {
             if args[0] is .Scalar(sv) {
                 if args[1] is .Scalar(p0) {
                     if sv.id != backend.ir.NONE && p0.id != backend.ir.NONE && f.ty_of(sv) == .I64 && f.ty_of(p0) == .Ptr {
-                        let sd = f.val_def[sv.idx()]
-                        if sd.kind == .Inst && f.insts[sd.owner.to_u64()].op == .Iconst {
+                        if f.as_iconst(sv) is .Some(sz) {
                             pv = p0
+                            sz_opt = .Some(sz)
                         }
                     }
                 }
             }
         }
         if pv.id == backend.ir.NONE {
-            pv = lli_check_lifetime_slow(ctx, f, name, is_start, ret_tid, args, arg_tids, arg_imm_mask)?
+            let (spv, ssz) = lli_check_lifetime_slow(
+                ctx, f, name, is_start, ret_tid, args, arg_tids, arg_imm_mask
+            )?
+            pv = spv
+            sz_opt = ssz
         }
         let rv = f.resolve(pv)
         if rv.id != backend.ir.NONE && rv.idx() < f.val_def.len() {
             let d = f.val_def[rv.idx()]
-            if d.kind == .Inst {
+            if d.kind == .Inst && d.owner.to_u64() < f.insts.len() {
                 let inst = f.insts[d.owner.to_u64()]
                 if inst.op == .StackAddr && inst.b == 0 {
-                    let op: backend.ir.Op = if is_start { .LifetimeStart } else { .LifetimeEnd }
-                    let _ = backend.ir.emit0(mut f, blk, op, .Void, 0, 0, inst.a, backend.ir.NONE, backend.ir.NONE)
+                    // Whole-slot IR lifetime markers only apply when the 2-arg size
+                    // is non-negative and covers the entire slot.
+                    let slot_sz = f.slots[inst.a.to_u64()].size.to_u64()
+                    let covers_slot = match sz_opt {
+                        .None => true,
+                        .Some(sz) => sz.to_i64() >= 0 && sz >= slot_sz,
+                    }
+                    if covers_slot {
+                        let op: backend.ir.Op = if is_start {
+                            .LifetimeStart
+                        } else {
+                            .LifetimeEnd
+                        }
+                        let no = backend.ir.NONE
+                        let _ = backend.ir.emit0(mut f, blk, op, .Void, 0, 0, inst.a, no, no)
+                        return .Handled
+                    }
+                    return if is_start { .DropLifetime(inst.a) } else { .Handled }
                 }
             }
         }
-        return true
+        if is_start {
+            // Fail closed when a dropped start cannot resolve to one slot or a disjoint root.
+            return match lli_lifetime_root(f, rv) {
+                .Slot(slot) => .DropLifetime(slot),
+                .Disjoint => .Handled,
+                .Unknown => .DropAllLifetimes,
+            }
+        }
+        return .Handled
     }
-    if b5 != 'm' { return false }
+    if b5 != 'm' { return .Unhandled }
     if name.starts_with("llvm.memcpy.p") || name.starts_with("llvm.memmove.p") {
         let is_cpy = name.byte(8) == 'c'
         let base: str = if is_cpy { "llvm.memcpy" } else { "llvm.memmove" }
@@ -1033,7 +1152,7 @@ priv fn lli_lower_mem_intrinsic(
         let al = if a0 > 0 && a1 > 0 { if a0 < a1 { a0 } else { a1 } } else { 1 }
         let op: backend.ir.Op = if is_cpy { .Memcpy } else { .Memmove }
         let _ = backend.ir.emit0(mut f, blk, op, .Void, ma.flags, lli_align_log2(al), ma.dst.id, ma.second.id, len.id)
-        return true
+        return .Handled
     }
     if name.starts_with("llvm.memset.p") {
         let ma = lli_decode_mem_args(ctx, f, name, "llvm.memset", ret_tid, args, arg_tids, arg_imm_mask, .I8)?
@@ -1041,7 +1160,7 @@ priv fn lli_lower_mem_intrinsic(
         lli_check_mem_intrinsic_addr_spaces(ctx, name, arg_tids, 1)?
         let al = if arg_aligns[0] > 0 { arg_aligns[0] } else { 1 }
         let _ = backend.ir.emit0(mut f, blk, .Memset, .Void, ma.flags, lli_align_log2(al), ma.dst.id, ma.second.id, len.id)
-        return true
+        return .Handled
     }
     if name.starts_with("llvm.memcpy.element.unordered.atomic.") ||
        name.starts_with("llvm.memmove.element.unordered.atomic.") ||
@@ -1059,14 +1178,14 @@ priv fn lli_lower_mem_intrinsic(
             fail lli_malformed(ctx.lex, "$name requires a constant integer length")
         }
         lli_check_mem_intrinsic_addr_spaces(ctx, name, arg_tids, 2)?
-        if n == 0 { return true }
+        if n == 0 { return .Handled }
         if n > 1024 {
             fail lli_unsup(ctx.lex, "$name length $n exceeds supported inline limit (1024)")
         }
         let dal2 = lli_align_log2(if arg_aligns[0] > 0 { arg_aligns[0] } else { 1 })
         let sal2 = lli_align_log2(if arg_aligns[1] > 0 { arg_aligns[1] } else { 1 })
         lli_emit_inline_copy(mut f, blk, ma.dst, ma.second, n, ma.flags, dal2, sal2, is_move)
-        return true
+        return .Handled
     }
     if name.starts_with("llvm.memset.inline.") {
         let ma = lli_decode_mem_args(ctx, f, name, "llvm.memset.inline", ret_tid, args, arg_tids, arg_imm_mask, .I8)?
@@ -1077,15 +1196,15 @@ priv fn lli_lower_mem_intrinsic(
             fail lli_malformed(ctx.lex, "$name requires a constant integer length")
         }
         lli_check_mem_intrinsic_addr_spaces(ctx, name, arg_tids, 1)?
-        if n == 0 { return true }
+        if n == 0 { return .Handled }
         if n > 1024 {
             fail lli_unsup(ctx.lex, "$name length $n exceeds supported inline limit (1024)")
         }
         let dal2 = lli_align_log2(if arg_aligns[0] > 0 { arg_aligns[0] } else { 1 })
         lli_emit_inline_memset(mut f, blk, ma.dst, ma.second, n, ma.flags, dal2)
-        return true
+        return .Handled
     }
-    false
+    .Unhandled
 }
 
 priv fn lli_check_mem_intrinsic_addr_spaces(ctx: ImportState, name: str, arg_tids: [u32], ptr_count: u64) fails { Error } {
@@ -1271,6 +1390,7 @@ priv fn lli_lower_misc_intrinsic(
         return .Some(.Empty)
     }
     if name == "llvm.va_start" || name == "llvm.va_start.p0" {
+        lli_need_void_ret(ctx, ret_tid, name)?
         if args.is_empty() { fail lli_malformed(ctx.lex, "$name expects 1 argument") }
         lli_check_va_retarget(ctx, m, name)?
         fctx.va_abi_bound = true
@@ -1279,12 +1399,14 @@ priv fn lli_lower_misc_intrinsic(
         return .Some(.Empty)
     }
     if name == "llvm.va_end" || name == "llvm.va_end.p0" {
+        lli_need_void_ret(ctx, ret_tid, name)?
         if args.is_empty() { fail lli_malformed(ctx.lex, "$name expects 1 argument") }
         lli_check_va_retarget(ctx, m, name)?
         fctx.va_abi_bound = true
         return .Some(.Empty)
     }
     if name == "llvm.va_copy" || name == "llvm.va_copy.p0" {
+        lli_need_void_ret(ctx, ret_tid, name)?
         if args.len() < 2 { fail lli_malformed(ctx.lex, "$name expects 2 arguments") }
         lli_check_va_retarget(ctx, m, name)?
         fctx.va_abi_bound = true
@@ -1380,6 +1502,10 @@ priv fn lli_lower_misc_intrinsic(
             fail lli_malformed(ctx.lex, "$name return type must be ptr")
         }
         let depth = lli_need_int_imm(ctx, f, args[0], arg_imm_mask, 0, .I32, "depth", name)?.to_u32()
+        let max_d = backend.ir.MAX_FRAME_ADDR_DEPTH
+        if depth > max_d {
+            fail lli_unsup(ctx.lex, "$name depth $depth exceeds maximum $max_d")
+        }
         return .Some(.Scalar(backend.ir.emit1(mut f, blk, .FrameAddr, .Ptr, 0, 0, depth, 0, 0)))
     }
     .None

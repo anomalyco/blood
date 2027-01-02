@@ -85,6 +85,8 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 
 | Package | Purpose | Authority |
 |---|---|---|
+| `dtls` (early) | sans-I/O DTLS 1.2 service and self-signed P-256 identity types | pure |
+| `dtls.awslc` (early) | AWS-LC `dtls.Dtls` | `Random`, `ffi` |
 | `grpc` | gRPC clients and servers | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `http` | pure HTTP/1.1 and HTTP/2 contract, codecs, routing, OpenAPI, SSE and WebSockets | pure |
 | `http.client` | live HTTP/1.1 and HTTP/2 clients, reactor, DNS, cookies, retry and WebSocket client | `Clock`, `Fs`, `Net`, `Random`, `Scheduler` |

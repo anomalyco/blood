@@ -128,7 +128,7 @@ v.col("list", ui.Box { gap: 4.0 }) { mut v =>
 | `v.list(key, box, at)` | as the visible window of a long virtual list |
 | `v.row_ix(i, box)`, `v.col_ix(i, box)` | like `row` and `col`, keyed by a loop index |
 | `v.vstack(gap)`, `v.hstack(gap)`, `v.zstack()` | like `col`, `row` and `stack`, with an automatic key. `hstack` centers its children vertically and `zstack` fills the height. |
-| `v.col_rev(key, rev, box)`, `v.row_rev(key, rev, box)` | like `col` and `row`, reusing the whole container from the last frame while `rev` is unchanged |
+| `v.col_rev(key, rev, box)`, `v.row_rev(key, rev, box)` | like `col` and `row`, reusing the whole container from the last or a recently omitted frame while `rev` is unchanged |
 
 `ui.Box` sets `w` and `h` (`.Fill`, `.Hug` or `.Fixed(pt)`), `gap`, `align`, `justify`, `pad`, the `min_*` and `max_*` sizes, and `style`. By default a box fills the width and hugs its content in height.
 
@@ -280,7 +280,10 @@ test "clicking Add counts up" {
   are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
 - The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
-- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.
+- On Linux there is no screen reader support and no horizontal scrolling. Wayland supports input
+  methods via `text-input-unstable-v3` on keyboard-enabled windows with a seat when the compositor
+  advertises `zwp_text_input_manager_v3`; X11, headless, and builds without Wayland headers have
+  none. Triangle edges are not antialiased.
 
 ## Further reading
 

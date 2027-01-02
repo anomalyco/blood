@@ -8,18 +8,9 @@
 #import <Cocoa/Cocoa.h>
 #include <limits.h>
 #include <math.h>
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include "ui_abi.h"
-
-typedef struct {
-    int32_t x;
-    int32_t y;
-    int32_t w;
-    int32_t h;
-} UiCursorRect;
-_Static_assert(sizeof(UiCursorRect) == 16, "UiCursorRect must have no padding");
 
 #define A11Y_MAX_PARENT_DEPTH 128u
 
@@ -96,7 +87,6 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, UiA11yElement *> *byId;
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *order;
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *roots;
-@property (nonatomic, strong) NSMutableSet<UiA11yElement *> *textFields;
 - (NSRect)viewFrameForElement:(UiA11yElement *)el;
 - (NSRect)screenFrameForElement:(UiA11yElement *)el;
 - (void)emitAction:(uint32_t)action nodeId:(uint64_t)nodeId;
@@ -312,7 +302,6 @@ static uint64_t next_update_seq(UiA11yStore *st) {
         _byId = [NSMutableDictionary dictionary];
         _order = [NSMutableArray array];
         _roots = [NSMutableArray array];
-        _textFields = [NSMutableSet set];
     }
     return self;
 }
@@ -417,115 +406,11 @@ static uint64_t next_update_seq(UiA11yStore *st) {
 
 struct UiMacA11y {
     // Retained UiA11yStore via CFBridgingRetain so no ARC strong pointers sit inside calloc memory.
-    void         *store_ref;
-    atomic_bool   cursor_override;
-    bool          cursor_scale_dirty;
-    UiCursorRect *cursor_rects;
-    size_t        cursor_rect_count;
-    size_t        cursor_rect_cap;
+    void *store_ref;
 };
 
 static inline UiA11yStore *store_of(UiMacA11y *a) {
     return (a && a->store_ref) ? (__bridge UiA11yStore *)a->store_ref : nil;
-}
-
-static inline int32_t clamp_round_pt(double v) {
-    if (!isfinite(v)) return 0;
-    if (v <= -1.0e9) return -1000000000;
-    if (v >= 1.0e9) return 1000000000;
-    return (int32_t)llround(v);
-}
-
-static bool quantize_cursor_rect(NSRect rect, NSRect visible, UiCursorRect *out) {
-    NSRect inter = NSIntersectionRect(rect, visible);
-    if (NSIsEmptyRect(inter)) return false;
-    double r_left = (double)inter.origin.x;
-    double r_top = (double)inter.origin.y;
-    double r_right = r_left + (double)inter.size.width;
-    double r_bottom = r_top + (double)inter.size.height;
-    if (!isfinite(r_left) || !isfinite(r_top) || !isfinite(r_right) || !isfinite(r_bottom)) return false;
-    int32_t q_left = clamp_round_pt(r_left);
-    int32_t q_top = clamp_round_pt(r_top);
-    int32_t q_right = clamp_round_pt(r_right);
-    int32_t q_bottom = clamp_round_pt(r_bottom);
-    if (q_right <= q_left || q_bottom <= q_top) return false;
-    out->x = q_left;
-    out->y = q_top;
-    out->w = q_right - q_left;
-    out->h = q_bottom - q_top;
-    return true;
-}
-
-static int cmp_cursor_rect(const void *pa, const void *pb) {
-    const UiCursorRect *ra = (const UiCursorRect *)pa;
-    const UiCursorRect *rb = (const UiCursorRect *)pb;
-    if (ra->y != rb->y) return ra->y < rb->y ? -1 : 1;
-    if (ra->x != rb->x) return ra->x < rb->x ? -1 : 1;
-    if (ra->h != rb->h) return ra->h < rb->h ? -1 : 1;
-    if (ra->w != rb->w) return ra->w < rb->w ? -1 : 1;
-    return 0;
-}
-
-// Recomputes the canonical quantized set of visible enabled text-field cursor rects in view
-// coordinates. Returns true when the set changed relative to the last stored snapshot.
-static bool store_cursor_rects(UiMacA11y *a, UiA11yStore *st, NSView *view, bool apply_to_view) {
-    NSUInteger max_n = st.textFields.count;
-    UiCursorRect stack_buf[16];
-    UiCursorRect *heap_buf = NULL;
-    UiCursorRect *buf = stack_buf;
-    if (max_n > 16u) {
-        if ((size_t)max_n > SIZE_MAX / sizeof(UiCursorRect)) return false;
-        heap_buf = malloc((size_t)max_n * sizeof(UiCursorRect));
-        if (!heap_buf) return false;
-        buf = heap_buf;
-    }
-    size_t count = 0u;
-    NSRect visible = view.visibleRect;
-    if (max_n > 0u && !NSIsEmptyRect(visible)) {
-        for (UiA11yElement *el in st.textFields) {
-            if (el.roleRaw != UI_A11Y_ROLE_TEXT_FIELD || !el.isAccessibilityEnabled) continue;
-            UiCursorRect q;
-            if (quantize_cursor_rect([st viewFrameForElement:el], visible, &q)) {
-                buf[count++] = q;
-            }
-        }
-    }
-    if (count > 1u) {
-        qsort(buf, count, sizeof(UiCursorRect), cmp_cursor_rect);
-        size_t uniq = 1u;
-        for (size_t i = 1u; i < count; i++) {
-            if (memcmp(&buf[uniq - 1u], &buf[i], sizeof(UiCursorRect)) != 0) {
-                buf[uniq++] = buf[i];
-            }
-        }
-        count = uniq;
-    }
-    bool changed = (count != a->cursor_rect_count) ||
-        (count > 0u && memcmp(buf, a->cursor_rects, count * sizeof(UiCursorRect)) != 0);
-    if (changed) {
-        if (count > a->cursor_rect_cap) {
-            UiCursorRect *grown = realloc(a->cursor_rects, count * sizeof(UiCursorRect));
-            if (grown) {
-                a->cursor_rects = grown;
-                a->cursor_rect_cap = count;
-            } else {
-                a->cursor_rect_count = 0u;
-            }
-        }
-        if (count <= a->cursor_rect_cap) {
-            if (count > 0u) memcpy(a->cursor_rects, buf, count * sizeof(UiCursorRect));
-            a->cursor_rect_count = count;
-        }
-    }
-    a->cursor_scale_dirty = false;
-    if (apply_to_view) {
-        for (size_t i = 0u; i < count; i++) {
-            NSRect r = NSMakeRect((CGFloat)buf[i].x, (CGFloat)buf[i].y, (CGFloat)buf[i].w, (CGFloat)buf[i].h);
-            [view addCursorRect:r cursor:NSCursor.IBeamCursor];
-        }
-    }
-    free(heap_buf);
-    return changed;
 }
 
 UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ctx) {
@@ -544,7 +429,6 @@ void ui_mac_a11y_set_ui_scale(UiMacA11y *a, float ui_scale) {
     if (!st || !isfinite(ui_scale) || !(ui_scale > 0.0f)) return;
     if (st.uiScale != ui_scale) {
         st.uiScale = ui_scale;
-        a->cursor_scale_dirty = true;
     }
 }
 
@@ -564,19 +448,11 @@ bool ui_mac_a11y_update(
         UiA11yElement *prev_focus_el = (prev_focus != 0uLL) ? st.byId[@(prev_focus)] : nil;
         bool structure_changed = false;
         bool bounds_changed = false;
-        bool field_bounds_changed = false;
-        bool ancestor_geometry_changed = false;
         NSMutableIndexSet *deleted = nil;
         for (uint64_t i = 0; i < removed_count; i++) {
             NSNumber *key = @(removed[i]);
             UiA11yElement *el = st.byId[key];
             if (el) {
-                if (el.roleRaw == UI_A11Y_ROLE_TEXT_FIELD) {
-                    field_bounds_changed = true;
-                    [st.textFields removeObject:el];
-                } else {
-                    ancestor_geometry_changed = true;
-                }
                 if (!deleted) deleted = [NSMutableIndexSet indexSet];
                 [deleted addIndex:el.orderIndex];
                 [el invalidateElement];
@@ -656,20 +532,6 @@ bool ui_mac_a11y_update(
                         [value_changed_els addObject:el];
                     }
                 }
-            }
-            bool was_field = !is_new && (el.roleRaw == UI_A11Y_ROLE_TEXT_FIELD);
-            bool is_field = (n->role == UI_A11Y_ROLE_TEXT_FIELD);
-            if (was_field || is_field) {
-                bool disabled_diff = !is_new && (((el.flagsRaw ^ n->flags) & UI_A11Y_FLAG_DISABLED) != 0u);
-                bool geom_diff = is_new || el.parentId != n->parent ||
-                    el.relX != n->x || el.relY != n->y || el.relW != n->w || el.relH != n->h;
-                if (was_field != is_field || disabled_diff || geom_diff) {
-                    field_bounds_changed = true;
-                }
-                if (is_field && !was_field) [st.textFields addObject:el];
-                else if (!is_field && was_field) [st.textFields removeObject:el];
-            } else if (is_new || el.parentId != n->parent || el.relX != n->x || el.relY != n->y) {
-                ancestor_geometry_changed = true;
             }
             el.parentId = n->parent;
             el.roleRaw = n->role;
@@ -757,15 +619,6 @@ bool ui_mac_a11y_update(
         }
 
         if (structure_changed) [st rebuildLinks];
-        if (!view || !view.window) {
-            a->cursor_rect_count = 0u;
-        } else if (!atomic_load_explicit(&a->cursor_override, memory_order_acquire) &&
-                   (field_bounds_changed || a->cursor_scale_dirty ||
-                    (ancestor_geometry_changed && st.textFields.count > 0u))) {
-            if (store_cursor_rects(a, st, view, false)) {
-                [view.window invalidateCursorRectsForView:view];
-            }
-        }
 
         uint64_t next_focus = st.focusId;
         if (focus_changed) {
@@ -822,31 +675,6 @@ bool ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, 
     return posted;
 }
 
-// Cursor rects follow the same committed bounds as accessibility hit testing.
-// No global NSCursor changes, even during a modal tracking loop.
-void ui_mac_a11y_reset_cursor_rects(UiMacA11y *a) {
-    UiA11yStore *st = store_of(a);
-    NSView *view = st.hostView;
-    if (!view || !view.window) return;
-    (void)store_cursor_rects(a, st, view, true);
-}
-
-void ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active) {
-    if (!a) return;
-    atomic_store_explicit(&a->cursor_override, active, memory_order_release);
-}
-
-void ui_mac_a11y_sync_cursor_rects(UiMacA11y *a) {
-    UiA11yStore *st = store_of(a);
-    if (!st) return;
-    NSView *view = st.hostView;
-    if (!view || !view.window) {
-        a->cursor_rect_count = 0u;
-        return;
-    }
-    (void)store_cursor_rects(a, st, view, false);
-}
-
 void *ui_mac_a11y_root_children(UiMacA11y *a) {
     UiA11yStore *st = store_of(a);
     if (!st) return NULL;
@@ -884,7 +712,6 @@ void ui_mac_a11y_detach(UiMacA11y *a) {
     st.hostView = nil;
     st.actionCb = NULL;
     st.actionCtx = NULL;
-    a->cursor_rect_count = 0u;
 }
 
 void ui_mac_a11y_destroy(UiMacA11y *a) {
@@ -899,12 +726,10 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
             for (UiA11yElement *el in st.order) {
                 [el invalidateElement];
             }
-            [st.textFields removeAllObjects];
             [st.roots removeAllObjects];
             [st.order removeAllObjects];
             [st.byId removeAllObjects];
         }
     }
-    free(a->cursor_rects);
     free(a);
 }
