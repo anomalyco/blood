@@ -442,13 +442,18 @@ if tree.find_first(0, "textarea") is .Some(textarea_id) {
   closes stay inside their HTML5 scope boundaries (`li`/`dt`/`dd` stop at special containers,
   table tags stop at their enclosing `table`/`tr`/section boundary), so nested tables stay nested
   and `li` directly inside `menu`/`nav`/`section`/`td` stays nested rather than escaping.
+  End tags other than `</template>` never close elements outside the nearest open `table`.
   Per-frame scope masks keep implied closing O(1) when no target is open and amortized O(1) per
   popped frame. Void elements follow the shared WHATWG §13.1.2 `HTML_VOID_TAGS` list.
-- `script` and `style` are raw text elements: their element node keeps content in `Node.text`
-  without markup parsing or entity decoding.
+- `script`, `style`, `iframe`, `xmp`, `noembed`, and `noframes` are raw text elements: their
+  element node keeps content in `Node.text` without markup parsing or entity decoding.
+- `plaintext` closes an open `p` in button scope and keeps all remaining input verbatim to EOF
+  in `Node.text`, including `</plaintext>`, a leading newline, CRLF, and NUL. A self-closing
+  `<plaintext/>` still closes an open `p` but, like other self-closing tags, has no content.
 - `title` and `textarea` are RCDATA elements: their element node keeps content in
   `Node.text`, decoded for character references but not parsed as child markup.
   `Tree.title()` returns the first title element's text in pre-order (including an empty title).
+- One newline right after `<pre>`, `<listing>`, or `<textarea>` is dropped, as in HTML5.
 - `template` and `noscript` are preserved as ordinary elements whose contents are parsed into
   child nodes. This keeps their text and markup queryable; it does not implement an HTML5
   template-contents fragment or the scripting-dependent raw-text mode for `noscript`.
@@ -469,9 +474,11 @@ if tree.find_first(0, "textarea") is .Some(textarea_id) {
 `ParseError` has `InputTooLarge { limit }`, `InvalidUtf8 { at }`, `NodeLimit { limit }`,
 `AttrLimit { limit }`, and `DepthLimit { limit }`. No other input is rejected; the tokenizer
 treats unknown markup as text. Raw/RCDATA end tags are matched case-insensitively at the first
-matching `</name` boundary when explicitly closed with `>` (there is no HTML5 script-data
-escaping state machine). Tag names end at ASCII whitespace, `/`, or `>`, preserving dots in
-custom names such as `<my-el.v2>`. Comments are ignored, including empty `<!---->`, abrupt
-`<!-->`/`<!--->`, and `--!>` closes; template/noscript tree shapes are simplified as described
-above. The parser is not an HTML sanitizer: attribute values, raw text, and tree shape are
-exposed as parsed, not sanitized.
+matching `</name` boundary when explicitly closed with `>`, except that `script` (whatever its
+`type`) tracks the WHATWG HTML5 script data escaped and double escaped states. Inside
+`<!-- <script>...</script> -->` the inner `</script>` is skipped, while `<!-- </script>` still
+closes. `<!-->`, `<!--->`, and `-->` leave these states, but `--!>` does not. Tag names end at
+ASCII whitespace, `/`, or `>`, preserving dots in custom names such as `<my-el.v2>`. Comments
+are ignored, including empty `<!---->`, abrupt `<!-->`/`<!--->`, and `--!>` closes;
+template/noscript tree shapes are simplified as described above. The parser is not an HTML
+sanitizer: attribute values, raw text, and tree shape are exposed as parsed, not sanitized.

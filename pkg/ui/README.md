@@ -128,7 +128,7 @@ v.col("list", ui.Box { gap: 4.0 }) { mut v =>
 | `v.list(key, box, at)` | as the visible window of a long virtual list |
 | `v.row_ix(i, box)`, `v.col_ix(i, box)` | like `row` and `col`, keyed by a loop index |
 | `v.vstack(gap)`, `v.hstack(gap)`, `v.zstack()` | like `col`, `row` and `stack`, with an automatic key. `hstack` centers its children vertically and `zstack` fills the height. |
-| `v.col_rev(key, rev, box)`, `v.row_rev(key, rev, box)` | like `col` and `row`, reusing the whole container from the last frame while `rev` is unchanged |
+| `v.col_rev(key, rev, box)`, `v.row_rev(key, rev, box)` | like `col` and `row`, reusing the whole container from the last or a recently omitted frame while `rev` is unchanged |
 
 `ui.Box` sets `w` and `h` (`.Fill`, `.Hug` or `.Fixed(pt)`), `gap`, `align`, `justify`, `pad`, the `min_*` and `max_*` sizes, and `style`. By default a box fills the width and hugs its content in height.
 
@@ -143,7 +143,7 @@ With `col_rev` and `row_rev`, change `rev` whenever anything inside changes, inc
 | `v.toggle(key, label, checked, on_toggle)` | an on/off button. `on_toggle` is a plain function; `v.toggle_on` takes a closure. |
 | `v.field(key, label, value, spec, send)` | a single-line text field. `spec` is a `ui.FieldSpec`, and `send` turns the new text into a message. |
 | `v.text_field(key, label, field, spec, send)` | a text field that keeps a `ui.TextField` with undo and selection. `send` gets a `ui.FieldChange`. |
-| `v.editor(key, label, doc, owner, spec, send)` | a multi-line editor over a `ui.SharedDocument`. `spec` defaults to `ui.EditorSpec {}`; `Scene.input` (keys, `Enter`/`Shift+Enter`, `.Select` caret moves, clipboard, and injected `Preedit`/`Commit`) and focused `Scene.edit_field` (requiring `basis == .Some(doc.rev())`) deliver a `ui.EditorChange` to `send` for `doc.apply_change`. Focused editable panes paint 2D caret, selection, and wrapped IME preedit marks, publish `ImeCursor` for IME-capable native shells (macOS and Windows; default Linux and X11 return `0`), and scroll vertically to the caret (seeded from `pane.scroll_y` on focus, within retained editor caps), plus 2D `Up`/`Down` (with sticky goal-`x`) and 2D pointer selection (click, `Shift`-click, drag, line-clamped double-click, and logical-line `[lo, hi)` triple-click excluding trailing `\n`/`\r\n`, dispatching `.Select` on selection-changing pointer presses and drag moves). Committed-line paint and hit-testing/navigation share bounded cached monotonic LTR `GlyphStop`s (via `FieldStopHost.offsets` / 128 B-chunked `bidi_offsets_text`), with a shared uniform grapheme-cluster fallback for RTL/bidi, over-cap, and unmeasured lines (active preedit splices keep `text_line`). Per-line bidi/RTL stops, `PageUp`/`PageDown`, and internal wheel scrolling are not yet wired. |
+| `v.editor(key, label, doc, owner, spec, send)` | a multi-line editor over a `ui.SharedDocument`. `spec` defaults to `ui.EditorSpec {}`; `Scene.input` (keys, `Enter`/`Shift+Enter`, `.Select` caret moves, clipboard, and injected `Preedit`/`Commit`) and focused `Scene.edit_field` (requiring `basis == .Some(doc.rev())`) deliver a `ui.EditorChange` to `send` for `doc.apply_change`. Focused editable panes paint 2D caret, selection, and wrapped IME preedit marks, publish `ImeCursor` for IME-capable native shells (macOS, Windows, and keyboard-enabled Wayland windows with a seat and a compositor advertising `zwp_text_input_manager_v3`; X11, headless, and builds without Wayland headers return `0`), and scroll vertically to the caret (seeded from `pane.scroll_y` on focus, within retained editor caps), plus 2D `Up`/`Down` (with sticky goal-`x`) and 2D pointer selection (click, `Shift`-click, drag, line-clamped double-click, and logical-line `[lo, hi)` triple-click excluding trailing `\n`/`\r\n`, dispatching `.Select` on selection-changing pointer presses and drag moves). Committed-line paint and hit-testing/navigation share bounded cached monotonic LTR `GlyphStop`s (via `FieldStopHost.offsets` / 128 B-chunked `bidi_offsets_text`), with a shared uniform grapheme-cluster fallback for RTL/bidi, over-cap, and unmeasured lines (active preedit splices keep `text_line`). Per-line bidi/RTL stops, `PageUp`/`PageDown`, and internal wheel scrolling are not yet wired. |
 | `v.image(key, size, image)`, `v.icon(key, name, size, spec)` | an image or an icon |
 | `v.canvas(key, size, paint)` | vector strokes and shapes from a paint function |
 | `v.rect(key, box)` | an empty styled box |
@@ -280,7 +280,10 @@ test "clicking Add counts up" {
   are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
 - The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
-- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.
+- On Linux there is no screen reader support and no horizontal scrolling. Wayland supports input
+  methods via `text-input-unstable-v3` on keyboard-enabled windows with a seat when the compositor
+  advertises `zwp_text_input_manager_v3`; X11, headless, and builds without Wayland headers have
+  none. Triangle edges are not antialiased.
 
 ## Further reading
 

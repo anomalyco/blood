@@ -52,27 +52,33 @@ priv struct SkippedManifestPin {
     priv from: str
 }
 
-@derive(Copy, Eq)
-priv enum ReleaseStop { Bridge, Replace }
-
 /// Metadata echoed in `blood rewrite --to` summaries (text and `--json`).
 priv struct ReleaseSummaryMeta {
     priv from: str
     priv to: str
     priv requested_to: Option<str>
-    priv stop_reason: Option<ReleaseStop> = .None
     priv migrations: Vec<str>
+}
+
+/// One in-memory execution segment for `blood rewrite --to`: either a composed run of adjacent
+/// non-`.Replace` steps or a single isolated `.Replace` step (keeping its `.Note` `old_sig`s).
+priv struct ReleaseSegment {
+    priv label: str
+    priv migration: blood.rewrite.Migration
+    priv passes: Vec<blood.rewrite.Pass>
+    priv allow_absent_std_dest: bool
 }
 
 /// Prepared execution plan for one `blood rewrite --to` invocation.
 priv struct ReleaseRewritePlan {
     priv meta: ReleaseSummaryMeta
-    priv label: str
-    priv migration: blood.rewrite.Migration
+    priv segments: Vec<ReleaseSegment>
+    /// Deduplicated union of all segment `passes` in first-seen order (used for `strip-priv`
+    /// rejection, up-front manifest passes, and fallback syntax-only passes).
     priv passes: Vec<blood.rewrite.Pass>
     priv pin_plan: Option<ManifestPinPlan>
     priv pin_skipped_for_in: Option<SkippedManifestPin>
-    priv allow_absent_std_dest: bool
+    priv deferred: Vec<blood.rewrite.Migration> = []
 }
 
 priv enum DirProbe {
@@ -555,15 +561,53 @@ priv fn compose_release_migrations(
     .Ok((blood.rewrite.Migration { schema_version: 1, to: .Some(to_text.clone()), rules }, passes))
 }
 
+/// Active `(from, eff_to]` release migrations plus best-effort deferred `(eff_to, cur_sv]`
+/// migrations used solely to overlay later-retired external symbols during staging.
+priv struct LoadedReleaseRange {
+    priv steps: Vec<blood.rewrite.Migration>
+    priv leaves: Vec<str>
+    priv eff_to: str
+    priv eff_to_sv: blood.drive_core.LockSemver
+    priv requested_to: Option<str>
+    priv deferred: Vec<blood.rewrite.Migration> = []
+}
+
+/// Append ascending deferred migrations from `rows`, stopping on the first unreadable, over-budget,
+/// or internally conflicting step so invalid future files never abort an earlier leg.
+priv fn append_deferred_migrations(
+    dir: blood.host.StageDir,
+    dir_label: str,
+    ownership: blood.host.StageDir.Ownership,
+    move rows: Vec<BundledMigrationRow>,
+    max_bytes: u64,
+    mut out: Vec<blood.rewrite.Migration>,
+) needs { std.sys.Fs } {
+    let remaining = max_bytes
+    for row in move rows {
+        if out.len() >= MAX_BUNDLED_MIGRATIONS || remaining == 0 { break }
+        let display = "$dir_label/${row.leaf}"
+        let .Ok(loaded) = load_release_migration_row(
+            dir, dir_label, ownership, row, max_bytes, remaining, .Runtime,
+        ) else { break }
+        let LoadedMigrationRow { migration, bytes_read, .. } = move loaded
+        if bytes_read > remaining || collect_step_renames(migration, display) is .Err { break }
+        remaining -= bytes_read
+        out.push(move migration)
+    }
+}
+
 priv fn load_release_range(
     from_sv: blood.drive_core.LockSemver,
     req_to: str,
     req_to_sv: blood.drive_core.LockSemver,
     opts: RewriteOptions,
     exe_path: Option<str>,
-) -> Result<(Vec<blood.rewrite.Migration>, Vec<str>, str, blood.drive_core.LockSemver, Option<str>), (str, str)> needs { std.sys.Fs } {
+    cur_sv: Option<blood.drive_core.LockSemver> = .None,
+) -> Result<LoadedReleaseRange, (str, str)> needs { std.sys.Fs } {
     match move open_bundled_migrations_dir(opts.migrations_dir_override, exe_path) {
-        .Ok((dir, dir_label, ownership)) => load_release_range_in(move dir, dir_label, ownership, from_sv, req_to, req_to_sv, opts)
+        .Ok((dir, dir_label, ownership)) => load_release_range_in(
+            move dir, dir_label, ownership, from_sv, req_to, req_to_sv, opts, cur_sv,
+        )
         .Err(err) => .Err(err)
     }
 }
@@ -576,18 +620,25 @@ priv fn load_release_range_in(
     req_to: str,
     req_to_sv: blood.drive_core.LockSemver,
     opts: RewriteOptions,
-) -> Result<(Vec<blood.rewrite.Migration>, Vec<str>, str, blood.drive_core.LockSemver, Option<str>), (str, str)> needs { std.sys.Fs } {
+    cur_sv: Option<blood.drive_core.LockSemver>,
+) -> Result<LoadedReleaseRange, (str, str)> needs { std.sys.Fs } {
     defer blood.host.StageDir.close(move dir)
     let all_rows = match list_bundled_migrations(dir, dir_label) {
         .Ok(rows) => rows
         .Err(err) => return .Err(err)
     }
     let selected: Vec<BundledMigrationRow> = []
+    let after_req: Vec<BundledMigrationRow> = []
     for row in move all_rows {
         if blood.drive_core.lock_later(row.version, from_sv)
             && !blood.drive_core.lock_later(row.version, req_to_sv)
         {
             selected.push(move row)
+        } else if cur_sv is .Some(csv)
+            && blood.drive_core.lock_later(row.version, req_to_sv)
+            && !blood.drive_core.lock_later(row.version, csv)
+        {
+            after_req.push(move row)
         }
     }
     if selected.len() > MAX_BUNDLED_MIGRATIONS {
@@ -600,13 +651,20 @@ priv fn load_release_range_in(
     let leaves: Vec<str> = Vec.with_capacity(selected.len())
     let eff_to = req_to.clone()
     let eff_to_sv = req_to_sv.clone()
-    let prev_to = ""
-    let prev_to_sv = from_sv.clone()
     let requested_to: Option<str> = .None
-    let total = selected.len()
-    let seen: u64 = 0
+    let stopped = false
+    let active_needs_overlay = false
+    let deferred: Vec<blood.rewrite.Migration> = []
+    let deferred_rows: Vec<BundledMigrationRow> = []
     for row in move selected {
-        seen += 1
+        if stopped {
+            if cur_sv is .Some(csv) && active_needs_overlay
+                && !blood.drive_core.lock_later(row.version, csv)
+            {
+                deferred_rows.push(move row)
+            }
+            continue
+        }
         let loaded = match load_release_migration_row(
             dir, dir_label, ownership, row, opts.max_file_bytes, opts.max_file_bytes, .Runtime,
         ) {
@@ -615,31 +673,85 @@ priv fn load_release_range_in(
         }
         let LoadedMigrationRow { migration: mig, leaves: row_leaves, .. } = move loaded
         let BundledMigrationRow { leaf: _, version_text, version, source: _ } = row
-        if steps.len() > 0 && needs_replace(mig) {
-            eff_to = prev_to
-            eff_to_sv = prev_to_sv
-            requested_to = .Some(req_to.clone())
-            break
-        }
-        let stop_here = (mig.bridge && blood.drive_core.lock_later(req_to_sv, version))
-            || (needs_replace(mig) && seen < total)
+        let stop_here = mig.bridge && blood.drive_core.lock_later(req_to_sv, version)
+        if has_rename_or_note(mig) { active_needs_overlay = true }
         for lf in move row_leaves { leaves.push(move lf) }
         steps.push(move mig)
         if stop_here {
             eff_to = version_text
             eff_to_sv = version
             requested_to = .Some(req_to.clone())
-            break
+            stopped = true
+            continue
         }
-        prev_to = version_text
-        prev_to_sv = version
     }
-    .Ok((steps, leaves, eff_to, eff_to_sv, requested_to))
+    if cur_sv is .Some(csv)
+        && active_needs_overlay
+        && blood.drive_core.lock_later(csv, eff_to_sv)
+    {
+        if after_req.len() > 0 { deferred_rows.append_move(move after_req) }
+        if deferred_rows.len() > 0 {
+            append_deferred_migrations(
+                dir, dir_label, ownership, move deferred_rows,
+                opts.max_file_bytes, mut deferred,
+            )
+        }
+    }
+    .Ok(LoadedReleaseRange { steps, leaves, eff_to, eff_to_sv, requested_to, deferred })
 }
 
-/// Resolve `from`, load and compose bundled `to-*.blood` files in `(from, req_to]` (stopping at
-/// the first `bridge: true` release below `req_to`, and isolating any `.Replace` step), and
-/// preflight any `toolchain:` pin update.
+/// Partition ascending release `steps` into ordered segments: contiguous non-`.Replace` runs are
+/// composed via `compose_release_migrations`, while each `.Replace` step stays its own single-step
+/// segment so its `.Replace` rules and `.Note` `old_sig` stubs execute sequentially in memory.
+priv fn compose_release_segments(
+    steps: [blood.rewrite.Migration],
+    from_text: str,
+    from_sv: blood.drive_core.LockSemver,
+    eff_to: str,
+    eff_to_sv: blood.drive_core.LockSemver,
+    cur_sv: blood.drive_core.LockSemver,
+) -> Result<(Vec<ReleaseSegment>, Vec<blood.rewrite.Pass>), (str, str, u8)> {
+    let segments: Vec<ReleaseSegment> = []
+    let all_passes: Vec<blood.rewrite.Pass> = []
+    let final_allow_absent = blood.drive_core.lock_later(cur_sv, eff_to_sv)
+    let seg_start: u64 = 0
+    let seg_from = from_text.clone()
+    for si in 0..steps.len() {
+        let is_last = si + 1 == steps.len()
+        let end_seg = is_last || needs_replace(steps[si]) || needs_replace(steps[si + 1])
+        if !end_seg { continue }
+        let seg_to = if is_last {
+            eff_to.clone()
+        } else {
+            steps[si].to.clone() ?? eff_to.clone()
+        }
+        let (migration, seg_passes) = match compose_release_migrations(
+            steps[seg_start..si + 1], from_sv, seg_to,
+        ) {
+            .Ok(pair) => pair
+            .Err(msg) => return .Err(("invalid_migration", msg, 2))
+        }
+        for p in seg_passes {
+            if !all_passes.contains(p) { all_passes.push(p) }
+        }
+        // Earlier segments end strictly below `eff_to <= cur_sv`, so their `std` rename targets
+        // may already have been renamed or removed by a later release in the range.
+        let allow_absent_std_dest = !is_last || final_allow_absent
+        segments.push(ReleaseSegment {
+            label: "$seg_from -> $seg_to",
+            migration,
+            passes: seg_passes,
+            allow_absent_std_dest,
+        })
+        seg_from = seg_to
+        seg_start = si + 1
+    }
+    .Ok((segments, all_passes))
+}
+
+/// Resolve `from`, load and segment shipped `to-*.blood` files in `(from, req_to]` (stopping only
+/// at the first `bridge: true` release below `req_to`, keeping each `.Replace` step in its own
+/// sequential segment), and preflight any `toolchain:` pin update.
 priv fn prepare_release_rewrite(
     mut disk: blood.drive_core.Disk,
     root: str,
@@ -701,26 +813,33 @@ priv fn prepare_release_rewrite(
     if blood.drive_core.lock_later(from_sv, req_to_sv) {
         return .Err(("usage", "cannot rewrite backwards from $from_text to $req_to", 2))
     }
-    let (steps, leaves, eff_to, eff_to_sv, requested_to) = if blood.drive_core.lock_later(req_to_sv, from_sv) {
+    let range = if blood.drive_core.lock_later(req_to_sv, from_sv) {
         let exe_path: Option<str> = if opts.migrations_dir_override is .Some { .None } else { blood.drive_core.self_image_path() }
-        match (provide { std.sys.SystemFs } { load_release_range(from_sv, req_to, req_to_sv, opts, exe_path) }) {
+        match (provide { std.sys.SystemFs } {
+            load_release_range(from_sv, req_to, req_to_sv, opts, exe_path, .Some(cur_sv.clone()))
+        }) {
             .Ok(res) => res
             .Err((kind, msg)) => return .Err((kind, msg, 2))
         }
     } else {
-        let empty_steps: Vec<blood.rewrite.Migration> = []
-        let empty_leaves: Vec<str> = []
-        let no_req: Option<str> = .None
-        (empty_steps, empty_leaves, req_to.clone(), req_to_sv.clone(), no_req)
+        LoadedReleaseRange {
+            steps: [], leaves: [], eff_to: req_to.clone(), eff_to_sv: req_to_sv.clone(),
+            requested_to: .None,
+        }
     }
-    let stop_reason: Option<ReleaseStop> = match requested_to {
-        .Some(_) if steps.len() > 0 => if steps[steps.len() - 1].bridge { .Some(.Bridge) } else { .Some(.Replace) }
-        _ => .None
-    }
-    let (migration, passes) = match compose_release_migrations(steps.view_of(), from_sv, eff_to) {
+    let LoadedReleaseRange {
+        steps, leaves, eff_to, eff_to_sv, requested_to, deferred: raw_deferred,
+    } = move range
+    let (segments, passes) = match compose_release_segments(
+        steps.view_of(), from_text, from_sv, eff_to, eff_to_sv, cur_sv,
+    ) {
         .Ok(pair) => pair
-        .Err(msg) => return .Err(("invalid_migration", msg, 2))
+        .Err(err) => return .Err(err)
     }
+    let any_rename = for seg in segments {
+        if has_rename_or_note(seg.migration) { break true }
+    } else { false }
+    let deferred: Vec<blood.rewrite.Migration> = if any_rename { move raw_deferred } else { [] }
     let pin_plan: Option<ManifestPinPlan> = .None
     let pin_skipped_for_in: Option<SkippedManifestPin> = .None
     if manifest_pin is .Some(pin) {
@@ -735,12 +854,9 @@ priv fn prepare_release_rewrite(
                 })
             } else {
                 if !blood.drive_core.pkg_toolchain_version_ok(eff_to) {
-                    let kind_label = if stop_reason is .Some(.Replace) { "prerelease `.Replace` stop" } else { "prerelease bridge" }
-                    return .Err((
-                        "invalid_migration",
-                        "cannot update `toolchain` pin in `$manifest_rel` to $kind_label version `$eff_to`",
-                        2,
-                    ))
+                    let head = "cannot update `toolchain` pin in `$manifest_rel`"
+                    let msg = "$head to prerelease bridge version `$eff_to`"
+                    return .Err(("invalid_migration", msg, 2))
                 }
                 try { blood.drive_core.toolchain_check_pin(eff_to)? } catch {
                     blood.drive_core.ToolchainPinError { message } => return .Err((
@@ -782,16 +898,13 @@ priv fn prepare_release_rewrite(
             }
         }
     }
-    let allow_absent_std_dest = blood.drive_core.lock_later(cur_sv, eff_to_sv)
-    let label = "$from_text -> $eff_to"
     .Ok(ReleaseRewritePlan {
-        meta: ReleaseSummaryMeta { from: from_text, to: eff_to, requested_to, stop_reason, migrations: leaves },
-        label,
-        migration,
+        meta: ReleaseSummaryMeta { from: from_text, to: eff_to, requested_to, migrations: leaves },
+        segments,
         passes,
         pin_plan,
         pin_skipped_for_in,
-        allow_absent_std_dest,
+        deferred,
     })
 }
 

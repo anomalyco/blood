@@ -49,7 +49,7 @@ bin=$work/bin/$tool
 log=$work/logs/build.log
 printf '  build      %-22s ' macos-arm64
 rt_load "$work/db" "$log" macos-arm64
-"$blood" --db "$db" build --target arm64-apple-darwin "$entry" -o "$bin" \
+BLOOD_LINKER=system "$blood" --db "$db" build --target arm64-apple-darwin "$entry" -o "$bin" \
     >> "$log" 2>&1 || {
     printf 'FAILED\n'
     tail -n 20 "$log" >&2

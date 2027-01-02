@@ -132,11 +132,13 @@ priv fn remove_retired_slot(slot: PackSlot, dir: str) needs { std.sys.Fs } {
             let _ = try std.sys.Fs.remove(pack_path(dir, file, tail))
         }
     }
+    std.sys.Fs.remove("$dir/memo.tmp") ?? ()
     let _ = try std.sys.Fs.remove("$dir/base.ref")
     remove_std_packs(dir)
 }
 
-/// Best-effort unlink of every pack file in both `Main` and `Spare` slots under `dir`:
+/// Best-effort unlink of every pack file and leftover `memo.tmp` in both `Main` and `Spare`
+/// slots under `dir`:
 /// `memo.{pack,a,b}`, `intern.{pack,a,b}`, `base.ref`, and `std/{memo,intern}.pack` (under both
 /// `$dir/std` and `$dir/spare/std`). Caller must hold exclusive `$dir/cache.lock` and have already
 /// removed any seal (`HEAD` / `selection.index`). Never uses `remove_all`, skips symlinked `dir`,
@@ -715,18 +717,31 @@ priv fn vec_scratch_release(mut out: Vec<u8>, peak: u64) {
     if big { out = [] }
 }
 
-/// Decompresses `raw` into `out` reusing `scratch`, enforcing `plain_len <= QUERY_UNPACK_LIMIT`
-/// and exact expanded byte count. Resets/shrinks `scratch` and `out` on error or oversized blocks.
-priv fn zstd_decode_reused(
-    raw: [u8], plain_len: u64, mut scratch: std.compress.zstd.DecompressScratch, mut out: Vec<u8>,
+/// Shared checked decoder for compressed pack spans: enforces `0 < plain_len <= QUERY_UNPACK_LIMIT`
+/// and exact expanded byte count, shrinks oversized zstd scratch, and releases oversized `out`
+/// scratch on every error path.
+priv fn pack_decode_reused(
+    raw: [u8], plain_len: u64, codec: MemoCodec,
+    mut scratch: std.compress.zstd.DecompressScratch, mut out: Vec<u8>,
 ) fails { CacheFault } {
     out.clear()
     if plain_len == 0 || plain_len > QUERY_UNPACK_LIMIT {
         vec_scratch_release(mut out, plain_len)
         fail CacheFault.Damaged
     }
-    let decoded = (try std.compress.zstd.decompress_with_scratch_into(raw, plain_len, mut scratch, mut out)).ok()
-    zstd_scratch_maybe_shrink(mut scratch, raw.len, plain_len)
+    let decoded = match codec {
+        .Zstd => {
+            let got = (try std.compress.zstd.decompress_with_scratch_into(raw, plain_len, mut scratch, mut out)).ok()
+            zstd_scratch_maybe_shrink(mut scratch, raw.len(), plain_len)
+            got
+        }
+        .Lz4 => if raw.len() < MEMO_LZ4_MAGIC_LEN {
+            Option<u64>.None
+        } else {
+            let body = raw[MEMO_LZ4_MAGIC_LEN..raw.len()]
+            (try lz4.decompress_block_into(body, plain_len, mut out)).ok()
+        }
+    }
     let .Some(n) = decoded else {
         vec_scratch_release(mut out, plain_len)
         fail CacheFault.Damaged
@@ -735,6 +750,25 @@ priv fn zstd_decode_reused(
         vec_scratch_release(mut out, plain_len)
         fail CacheFault.Damaged
     }
+}
+
+/// Decompresses an RFC 8878 zstd frame `raw` into `out` reusing `scratch`, enforcing
+/// `0 < plain_len <= QUERY_UNPACK_LIMIT` and exact expanded byte count.
+priv fn zstd_decode_reused(
+    raw: [u8], plain_len: u64, mut scratch: std.compress.zstd.DecompressScratch, mut out: Vec<u8>,
+) fails { CacheFault } {
+    pack_decode_reused(raw, plain_len, .Zstd, mut scratch, mut out)?
+}
+
+/// Decompresses one `memo.pack` span (`b"LZ4!"`-prefixed raw LZ4 block or RFC 8878 zstd frame)
+/// into `out`, enforcing `0 < plain_len <= QUERY_UNPACK_LIMIT`, exact expanded byte count, and
+/// full input consumption (via `lz4.decompress_block_into`'s bounded incremental growth and exact
+/// end-of-block check). `intern.pack` and close snapshots stay on `zstd_decode_reused` directly.
+priv fn memo_decode_reused(
+    raw: [u8], plain_len: u64, mut scratch: std.compress.zstd.DecompressScratch, mut out: Vec<u8>,
+) fails { CacheFault } {
+    let codec: MemoCodec = if memo_has_lz4_magic(raw) { .Lz4 } else { .Zstd }
+    pack_decode_reused(raw, plain_len, codec, mut scratch, mut out)?
 }
 
 priv fn read_span_from_map(
@@ -778,7 +812,7 @@ priv fn read_span_from_map_into(
     defer pack_scratch_release(mut raw)
     read_raw_span_from_map_into(m, span, origin, mut raw)?
     if span.plain == 0 { out.push_bytes(raw.view_of()); return }
-    zstd_decode_reused(raw.view_of(), span.plain.to_u64(), mut scratch, mut out)?
+    memo_decode_reused(raw.view_of(), span.plain.to_u64(), mut scratch, mut out)?
 }
 
 priv fn cache_ensure_memo_base(
@@ -799,6 +833,7 @@ priv fn cache_ensure_memo_base(
     if pack_map_is_open(cache.maps.base) && cache.maps.base.path == path && pack_id_matches(cache.maps.base.id, expect) {
         return
     }
+    cache.packs_pinned = false
     pack_map_close(mut cache.maps.base)
     if image.prefix is .Some(_) && cache.std_proof_lease < 0i32 {
         cache.std_proof_lease = std_proof_lease_acquire(cache.std_proof_dir)?
@@ -816,8 +851,20 @@ priv fn cache_ensure_memo_tail(
     if pack_map_is_open(cache.maps.tail) && cache.maps.tail.path == path && pack_id_matches(cache.maps.tail.id, expect) {
         return
     }
+    cache.packs_pinned = false
     pack_map_close(mut cache.maps.tail)
     cache.maps.tail = pack_map_open(path, expect)?
+}
+
+/// Open `image`'s base (and optional tail) memo packs; `true` only when all are OS-mapped.
+priv fn cache_pin_memo_packs(
+    mut cache: Cache, image: Image,
+) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    cache_ensure_memo_base(mut cache, image)?
+    if !(cache.maps.base.backing is .Mapped { .. }) { return false }
+    if image.tail is .None { return true }
+    cache_ensure_memo_tail(mut cache, image)?
+    cache.maps.tail.backing is .Mapped { .. }
 }
 
 priv fn cache_read_base(
@@ -975,7 +1022,7 @@ priv fn proof_parent_rewrite(cache: Cache, request: QueryRequest) -> bool {
 /// Append keeps all block addresses. Fold starts again above the base
 /// blocks. A new base has no predecessor and relocates every live answer.
 priv fn plan_writer(
-    cache: Cache, request: QueryRequest, borrow_layer: bool,
+    cache: Cache, request: QueryRequest, borrow_layer: bool, codec: MemoCodec,
 ) -> Writer fails { CacheFault } {
     // A borrowed foreign image lives in another cache directory: fold above its
     // shared std prefix (referencing caller-supplied std_proof_dir) or mount its immutable base
@@ -998,7 +1045,7 @@ priv fn plan_writer(
     }
     let dir = slot.dir(request.cache_dir)
     let w = Writer {
-        selection: request.index is .Selection, kind, slot, dir,
+        selection: request.index is .Selection, kind, codec, slot, dir,
         anchor_mode: if kind is .Base { .Record } else { .Splice { limit: 0 } },
         frozen: cache.image, frozen_dir: cache.pack_dir.clone(),
         frozen_std_dir: cache.std_proof_dir.clone(),
@@ -1122,12 +1169,25 @@ priv fn verify_ordinals(
     if ix.prefix != len || ix.digest != digest { fail CacheFault.Stale }
 }
 
+/// Best-effort unlink of any leftover `memo.tmp` in `Main` and `Spare` under `cache_dir`.
+/// Caller must hold exclusive `$cache_dir/cache.lock`. Skips symlinked `cache_dir` and `spare`
+/// directories and unlinks a symlinked `memo.tmp` entry without following its target.
+priv fn remove_stale_memo_tmp(cache_dir: str) needs { std.sys.Fs } {
+    if !(is_real_dir_if_present(cache_dir) ?? false) { return }
+    std.sys.Fs.remove("$cache_dir/memo.tmp") ?? ()
+    let spare = PackSlot.Spare.dir(cache_dir)
+    if is_real_dir_if_present(spare) ?? false {
+        std.sys.Fs.remove("$spare/memo.tmp") ?? ()
+    }
+}
+
 /// Only the publisher takes a lock. Recheck the exact parent *under* it,
 /// including for a writer replacing a missing or incompatible base. Readers
 /// use the sealed prefix; after replacement every fault-in checks its digest.
 priv fn install_log(
     mut cache: Cache, request: QueryRequest, current: blood_core.PublishFence,
-    mut wave: Wave, mut moved: Vec<Relocation>,
+    mut wave: Wave, mut moved: Vec<Relocation>, codec: MemoCodec = .Lz4,
+    pack_pin: InstallPin = .Lazy,
 ) needs { std.sys.Fs } fails { CacheFault } {
     defer cache_clear_anchor_pages(mut cache)
     if cache.pin.fence != current || cache.read_only || cache.mode is .Cold { fail CacheFault.Stale }
@@ -1147,6 +1207,7 @@ priv fn install_log(
         .Err(fault) => fail fault
     }
     if live != cache.opened { fail CacheFault.Stale }
+    remove_stale_memo_tmp(request.cache_dir)
     let had_runs = cache.graph.runs.len() != 0
     let had_base_map = pack_map_is_open(cache.maps.base) || cache.borrow_base_dir.len != 0
     let had_tail_map = pack_map_is_open(cache.maps.tail)
@@ -1170,8 +1231,10 @@ priv fn install_log(
         cache.parent = .Some(seal)
         cache.certified.clear()
         cache.dirty.clear()
+        if pack_pin is .ForDemote { pin_installed_packs(mut cache, old) }
         return
     }
+    cache.packs_pinned = false
     canonical_install(mut cache, wave, request.workers)
     let borrow_plan: Option<(str, str)> = if cache.foreign {
         match cache.image {
@@ -1186,7 +1249,7 @@ priv fn install_log(
         }
     } else { .None }
     let rewrite = proof_parent_rewrite(cache, request)
-    let w = plan_writer(cache, request, borrow_plan is .Some(_))?
+    let w = plan_writer(cache, request, borrow_plan is .Some(_), codec)?
     let was_foreign = cache.foreign
     let was_seeded = cache.seed is .Some(_)
     let rotate = w.kind is .Base || rewrite || was_seeded || was_foreign
@@ -1244,6 +1307,16 @@ priv fn install_log(
     if fresh { let _ = try std.sys.Fs.remove(path) }
     let how: std.sys.OpenHow = if fresh { .CreateNew } else { .WriteOnlyNoFollow }
     let fd = std.sys.Fs.open(path, how) ?? fail CacheFault.Storage
+    let promoted = false
+    errdefer {
+        if fresh {
+            if promoted {
+                std.sys.Fs.remove(dest) ?? ()
+            } else {
+                std.sys.Fs.remove(path) ?? ()
+            }
+        }
+    }
     let staged = try {
         if !fresh { verify_single_link_pack_fd(fd, dest)? }
         write_run_lent(fd, mut w, mut cache, mut wave, mut moved)?
@@ -1315,7 +1388,10 @@ priv fn install_log(
             if next.size < prior { fail CacheFault.Invariant }
             cache.stats.work.staged_ordinal_bytes += next.size - prior
         }
-        if fresh { std.sys.Fs.rename(path, dest) ?? fail CacheFault.Storage }
+        if fresh {
+            std.sys.Fs.rename(path, dest) ?? fail CacheFault.Storage
+            promoted = true
+        }
         let base = if w.kind is .Base { w.end } else { w.origin }
         let base_root = if w.kind is .Base { root } else { (cache.image ?? fail CacheFault.Invariant).base_root }
         let prefix_mask: Option<Span> = if prefix is .Some(_) { w.prefix_mask } else { .None }
@@ -1407,4 +1483,5 @@ priv fn install_log(
     ) {
         remove_std_packs(cache.pack_dir)
     }
+    if pack_pin is .ForDemote { pin_installed_packs(mut cache, image) }
 }

@@ -51,7 +51,7 @@ done
 printf 'Workspace { members: [%s] }\n' "$ws_list" > "$src/workspace.blood"
 (
     cd "$src"
-    env -u BLOOD_CPU -u BLOOD_NO_RELR -u BLOOD_NATIVE_TARGET BLOOD_STD_STORE=0 \
+    env -u BLOOD_CPU -u BLOOD_LINKER -u BLOOD_NO_RELR -u BLOOD_NATIVE_TARGET BLOOD_STD_STORE=0 \
         "$blood" --db "$db" build --dev bdev.main -o "$out"
 )
 chmod 0755 "$out"
