@@ -248,6 +248,7 @@ provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
 | [`compiler/`](compiler/) | Self-hosting compiler |
 | [`bench/`](bench/README.md) | Benchmarks |
 | [`skills/blood/`](skills/blood/SKILL.md) | Instructions for coding agents |
+| [`docs/brand/`](docs/brand/README.md) | Logos, icons and press copy |
 
 ## Issues and license
 
