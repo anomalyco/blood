@@ -204,7 +204,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
 
 ### Policy and request guards
 
-`http.Policy` wraps a handler in one fixed, capability-free order: CORS preflight short-circuit, buffered `max_body` check (`413`), handler execution, then CORS, `Policy.SecurityHeaders` (skipped on `101`), and validated `request_id_header` echo (`1..=128` visible ASCII bytes, `0x21..=0x7E`; handler-set headers win). Call `policy.validate()?` at startup so invalid header config fails loudly instead of being skipped in `Policy.run`. Unlike `http.RoutePolicy`, `Policy.max_body` checks already-buffered bytes; use `Config.max_body`, `BodyPlan`, or `RoutePolicy.max_body` to reject before reading off the wire.
+`http.Policy` wraps a handler in one fixed, capability-free order: CORS preflight short-circuit, buffered `max_body` check (`413`), handler execution, optional `json_errors` rewriting and `Policy.Compress` (`Accept-Encoding` negotiation for `zstd`/`gzip`/`deflate`), then CORS, `Policy.SecurityHeaders` (skipped on `101`), and validated `request_id_header` echo (`1..=128` visible ASCII bytes, `0x21..=0x7E`; handler-set headers win). Call `policy.validate()?` at startup so invalid header config fails loudly instead of being skipped in `Policy.run`. Unlike `http.RoutePolicy`, `Policy.max_body` checks already-buffered bytes; use `Config.max_body`, `BodyPlan`, or `RoutePolicy.max_body` to reject before reading off the wire.
 
 ```blood
 pub fn serve_notes() fails { std.sys.IoError, http.RouteConflict, http.InvalidHeader } {
