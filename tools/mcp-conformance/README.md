@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > **Blood's cryptography and TLS (`pkg/tls`, `pkg/mcp/oauth`) are EARLY PRE-ALPHA and UNAUDITED.
-> Do not use them in production.** This harness wires `tls.Unaudited` and enables cleartext
+> Do not use them in production.** This harness wires `tls.Unaudited` and `crypto.Unaudited` and enables cleartext
 > loopback HTTP strictly for local conformance runs.
 
 Standalone pure-Blood server and client harness (`mcp_conformance.main`) for running the official
