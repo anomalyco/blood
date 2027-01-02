@@ -47,6 +47,8 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 ## Networking
 
+- `dtls` (early): sans-I/O DTLS 1.2 service and self-signed P-256 identity types
+- `dtls.awslc` (early): AWS-LC `dtls.Dtls`
 - `grpc`: gRPC clients and servers
 - `http`: pure HTTP/1.1 and HTTP/2 contract, codecs, routing, OpenAPI, SSE and WebSockets
 - `http.client`: live HTTP/1.1 and HTTP/2 clients, reactor, DNS, cookies, retry and WebSocket client

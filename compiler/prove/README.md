@@ -44,6 +44,19 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   callees are trusted to keep `len <= cap < CAP_LIMIT` (or `cap == 0` with `len < CAP_LIMIT` for
   non-empty static buffers); production `CCall` epilogues recheck headers only for `Vec` out-sinks
   whose elements carry foreign tags or non-ZST unions (`c_foreign_vec_sink_out`).
+- **Raw runtime primitives (`Cap.Unsafe`).** `CellLoad`, `CellStore`, `RtBufFromParts`, `RtStoreU8`,
+  `RtStoreU64`, `RtMemcpy`, and `RtMemmove` are restricted to the `std` and `compiler` realms (plus
+  `std.ffi.Ptr.read`/`MutPtr.read` under `needs { std.Unsafe }`) and carry untyped `u64` addresses.
+  Generic containers and tasks (`Cell`, `Mutex`, `Shared`, `Channel`, `std.hot`, `par_map`, and
+  compiler-emitted `provide`/unwind) rely on them for arbitrary `T`, so callers are trusted to
+  preserve initialized value invariants (including `bool`, enum niches, `std.Box`, `std.NonEmptyVec`,
+  and `BirTypeNode.Scalar.range`). By contrast, `RtSliceFromParts` requires `bir_is_plain_bytes`
+  because its intrinsic contract returns `Want.PlainSlice`.
+- **Baked ranged-scalar constant step budget.** `vb_ranged_scalar_consts_ok`
+  (`compiler/prove/bir/cfg.blood`) lazily indexes enum variant names with `std.BTreeMap` above 16
+  variants and caps traversal (roots plus expanded child edges) at
+  `max(65_536, 8 * (consts + baked nodes + baked edges))`, failing closed as a module-type
+  well-formedness error when many distinct or duplicate type IDs share one large baked aggregate.
 - **No `assume` or bypass flags.** BIR has no `assume` op and no `--unproved`/`--no-prove` flag;
   unproved `Mode.Infer` guards stay `Bounds.Checked` (`compiler/bir/types.blood`) or checked ops.
 - **No SMT in the prover or its CI.** `compiler/prove` stays pure Blood, deterministic, and fast.
