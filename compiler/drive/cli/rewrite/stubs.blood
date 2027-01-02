@@ -681,8 +681,8 @@ priv fn check_enum_variant_collision(
 }
 
 /// Extract `.Replace` rules and parse/validate `.Note` and `.Replace` `old_sig` entries in one pass
-/// per rule. `.Note` type stubs come first so `.Replace` companions on a stubbed type see their
-/// owner's home namespace and shadow-package placement regardless of rule order.
+/// per rule. `.Note` type stubs come first so a migration's `.Note` enum variants keep admission
+/// priority over `.Replace` companions regardless of rule order (including after folding).
 priv fn collect_replace_rules_and_sigs(
     loaded: LoadedMigration,
     fmt: blood.diag.RenderFormat,
@@ -722,10 +722,203 @@ priv fn collect_replace_rules_and_sigs(
     .Ok((move raw_rules, move parsed, move want_names))
 }
 
+@derive(Copy, Eq)
+priv enum StubAdmission {
+    Absent
+    Reshape
+}
+
+priv struct AdmittedStub {
+    priv sig: blood.rewrite.Migration.OldSig
+    priv canon_key: str
+    priv owner: str
+    priv leaf: str
+    priv pkg_idx: u64
+    priv pkg_id: blood.PackageId
+    priv placement: StubPlacement
+    priv admission: StubAdmission
+    priv emit_rank: u8
+    priv admit_idx: u64
+    priv rules: Vec<u64>
+    priv from_note: bool
+}
+
+priv fn record_admitted_source(
+    source: StubSource,
+    canon_key: str,
+    kind: blood.rewrite.Migration.OldSigKind,
+    mut entry: AdmittedStub,
+    mut plan: StubPlan,
+) {
+    match source {
+        .Replace { rule } => {
+            entry.rules.push(rule)
+            plan.rule_stubs.insert(rule, (canon_key.clone(), kind))
+        }
+        .Note => {
+            entry.from_note = true
+            let _ = plan.note_stub_keys.insert(canon_key.clone())
+        }
+    }
+}
+
+/// Place and render already-admitted stubs with type stubs ahead of non-type stubs, keeping
+/// admission order within each group so nested type signatures preserve their lexical namespace
+/// (bare names resolve in the lexical namespace before the binding namespace). A non-type companion
+/// on an admitted demoted-to-`priv` type stub inherits its owner's `ShadowPkg` and home namespace
+/// even when the companion was admitted first.
+priv fn emit_admitted_stubs(
+    stage_prog: blood.drive_core.PkgProgram,
+    cand: blood.ingest.Candidate,
+    lib: QueryStd,
+    move admitted: Vec<AdmittedStub>,
+    planned_variants: Set<str>,
+    mut probe_alloc: ProbeLeafAllocator,
+    fmt: blood.diag.RenderFormat,
+    mut plan: StubPlan,
+) -> Result<(), blood.diag.Rendered> {
+    if admitted.len() == 0 { return .Ok(()) }
+    admitted.sort_by { a, b =>
+        std.Ord.cmp(a.emit_rank, b.emit_rank).then(std.Ord.cmp(a.admit_idx, b.admit_idx))
+    }
+    let taken_paths = Set.new<str>()
+    for mf in stage_prog.files { let _ = taken_paths.insert(mf.path.clone()) }
+    for mp in lib.paths { let _ = taken_paths.insert(mp.clone()) }
+    let all_pkgs = stage_prog.pkgs.clone()
+    let taken_pkg_names = Set.new<str>()
+    for name in stage_prog.names.values_view() { let _ = taken_pkg_names.insert(name.clone()) }
+    let shadow_by_owner: Map<blood.PackageId, u64> = Map.new()
+    let emitted_by_key: Map<str, u64> = Map.new()
+    let next_path_idx: u64 = 0
+    let next_shadow_idx: u64 = 0
+
+    for entry in move admitted {
+        let AdmittedStub {
+            sig, canon_key, owner, leaf, pkg_idx, pkg_id, placement, admission,
+            rules, from_note, ..
+        } = move entry
+        let pkg = stage_prog.pkgs[pkg_idx]
+        let is_type = is_type_old_sig(sig.kind)
+        let is_reshape = admission is .Reshape
+        let stub_owner_idx = emitted_by_key.get_cloned(canon_symbol_key(owner))
+        if !is_reshape && placement is .OwningPkg && !is_type
+            && stub_owner_idx is .Some(osi)
+            && plan.stubs[osi].pkg_id == pkg_id
+            && plan.stubs[osi].unit_pkg_id != plan.stubs[osi].pkg_id
+            && is_type_old_sig(plan.stubs[osi].kind)
+        {
+            // Place a deleted companion on a demoted-to-`priv` type stub in the same shadow
+            // package so receiver dot-call dispatch sees matching owner and function package ids.
+            placement = .ShadowPkg
+        }
+        let pname = stage_prog.names.get_cloned(pkg_id) ?? pkg.name.clone()
+        let target_pkg = if placement is .ShadowPkg {
+            let sp_idx = match shadow_by_owner.get_cloned(pkg_id) {
+                .Some(i) => i
+                .None => {
+                    let .Some(sp) = alloc_shadow_pkg(
+                        pkg, pname, mut all_pkgs, mut taken_pkg_names, taken_paths,
+                        mut next_shadow_idx,
+                    ) else {
+                        let msg = "could not allocate a synthetic shadow package"
+                        msg.push(" for `$pname` (`${sig.symbol}`)")
+                        return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+                    }
+                    let i = plan.shadow_pkgs.len()
+                    shadow_by_owner.insert(pkg_id, i)
+                    plan.shadow_pkgs.push(move sp)
+                    i
+                }
+            }
+            plan.shadow_pkgs[sp_idx].meta.clone()
+        } else {
+            pkg.clone()
+        }
+        let .Some(unit_path) = alloc_stub_path(
+            all_pkgs, target_pkg, mut taken_paths, mut next_path_idx,
+        ) else {
+            return .Err(rewrite_error(
+                "resolve_failed",
+                "could not allocate a synthetic stub path in package `$pname` for `${sig.symbol}`",
+                fmt, 1,
+            ))
+        }
+        let (role, staged_symbol, staged_leaf) = if is_reshape {
+            let .Some(probe_leaf) = alloc_reshape_probe_leaf(
+                mut probe_alloc, cand, lib, planned_variants, owner, leaf,
+            ) else {
+                let sym = sig.symbol
+                return .Err(rewrite_error(
+                    "resolve_failed",
+                    "could not allocate a synthetic probe name in package `$pname` for `$sym`",
+                    fmt, 1,
+                ))
+            }
+            let probe_symbol = "$owner.$probe_leaf"
+            let r = StubRole.Reshape {
+                probe_symbol: probe_symbol.clone(), probe_leaf: probe_leaf.clone(),
+            }
+            (r, probe_symbol, probe_leaf)
+        } else {
+            (StubRole.Absent, sig.symbol.clone(), leaf.clone())
+        }
+        let (emit_ns, emit_name) = match stub_owner_idx {
+            .Some(osi) if !is_reshape
+                && plan.stubs[osi].pkg_id == pkg_id
+                && plan.stubs[osi].unit_pkg_id == target_pkg.id
+                && is_type_old_sig(plan.stubs[osi].kind) =>
+            {
+                let oname = plan.stubs[osi].emit_name
+                let home_ns = plan.stubs[osi].emit_ns.clone()
+                if oname.len() > 0 && std.text.is_ascii_upper(oname.byte(0)) {
+                    (home_ns, "$oname.$staged_leaf")
+                } else {
+                    (home_ns, staged_symbol)
+                }
+            }
+            _ => stub_emit_coords(
+                cand, lib, stage_prog.pkgs, pkg_id, staged_symbol, owner, staged_leaf,
+            )
+        }
+        let text = render_stub_source(sig, emit_ns, emit_name)
+        let batch = if placement is .ShadowPkg {
+            target_pkg.root.clone()
+        } else if pkg.trust is .Std {
+            "std"
+        } else {
+            pname.clone()
+        }
+        let unit = blood.ingest.SourceUnit { path: unit_path.clone(), batch, text }
+        emitted_by_key.insert(canon_key.clone(), plan.stubs.len())
+        let _ = plan.stub_paths.insert(unit_path)
+        plan.stubs.push(PlannedStub {
+            symbol: sig.symbol,
+            canon_key,
+            owner,
+            leaf,
+            emit_ns,
+            emit_name,
+            kind: sig.kind,
+            trimmed: sig.trimmed,
+            pkg_id,
+            unit_pkg_id: target_pkg.id,
+            owner_pkg_name: pname,
+            unit,
+            rules,
+            from_note,
+            role,
+        })
+    }
+    .Ok(())
+}
+
 /// Populate `plan` with in-memory `SourceUnit` stubs (absent symbols, fresh-leaf reshaped
-/// `pub fn` probes, and ephemeral `ShadowPkg` entries for
-/// demoted-to-`priv` `.Note` types) against an already-staged `cand` and caller-supplied
-/// `pkg_origins` (shared by `plan_replace_stubs` and the tracked-release test guard).
+/// `pub fn` probes, and ephemeral `ShadowPkg` entries for demoted-to-`priv` `.Note` types) against
+/// an already-staged `cand` and caller-supplied `pkg_origins` (shared by `plan_replace_stubs` and
+/// the tracked-release test guard). Admits and reserves keys and enum variants in strict `parsed`
+/// priority order only after all live, origin, private, and variant checks pass, then calls
+/// `emit_admitted_stubs` to emit type stubs before non-type companions while preserving admission
+/// order within each group.
 priv fn plan_replace_stubs_on_stage(
     stage_prog: blood.drive_core.PkgProgram,
     cand: blood.ingest.Candidate,
@@ -739,18 +932,10 @@ priv fn plan_replace_stubs_on_stage(
     mut plan: StubPlan,
 ) -> Result<(), blood.diag.Rendered> {
     let priv_claims = collect_private_claims(cand, stage_prog.pkgs, want_names)
-    let taken_paths = Set.new<str>()
-    for mf in stage_prog.files { let _ = taken_paths.insert(mf.path.clone()) }
-    for mp in lib.paths { let _ = taken_paths.insert(mp.clone()) }
-    let all_pkgs = stage_prog.pkgs.clone()
-    let taken_pkg_names = Set.new<str>()
-    for name in stage_prog.names.values_view() { let _ = taken_pkg_names.insert(name.clone()) }
-    let shadow_by_owner: Map<blood.PackageId, u64> = Map.new()
-    let stub_by_key: Map<str, u64> = Map.new()
-    let planned_variants = Set.new<str>()
-    let next_path_idx: u64 = 0
-    let next_shadow_idx: u64 = 0
     let probe_alloc = new_probe_leaf_allocator(parsed.view_of())
+    let admitted: Vec<AdmittedStub> = []
+    let admitted_by_key: Map<str, u64> = Map.new()
+    let planned_variants = Set.new<str>()
 
     for item in move parsed {
         let ParsedStub { source, origin: want_origin, sig } = move item
@@ -762,7 +947,7 @@ priv fn plan_replace_stubs_on_stage(
             .Some(pub_sym) => .Some((.LivePublic, pub_sym.owner_path))
             .None => check_public_owner_member_collision(cand, sig.symbol)
         }
-        let (pkg_idx, eff_origin, is_reshape) = if live_hit is .Some((reason, owner_path)) {
+        let (pkg_idx, eff_origin, admission) = if live_hit is .Some((reason, owner_path)) {
             let live_origin = classify_symbol_origin(stage_prog.pkgs, pkg_origins, frozen_origin, owner_path)
             if want_origin is .Some(w) && w != live_origin {
                 skip_stub_source(mut plan, source, sig.symbol, .None)
@@ -778,7 +963,7 @@ priv fn plan_replace_stubs_on_stage(
                 skip_stub_source(mut plan, source, sig.symbol, .Some(.AmbiguousOwner))
                 continue
             }
-            (idx, live_origin, true)
+            (idx, live_origin, StubAdmission.Reshape)
         } else {
             let idx = match find_stub_owner_pkg(
                 stage_prog.pkgs.view_of(), stage_prog.names, pkg_origins, sig.symbol, want_origin,
@@ -807,176 +992,69 @@ priv fn plan_replace_stubs_on_stage(
                 skip_stub_source(mut plan, source, sig.symbol, .None)
                 continue
             }
-            (idx, origin, false)
+            (idx, origin, StubAdmission.Absent)
         }
-        let pkg = stage_prog.pkgs[pkg_idx]
-        let is_type = is_type_old_sig(sig.kind)
-        let use_shadow = false
+        let pkg_id = stage_prog.pkgs[pkg_idx].id
+        let is_reshape = admission is .Reshape
+        let placement: StubPlacement = .OwningPkg
         if !is_reshape
-            && check_stub_member_collision(cand, priv_claims, pkg.id, sig.symbol) is .Some(reason)
+            && check_stub_member_collision(cand, priv_claims, pkg_id, sig.symbol) is .Some(reason)
         {
             if stub_collision_blocks(reason, sig.kind) {
                 skip_stub_source(mut plan, source, sig.symbol, .Some(reason))
                 continue
             }
-            use_shadow = true
+            placement = .ShadowPkg
         }
-        if stub_by_key.get_cloned(canon_key) is .Some(si) {
-            if plan.stubs[si].trimmed != sig.trimmed || plan.stubs[si].pkg_id != pkg.id {
+        if admitted_by_key.get_cloned(canon_key) is .Some(ai) {
+            if admitted[ai].sig.trimmed != sig.trimmed || admitted[ai].pkg_id != pkg_id {
                 return .Err(rewrite_error(
                     "invalid_migration",
                     "$migration_path: conflicting `old_sig` for `${sig.symbol}`",
                     fmt, 2,
                 ))
             }
-            match source {
-                .Replace { rule } => {
-                    plan.stubs[si].rules.push(rule)
-                    plan.rule_stubs.insert(rule, (canon_key, sig.kind))
-                }
-                .Note => {
-                    plan.stubs[si].from_note = true
-                    let _ = plan.note_stub_keys.insert(canon_key)
-                }
+            record_admitted_source(source, canon_key, sig.kind, mut admitted[ai], mut plan)
+            if want_origin is .Some {
+                plan.stub_origins.insert(admitted[ai].canon_key.clone(), eff_origin)
             }
-            if want_origin is .Some { plan.stub_origins.insert(plan.stubs[si].canon_key.clone(), eff_origin) }
             continue
         }
         let .Some(owner) = symbol_owner(sig.symbol) else { continue }
         let leaf = sig.symbol[owner.len() + 1..sig.symbol.len()].clone()
-        let stub_owner_idx = stub_by_key.get_cloned(canon_symbol_key(owner))
-        if !is_reshape && !use_shadow && !is_type && stub_owner_idx is .Some(osi)
-            && plan.stubs[osi].pkg_id == pkg.id
-            && plan.stubs[osi].unit_pkg_id != plan.stubs[osi].pkg_id
-            && is_type_old_sig(plan.stubs[osi].kind)
-        {
-            // Place a deleted companion on a demoted-to-`priv` type stub in the same shadow package
-            // so receiver dot-call dispatch sees matching owner and function package ids.
-            use_shadow = true
-        }
         if !is_reshape && planned_variants.contains(canon_key) {
             skip_stub_source(mut plan, source, sig.symbol, .Some(.LiveReservedMember))
             continue
         }
-        if sig.variants.len() > 0 {
-            let placement: StubPlacement = if use_shadow { .ShadowPkg } else { .OwningPkg }
-            if check_enum_variant_collision(
-                cand, priv_claims, pkg.id, sig.symbol, sig.variants.view_of(), stub_by_key,
-                placement,
-            ) is .Some(reason) {
-                skip_stub_source(mut plan, source, sig.symbol, .Some(reason))
-                continue
-            }
+        if sig.variants.len() > 0
+            && check_enum_variant_collision(
+                cand, priv_claims, pkg_id, sig.symbol, sig.variants.view_of(),
+                admitted_by_key, placement,
+            ) is .Some(reason)
+        {
+            skip_stub_source(mut plan, source, sig.symbol, .Some(reason))
+            continue
         }
-        let pname = stage_prog.names.get_cloned(pkg.id) ?? pkg.name.clone()
-        let target_pkg = if use_shadow {
-            let sp_idx = match shadow_by_owner.get_cloned(pkg.id) {
-                .Some(i) => i
-                .None => {
-                    let .Some(sp) = alloc_shadow_pkg(
-                        pkg, pname, mut all_pkgs, mut taken_pkg_names, taken_paths, mut next_shadow_idx,
-                    ) else {
-                        return .Err(rewrite_error(
-                            "resolve_failed",
-                            "could not allocate a synthetic shadow package for `$pname` (`${sig.symbol}`)",
-                            fmt, 1,
-                        ))
-                    }
-                    let i = plan.shadow_pkgs.len()
-                    shadow_by_owner.insert(pkg.id, i)
-                    plan.shadow_pkgs.push(move sp)
-                    i
-                }
-            }
-            plan.shadow_pkgs[sp_idx].meta.clone()
-        } else {
-            pkg.clone()
-        }
-        let .Some(unit_path) = alloc_stub_path(all_pkgs, target_pkg, mut taken_paths, mut next_path_idx) else {
-            return .Err(rewrite_error(
-                "resolve_failed",
-                "could not allocate a synthetic stub path in package `$pname` for `${sig.symbol}`",
-                fmt, 1,
-            ))
-        }
-        let (role, staged_symbol, staged_leaf) = if is_reshape {
-            let .Some(probe_leaf) = alloc_reshape_probe_leaf(
-                mut probe_alloc, cand, lib, planned_variants, owner, leaf,
-            ) else {
-                return .Err(rewrite_error(
-                    "resolve_failed",
-                    "could not allocate a synthetic probe name in package `$pname` for `${sig.symbol}`",
-                    fmt, 1,
-                ))
-            }
-            let probe_symbol = "$owner.$probe_leaf"
-            (StubRole.Reshape { probe_symbol: probe_symbol.clone(), probe_leaf: probe_leaf.clone() }, probe_symbol, probe_leaf)
-        } else {
-            (StubRole.Absent, sig.symbol.clone(), leaf.clone())
-        }
-        let (emit_ns, emit_name) = match stub_owner_idx {
-            .Some(osi) if !is_reshape
-                && plan.stubs[osi].pkg_id == pkg.id
-                && plan.stubs[osi].unit_pkg_id == target_pkg.id
-                && is_type_old_sig(plan.stubs[osi].kind) =>
-            {
-                let oname = plan.stubs[osi].emit_name
-                let home_ns = plan.stubs[osi].emit_ns.clone()
-                if oname.len() > 0 && std.text.is_ascii_upper(oname.byte(0)) {
-                    (home_ns, "$oname.$staged_leaf")
-                } else {
-                    (home_ns, staged_symbol)
-                }
-            }
-            _ => stub_emit_coords(cand, lib, stage_prog.pkgs, pkg.id, staged_symbol, owner, staged_leaf)
-        }
-        let text = render_stub_source(sig, emit_ns, emit_name)
-        let batch = if use_shadow {
-            target_pkg.root.clone()
-        } else if pkg.trust is .Std {
-            "std"
-        } else {
-            pname.clone()
-        }
-        let unit = blood.ingest.SourceUnit { path: unit_path.clone(), batch, text }
-        let idx = plan.stubs.len()
-        stub_by_key.insert(canon_key.clone(), idx)
+        // Reserve key and enum variants only after every admission check succeeds so a rejected
+        // declaration never blocks a valid lower-priority candidate.
+        let ai = admitted.len()
+        admitted_by_key.insert(canon_key.clone(), ai)
         for v in sig.variants {
             let _ = planned_variants.insert(canon_symbol_key("${sig.symbol}.$v"))
         }
         plan.stub_origins.insert(canon_key.clone(), eff_origin)
-        let rules: Vec<u64> = []
-        let from_note = false
-        match source {
-            .Replace { rule } => {
-                rules.push(rule)
-                plan.rule_stubs.insert(rule, (canon_key.clone(), sig.kind))
-            }
-            .Note => {
-                from_note = true
-                let _ = plan.note_stub_keys.insert(canon_key.clone())
-            }
+        let emit_rank: u8 = if is_type_old_sig(sig.kind) { 0u8 } else { 1u8 }
+        let kind = sig.kind
+        let entry = AdmittedStub {
+            sig, canon_key: canon_key.clone(), owner, leaf, pkg_idx, pkg_id, placement, admission,
+            emit_rank, admit_idx: ai, rules: [], from_note: false,
         }
-        let _ = plan.stub_paths.insert(unit_path)
-        plan.stubs.push(PlannedStub {
-            symbol: sig.symbol,
-            canon_key,
-            owner,
-            leaf,
-            emit_ns,
-            emit_name,
-            kind: sig.kind,
-            trimmed: sig.trimmed,
-            pkg_id: pkg.id,
-            unit_pkg_id: target_pkg.id,
-            owner_pkg_name: pname,
-            unit,
-            rules,
-            from_note,
-            role,
-        })
+        record_admitted_source(source, canon_key, kind, mut entry, mut plan)
+        admitted.push(move entry)
     }
-    .Ok(())
+    emit_admitted_stubs(
+        stage_prog, cand, lib, move admitted, planned_variants, mut probe_alloc, fmt, mut plan,
+    )
 }
 
 /// Probe the post-`.Rename`/post-`bytes-to-vec` workspace and synthesize in-memory `SourceUnit`
