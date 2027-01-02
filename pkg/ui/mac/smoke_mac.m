@@ -358,6 +358,7 @@ extern uint32_t ui_metal_test_size_milli(float size_pt);
 extern bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap);
 extern bool ui_metal_test_tabular_colon(UiMetal *m, float size_pt, float *colon_center, float *zero_center);
 extern uint32_t ui_metal_test_overlay_state(UiMetal *m);
+extern uint64_t ui_metal_test_retained_reuses(UiMetal *m);
 
 static void signal_reload(void *ctx) {
     dispatch_semaphore_signal((__bridge dispatch_semaphore_t)ctx);
@@ -5828,8 +5829,206 @@ static bool verify_growable_hotkeys(void) {
     return ok && close_a == 0uLL && close_b == 0uLL;
 }
 
+#ifdef UI_METAL_TEST
+static bool ret_render_into(UiMetal *m, const TextRun *runs, uint32_t run_count,
+                            const uint8_t *bytes, uint64_t bytes_len,
+                            const ClipRect *clips, uint32_t clip_count,
+                            uint8_t *px, size_t px_bytes) {
+    uint64_t r = ui_metal_render_frame(m, NULL, 0, NULL, 0, NULL, 0, runs, run_count,
+                                       bytes, bytes_len, NULL, 0, NULL, 0, clips, clip_count,
+                                       0.0f, UI_METAL_FRAME_OFFSCREEN);
+    if (!(r > 0uLL)) return false;
+    return ui_metal_read_pixels(m, px, (uint64_t)px_bytes) == (uint64_t)px_bytes;
+}
+
+static void ret_run(TextRun *r, float x, float y, float w, float h,
+                    uint32_t off, uint32_t len, uint16_t size_milli, uint8_t face) {
+    memset(r, 0, sizeof(*r));
+    r->rect = (blood_f32x4){ x, y, w, h };
+    r->byte_off = off;
+    r->byte_len = len;
+    r->size_milli = size_milli;
+    r->face = face;
+    r->align = UI_RUN_CLIP_INDEX | UI_RUN_TRIM_CAP | UI_RUN_ON_DARK;
+    r->rgba[0] = 255u; r->rgba[1] = 255u; r->rgba[2] = 255u; r->rgba[3] = 255u;
+    uint32_t ix = 0u;
+    memcpy(&r->clip, &ix, sizeof(ix));
+}
+
+static void ret_run_raw(TextRun *r, float x, float y, float w, float h,
+                        float cx, float cy, float cw, float ch,
+                        uint32_t off, uint32_t len, uint16_t size_milli, uint8_t face) {
+    ret_run(r, x, y, w, h, off, len, size_milli, face);
+    r->align = UI_RUN_TRIM_CAP | UI_RUN_ON_DARK;
+    r->clip = (blood_f32x4){ cx, cy, cw, ch };
+}
+
+static bool ret_matches_fresh(uint32_t w_pt, uint32_t h_pt, float scale,
+                              const TextRun *runs, uint32_t run_count,
+                              const uint8_t *bytes, uint64_t bytes_len,
+                              const ClipRect *clips, uint32_t clip_count,
+                              const uint8_t *got, size_t got_bytes) {
+    UiMetal *fresh = ui_metal_create(NULL, w_pt, h_pt, scale, true);
+    if (!fresh) return false;
+    uint8_t *fp = (uint8_t *)malloc(got_bytes);
+    bool ok = fp != NULL && ret_render_into(fresh, runs, run_count, bytes, bytes_len, clips, clip_count, fp, got_bytes);
+    if (ok) ok = memcmp(got, fp, got_bytes) == 0;
+    free(fp);
+    ui_metal_destroy(fresh);
+    return ok;
+}
+
+static bool verify_retained_slabs_impl(void) {
+    const uint32_t W = 256u, H = 192u;
+    const float scale = 2.0f;
+    const size_t pix = (size_t)(W * 2u) * (size_t)(H * 2u) * 4u;
+    uint8_t *a = (uint8_t *)calloc(pix, 1u);
+    uint8_t *b = (uint8_t *)calloc(pix, 1u);
+    UiMetal *m = ui_metal_create(NULL, W, H, scale, true);
+    if (!a || !b || !m) { free(a); free(b); if (m) ui_metal_destroy(m); return false; }
+    static const uint8_t bytes_a[] = "SlabRow";
+    static const uint8_t bytes_b[] = "GlibBaz";
+    ClipRect clip;
+    memset(&clip, 0, sizeof(clip));
+    clip.rect = (blood_f32x4){ 0.0f, 0.0f, (float)W, (float)H };
+    TextRun runs[2];
+    ret_run(&runs[0], 20.0f, 20.0f, 120.0f, 32.0f, 0u, 4u, (uint16_t)(14u * 64u), 0u);
+    ret_run(&runs[1], 20.0f, 60.0f, 120.0f, 32.0f, 4u, 3u, (uint16_t)(14u * 64u), 0u);
+    bool ok = true;
+    uint64_t r0 = ui_metal_test_retained_reuses(m);
+    ok = ok && ret_render_into(m, runs, 2u, bytes_a, 7u, &clip, 1u, a, pix);
+    ok = ok && ui_metal_test_retained_reuses(m) == r0;
+    runs[0].rect[1] += 10.0f;
+    runs[1].rect[1] += 10.0f;
+    ok = ok && ret_render_into(m, runs, 2u, bytes_a, 7u, &clip, 1u, b, pix);
+    uint64_t r1 = ui_metal_test_retained_reuses(m);
+    ok = ok && r1 > r0;
+    ok = ok && ret_matches_fresh(W, H, scale, runs, 2u, bytes_a, 7u, &clip, 1u, b, pix);
+    runs[0].rect[1] += 0.25f;
+    runs[1].rect[1] += 0.25f;
+    ok = ok && ret_render_into(m, runs, 2u, bytes_a, 7u, &clip, 1u, b, pix);
+    ok = ok && ui_metal_test_retained_reuses(m) == r1;
+    ok = ok && ret_matches_fresh(W, H, scale, runs, 2u, bytes_a, 7u, &clip, 1u, b, pix);
+    ok = ok && ret_render_into(m, runs, 2u, bytes_b, 7u, &clip, 1u, b, pix);
+    ok = ok && ui_metal_test_retained_reuses(m) == r1;
+    ok = ok && ret_matches_fresh(W, H, scale, runs, 2u, bytes_b, 7u, &clip, 1u, b, pix);
+    ClipRect moved = clip;
+    moved.rect = (blood_f32x4){ 2.0f, 2.0f, (float)W - 4.0f, (float)H - 4.0f };
+    ok = ok && ret_render_into(m, runs, 2u, bytes_b, 7u, &moved, 1u, b, pix);
+    ok = ok && ui_metal_test_retained_reuses(m) == r1;
+    ok = ok && ret_matches_fresh(W, H, scale, runs, 2u, bytes_b, 7u, &moved, 1u, b, pix);
+    runs[0].rect[1] += 10.0f;
+    runs[1].rect[1] += 10.0f;
+    ok = ok && ret_render_into(m, runs, 2u, bytes_b, 7u, &moved, 1u, b, pix);
+    uint64_t r2 = ui_metal_test_retained_reuses(m);
+    ok = ok && r2 > r1;
+    ui_metal_test_mark_atlas_other(m);
+    runs[0].rect[1] += 10.0f;
+    runs[1].rect[1] += 10.0f;
+    ok = ok && ret_render_into(m, runs, 2u, bytes_b, 7u, &moved, 1u, b, pix);
+    ok = ok && ui_metal_test_retained_reuses(m) == r2;
+    ok = ok && ret_matches_fresh(W, H, scale, runs, 2u, bytes_b, 7u, &moved, 1u, b, pix);
+    ui_metal_resize(m, W, H, 1.0f);
+    const uint64_t r3 = ui_metal_test_retained_reuses(m);
+    const size_t pix1 = (size_t)W * (size_t)H * 4u;
+    uint8_t *c = (uint8_t *)calloc(pix1, 1u);
+    if (!c) ok = false;
+    if (ok) {
+        runs[0].rect[1] += 10.0f;
+        runs[1].rect[1] += 10.0f;
+        ok = ret_render_into(m, runs, 2u, bytes_b, 7u, &moved, 1u, c, pix1);
+        ok = ok && ui_metal_test_retained_reuses(m) == r3;
+        ok = ok && ret_matches_fresh(W, H, 1.0f, runs, 2u, bytes_b, 7u, &moved, 1u, c, pix1);
+    }
+    free(c);
+    // Raw (non-indexed) clip runs, repeated scroll, reverse scroll, mixed fresh/reused, and a
+    // clipped-boundary fallback must all stay pixel-identical to a fresh renderer.
+    {
+        UiMetal *m2 = ui_metal_create(NULL, W, H, scale, true);
+        if (!m2) ok = false;
+        if (ok) {
+            static const uint8_t text_a[] = "AlphaOneBeta";
+            static const uint8_t text_b[] = "GammaOneBeta";
+            TextRun raw[3];
+            ret_run_raw(&raw[0], 20.0f, 26.0f, 120.0f, 30.0f, 5.0f, 5.0f, (float)W - 10.0f, (float)H - 10.0f,
+                        0u, 5u, (uint16_t)(14u * 64u), 0u);
+            ret_run_raw(&raw[1], 20.0f, 70.0f, 120.0f, 30.0f, 5.0f, 5.0f, (float)W - 10.0f, (float)H - 10.0f,
+                        5u, 3u, (uint16_t)(14u * 64u), 0u);
+            ret_run_raw(&raw[2], 20.0f, 110.0f, 120.0f, 30.0f, 5.0f, 5.0f, (float)W - 10.0f, (float)H - 10.0f,
+                        8u, 4u, (uint16_t)(14u * 64u), 0u);
+            ClipRect raw_clip;
+            memset(&raw_clip, 0, sizeof(raw_clip));
+            raw_clip.rect = (blood_f32x4){ 5.0f, 5.0f, (float)W - 10.0f, (float)H - 10.0f };
+            uint64_t q0 = ui_metal_test_retained_reuses(m2);
+            ok = ok && ret_render_into(m2, raw, 3u, text_a, 10u, &raw_clip, 1u, a, pix);
+            ok = ok && ui_metal_test_retained_reuses(m2) == q0;
+            ok = ok && ret_matches_fresh(W, H, scale, raw, 3u, text_a, 10u, &raw_clip, 1u, a, pix);
+            for (int step = 0; step < 3; step++) {
+                for (int j = 0; j < 3; j++) raw[j].rect[1] += 10.0f;
+                uint64_t prev = ui_metal_test_retained_reuses(m2);
+                ok = ok && ret_render_into(m2, raw, 3u, text_a, 10u, &raw_clip, 1u, b, pix);
+                uint64_t nowr = ui_metal_test_retained_reuses(m2);
+                ok = ok && nowr > prev;
+                ok = ok && ret_matches_fresh(W, H, scale, raw, 3u, text_a, 10u, &raw_clip, 1u, b, pix);
+            }
+            for (int step = 0; step < 2; step++) {
+                for (int j = 0; j < 3; j++) raw[j].rect[1] -= 10.0f;
+                uint64_t prev = ui_metal_test_retained_reuses(m2);
+                ok = ok && ret_render_into(m2, raw, 3u, text_a, 10u, &raw_clip, 1u, b, pix);
+                ok = ok && ui_metal_test_retained_reuses(m2) > prev;
+                ok = ok && ret_matches_fresh(W, H, scale, raw, 3u, text_a, 10u, &raw_clip, 1u, b, pix);
+            }
+            // Change only the middle run's text: the outer runs reuse, the changed one shapes fresh.
+            uint64_t prev = ui_metal_test_retained_reuses(m2);
+            ok = ok && ret_render_into(m2, raw, 3u, text_b, 10u, &raw_clip, 1u, b, pix);
+            ok = ok && ui_metal_test_retained_reuses(m2) > prev;
+            ok = ok && ret_matches_fresh(W, H, scale, raw, 3u, text_b, 10u, &raw_clip, 1u, b, pix);
+            // Fractional-pixel motion falls back to fresh shaping with no reuse and identical pixels.
+            uint64_t frac_before = ui_metal_test_retained_reuses(m2);
+            for (int j = 0; j < 3; j++) raw[j].rect[1] += 0.25f;
+            ok = ok && ret_render_into(m2, raw, 3u, text_b, 10u, &raw_clip, 1u, b, pix);
+            ok = ok && ui_metal_test_retained_reuses(m2) == frac_before;
+            ok = ok && ret_matches_fresh(W, H, scale, raw, 3u, text_b, 10u, &raw_clip, 1u, b, pix);
+            // Move a single run partly across a tight raw clip; the guard must reject reuse and match fresh.
+            {
+                static const uint8_t edge_text[] = "EdgeClip";
+                ClipRect tight;
+                memset(&tight, 0, sizeof(tight));
+                tight.rect = (blood_f32x4){ 5.0f, 88.0f, (float)W - 10.0f, 60.0f };
+                TextRun edge;
+                ret_run_raw(&edge, 20.0f, 92.0f, 120.0f, 30.0f, 5.0f, 88.0f, (float)W - 10.0f, 60.0f,
+                            0u, 8u, (uint16_t)(14u * 64u), 0u);
+                ok = ok && ret_render_into(m2, &edge, 1u, edge_text, 8u, &tight, 1u, b, pix);
+                ok = ok && ret_matches_fresh(W, H, scale, &edge, 1u, edge_text, 8u, &tight, 1u, b, pix);
+                uint64_t clip_before = ui_metal_test_retained_reuses(m2);
+                edge.rect[1] -= 20.0f;
+                ok = ok && ret_render_into(m2, &edge, 1u, edge_text, 8u, &tight, 1u, b, pix);
+                ok = ok && ui_metal_test_retained_reuses(m2) == clip_before;
+                ok = ok && ret_matches_fresh(W, H, scale, &edge, 1u, edge_text, 8u, &tight, 1u, b, pix);
+            }
+        }
+        if (m2) ui_metal_destroy(m2);
+    }
+    free(a);
+    free(b);
+    ui_metal_destroy(m);
+    return ok;
+}
+
+static bool verify_retained_slabs(void) {
+    @autoreleasepool {
+        return verify_retained_slabs_impl();
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
 #ifdef UI_METAL_TEST
+    if (argc == 2 && strcmp(argv[1], "--retained-slabs") == 0) {
+        bool ok = verify_retained_slabs();
+        printf("retained_slabs=%s\n", ok ? "ok" : "FAILED");
+        return ok ? 0 : 1;
+    }
     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
         @autoreleasepool {
             bool shaders = verify_shader_startup() && verify_shader_fixes();

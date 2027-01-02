@@ -1,0 +1,303 @@
+/// Vertical child-span culling for large containers. Layout records, for each large vertical
+/// container with monotonic, safe children, the subtree paint bounds in laid coordinates; paint,
+/// encode, and hit-testing binary-search those spans instead of walking every offscreen row.
+/// Any unsorted, overlapping-extent, overlay, canvas, transformed, or otherwise unsafe child
+/// leaves the container unindexed, so callers fall back to the linear scan.
+namespace ui.engine
+
+priv const CULL_MIN_CHILDREN: u64 = 32u64
+priv const CULL_SKIP_CAP: u64 = 32u64
+
+@derive(Copy, Eq)
+priv struct CullSpan {
+    priv node: u32 = 0u32
+    priv end: u32 = 0u32
+    priv top: f32 = 0.0
+    priv bottom: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+priv struct CullRange {
+    priv node: u32 = 0u32
+    priv first: u32 = 0u32
+    priv count: u32 = 0u32
+    priv monotonic: bool = false
+    /// Presented-minus-laid vertical translation of this container's children for the current frame.
+    priv dy: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+priv struct CullSkip {
+    priv start: u64 = 0u64
+    priv end: u64 = 0u64
+}
+
+priv struct CullSkips {
+    priv items: [CullSkip; 32] = [CullSkip {}; 32]
+    priv len: u64 = 0u64
+}
+
+/// Index stored on `Laid`; vectors keep their capacity across layouts so warm rebuilds allocate
+/// nothing. `flags` is a per-node scratch marking canvas/triangle/surface owners whose paint can
+/// escape the node box.
+priv struct CullIndex {
+    priv spans: Vec<CullSpan> = []
+    priv ranges: Vec<CullRange> = []
+    priv flags: Vec<u8> = []
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn finite_bounds_rect(r: ui.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+        && std.f32.is_finite(r.x + r.w) && std.f32.is_finite(r.y + r.h)
+}
+
+priv fn indexable_container_kind(k: ui.engine.Kind) -> bool {
+    k is ui.engine.Kind.Col { align: _ }
+        || k is ui.engine.Kind.Scroll
+        || k is ui.engine.Kind.List { at: _ }
+}
+
+
+/// Builds the child-span index for `decl`/`laid`. Called once after layout completes.
+priv fn build_cull_index(decl: ui.engine.Decl, mut laid: ui.engine.Laid) {
+    let n = decl.len()
+    laid.cull.spans.clear()
+    laid.cull.ranges.clear()
+    laid.cull.flags.clear()
+    let has_escape = decl.canvases.len() != 0u64 || decl.tris.len() != 0u64 || decl.surfaces.len() != 0u64
+    if has_escape {
+        for _ in 0..n { laid.cull.flags.push(0u8) }
+        for c in decl.canvases { if c.node.to_u64() < n { laid.cull.flags[c.node.to_u64()] = 1u8 } }
+        for t in decl.tris { if t.node.to_u64() < n { laid.cull.flags[t.node.to_u64()] = 1u8 } }
+        for s in decl.surfaces { if s.node.to_u64() < n { laid.cull.flags[s.node.to_u64()] = 1u8 } }
+    }
+    for i in 0..n {
+        if !indexable_container_kind(decl.kind[i]) { continue }
+        let end = decl.end[i].to_u64()
+        // Count direct children first so small containers stay O(1).
+        let count: u64 = 0
+        let j = i + 1u64
+        while j < end && j < n {
+            let next = decl.end[j].to_u64()
+            if next <= j { count = 0u64; break }
+            count += 1u64
+            j = next
+        }
+        if count < ui.engine.CULL_MIN_CHILDREN || j != end { continue }
+        let span_start = laid.cull.spans.len()
+        let ok = true
+        let prev_top: f32 = -std.f32.MAX
+        let prev_bottom: f32 = -std.f32.MAX
+        let j = i + 1u64
+        while j < end && j < n && ok {
+            let child_end = decl.end[j].to_u64()
+            if child_end <= j || child_end > end || child_end > n { ok = false; break }
+            let top = std.f32.MAX
+            let bottom: f32 = -std.f32.MAX
+            let k = j
+            while k < child_end {
+                let r = laid.target[k]
+                if !finite_bounds_rect(r) || r.w < 0.0 || r.h < 0.0 { ok = false; break }
+                let si = decl.style[k].to_u64()
+                if (has_escape && laid.cull.flags[k] != 0u8) || decl.styles[si].overlay
+                    || decl.styles[si].scale != 1.0 || decl.styles[si].rotation != 0.0 {
+                    ok = false
+                    break
+                }
+                let reach = 1.5 + ui.nonneg_f32(decl.styles[si].border_w)
+                let sblur = ui.nonneg_f32(decl.styles[si].shadow_blur)
+                if sblur > 0.0 && ui.nonneg_f32(decl.styles[si].shadow_alpha) > 0.001 {
+                    let sh = sblur * 2.51 + std.f32.abs(decl.styles[si].shadow_dy) * 1.001 + 2.5
+                    if sh > reach { reach = sh }
+                }
+                if decl.kind[k] is ui.engine.Kind.Text | ui.engine.Kind.Button {
+                    let pt = ui.nonneg_f32(decl.font[k].size_pt)
+                    let sc = if pt > 0.0 { pt / 13.0 } else { ui.nonneg_f32(decl.font[k].scale) }
+                    let g = 16.0 * sc
+                    if !std.f32.is_finite(g) || g < 0.0 { ok = false; break }
+                    if g > reach { reach = g }
+                }
+                reach += 6.0
+                let t = r.y - reach
+                let b = r.y + r.h + reach
+                if !std.f32.is_finite(t) || !std.f32.is_finite(b) { ok = false; break }
+                if t < top { top = t }
+                if b > bottom { bottom = b }
+                k += 1u64
+            }
+            if !ok { break }
+            if !(top >= prev_top && bottom >= prev_bottom) { ok = false; break }
+            prev_top = top
+            prev_bottom = bottom
+            laid.cull.spans.push(ui.engine.CullSpan { node: j.to_u32(), end: decl.end[j], top, bottom })
+            j = child_end
+        }
+        if ok && j == end && laid.cull.spans.len() == span_start + count {
+            laid.cull.ranges.push(ui.engine.CullRange {
+                node: i.to_u32(),
+                first: span_start.to_u32(),
+                count: count.to_u32(),
+                monotonic: true,
+            })
+        } else {
+            laid.cull.spans.truncate(span_start)
+        }
+    }
+    laid.layout_gen = laid.layout_gen.wrapping_add(1u64)
+}
+
+/// Computes the clip rectangle that bounds a container's direct children (ancestor clip,
+/// optionally intersected with the container's own inner clip box).
+@budget(max_heap_allocs: 0)
+priv fn visible_clip_rect(decl: ui.engine.Decl, shown: ui.engine.Shown, range: ui.engine.CullRange) -> ui.Rect {
+    let node = range.node.to_u64()
+    let outer = shown.clip[node]
+    let clip = if ui.engine.is_no_clip(outer) {
+        ui.Rect.new(0.0, 0.0, shown.viewport_w, shown.viewport_h)
+    } else { outer }
+    let clips = ui.engine.Decl.clips_children(decl, node)
+        || decl.kind[node] is ui.engine.Kind.Scroll | ui.engine.Kind.List { at: _ }
+    if clips {
+        let (inner, _) = ui.engine.inner_clip_box(shown.style[node], shown.presented[node])
+        clip = ui.engine.clip_to(clip, inner)
+    }
+    clip
+}
+
+/// Visible span index range `[s0, s1)` within `range` for the current frame, or `None` when the
+/// container cannot be queried safely (caller falls back to a linear walk).
+@budget(max_heap_allocs: 0)
+priv fn query_visible_span(decl: ui.engine.Decl, shown: ui.engine.Shown, range: ui.engine.CullRange) -> Option<(u64, u64)> {
+    let first = range.first.to_u64()
+    let count = range.count.to_u64()
+    if !range.monotonic || count == 0u64 { return .None }
+    let end = first + count
+    if end > shown.cull_spans.len() || range.node.to_u64() >= shown.clip.len()
+        || range.node.to_u64() >= shown.style.len() || range.node.to_u64() >= shown.presented.len() {
+        return .None
+    }
+    let clip = visible_clip_rect(decl, shown, range)
+    if !finite_bounds_rect(clip) { return .None }
+    if !(clip.w > 0.0 && clip.h > 0.0) { return .Some((first, first)) }
+    let first_node = shown.cull_spans[first].node.to_u64()
+    if first_node >= shown.presented.len() || first_node >= shown.laid.len() { return .None }
+    // Spans are stored in laid coordinates. Commit records each range's presented-minus-laid
+    // translation; Kind.List paint residuals bake into shown.laid, so presented-laid alone is 0
+    // there and would test rows at their unshifted laid positions instead of where they draw.
+    let shift = range.dy
+    if !std.f32.is_finite(shift) { return .None }
+    let q0 = clip.y - shift
+    let q1 = clip.y + clip.h - shift
+    if !std.f32.is_finite(q0) || !std.f32.is_finite(q1) { return .None }
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if shown.cull_spans[first + mid].bottom < q0 { lo = mid + 1u64 } else { hi = mid }
+    }
+    let v0 = lo
+    hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if shown.cull_spans[first + mid].top <= q1 { lo = mid + 1u64 } else { hi = mid }
+    }
+    .Some((first + v0, first + lo))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_cull_skip(mut out: ui.engine.CullSkips, start: u64, end: u64) {
+    if start >= end || out.len >= ui.engine.CULL_SKIP_CAP { return }
+    out.items[out.len] = ui.engine.CullSkip { start, end }
+    out.len += 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn order_cull_skips(mut out: ui.engine.CullSkips) {
+    let n = out.len
+    let i: u64 = 1u64
+    while i < n {
+        let cur = out.items[i]
+        let j = i
+        while j > 0u64 && out.items[j - 1u64].start > cur.start {
+            out.items[j] = out.items[j - 1u64]
+            j -= 1u64
+        }
+        out.items[j] = cur
+        i += 1u64
+    }
+}
+
+/// Offscreen node intervals `[start, end)` for the current frame, sorted by start. Empty when
+/// culling is unavailable or every indexed child is visible.
+@budget(max_heap_allocs: 0)
+priv fn collect_cull_skips(decl: ui.engine.Decl, shown: ui.engine.Shown) -> ui.engine.CullSkips {
+    let out = ui.engine.CullSkips {}
+    if shown.cull_spans.len() == 0u64 || shown.cull_ranges.len() == 0u64 { return out }
+    for r in shown.cull_ranges {
+        let Some((s0, s1)) = ui.engine.query_visible_span(decl, shown, r) else { continue }
+        let first = r.first.to_u64()
+        let end = first + r.count.to_u64()
+        if s0 == first && s1 == end { continue }
+        let lo_node = shown.cull_spans[first].node.to_u64()
+        let hi_end = shown.cull_spans[end - 1u64].end.to_u64()
+        if s0 >= s1 {
+            append_cull_skip(mut out, lo_node, hi_end)
+        } else {
+            if s0 > first {
+                append_cull_skip(mut out, lo_node, shown.cull_spans[s0].node.to_u64())
+            }
+            if s1 < end {
+                append_cull_skip(mut out, shown.cull_spans[s1].node.to_u64(), hi_end)
+            }
+        }
+    }
+    order_cull_skips(mut out)
+    out
+}
+
+/// True when carry/glyph/field/overlay state lets encode visit only visible child spans without
+/// changing a single emitted instance or band.
+@budget(max_heap_allocs: 0)
+priv fn encode_cull_ready(decl: ui.engine.Decl, shown: ui.engine.Shown, trace_active: bool) -> bool {
+    if trace_active || !shown.plain_layout || shown.cull_spans.len() == 0u64 { return false }
+    if shown.id.len() != decl.len() { return false }
+    if shown.exiting_from.to_u64() != decl.len() { return false }
+    if decl.has_overlay { return false }
+    if shown.focus_anchor != ui.NO_NODE || shown.focus_fade_anchor != ui.NO_NODE { return false }
+    if shown.rotation_end != 0u64 || shown.rotation_from != std.u64.MAX { return false }
+    if shown.fade_texts.len() != 0u64 || shown.fade_icons.len() != 0u64
+        || shown.fade_images.len() != 0u64 || shown.ghost_payload.len() != 0u64 {
+        return false
+    }
+    if shown.field_text.len() != 0u64 || shown.field_slides.len() != 0u64
+        || shown.field_paints.len() != 0u64 || shown.field_preedit_node != ui.NO_NODE {
+        return false
+    }
+    if decl.paints.len() != 0u64 || decl.paint_texts.len() != 0u64
+        || decl.live_boxes.len() != 0u64 || decl.marks.len() != 0u64
+        || decl.slides.len() != 0u64 {
+        return false
+    }
+    if decl.has_scene_editors { return false }
+    true
+}
+
+/// True when input hit-testing can skip offscreen child spans while keeping the same hit list.
+@budget(max_heap_allocs: 0)
+priv fn input_cull_ready(decl: ui.engine.Decl, shown: ui.engine.Shown) -> bool {
+    if !shown.plain_layout || shown.cull_spans.len() == 0u64 { return false }
+    if shown.id.len() != decl.len() || shown.exiting_from.to_u64() != decl.len() { return false }
+    if decl.has_overlay { return false }
+    if shown.rotation_end != 0u64 || shown.rotation_from != std.u64.MAX { return false }
+    true
+}
+
+/// Internal test helper: drops the cached child spans from a committed frame so encode/project
+/// fall back to the linear walk for parity comparisons.
+priv fn clear_shown_cull(mut s: ui.engine.Shown) {
+    s.cull_spans.clear()
+    s.cull_ranges.clear()
+}

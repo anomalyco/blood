@@ -511,14 +511,19 @@ vertex GlyphVOut glyph_vs(
     uint iid [[instance_id]],
     device const GlyphInst *glyphs [[buffer(0)]],
     constant FrameUniforms &u      [[buffer(1)]],
-    constant float2 &proj_px       [[buffer(4)]]
+    constant float2 &proj_px       [[buffer(4)]],
+    constant float &dy_px          [[buffer(5)]]
 ) {
     device const GlyphInst &g = glyphs[iid];
+    // Retained runs carry a whole-device-pixel vertical offset in buffer 5; zero leaves the
+    // resting operand bit-for-bit untouched.
+    float2 gpos = g.pos;
+    gpos.y = select(gpos.y + dy_px, gpos.y, dy_px == 0.0f);
     // Text at rest and every icon sit on whole pixels, where px0 is g.pos and frac and grow are
     // zero. A run in motion (TextRun.shift) sits between pixels: its quad stays on the grid, a
     // pixel wider and taller, and glyph_fs moves the coverage by frac inside it.
-    float2 px0 = floor(g.pos);
-    float2 frac = g.pos - px0;
+    float2 px0 = floor(gpos);
+    float2 frac = gpos - px0;
     float2 grow = ceil(frac);
     float2 sz  = float2(g.size);
     float2 uv0 = float2(g.uv_pos);
