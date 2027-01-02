@@ -102,16 +102,27 @@ priv fn iu_elapsed_since(t0: u64) -> Option<u64> needs { std.sys.Clock } {
     if t1 >= t0 { .Some(t1 - t0) } else { .None }
 }
 
-/// Runs `argv` in its own process group, polling `watch` and an optional monotonic `timeout_ns`
-/// so signals and timeouts stop the child promptly via `stop_mode`.
+/// Stream and stop-policy configuration for [[iu_run_watched_timed_io]].
 priv struct WatchedIo {
     priv stdout: std.sys.Stream,
     priv stderr: std.sys.Stream,
-    priv stdin_data: Option<str>,
+    priv stdin_data: Option<Vec<u8>>,
     priv stop_mode: WatchStopMode,
     priv timeout_ns: Option<u64>,
 }
 
+priv fn iu_next_slice(t0: u64, timeout_ns: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    match timeout_ns {
+        .Some(limit) => {
+            let elapsed: u64 = iu_elapsed_since(t0) ?? 0u64
+            if elapsed >= limit { .None } else { .Some(std.num.min<u64>(limit - elapsed, IU_POLL_SLICE_NS)) }
+        },
+        .None => .Some(IU_POLL_SLICE_NS),
+    }
+}
+
+/// Runs `argv` in its own process group, polling `watch` and an optional monotonic `timeout_ns`
+/// so signals and timeouts stop the child promptly via `stop_mode`.
 priv fn iu_run_watched_timed(
     argv: [str], cwd: str, env: Vec<str>,
     move stdout: std.sys.Stream, move stderr: std.sys.Stream,
@@ -122,7 +133,9 @@ priv fn iu_run_watched_timed(
 }
 
 /// Like [[iu_run_watched_timed]], optionally streaming `io.stdin_data` into a piped stdin before
-/// closing it (bounded by `io.timeout_ns`; `BrokenPipe` is ignored if the child exits early).
+/// closing it (`BrokenPipe` is ignored if the child exits early). On POSIX, loops non-blocking
+/// `IoChild.write_some` and polls `watch` and `io.timeout_ns` in `IU_POLL_SLICE_NS` slices on
+/// `WouldBlock`; on Windows, each `write_some` writes one overlapped chunk bounded by `cmd.timeout_ns`.
 priv fn iu_run_watched_timed_io(
     argv: [str], cwd: str, env: Vec<str>,
     move io: WatchedIo,
@@ -141,18 +154,56 @@ priv fn iu_run_watched_timed_io(
         std.sys.IoError { kind, .. } => return .SpawnFailed { kind },
     }
     if stdin_data is .Some(data) {
-        let dbytes = std.bytes.of_str(data)
-        match (try std.sys.IoChild.write_all(mut child, dbytes.view_of())) {
-            .Ok(()) | .Err(std.sys.IoError { kind: .BrokenPipe, .. }) => (),
-            .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+        let dview: [u8] = data.view_of()
+        let off: u64 = 0u64
+        let total: u64 = dview.len()
+        while off < total {
+            if (try iu_check_signals(watch)) is .Err(sig_err) {
                 iu_stop_watched(move child, stop_mode)
-                return .TimedOut { elapsed_ns: iu_elapsed_since(t0) }
-            },
-            .Err(std.sys.IoError { kind, .. }) => {
-                std.sys.IoChild.abort(move child)
+                fail sig_err
+            }
+            let .Some(slice) = iu_next_slice(t0, timeout_ns) else {
+                iu_stop_watched(move child, stop_mode)
                 iu_check_signals(watch)?
-                fail bench_die_code(1u8, "failed writing child stdin ($kind)")
-            },
+                return .TimedOut { elapsed_ns: iu_elapsed_since(t0) }
+            }
+            match (try std.sys.IoChild.write_some(mut child, dview[off..total])) {
+                .Ok(n) => {
+                    if n == 0u64 { break }
+                    off += n
+                },
+                .Err(std.sys.IoError { kind: .BrokenPipe, .. }) => break,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    match try child.wait_within(slice) {
+                        .Ok(.Some(ex)) => {
+                            let elapsed_ns: Option<u64> = iu_elapsed_since(t0)
+                            std.sys.IoChild.abort(move child)
+                            return .Exited { rc: exit_code_of(ex).to_u64(), elapsed_ns }
+                        },
+                        .Ok(.None) => (),
+                        .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+                            iu_stop_watched(move child, stop_mode)
+                            iu_check_signals(watch)?
+                            return .TimedOut { elapsed_ns: iu_elapsed_since(t0) }
+                        },
+                        .Err(std.sys.IoError { kind, .. }) => {
+                            iu_stop_watched(move child, stop_mode)
+                            iu_check_signals(watch)?
+                            fail bench_die_code(1u8, "failed waiting on child process ($kind)")
+                        },
+                    }
+                },
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+                    iu_stop_watched(move child, stop_mode)
+                    iu_check_signals(watch)?
+                    return .TimedOut { elapsed_ns: iu_elapsed_since(t0) }
+                },
+                .Err(std.sys.IoError { kind, .. }) => {
+                    iu_stop_watched(move child, stop_mode)
+                    iu_check_signals(watch)?
+                    fail bench_die_code(1u8, "failed writing child stdin ($kind)")
+                },
+            }
         }
         std.sys.IoChild.close_stdin(mut child)
     }
@@ -161,16 +212,10 @@ priv fn iu_run_watched_timed_io(
             iu_stop_watched(move child, stop_mode)
             fail sig_err
         }
-        let slice: u64 = match timeout_ns {
-            .Some(limit) => {
-                let elapsed: u64 = iu_elapsed_since(t0) ?? 0u64
-                if elapsed >= limit {
-                    iu_stop_watched(move child, stop_mode)
-                    return .TimedOut { elapsed_ns: iu_elapsed_since(t0) }
-                }
-                std.num.min<u64>(limit - elapsed, IU_POLL_SLICE_NS)
-            },
-            .None => IU_POLL_SLICE_NS,
+        let .Some(slice) = iu_next_slice(t0, timeout_ns) else {
+            iu_stop_watched(move child, stop_mode)
+            iu_check_signals(watch)?
+            return .TimedOut { elapsed_ns: iu_elapsed_since(t0) }
         }
         match try child.wait_within(slice) {
             .Ok(.Some(ex)) => {
@@ -181,6 +226,7 @@ priv fn iu_run_watched_timed_io(
             .Ok(.None) => (),
             .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
                 iu_stop_watched(move child, stop_mode)
+                iu_check_signals(watch)?
                 return .TimedOut { elapsed_ns: iu_elapsed_since(t0) }
             },
             .Err(std.sys.IoError { kind, .. }) => {
