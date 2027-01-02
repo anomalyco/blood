@@ -4630,6 +4630,7 @@ static const WinIconMap k_win_icon_map[] = {
     { "star.fill",                  "\xEE\x9C\xB5", "\xE2\x98\x85", true },  // E735 FavoriteStarFill / ★
     { "folder",                     "\xEE\xA2\xB7", "\xE2\x96\xA1", true },  // E8B7 Folder / □
     { "folder.fill",                "\xEE\xA2\xB7", "\xE2\x96\xA0", true },  // E8B7 Folder / ■
+    { "folder.badge.plus",          "\xEE\xA3\xB4", "+", true },               // E8F4 NewFolder / +
     { "doc",                        "\xEE\xA2\xA5", "\xE2\x96\xA1", true },  // E8A5 Document / □
     { "doc.fill",                   "\xEE\xA2\xA5", "\xE2\x96\xA0", true },  // E8A5 Document / ■
     { "doc.text",                   "\xEE\xA2\xA5", "\xE2\x96\xA1", true },  // E8A5 Document / □
@@ -4654,15 +4655,16 @@ static const WinIconMap k_win_icon_map[] = {
     { "minus",                      "\xEE\x9C\xB8", "-", true },               // E738 Remove / -
     { "minus.circle",               "\xEE\x9C\xB8", "-", true },               // E738 Remove / -
     { "xmark",                      "\xEE\x9C\x91", "\xC3\x97", true },      // E711 Cancel / ×
-    { "xmark.circle",               "\xEE\x9C\x91", "\xC3\x97", true },      // E711 Cancel / ×
-    { "xmark.circle.fill",          "\xEE\x9C\x91", "\xC3\x97", true },      // E711 Cancel / ×
+    { "xmark.circle",               "\xEE\xA8\xB9", "\xC3\x97", true },      // EA39 ErrorBadge / ×
+    { "xmark.circle.fill",          "\xEE\xAE\x90", "\xC3\x97", true },      // EB90 StatusErrorFull / ×
     { "checkmark",                  "\xEE\x9C\xBE", "\xE2\x9C\x93", true }, // E73E CheckMark / ✓
-    { "checkmark.circle",           "\xEE\x9C\xBE", "\xE2\x9C\x93", true }, // E73E CheckMark / ✓
-    { "checkmark.circle.fill",      "\xEE\x9C\xBE", "\xE2\x9C\x93", true }, // E73E CheckMark / ✓
+    { "checkmark.circle",           "\xEE\xA4\xB0", "\xE2\x9C\x93", true }, // E930 Completed / ✓
+    { "checkmark.circle.fill",      "\xEE\xB1\xA1", "\xE2\x9C\x93", true }, // EC61 CompletedSolid / ✓
     { "magnifyingglass",            "\xEE\x9C\xA1", "?", true },               // E721 Search / ?
     { "gear",                       "\xEE\x9C\x93", "*", true },               // E713 Settings / *
     { "gearshape",                  "\xEE\x9C\x93", "*", true },               // E713 Settings / *
     { "gearshape.fill",             "\xEE\x9C\x93", "*", true },               // E713 Settings / *
+    { "wrench",                     "\xEE\xA4\x8F", "\xF0\x9F\x94\xA7", true }, // E90F Repair / 🔧
     { "trash",                      "\xEE\x9D\x8D", "\xC3\x97", true },      // E74D Delete / ×
     { "trash.fill",                 "\xEE\x9D\x8D", "\xC3\x97", true },      // E74D Delete / ×
     { "pencil",                     "\xEE\x9C\x8F", "/", true },               // E70F Edit / /
@@ -4671,6 +4673,7 @@ static const WinIconMap k_win_icon_map[] = {
     { "paperplane.fill",            "\xEE\x9C\xA4", "\xE2\x96\xB8", true }, // E724 Send / ▸
     { "bell",                       "\xEE\xAA\x8F", "!", true },               // EA8F Ringer / !
     { "bell.fill",                  "\xEE\xAA\x8F", "!", true },               // EA8F Ringer / !
+    { "bell.slash",                 "\xEE\x9F\xAD", "x", true },               // E7ED RingerSilent / x
     { "sparkles",                   "\xEE\x9C\xB4", "*", true },               // E734 FavoriteStar / *
     { "bolt",                       "\xEE\xA5\x85", "!", true },               // E945 LightningBolt / !
     { "bolt.fill",                  "\xEE\xA5\x85", "!", true },               // E945 LightningBolt / !
@@ -4686,19 +4689,25 @@ static const WinIconMap k_win_icon_map[] = {
     { "bubble.left",                "\xEE\xA2\xBD", "\xE2\x80\xA2", true }, // E8BD Message / •
     { "bubble.left.fill",           "\xEE\xA2\xBD", "\xE2\x80\xA2", true }, // E8BD Message / •
     { "info.circle",                "\xEE\xA5\x86", "i", true },               // E946 Info / i
+    { "exclamationmark.circle",     "\xEE\x9E\x83", "!", true },               // E783 Error / !
     { "exclamationmark.triangle",   "\xEE\x9E\xBA", "!", true },               // E7BA Warning / !
+    { "play",                       "\xEE\x9D\xA8", "\xE2\x96\xB8", true }, // E768 Play / ▸
     { "play.fill",                  "\xEE\x9D\xA8", "\xE2\x96\xB8", true }, // E768 Play / ▸
     { "pause.fill",                 "\xEE\x9D\xA9", "=", true },               // E769 Pause / =
     { "stop.fill",                  "\xEE\x9C\x9A", "\xE2\x96\xA0", true }, // E71A Stop / ■
     { "ellipsis",                   "\xEE\x9C\x92", "\xE2\x80\xA6", true }, // E712 More / …
     { "line.3.horizontal",          "\xEE\x9C\x80", "=", true },               // E700 GlobalNavButton / =
-    { "sidebar.left",               "\xEE\xA2\xA9", "=", true },               // E8A9 ViewAll / =
+    { "sidebar.left",               "\xEE\xA4\x8C", "=", true },               // E90C DockLeft / =
+    { "sidebar.right",              "\xEE\xA4\x8D", "=", true },               // E90D DockRight / =
     { "terminal",                   "\xEE\x9D\x96", ">", true },               // E756 CommandPrompt / >
     { "terminal.fill",              "\xEE\x9D\x96", ">", true },               // E756 CommandPrompt / >
     { "lock",                       "\xEE\x9C\xAE", "\xE2\x80\xA2", true }, // E72E Lock / •
     { "lock.fill",                  "\xEE\x9C\xAE", "\xE2\x80\xA2", true }, // E72E Lock / •
+    { "key",                        "\xEE\xA3\x97", "\xE2\x9A\xBF", true }, // E8D7 Permissions / ⚿
+    { "key.fill",                   "\xEE\xA3\x97", "\xE2\x9A\xBF", true }, // E8D7 Permissions / ⚿
     { "eye",                        "\xEE\xA2\x90", "o", true },               // E890 View / o
     { "eye.slash",                  "\xEE\xB4\x9A", "-", true },               // ED1A Hide / -
+    { "eye.slash.fill",             "\xEE\xB4\x9A", "-", true },               // ED1A Hide / -
     { "link",                       "\xEE\x9C\x9B", "#", true },               // E71B Link / #
     { "globe",                      "\xEE\x9D\xB4", "o", true },               // E774 Globe / o
     { "clock",                      "\xEE\xA0\xA3", "o", true },               // E823 Recent / o
@@ -4719,11 +4728,15 @@ static const WinIconMap k_win_icon_map[] = {
     { "square.and.arrow.down",                    "\xEE\xA2\x96", "\xE2\x86\x93", true }, // E896 Download / ↓
     { "tray.and.arrow.down",                      "\xEE\xA2\x96", "\xE2\x86\x93", true }, // E896 Download / ↓
     { "antenna.radiowaves.left.and.right",        "\xEE\xA2\x8A", "*",            true }, // E88A WifiHotspot / *
+    { "wifi",                                     "\xEE\x9C\x81", "*",            true }, // E701 Wifi / *
+    { "wifi.exclamationmark",                     "\xEE\xAD\xA3", "!",            true }, // EB63 WifiWarning4 / !
     { "mic",                                      "\xEE\x9C\xA0", "o",            true }, // E720 Microphone / o
     { "mic.fill",                                 "\xEE\xB1\xB1", "o",            true }, // EC71 MicOn / o
     { "mic.slash",                                "\xEF\x9E\x81", "/",            true }, // F781 MicOff2 / /
     { "speaker.slash",                            "\xEE\x9D\x8F", "x",            true }, // E74F Mute / x
+    { "speaker.slash.fill",                       "\xEE\x9D\x8F", "x",            true }, // E74F Mute / x
     { "speaker.wave.2",                           "\xEE\xA6\x94", ")",            true }, // E994 Volume2 / )
+    { "speaker.wave.2.fill",                      "\xEE\xA6\x94", ")",            true }, // E994 Volume2 / )
     { "waveform",                                 "\xEE\xA4\xBE", "~",            true }, // E93E Streaming / ~
     { "waveform.badge.mic",                       "\xEF\x84\xAE", "~",            true }, // F12E MicrophoneListening / ~
     { "waveform.badge.plus",                      "\xEE\xA3\x96", "+",            true }, // E8D6 Audio / +
@@ -4734,6 +4747,7 @@ static const WinIconMap k_win_icon_map[] = {
     { "stop.circle",                              "\xEE\xB8\x9B", "\xE2\x96\xA0", true }, // EE1B RecordStop (Fluent) / ■
     { "stop.circle.fill",                         "\xEE\xB8\x9B", "\xE2\x96\xA0", true }, // EE1B RecordStop (Fluent) / ■
     { "record.circle",                            "\xEE\x9F\x88", "\xE2\x97\x8F", true }, // E7C8 Record / ●
+    { "circle",                                   "\xEE\xA8\xBA", "\xE2\x97\x8B", true }, // EA3A CircleRing / ○
     { "recordingtape",                            "\xEE\xA5\xAA", "o",            true }, // E96A StorageTape / o
     { "video",                                    "\xEE\x9C\x94", "\xE2\x96\xB8", true }, // E714 Video / ▸
     { "video.fill",                               "\xEE\xA8\x8C", "\xE2\x96\xB8", true }, // EA0C VideoSolid / ▸
@@ -4757,17 +4771,25 @@ static const WinIconMap k_win_icon_map[] = {
     { "hand.tap",                                 "\xEE\xA0\x95", "*",            true }, // E815 Touch / *
     { "keyboard",                                 "\xEE\x9D\xA5", "#",            true }, // E765 KeyboardClassic / #
     { "memorychip",                               "\xEE\xBA\xA1", "#",            true }, // EEA1 CPU (Fluent) / #
+    { "cpu",                                      "\xEE\xBA\xA1", "#",            true }, // EEA1 CPU (Fluent) / #
     { "circle.lefthalf.filled",                   "\xEE\x9E\xA1", "\xE2\x97\x90", true }, // E7A1 Contrast (Fluent) / ◐
     { "paintpalette",                             "\xEE\x9E\x90", "*",            true }, // E790 Color / *
     { "sun.max",                                  "\xEE\x9C\x86", "\xE2\x98\x80", true }, // E706 Brightness / ☀
+    { "moon",                                     "\xEE\x9C\x88", "\xE2\x98\xBE", true }, // E708 QuietHours / ☾
+    { "moon.fill",                                "\xEE\x9C\x88", "\xE2\x98\xBE", true }, // E708 QuietHours / ☾
+    { "leaf",                                     "\xEE\xA2\xBE", "*",            true }, // E8BE Leaf / *
+    { "music.note",                               "\xEE\xB1\x8F", "\xE2\x99\xAA", true }, // EC4F MusicNote / ♪
     { "pencil.and.outline",                       "\xEE\xA4\xA9", "/",            true }, // E929 Handwriting / /
     { "pencil.tip",                               "\xEE\xB5\xA3", "/",            true }, // ED63 Pencil / /
     { "pencil.tip.crop.circle",                   "\xEE\xB7\x86", "/",            true }, // EDC6 PenWorkspace / /
     { "signature",                                "\xEE\xBC\xBF", "~",            true }, // EF3F SignatureCapture / ~
     { "book.closed",                              "\xEE\xA0\xAD", "\xE2\x96\xA1", true }, // E82D Dictionary / □
     { "text.book.closed",                         "\xEE\xA0\xAD", "\xE2\x96\xA1", true }, // E82D Dictionary / □
+    { "book",                                     "\xEE\x9C\xB6", "\xE2\x96\xA1", true }, // E736 ReadingMode / □
+    { "books.vertical",                           "\xEE\xA3\xB1", "=",            true }, // E8F1 Library / =
     { "captions.bubble",                          "\xEE\xB4\x9E", "=",            true }, // ED1E Subtitles / =
     { "chevron.left.forwardslash.chevron.right",  "\xEE\xA5\x83", "<>",           true }, // E943 Code / <>
+    { "curlybraces",                              "\xEE\xA5\x83", "{}",           true }, // E943 Code / {}
     { "clipboard",                                "\xEF\x83\xA3", "\xE2\x96\xA1", true }, // F0E3 ClipboardList / □
     { "doc.on.clipboard",                         "\xEE\x9D\xBF", "\xE2\x96\xA1", true }, // E77F Paste / □
     { "list.bullet",                              "\xEE\xA3\xBD", "=",            true }, // E8FD BulletedList / =
@@ -4778,10 +4800,14 @@ static const WinIconMap k_win_icon_map[] = {
     { "text.badge.minus",                         "\xEE\xB3\x89", "-",            true }, // ECC9 RemoveFrom / -
     { "text.cursor",                              "\xEE\xA4\xB3", "I",            true }, // E933 IBeam / I
     { "text.quote",                               "\xEE\xA6\xB2", "\"",           true }, // E9B2 LeftDoubleQuote / "
+    { "quote.opening",                            "\xEE\xA6\xB2", "\"",           true }, // E9B2 LeftDoubleQuote / "
     { "chart.bar",                                "\xEE\xA7\x92", "#",            true }, // E9D2 AreaChart / #
     { "clock.arrow.circlepath",                   "\xEE\xA0\x9C", "\xE2\x86\xBA", true }, // E81C History / ↺
     { "exclamationmark.triangle.fill",            "\xEE\xA0\x94", "!",            true }, // E814 IncidentTriangle / !
     { "flask",                                    "\xEF\x86\x96", "*",            true }, // F196 Beaker (Fluent) / *
+    { "drop",                                     "\xEE\xAD\x82", "\xF0\x9F\x92\xA7", true }, // EB42 Drop / 💧
+    { "drop.fill",                                "\xEE\xAD\x82", "\xF0\x9F\x92\xA7", true }, // EB42 Drop / 💧
+    { "shield",                                   "\xEE\xA8\x98", "\xE2\x9B\xA8", true }, // EA18 Shield / ⛨
     { "person.2.slash",                           "\xEE\xA3\xB8", "x",            true }, // E8F8 BlockContact / x
     { "person.2.wave.2",                          "\xEE\x9C\x96", "o",            true }, // E716 People / o
     { "timer",                                    "\xEE\xA4\x96", "o",            true }, // E916 Stopwatch / o
@@ -4790,6 +4816,8 @@ static const WinIconMap k_win_icon_map[] = {
     { "arrow.left.to.line",                       "\xEE\xA9\x92", "\xE2\x86\x90", true }, // EA52 ImportMirrored / left arrow
     { "arrow.right.to.line",                      "\xEE\xA2\xB5", "\xE2\x86\x92", true }, // E8B5 Import / right arrow
     { "arrow.left.and.right",                     "\xEE\xA2\xAB", "\xE2\x86\x94", true }, // E8AB Switch / left-right arrow
+    { "arrow.left.arrow.right",                   "\xEE\xA2\xAB", "\xE2\x86\x94", true }, // E8AB Switch / left-right arrow
+    { "arrow.up.forward.app",                     "\xEE\xA2\xA7", "\xE2\x86\x97", true }, // E8A7 OpenInNewWindow / ↗
     { "arrow.up.left.and.arrow.down.right",       "\xEE\x9D\x80", "\xE2\xA4\xA2", true }, // E740 FullScreen / expand
     { "equal.square",                             "\xEE\xA5\x8E", "=",            true }, // E94E CalculatorEqualTo / =
     { "info.circle.fill",                         "\xEF\x85\xA7", "i",            true }, // F167 InfoSolid (Fluent) / i
@@ -4802,6 +4830,14 @@ static const WinIconMap k_win_icon_map[] = {
     { "rectangle.split.2x1",                      "\xEF\x95\xBC", "|",            true }, // F57C SplitVertical (Fluent) / |
     { "square.split.2x1",                         "\xEF\x95\xBC", "|",            true }, // F57C SplitVertical (Fluent) / |
     { "rectangle.stack",                          "\xEE\x9F\x84", "\xE2\x96\xA1", true }, // E7C4 TaskView / square
+    { "square.on.square",                         "\xEE\xA3\x88", "\xE2\x96\xA1", true }, // E8C8 Copy / □
+    { "square.stack",                             "\xEE\x9F\x84", "\xE2\x96\xA1", true }, // E7C4 TaskView / □
+    { "square.grid.2x2",                          "\xEE\xA2\xA9", "#",            true }, // E8A9 ViewAll / #
+    { "briefcase",                                "\xEE\xA0\xA1", "\xE2\x96\xA1", true }, // E821 Work / □
+    { "archivebox",                               "\xEE\x9E\xB8", "\xE2\x96\xA1", true }, // E7B8 Package / □
+    { "pin.slash",                                "\xEE\x9D\xBA", "\xE2\x80\xA2", true }, // E77A Unpin / •
+    { "star.slash",                               "\xEE\xA3\x99", "\xE2\x98\x86", true }, // E8D9 UnfavoriteStarSolid / ☆
+    { "printer",                                  "\xEE\x9D\x89", "\xE2\x96\xA1", true }, // E749 Print / □
     { "textformat",                               "\xEE\xA3\x92", "A",            true }, // E8D2 Font / A
     { "textformat.size",                          "\xEE\xA3\xA9", "A",            true }, // E8E9 FontSize / A
     { "textformat.size.larger",                   "\xEE\xA3\xA8", "A",            true }, // E8E8 FontIncrease / A
@@ -4809,6 +4845,18 @@ static const WinIconMap k_win_icon_map[] = {
     { "xmark.square",                             "\xEE\x9C\x91", "\xC3\x97",     true }, // E711 Cancel / x
     { "xmark.rectangle",                          "\xEE\xA8\xB9", "\xC3\x97",     true }, // EA39 ErrorBadge / x
 };
+
+#ifdef UI_WIN_TEST
+bool ui_win_test_icon_map_entry(size_t index, const char **name, const char **fluent, const char **ascii, bool *is_pua) {
+    size_t n = sizeof(k_win_icon_map) / sizeof(k_win_icon_map[0]);
+    if (!name || !fluent || !ascii || !is_pua || index >= n) return false;
+    *name = k_win_icon_map[index].name;
+    *fluent = k_win_icon_map[index].fluent;
+    *ascii = k_win_icon_map[index].ascii;
+    *is_pua = k_win_icon_map[index].is_pua;
+    return true;
+}
+#endif
 
 static void *win_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
     if (need <= *cap) return ptr;

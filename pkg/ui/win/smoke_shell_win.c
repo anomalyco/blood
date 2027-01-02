@@ -278,6 +278,140 @@ static VOID CALLBACK open_visible_timer_proc(HWND hw_unused, UINT msg_unused, UI
     if (oc->opened != 0uLL) (void)blood_ui_close(oc->opened);
 }
 
+typedef struct SmokeIconExpectation {
+    const char *name;
+    uint32_t    codepoint;
+    const char *ascii;
+} SmokeIconExpectation;
+
+bool ui_win_test_icon_map_entry(size_t index, const char **name, const char **fluent, const char **ascii, bool *is_pua);
+
+static bool smoke_icon_pua(const char *text, uint32_t *codepoint) {
+    const uint8_t *b = (const uint8_t *)text;
+    if (!text || strlen(text) != 3u || (b[0] & 0xF0u) != 0xE0u
+        || (b[1] & 0xC0u) != 0x80u || (b[2] & 0xC0u) != 0x80u) return false;
+    uint32_t cp = ((uint32_t)(b[0] & 0x0Fu) << 12) | ((uint32_t)(b[1] & 0x3Fu) << 6) | (uint32_t)(b[2] & 0x3Fu);
+    if (cp < 0xE000u || cp > 0xF8FFu) return false;
+    *codepoint = cp;
+    return true;
+}
+
+static bool smoke_icon_contains_pua(const char *text) {
+    const uint8_t *b = (const uint8_t *)text;
+    for (size_t i = 0u; b[i] != 0u; i++) {
+        if ((b[i] & 0xF0u) == 0xE0u && b[i + 1u] != 0u && b[i + 2u] != 0u
+            && (b[i + 1u] & 0xC0u) == 0x80u && (b[i + 2u] & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b[i] & 0x0Fu) << 12)
+                        | ((uint32_t)(b[i + 1u] & 0x3Fu) << 6) | (uint32_t)(b[i + 2u] & 0x3Fu);
+            if (cp >= 0xE000u && cp <= 0xF8FFu) return true;
+        }
+    }
+    return false;
+}
+
+static bool test_fluent_icon_map(void) {
+    static const SmokeIconExpectation expected[] = {
+        { "folder.badge.plus",       0xE8F4u, "+" },
+        { "checkmark.circle",        0xE930u, "\xE2\x9C\x93" },
+        { "checkmark.circle.fill",   0xEC61u, "\xE2\x9C\x93" },
+        { "xmark.circle",            0xEA39u, "\xC3\x97" },
+        { "xmark.circle.fill",       0xEB90u, "\xC3\x97" },
+        { "bell.slash",              0xE7EDu, "x" },
+        { "exclamationmark.circle",  0xE783u, "!" },
+        { "play",                    0xE768u, "\xE2\x96\xB8" },
+        { "key",                     0xE8D7u, "\xE2\x9A\xBF" },
+        { "key.fill",                0xE8D7u, "\xE2\x9A\xBF" },
+        { "eye.slash.fill",          0xED1Au, "-" },
+        { "circle",                  0xEA3Au, "\xE2\x97\x8B" },
+        { "speaker.slash.fill",      0xE74Fu, "x" },
+        { "speaker.wave.2.fill",     0xE994u, ")" },
+        { "wifi",                    0xE701u, "*" },
+        { "wifi.exclamationmark",    0xEB63u, "!" },
+        { "cpu",                     0xEEA1u, "#" },
+        { "moon",                    0xE708u, "\xE2\x98\xBE" },
+        { "moon.fill",               0xE708u, "\xE2\x98\xBE" },
+        { "leaf",                    0xE8BEu, "*" },
+        { "music.note",              0xEC4Fu, "\xE2\x99\xAA" },
+        { "book",                    0xE736u, "\xE2\x96\xA1" },
+        { "books.vertical",          0xE8F1u, "=" },
+        { "curlybraces",             0xE943u, "{}" },
+        { "quote.opening",           0xE9B2u, "\"" },
+        { "drop",                    0xEB42u, "\xF0\x9F\x92\xA7" },
+        { "drop.fill",               0xEB42u, "\xF0\x9F\x92\xA7" },
+        { "shield",                  0xEA18u, "\xE2\x9B\xA8" },
+        { "arrow.left.arrow.right",  0xE8ABu, "\xE2\x86\x94" },
+        { "arrow.up.forward.app",    0xE8A7u, "\xE2\x86\x97" },
+        { "square.on.square",        0xE8C8u, "\xE2\x96\xA1" },
+        { "square.stack",            0xE7C4u, "\xE2\x96\xA1" },
+        { "square.grid.2x2",         0xE8A9u, "#" },
+        { "briefcase",               0xE821u, "\xE2\x96\xA1" },
+        { "archivebox",              0xE7B8u, "\xE2\x96\xA1" },
+        { "pin.slash",               0xE77Au, "\xE2\x80\xA2" },
+        { "star.slash",              0xE8D9u, "\xE2\x98\x86" },
+        { "printer",                 0xE749u, "\xE2\x96\xA1" },
+        { "sidebar.left",            0xE90Cu, "=" },
+        { "sidebar.right",           0xE90Du, "=" },
+        { "wrench",                  0xE90Fu, "\xF0\x9F\x94\xA7" },
+    };
+    const char *seen[256];
+    size_t map_n = 0u;
+    bool ok = true;
+    for (;;) {
+        const char *name = NULL, *fluent = NULL, *ascii = NULL;
+        bool is_pua = false;
+        if (!ui_win_test_icon_map_entry(map_n, &name, &fluent, &ascii, &is_pua)) break;
+        if (map_n >= sizeof(seen) / sizeof(seen[0]) || !name || !fluent || !ascii || name[0] == '\0' || ascii[0] == '\0') {
+            ok = false;
+            break;
+        }
+        for (size_t i = 0u; i < map_n; i++) {
+            if (strcmp(seen[i], name) == 0) {
+                fprintf(stderr, "smoke_shell_win[icons]: duplicate name %s\n", name);
+                ok = false;
+            }
+        }
+        seen[map_n] = name;
+        if (smoke_icon_contains_pua(ascii)) {
+            fprintf(stderr, "smoke_shell_win[icons]: PUA fallback %s\n", name);
+            ok = false;
+        }
+        if (is_pua) {
+            uint32_t codepoint = 0u;
+            if (!smoke_icon_pua(fluent, &codepoint)) {
+                fprintf(stderr, "smoke_shell_win[icons]: invalid PUA UTF-8 %s\n", name);
+                ok = false;
+            }
+        }
+        map_n++;
+    }
+    for (size_t i = 0u; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        bool found = false;
+        bool present = false;
+        for (size_t j = 0u; j < map_n; j++) {
+            const char *name = NULL, *fluent = NULL, *ascii = NULL;
+            bool is_pua = false;
+            if (!ui_win_test_icon_map_entry(j, &name, &fluent, &ascii, &is_pua)) {
+                ok = false;
+                break;
+            }
+            if (strcmp(name, expected[i].name) != 0) continue;
+            present = true;
+            uint32_t codepoint = 0u;
+            found = is_pua && smoke_icon_pua(fluent, &codepoint) && codepoint == expected[i].codepoint
+                 && strcmp(ascii, expected[i].ascii) == 0;
+            if (!found) fprintf(stderr, "smoke_shell_win[icons]: wrong mapping %s\n", expected[i].name);
+            break;
+        }
+        if (!found) {
+            if (!present) fprintf(stderr, "smoke_shell_win[icons]: missing %s\n", expected[i].name);
+            ok = false;
+        }
+    }
+    printf("smoke_shell_win[icons]: entries=%zu audited=%zu -> %s\n",
+           map_n, sizeof(expected) / sizeof(expected[0]), ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // -----------------------------------------------------------------------------
 // 1. Offscreen shell lifecycle, all 43 blood_ui_* symbols, cross-thread wake,
 //    live-resize callback, ABA safety & zero leaked handles
@@ -3809,6 +3943,7 @@ int main(int argc, char **argv) {
     }
     g_pre_open_appear_n = blood_win_system_appearance(g_pre_open_appear, BLOOD_WIN_APPEARANCE_WORDS);
     bool ok = true;
+    ok &= test_fluent_icon_map();
     ok &= test_offscreen_shell_and_43_symbols();
     ok &= test_keys_and_surrogates();
     ok &= test_clamp_rect_to_work();
