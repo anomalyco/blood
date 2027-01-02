@@ -36,17 +36,22 @@ fn draw(s: State, mut v: tui.View<Msg>) {
     }
 }
 
-fn update(mut s: State, msg: Msg) -> tui.Action {
+fn update(mut s: State, msg: Msg, mut cmds: tui.Cmds<Msg>) {
     match msg {
         .Add => {
             s.count += 1
-            .Redraw
+            cmds.redraw()
         }
     }
 }
 
-fn on_key(ev: terminal.Event) -> tui.Action {
-    if tui.matches_chord(tui.chord('q', 0), ev) { .Quit } else { .None }
+fn on_key(ev: terminal.Event, mut cmds: tui.Cmds<Msg>) -> tui.EventOutcome {
+    if tui.matches_chord(tui.chord('q', 0), ev) {
+        cmds.quit()
+        .Handled
+    } else {
+        .Ignored
+    }
 }
 
 pub fn main() -> u8 {
@@ -62,8 +67,8 @@ pub fn main() -> u8 {
         let status = tui.run(
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v => draw(s, mut v) },
-            { mut s, move msg => update(mut s, msg) },
-            { _, ev, _ => on_key(ev) },
+            { mut s, move msg, mut cmds => update(mut s, msg, mut cmds) },
+            { _, ev, _, mut cmds => on_key(ev, mut cmds) },
         )
         if status == 0 { 0 } else { 1 }
     }
@@ -73,14 +78,15 @@ test "the button adds one" {
     let state = State { count: 0 }
     let app = tui.TestApp.new<Msg>(40, 8)
     app.draw { mut v => draw(state, mut v) }
-    if app.press(terminal.KEY_ENTER, 0) is .Some(i) { update(mut state, app.rt.view.msgs[i]) }
+    let cmds = tui.Cmds.new<Msg>()
+    if app.press(terminal.KEY_ENTER, 0) is .Some(i) { update(mut state, app.rt.view.msgs[i], mut cmds) }
     app.draw { mut v => draw(state, mut v) }
     assert app.contains("Count: 1")
 }
 ```
 
 - **Drawing:** `draw` describes the whole screen from the state, and `tui` works out what to send to the terminal.
-- **Input:** the first control that can take the focus starts with it, and Tab moves it to the next. Enter, Space or a left click presses a button, and its message goes to `update`. Every event that sent no message goes to `on_key`. Some terminals also report when a key is released, which `tui.matches_chord` ignores. Ctrl-C quits if `on_key` returns `.None` for it.
+- **Input:** the first control that can take the focus starts with it, and Tab moves it to the next. Enter, Space or a left click presses a button, and its message goes to `update`. Every event that sent no message goes to `on_key`. Some terminals also report when a key is released, which `tui.matches_chord` ignores. Ctrl-C quits if `on_key` returns `.Ignored` for it.
 - **Size:** `80, 24` is only a starting size. `tui.run` reads the terminal's real size and follows it when the window changes.
 - **Updates from a task:** take `let waker = wake.waker()` before `tui.run`. The task sends a message to `inbox`, then calls `waker.wake()`. Put the `fork` and `tui.run` inside a `scope`. After `tui.run`, call `std.sync.Channel.close(inbox)`, then join the task: `send` now returns an error, which tells a task that loops to stop. `main` also provides `std.tasks.Tasks.Live` and `terminal.TermWakeSys`.
 - **Tests:** `tui.TestApp` draws into memory, so `blood test` needs no terminal.
@@ -91,7 +97,8 @@ test "the button adds one" {
 - `style.blood`, `theme.blood` — typed whole-cell `Sizing`, `Align`, `Justify`, `Anchor`, `Axis`, `Border`, `Insets`, `Style`, `Box`, `Scroll`, `Overlay`, leaf `*Options`, and pre-resolved non-`Copy` `Theme` (`InkPen`)
 - `view.blood`, `leaves.blood` - declarative `View<Msg>` builder with `defer`-scoped trailing-brace containers (transparent unkeyed `box`, `row`, `col`, explicit `box_keyed`, `row_keyed`, `col_keyed`, `scroll`, `overlay`, and `keyed` with `K: std.Hash` keys, plus `rich` and `with_theme`), flat labeled options with full domain field names (`width`, `height`, `foreground`, `background`, `padding`, `border_color`), linear `Group`/`IdScope`, `RichGroup`, and `()`-returning leaves (including `canvas` and `input_box`; read `v.last_id()` when needed)
 - `canvas.blood` - `Canvas`, `PaintLayer`, and `PaintPass` (`rect`, `inner_rect`) for custom canvas and base-layer painting
-- `runtime.blood` - headless and hosted `Runtime<Msg>`, `Action`, `Hit`, `NodeKind`, getters/setters, and retained-frame query helpers
+- `cmds.blood` - `EventOutcome`, `Effect<Msg>`, and reusable `Cmds<Msg>` command sink (`redraw`, `redraw_after`, `send`, `after`, `focus`, `set_title`, `set_progress`, `set_cursor_shape`, `set_clipboard`, `notify`, `quit`, `scope`)
+- `runtime.blood` - headless and hosted `Runtime<Msg>`, `Hit`, `NodeKind`, getters/setters, and retained-frame query helpers
 - `commands.blood` — `ui.tokens.KeyChord` matching and command-palette fuzzy filtering
 - `input.blood` — `ui.doc`-backed `TextInputState`, `TextInputOptions`, `text_input`, and `text_input_themed`
 - `vlist.blood` — Fenwick-tree virtualized variable-height list (`VList`, `Seek`, `VisibleRange`)
@@ -108,7 +115,7 @@ test "the button adds one" {
     `terminal.Grid` rasterizer (allocation-free on warm frames with reused `PaintScratch`)
   - `focus.blood` — `FocusState`, traversal, collapsed-focus sync, and overlay focus traps
   - `host.blood` — terminal host open, flush state machine, rx decode, and resize/ground probes
-  - `settle.blood` — focus/hover settlement, render loop, canvas layering, event routing, and `run`
+  - `settle.blood` — focus/hover settlement, render loop, canvas layering, event routing, `run`, and `run_with_canvas`
 - [`INTERFACE.md`](INTERFACE.md) — package interface contract
 - `*_tests.blood` — package test suites
 
