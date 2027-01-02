@@ -352,22 +352,109 @@ priv enum VersionedClangProbe {
     WinPathext { pathext: str },
 }
 
-/// Outcome of scanning a single `PATH` directory for `clang-NN`; `FdExhausted` flags `EMFILE` /
-/// `ENFILE` during a parallel directory sweep so the caller retries that directory serially after
-/// worker descriptors are released.
-@derive(Copy)
+/// Outcome of scanning a single `PATH` directory for `clang-NN`. `pending` holds candidate majors
+/// strictly above `floor` whose entry existed but failed `probe` through this spelling (such as a
+/// `noexec` bind mount, relative symlink, or `PATH_MAX`-padded path), so an alias sharing the same
+/// `std.sys.FileId` re-probes only those majors without re-reading directory entries. `Unreadable`
+/// covers non-fd open/read errors (never cached for aliases); `FdExhausted` flags `EMFILE` /
+/// `ENFILE` so parallel callers retry serially after worker descriptors are released.
 priv enum DirClangScan {
-    Major { ver: u64 }
+    Scanned { ver: u64, pending: Vec<u64> }
+    Unreadable
     FdExhausted
+}
+
+/// Result of [[highest_versioned_clang_scan]], including how many directories ran `DirCursor` so
+/// tests can verify `FileId` aliases skip duplicate directory reads.
+@derive(Copy, Eq)
+priv struct ClangPathScan {
+    priv best: u64
+    priv dirs_read: u64
 }
 
 /// Scratch chunk size for streaming `PATH` directory scans with `std.os.DirCursor`.
 priv const CLANG_DIR_SCAN_CHUNK: u64 = 32768
 
-/// Stream `dir` with `std.os.DirCursor` into caller-owned `buf` for the highest executable
-/// `clang-NN` major version strictly above `floor` under `probe`, avoiding per-entry `str`
-/// allocations and `DT_UNKNOWN` stats. Returns `Major { ver: 0 }` when absent (or on non-fd
-/// errors) and `FdExhausted` on `EMFILE` / `ENFILE` so parallel callers can retry serially.
+priv fn clang_major_executable_in(
+    dir: str,
+    major: u64,
+    probe: VersionedClangProbe,
+) -> bool needs { std.os.Libc } {
+    match probe {
+        .WinPathext { pathext } => {
+            host_tool_find_in_path_with("clang-$major", "", pathext, [dir.clone()], .Windows) is .Some(_)
+        }
+        .Direct { style } => {
+            let cand = if style is .Windows {
+                path_join_sep(dir, "clang-$major.exe")
+            } else {
+                std.path.join(dir, "clang-$major")
+            }
+            host_tool_candidate_executable(cand, style)
+        }
+    }
+}
+
+priv fn probe_pending_clang_majors(
+    dir: str,
+    pending: [u64],
+    probe: VersionedClangProbe,
+    floor: u64,
+) -> u64 needs { std.os.Libc } {
+    let best = floor
+    for major in pending {
+        if major > best && clang_major_executable_in(dir, major, probe) {
+            best = major
+        }
+    }
+    best
+}
+
+priv fn path_dir_fd_file_id(dir_fd: std.os.DirFd) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    if !(std.os.target() is .Linux | .MacOs) { return .None }
+    let .Ok(st) = (try dir_fd.borrow().fstat()) else { return .None }
+    std.sys.stat_meta(st).file_id()
+}
+
+/// Stream an already-opened `dir_fd` with `std.os.DirCursor` into caller-owned `buf` for the
+/// highest executable `clang-NN` major version strictly above `floor` under `probe`, avoiding
+/// per-entry `str` allocations and `DT_UNKNOWN` stats. Non-executable candidates above the running
+/// best are returned in `pending` for `FileId`-aliased spellings.
+priv fn path_dir_scan_fd(
+    dir: str,
+    dir_fd: std.os.DirFd,
+    probe: VersionedClangProbe,
+    mut buf: std.bytes.Bytes,
+    floor: u64,
+) -> DirClangScan needs { std.os.Libc } {
+    let suffix_mode: ClangMajorSuffix = match probe {
+        .WinPathext { .. } => .ExeOrCom
+        .Direct { .. } => .ExeOnly
+    }
+    let cur = std.os.DirCursor.new()
+    let best = floor
+    let pending: Vec<u64> = []
+    loop {
+        let dent = match (try cur.next(dir_fd, mut buf, CLANG_DIR_SCAN_CHUNK)) {
+            .Ok(.Some(d)) => d
+            .Ok(.None) => break
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EMFILE || code == std.os.ENFILE { return .FdExhausted }
+                return .Unreadable
+            }
+        }
+        let name = buf.view_of()[dent.name_off..(dent.name_off + dent.name_len)]
+        let major = clang_major_bytes(name, suffix_mode) ?? 0
+        if major <= best { continue }
+        if clang_major_executable_in(dir, major, probe) {
+            best = major
+        } else {
+            pending.push(major)
+        }
+    }
+    .Scanned { ver: if best > floor { best } else { 0 }, pending }
+}
+
 priv fn path_dir_newest_clang_in(
     dir: str,
     probe: VersionedClangProbe,
@@ -379,40 +466,11 @@ priv fn path_dir_newest_clang_in(
         .Ok(fd) => fd
         .Err(std.os.Errno { code }) => {
             if code == std.os.EMFILE || code == std.os.ENFILE { return .FdExhausted }
-            return .Major { ver: 0 }
+            return .Unreadable
         }
     }
     defer std.os.DirFd.close_quiet(move dir_fd)
-    let suffix_mode: ClangMajorSuffix = match probe {
-        .WinPathext { .. } => .ExeOrCom
-        .Direct { .. } => .ExeOnly
-    }
-    let cur = std.os.DirCursor.new()
-    let best = floor
-    loop {
-        let dent = match (try cur.next(dir_fd, mut buf, CLANG_DIR_SCAN_CHUNK)) {
-            .Ok(.Some(d)) => d
-            .Ok(.None) => break
-            .Err(std.os.Errno { code }) => {
-                if code == std.os.EMFILE || code == std.os.ENFILE { return .FdExhausted }
-                return .Major { ver: 0 }
-            }
-        }
-        let name = buf.view_of()[dent.name_off..(dent.name_off + dent.name_len)]
-        let major = clang_major_bytes(name, suffix_mode) ?? 0
-        if major <= best { continue }
-        let ok = match probe {
-            .WinPathext { pathext } => {
-                host_tool_find_in_path_with("clang-$major", "", pathext, [dir.clone()], .Windows) is .Some(_)
-            }
-            .Direct { style } => {
-                let cand = if style is .Windows { path_join_sep(dir, "clang-$major.exe") } else { std.path.join(dir, "clang-$major") }
-                host_tool_candidate_executable(cand, style)
-            }
-        }
-        if ok { best = major }
-    }
-    .Major { ver: if best > floor { best } else { 0 } }
+    path_dir_scan_fd(dir, dir_fd, probe, mut buf, floor)
 }
 
 priv fn path_dir_newest_clang(dir: str, probe: VersionedClangProbe) -> DirClangScan needs { std.os.Libc } {
@@ -420,40 +478,116 @@ priv fn path_dir_newest_clang(dir: str, probe: VersionedClangProbe) -> DirClangS
     path_dir_newest_clang_in(dir, probe, mut buf, 0)
 }
 
-/// Highest `NN` for an executable `clang-NN` across `dirs`. Shared by [[cc_wasm_windows_for]]
-/// (using trusted [[host_tool_win_path_dirs]] and `PATHEXT`) and [[newest_versioned_clang_for]].
-/// Deduplicates `dirs` by spelling only (distinct mount points sharing `(dev, ino)`, such as a
-/// `noexec` bind mount, can differ in `X_OK` or relative-symlink resolution), reuses one scratch
-/// buffer below [[PATH_PAR_MIN_DIRS]], and otherwise dispatches via [[path_map_dirs]] and retries
-/// `EMFILE`/`ENFILE` hits serially after joining.
-priv fn highest_versioned_clang_in_dirs(
-    move dirs: Vec<str>,
+priv fn highest_versioned_clang_serial(
+    unique: [str],
     probe: VersionedClangProbe,
-) -> u64 needs { std.os.Libc } {
-    let unique = path_unique_dirs(move dirs)
+) -> ClangPathScan needs { std.os.Libc } {
     let best = 0u64
-    if unique.len() < PATH_PAR_MIN_DIRS {
-        let buf = std.bytes.Bytes.new()
-        for d in unique {
-            if path_dir_newest_clang_in(d, probe, mut buf, best) is .Major { ver } && ver > best {
-                best = ver
+    let dirs_read = 0u64
+    let dedup = unique.len() > 1 && (std.os.target() is .Linux | .MacOs)
+    let seen: Vec<(std.sys.FileId, Vec<u64>)> = []
+    let buf = std.bytes.Bytes.new()
+    for d in unique {
+        let .Ok(dir_fd) = (try std.os.DirFd.open_dir(d)) else { continue }
+        defer std.os.DirFd.close_quiet(move dir_fd)
+        let fid: Option<std.sys.FileId> = if dedup { path_dir_fd_file_id(dir_fd) } else { .None }
+        let matched_alias = false
+        if fid is .Some(id) {
+            for si in 0..seen.len() {
+                if seen[si].0 == id {
+                    best = probe_pending_clang_majors(d, seen[si].1.view_of(), probe, best)
+                    matched_alias = true
+                    break
+                }
             }
         }
-        return best
+        if matched_alias { continue }
+        dirs_read += 1
+        if path_dir_scan_fd(d, dir_fd, probe, mut buf, best) is .Scanned { ver, pending } {
+            if ver > best { best = ver }
+            if fid is .Some(id) { seen.push((id, move pending)) }
+        }
     }
-    let scans = path_map_dirs(unique.view_of(), { d => path_dir_newest_clang(d, probe) })
+    ClangPathScan { best, dirs_read }
+}
+
+priv fn highest_versioned_clang_scan(
+    move dirs: Vec<str>,
+    probe: VersionedClangProbe,
+) -> ClangPathScan needs { std.os.Libc } {
+    let unique = path_unique_dirs(move dirs)
+    if unique.len() < PATH_PAR_MIN_DIRS {
+        return highest_versioned_clang_serial(unique.view_of(), probe)
+    }
+    let primaries: Vec<str> = Vec.with_capacity(unique.len())
+    let aliases: Vec<(u64, str)> = []
+    if std.os.target() is .Linux | .MacOs {
+        let by_id = Map.with_capacity<std.sys.FileId, u64>(unique.len())
+        for d in move unique {
+            if host_path_file_id_follow(d) is .Some(id) {
+                if by_id.lookup(id) is .Some(pi) {
+                    aliases.push((pi, move d))
+                } else {
+                    by_id.insert(id, primaries.len())
+                    primaries.push(move d)
+                }
+            } else {
+                primaries.push(move d)
+            }
+        }
+    } else {
+        primaries = move unique
+    }
+    let scans = path_map_dirs(primaries.view_of(), { d => path_dir_newest_clang(d, probe) })
+    let best = 0u64
+    let dirs_read = 0u64
+    for i in 0..scans.len() {
+        if scans[i] is .Scanned { ver, .. } {
+            dirs_read += 1
+            if ver > best { best = ver }
+        }
+    }
     let retry_buf = std.bytes.Bytes.new()
     for i in 0..scans.len() {
-        match scans[i] {
-            .Major { ver } => if ver > best { best = ver }
-            .FdExhausted => {
-                if path_dir_newest_clang_in(unique[i], probe, mut retry_buf, best) is .Major { ver } && ver > best {
-                    best = ver
+        if scans[i] is .FdExhausted {
+            let retried = path_dir_newest_clang_in(primaries[i], probe, mut retry_buf, best)
+            if retried is .Scanned { ver, .. } {
+                dirs_read += 1
+                if ver > best { best = ver }
+            }
+            scans[i] = move retried
+        }
+    }
+    for (pi, alias_dir) in aliases {
+        match scans[pi] {
+            .Scanned { pending, .. } => {
+                best = probe_pending_clang_majors(alias_dir, pending.view_of(), probe, best)
+            }
+            .Unreadable | .FdExhausted => {
+                let res = path_dir_newest_clang_in(alias_dir, probe, mut retry_buf, best)
+                if res is .Scanned { ver, .. } {
+                    dirs_read += 1
+                    if ver > best { best = ver }
+                    scans[pi] = move res
                 }
             }
         }
     }
-    best
+    ClangPathScan { best, dirs_read }
+}
+
+/// Highest `NN` for an executable `clang-NN` across `dirs`. Shared by [[cc_wasm_windows_for]]
+/// (using trusted [[host_tool_win_path_dirs]] and `PATHEXT`) and [[newest_versioned_clang_for]].
+/// Deduplicates `dirs` by spelling, and on Linux/macOS reads directory entries once per
+/// `std.sys.FileId` while still re-probing any rejected `clang-NN` candidate majors through each
+/// aliased spelling (preserving `noexec` bind mounts, relative symlinks, and `PATH_MAX` limits).
+/// Reuses one scratch buffer below [[PATH_PAR_MIN_DIRS]], and otherwise dispatches primaries via
+/// [[path_map_dirs]] and retries `EMFILE`/`ENFILE` hits serially after joining.
+priv fn highest_versioned_clang_in_dirs(
+    move dirs: Vec<str>,
+    probe: VersionedClangProbe,
+) -> u64 needs { std.os.Libc } {
+    highest_versioned_clang_scan(move dirs, probe).best
 }
 
 /// Resolve a Windows WebAssembly Clang driver using [[host_tool_find_in_path_with]] so relative
