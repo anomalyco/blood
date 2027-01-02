@@ -14,7 +14,6 @@ Package {
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
     grants: [
-        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]

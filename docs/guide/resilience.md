@@ -16,8 +16,8 @@ or request-hedging package yet; compose `RetryBudget`, `Limiter`, `Semaphore`, a
 - `Jitter`: `.Full`, `.Equal`, `.Decorrelated`, `Jitter.range(min_bps, max_bps)?`. Place
   `.capped(d)` directly around `.jittered(.Decorrelated)` (before `.max_elapsed` or another
   `.jittered`) so decorrelated draws stay bounded.
-- Runners (need `std.sys.Clock`): `retry(sched, seed, op)`, `retry_if`, `retry_with`,
-  `retry_with_hint`, `retry_with_budget`, `repeat`, `repeat_while`.
+- Runners (`pkg/schedule/run`, `schedule.run`, need `std.sys.Clock`): `retry`, `retry_if`,
+  `retry_with`, `retry_with_hint`, `retry_with_budget`, `repeat`, `repeat_while`.
 - `RetryBudget`: `RetryBudget.new(capacity, reward)`, `with_initial(capacity, initial, reward)`,
   and `close(move b)` cap aggregate retry amplification across callers.
 - Pure stepping and cron: `Driver.step(mut d, now_ns, entropy, delay_hint) -> Step`

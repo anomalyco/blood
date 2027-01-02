@@ -144,7 +144,8 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `pool` | bounded pools for connections and other resources | pure |
 | `ratelimit` (early) | token-bucket and GCRA rate limits | pure |
 | `rational` (early) | exact fractions | pure |
-| `schedule` | retry/repeat schedules: backoff, jitter and 5-field cron | `Clock` |
+| `schedule` | retry/repeat schedules: backoff, jitter and 5-field cron | pure |
+| `schedule.run` | retry/repeat runners over `schedule` | `Clock` |
 | `sketch` (early) | Bloom and cuckoo filters, HyperLogLog, Count-Min and KLL | pure |
 | `trie` (early) | radix tries and IP routing tables | pure |
 | `uint` (early) | 128, 256 and 512-bit unsigned integers | pure |
