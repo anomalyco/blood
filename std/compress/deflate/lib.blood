@@ -1,7 +1,8 @@
-/// RFC 1950/1951. Raw DEFLATE, zlib, gzip members and PNG share this one
-/// decoder, which keeps the output itself as the 32 KiB history. The encoder
-/// uses LZ77 hash chains with fixed, dynamic or stored blocks. No preset
-/// dictionary.
+/// RFC 1950/1951. Raw DEFLATE, zlib, gzip members and PNG share the one-shot
+/// decoder (which keeps the output itself as the 32 KiB history), while the
+/// streaming [[Decoder]] maintains a bounded 32 KiB sliding window. Both
+/// one-shot and streaming [[Encoder]] paths share LZ77 hash chains with fixed,
+/// dynamic or stored blocks. No preset dictionary.
 ///
 /// Every decoder here takes `max_out` as a hard bound on the bytes it writes,
 /// never a sentinel: `0` admits only an empty result, and a caller whose input
@@ -38,9 +39,40 @@ pub struct Options {
 
 pub fn Options.default() -> Options { Options {} }
 
+/// Wire framing for streaming DEFLATE.
+@derive(Eq, Show, Copy)
+pub enum Format {
+    /// Raw RFC 1951 DEFLATE stream without framing header or checksum trailer.
+    Raw,
+    /// RFC 1950 zlib stream with 2-byte header and 4-byte big-endian Adler-32 trailer.
+    Zlib,
+}
+
+/// Outcome of one incremental streaming step.
+@derive(Eq, Show, Copy)
+pub enum Status {
+    /// More input bytes are needed to make further progress.
+    NeedInput,
+    /// Per-step output cap (`max_step_out`) was reached; call again (even with empty input).
+    OutputFull,
+    /// The stream finished cleanly (including zlib Adler-32 trailer when `.Zlib`).
+    Done,
+}
+
+/// Progress returned by [[Decoder]] and [[Encoder]] streaming steps.
+@derive(Eq, Show, Copy)
+pub struct Step {
+    /// Input bytes consumed from the current chunk.
+    pub consumed: u64,
+    /// Output bytes appended to the caller's buffer in this step.
+    pub written: u64,
+    /// Why this step stopped.
+    pub status: Status,
+}
+
 pub struct Inflated { pub bytes: Vec<u8>, pub consumed: u64 }
 
-/// LSB-first bit reader state shared by `std.compress.deflate` and `std.compress.gzip`.
+/// LSB-first bit reader state for `std.compress.deflate`.
 /// `at` is the byte cursor in the current input slice; `buffer` holds `count` prefetched bits
 /// so streaming callers can resume across chunk boundaries or save and restore `Bits`.
 @derive(Eq, Show, Copy)
@@ -247,16 +279,24 @@ pub fn adler32_from(adler: u32, bytes: [u8]) -> u32 {
 @derive(Copy)
 priv enum TrailerMode { Exact, AllowTrailing }
 
+/// Validates RFC 1950 `CMF`/`FLG` bytes and returns the declared LZ77 window size.
 @inline
-priv fn parse_zlib_header(input: [u8], options: Options, size: Size, mode: TrailerMode) -> (u64, Options) fails { Error } {
+priv fn check_zlib_header(cmf: u64, flg: u64) -> u64 fails { Error } {
+    if (cmf & 15) != 8 || (cmf >> 4) > 7 || (cmf * 256 + flg) % 31 != 0 {
+        fail .Malformed
+    }
+    if (flg & 0x20) != 0 { fail .UnsupportedDictionary }
+    1 << ((cmf >> 4) + 8)
+}
+
+@inline
+priv fn parse_zlib_header(
+    input: [u8], options: Options, size: Size, mode: TrailerMode,
+) -> (u64, Options) fails { Error } {
     if input.len() < 2 { fail Error.Truncated }
-    let cmf = input[0].to_u32()
-    let flg = input[1].to_u32()
-    if cmf & 15 != 8 || cmf >> 4 > 7 || (cmf * 256 + flg) % 31 != 0 { fail Error.Malformed }
-    if flg & 0x20 != 0 { fail Error.UnsupportedDictionary }
+    let window = check_zlib_header(input[0].to_u64(), input[1].to_u64())?
     // Even a 258-byte match consumes at least one length and one distance bit.
     if size is .Exact && options.max_out / (258 * 4) > input.len() { fail Error.Malformed }
-    let window = 1u64 << ((cmf >> 4) + 8)
     let opts = if size is .Bounded && mode is .Exact && options.size_hint == 0 {
         let scaled = if input.len() > DEFAULT_MAX_OUT { DEFAULT_MAX_OUT } else { input.len() * 5 }
         let hint = std.num.min<u64>(options.max_out, std.num.max<u64>(scaled, 256))
@@ -453,45 +493,77 @@ pub fn stored_block_count(n: u64) -> u64 {
     if n == 0u64 { 1u64 } else { (n - 1u64) / MAX_STORED + 1u64 }
 }
 
-priv fn deflate_level_inner(input: [u8], level: u8, mut sc: EncScratch, mut out: Vec<u8>) {
+/// Clamps a compression level to `0..=9`, the range accepted by the block encoders.
+@inline
+priv fn clamp_deflate_level(level: u8) -> u8 {
+    if level > 9 { 9 } else { level }
+}
+
+/// RFC 1950 `FLG` byte matching `CMF = 0x78` for an effective compression level.
+@inline
+priv fn zlib_flg(level: u8) -> u8 {
+    if level <= 1 { 0x01 }
+    else if level <= 5 { 0x5e }
+    else if level == 6 { 0x9c }
+    else { 0xda }
+}
+
+/// Compresses `input` into `out` via `w` at `level`, marking the final emitted block per `end`.
+priv fn deflate_block_dispatch(
+    mut w: BitWriter, mut out: Vec<u8>, input: [u8],
+    level: u8, end: BlockEnd, mut sc: EncScratch,
+) {
     let n: u64 = input.len()
-    let w: BitWriter = BitWriter.new()
-    if level == 0u8 {
+    let lv: u8 = clamp_deflate_level(level)
+    if n == 0 {
+        if end is .Final {
+            if lv == 0 {
+                emit_stored(mut w, mut out, input, 0, 0, true)
+            } else {
+                emit_tiny_fixed_literals(mut w, mut out, input, .Final)
+            }
+        }
+        return
+    }
+    if lv == 0 {
         let chunks: u64 = stored_block_count(n)
         out.reserve_u8(n + chunks * 5)
-        emit_stored_multi(mut w, mut out, input, 0, n, true)
-        flush_bits(mut w, mut out)
+        emit_stored_multi(mut w, mut out, input, 0, n, end is .Final)
         return
     }
     if n < 4 {
         out.reserve_u8(n + 2)
-        emit_tiny_fixed_literals(mut w, mut out, input)
-        flush_bits(mut w, mut out)
+        emit_tiny_fixed_literals(mut w, mut out, input, end)
         return
     }
-    out.reserve_u8(n / 2 + 64)
     if n <= 256 {
-        deflate_small_256(mut w, mut out, input)
-        flush_bits(mut w, mut out)
+        deflate_small_256(mut w, mut out, input, end)
         return
     }
     if n <= 1_024 {
-        deflate_small_1024(mut w, mut out, input)
-        flush_bits(mut w, mut out)
+        deflate_small_1024(mut w, mut out, input, end)
         return
     }
-    let lv: u8 = if level > 9u8 { 9u8 } else { level }
-    if lv <= 2u8 {
-        deflate_one_table(mut w, mut out, input, lv, mut sc)
-    } else if lv == 3u8 {
-        deflate_two_tables(mut w, mut out, input, mut sc)
-    } else if lv <= 5u8 {
-        let depth: u64 = if lv == 4u8 { 1 } else { 3 }
-        let apart: u64 = if lv == 4u8 { 2_048 } else { 1_024 }
-        deflate_lazy(mut w, mut out, input, depth, apart, mut sc)
+    if lv <= 2 {
+        deflate_one_table(mut w, mut out, input, lv, end, mut sc)
+    } else if lv == 3 {
+        deflate_two_tables(mut w, mut out, input, end, mut sc)
+    } else if lv <= 5 {
+        let depth: u64 = if lv == 4 { 1 } else { 3 }
+        let apart: u64 = if lv == 4 { 2_048 } else { 1_024 }
+        deflate_lazy(mut w, mut out, input, depth, apart, end, mut sc)
     } else {
-        deflate_planned(mut w, mut out, input, lv, mut sc)
+        deflate_planned(mut w, mut out, input, lv, end, mut sc)
     }
+}
+
+priv fn deflate_level_inner(input: [u8], level: u8, mut sc: EncScratch, mut out: Vec<u8>) {
+    let n: u64 = input.len()
+    let w: BitWriter = BitWriter.new()
+    if level > 0 && n >= 4 {
+        out.reserve_u8(n / 2 + 64)
+    }
+    deflate_block_dispatch(mut w, mut out, input, level, .Final, mut sc)
     flush_bits(mut w, mut out)
 }
 
@@ -524,17 +596,9 @@ priv fn deflate_zlib_level_inner(input: [u8], level: u8, mut sc: EncScratch, mut
     let cap: u64 = if level == 0u8 { input.len() + stored_block_count(input.len()) * 5 + 6 } else { input.len() / 2 + 70 }
     out.reserve_u8(cap)
     out.push(0x78)
-    let flg: u8 = if level <= 1u8 { 0x01u8 }
-        else if level <= 5u8 { 0x5eu8 }
-        else if level == 6u8 { 0x9cu8 }
-        else { 0xdau8 }
-    out.push(flg)
+    out.push(zlib_flg(level))
     deflate_level_inner(input, level, mut sc, mut out)
-    let adler: u32 = adler32(input)
-    out.push((adler >> 24).to_u8())
-    out.push(((adler >> 16) & 0xff).to_u8())
-    out.push(((adler >> 8) & 0xff).to_u8())
-    out.push((adler & 0xff).to_u8())
+    out.push_u32_be(adler32(input))
     out.len() - base
 }
 
