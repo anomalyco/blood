@@ -767,6 +767,18 @@ static void post_wakeup_event(void) {
     });
 }
 
+static void shell_wake_lifted_repaint(MacShell *s, bool was_lifted) {
+    if (!s || s->headless || !s->metal || !was_lifted) return;
+    bool wake = false;
+    pthread_mutex_lock(&s->mu);
+    if (!ui_shell_core_is_closing(&s->core)) {
+        wake = shell_queue_repaint_locked(s);
+        if (!wake && s->ev_w_16 > 0 && s->ev_h_16 > 0) s->repaint_pending = true;
+    }
+    pthread_mutex_unlock(&s->mu);
+    if (wake && !tl_live_poll.in_appkit_send) post_wakeup_event();
+}
+
 static void sync_metal_view_layer(const MacShell *s, NSView *view) {
     if (!s || s->headless || !view) return;
     CALayer *ml = view.layer;
@@ -784,8 +796,7 @@ static void sync_metal_view_layer(const MacShell *s, NSView *view) {
 static void sync_metal_scale(MacShell *s) {
     if (!s || !s->metal) return;
     float ui_sc = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
-    float eff_scale = s->scale * ui_sc;
-    ui_metal_resize(s->metal, s->w_pt, s->h_pt, eff_scale);
+    ui_metal_resize_scaled(s->metal, s->w_pt, s->h_pt, s->scale, ui_sc);
     sync_metal_view_layer(s, s->metal_view);
     sync_metal_view_layer(s, s->overlay_metal_view);
 }
@@ -1687,6 +1698,7 @@ static void shell_restore_traffic_lights(MacShell *s, NSWindow *win);
         if (bs >= 1.0f) s->scale = bs;
     }
     if (s->resizing_programmatic) {
+        bool was_lifted = ui_metal_drift_all_lifted(s->metal);
         s->sync_next_present = true;
         s->shadow_dirty = true;
         layout_backdrop(s, newSize);
@@ -1695,6 +1707,7 @@ static void shell_restore_traffic_lights(MacShell *s, NSWindow *win);
         float ev_h = s->is_panel ? (float)s->h_pt : ((float)newSize.height / ui_sc);
         shell_record_ev_size(s, (int32_t)roundf(ev_w * 16.0f), (int32_t)roundf(ev_h * 16.0f));
         (void)shell_apply_traffic_lights(s);
+        shell_wake_lifted_repaint(s, was_lifted);
         return;
     }
     uint32_t nw = (uint32_t)lround(newSize.width / (double)ui_sc);
@@ -3671,7 +3684,7 @@ static uint64_t poll_headless_shell(
                 cur->w_pt = (uint32_t)lroundf(rw);
                 cur->h_pt = (uint32_t)lroundf(rh);
                 float ui_sc = cur->ui_scale > 0.0f ? cur->ui_scale : 1.0f;
-                if (cur->metal) ui_metal_resize(cur->metal, cur->w_pt, cur->h_pt, cur->scale * ui_sc);
+                if (cur->metal) ui_metal_resize_scaled(cur->metal, cur->w_pt, cur->h_pt, cur->scale, ui_sc);
                 ev.a = (int32_t)lroundf(rw * 16.0f);
                 ev.b = (int32_t)lroundf(rh * 16.0f);
             }
@@ -4329,6 +4342,22 @@ static _Thread_local bool tl_test_last_present_sync_tx = false;
 static _Thread_local uint32_t tl_test_present_seq = 0u;
 #endif
 
+uint64_t blood_ui_set_drift_lifts(
+    uint64_t host,
+    const DriftLift *lifts_ptr, uint64_t lifts_len,
+    uint64_t drift_total, uint64_t flags
+) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal || s->headless) return 0uLL;
+    if (![NSThread isMainThread]) return 0uLL;
+    return ui_metal_set_drift_lifts(s->metal, lifts_ptr, lifts_len, drift_total, flags) ? 1uLL : 0uLL;
+}
+
+uint64_t blood_ui_drift_all_lifted(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal || s->headless) return 0uLL;
+    return ui_metal_drift_all_lifted(s->metal) ? 1uLL : 0uLL;
+}
 // Every slice is lent for this call only: ui_metal_render_frame copies them, and keeps no pointer.
 uint64_t blood_ui_present_frame(
     uint64_t host,
@@ -4351,8 +4380,6 @@ uint64_t blood_ui_present_frame(
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0;
     bool on_main = [NSThread isMainThread];
     bool caller_sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0) && on_main;
-
-    if (!offscreen_only) set_display_link_active(s, any_active);
 
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
@@ -4430,6 +4457,11 @@ uint64_t blood_ui_present_frame(
         frame_flags
     );
 
+    bool effective_active = any_active;
+    if (!offscreen_only) {
+        effective_active = ui_metal_drift_effective_active(s->metal, any_active);
+        set_display_link_active(s, effective_active);
+    }
     uint64_t sync_flush_ns = 0uLL;
     bool sync_flushed = false;
     if (!offscreen_only && !s->headless && on_main) {
@@ -4446,7 +4478,7 @@ uint64_t blood_ui_present_frame(
                 }
                 sync_flushed = true;
             }
-            if (s->shadow_dirty && !any_active && !s->in_live_resize && s->window) {
+            if (s->shadow_dirty && !effective_active && !s->in_live_resize && s->window) {
                 s->shadow_dirty = false;
                 [s->window invalidateShadow];
             }
@@ -4907,6 +4939,7 @@ static void apply_min_size(MacShell *s) {
     CGFloat target_w = cur_content.size.width < mw ? mw : cur_content.size.width;
     CGFloat target_h = cur_content.size.height < mh ? mh : cur_content.size.height;
     if (target_w > cur_content.size.width + 0.5 || target_h > cur_content.size.height + 0.5) {
+        bool was_lifted = ui_metal_drift_all_lifted(s->metal);
         NSRect cur_frame = s->window.frame;
         NSRect next_frame = [s->window frameRectForContentRect:NSMakeRect(cur_frame.origin.x, cur_frame.origin.y, target_w, target_h)];
         next_frame.origin.x = cur_frame.origin.x;
@@ -4931,6 +4964,7 @@ static void apply_min_size(MacShell *s) {
         if (s->metal_view) layout_backdrop(s, s->metal_view.bounds.size);
         sync_metal_scale(s);
         apply_glass(s);
+        shell_wake_lifted_repaint(s, was_lifted);
     }
 }
 
@@ -4946,7 +4980,7 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
             if (min_w_u > s->w_pt) s->w_pt = min_w_u;
             if (min_h_u > s->h_pt) s->h_pt = min_h_u;
             float ui_sc = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
-            if (s->metal) ui_metal_resize(s->metal, s->w_pt, s->h_pt, s->scale * ui_sc);
+            if (s->metal) ui_metal_resize_scaled(s->metal, s->w_pt, s->h_pt, s->scale, ui_sc);
             shell_record_ev_size(s, (int32_t)(s->w_pt * 16u), (int32_t)(s->h_pt * 16u));
         }
         return 1u;
@@ -5125,10 +5159,11 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     if (s->a11y) ui_mac_a11y_set_ui_scale(s->a11y, next_ui);
     pthread_mutex_unlock(&s->a11y_mu);
     if (s->headless) {
-        if (s->metal) ui_metal_resize(s->metal, s->w_pt, s->h_pt, s->scale * s->ui_scale);
+        if (s->metal) ui_metal_resize_scaled(s->metal, s->w_pt, s->h_pt, s->scale, s->ui_scale);
         return 1u;
     }
     if (!s->window) return 1u;
+    bool was_lifted = ui_metal_drift_all_lifted(s->metal);
     @autoreleasepool {
         if (!s->is_panel && s->metal_view) {
             // Reuse the live resize path for logical bounds, hit testing and
@@ -5140,6 +5175,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
             }
             apply_glass(s);
             (void)shell_apply_traffic_lights(s);
+            shell_wake_lifted_repaint(s, was_lifted);
             return 1u;
         }
         if (s->min_w_pt > 0.0f || s->min_h_pt > 0.0f) {
@@ -5195,6 +5231,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
         apply_glass(s);
         (void)shell_apply_traffic_lights(s);
     }
+    shell_wake_lifted_repaint(s, was_lifted);
     return 1u;
 }
 
@@ -5214,7 +5251,8 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
     if (w_pt > 16384u) w_pt = 16384u;
     if (h_pt > 16384u) h_pt = 16384u;
     float ui_sc = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
-    if (s->w_pt != w_pt || s->h_pt != h_pt) {
+    bool changed = s->w_pt != w_pt || s->h_pt != h_pt;
+    if (changed) {
         s->w_pt = w_pt;
         s->h_pt = h_pt;
         shell_record_ev_size(s, (int32_t)lroundf((float)s->w_pt * 16.0f), (int32_t)lroundf((float)s->h_pt * 16.0f));
@@ -5222,10 +5260,11 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
         s->shadow_dirty = true;
     }
     if (s->headless) {
-        if (s->metal) ui_metal_resize(s->metal, s->w_pt, s->h_pt, s->scale * ui_sc);
+        if (s->metal) ui_metal_resize_scaled(s->metal, s->w_pt, s->h_pt, s->scale, ui_sc);
         return;
     }
     if (!s->window) return;
+    bool was_lifted = ui_metal_drift_all_lifted(s->metal);
     @autoreleasepool {
         NSRect old_f = s->window.frame;
         CGFloat phys_w = round((CGFloat)s->w_pt * (CGFloat)ui_sc);
@@ -5233,6 +5272,7 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
         if (phys_w < 16.0) phys_w = 16.0;
         if (phys_h < 16.0) phys_h = 16.0;
         if (fabs(old_f.size.width - phys_w) < 0.5 && fabs(old_f.size.height - phys_h) < 0.5) {
+            if (changed) shell_wake_lifted_repaint(s, was_lifted);
             return;
         }
         CGFloat top_y = old_f.origin.y + old_f.size.height;
@@ -5251,6 +5291,7 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
         if (s->metal_view) layout_backdrop(s, s->metal_view.bounds.size);
         sync_metal_scale(s);
     }
+    if (changed) shell_wake_lifted_repaint(s, was_lifted);
 }
 
 uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t msl_len) {
@@ -6170,7 +6211,10 @@ uint64_t blood_ui_adopt(uint64_t host) {
     if (closing) return 0uLL;
 
     unwatch_all_fds_for_host(host);
-    if (s->metal) ui_metal_set_post_pass(s->metal, NULL, NULL);
+    if (s->metal) {
+        ui_metal_set_post_pass(s->metal, NULL, NULL);
+        ui_metal_reset_drift_state(s->metal);
+    }
     clear_hotkeys_shell(s);
     bool focused = true;
     if (!s->headless && s->window) {

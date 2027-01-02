@@ -1,5 +1,5 @@
 // Native Windows desktop shell for Blood UI (pkg/ui/win/shell_win.c):
-// Implements all 62 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
+// Implements all 64 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
 // - pkg/ui/ui_host_table.h (Win32 SRWLOCK + CONDITION_VARIABLE 16-slot ABA-safe handle table)
 // - pkg/ui/ui_ime.h (RFC-3629 UTF-8 clamping + UiImeCommitQueue FIFO)
 // - pkg/ui/win/d3d12_win.c (owned D3D12 renderer + offline signed DXIL)
@@ -4529,6 +4529,15 @@ uint64_t blood_ui_poll_live(
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) {
     BORROW_SHELL(s, host);
     return s ? ui_gpu_pending_fence(s->gpu, token) : 0;
+}
+
+uint64_t blood_ui_set_drift_lifts(uint64_t host, const DriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags) {
+    (void)host; (void)lifts; (void)lift_count; (void)drift_total; (void)flags;
+    return 0uLL;
+}
+uint64_t blood_ui_drift_all_lifted(uint64_t host) {
+    (void)host;
+    return 0uLL;
 }
 
 // Lower `IconRun` entries into centered DirectWrite `TextRun`s reusing per-shell scratch buffers.
