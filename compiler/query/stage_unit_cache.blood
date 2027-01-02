@@ -1,0 +1,824 @@
+namespace blood.query;
+
+// Per-memo cache of `stamp_only` single-root nominal layout closures for [[unit_layouts]].
+//
+// Each entry records the exact `Contract` (`.Signature` and `.Fields`) reads gathered by a
+// `SigsView` with `dispatch_names: false`, interned into one flat pool and index arena so
+// repeated roots across units replay deduplicated evidence without rebuilding `SigsView` or
+// re-running `nominal_closure_stamp`.
+
+priv const UNIT_LAYOUT_CACHE_MAX_ENTRIES: u64 = 4_096
+priv const UNIT_LAYOUT_CACHE_MAX_POOL: u64 = 65_536
+priv const UNIT_LAYOUT_CACHE_MAX_READ_IDS: u64 = 524_288
+priv const UNIT_LAYOUT_DEDUP_LINEAR_MAX: u64 = 8
+priv const UNIT_LAYOUT_NO_READ: u32 = std.u32.MAX
+priv const UNIT_LAYOUT_FLAG_NOPAD: u8 = 1u8
+priv const UNIT_LAYOUT_FLAG_TARGET_ABI: u8 = 2u8
+priv const UNIT_LAYOUT_FLAG_HAS_STAMP: u8 = 4u8
+
+@derive(Copy, Eq, Hash)
+priv enum UnitLayoutKey {
+    /// Plain `CanonInstKey` with empty `sigs` and a `DefSubject.Definition` root.
+    Plain(blood_core.DefId)
+    /// Full `bind.Pack` digest of `CanonInstKey` (including `sigs`, `defs`, `impls`, `bounds`).
+    Full(blood.Hash)
+}
+
+/// Compact 56-byte cached entry; its 56-byte `NominalStampCost` lives in `UnitLayoutCache.costs`.
+@derive(Copy)
+priv struct UnitLayoutEntry {
+    priv stamp: blood.Hash
+    priv bits: u64
+    priv reads_start: u32
+    priv reads_len: u32
+    priv cost_idx: u32
+    priv flags: u8
+}
+
+priv struct UnitLayoutCache {
+    priv at: Option<blood_core.SnapshotId> = .None
+    priv epoch: u64 = 0
+    priv invalidated: bool = false
+    priv gen: u32 = 0u32
+    priv entries: Map<UnitLayoutKey, UnitLayoutEntry> = Map.new()
+    priv costs: Vec<blood.link.NominalStampCost> = []
+    priv reads_pool: Vec<blood_core.Read> = []
+    priv read_index: Map<blood_core.Selector, u32> = Map.new()
+    priv seen_gen: Vec<u32> = []
+    priv read_ids: Vec<u32> = []
+}
+
+fn UnitLayoutCache.clear(mut cache: UnitLayoutCache) {
+    cache.at = .None
+    cache.epoch = 0
+    cache.invalidated = false
+    cache.gen = 0u32
+    if cache.entries.len() == 0 && cache.reads_pool.len() == 0
+        && cache.read_ids.len() == 0 && cache.costs.len() == 0
+    {
+        return
+    }
+    cache.entries = Map.new()
+    cache.costs = []
+    cache.reads_pool = []
+    cache.read_index = Map.new()
+    cache.seen_gen = []
+    cache.read_ids = []
+}
+
+/// Clear and mark invalidated so a caller holding a swapped-out cache drops it on restore.
+fn UnitLayoutCache.invalidate(mut cache: UnitLayoutCache) {
+    cache.clear()
+    cache.invalidated = true
+}
+
+priv fn UnitLayoutCache.has_room(cache: UnitLayoutCache) -> bool {
+    cache.entries.len() < UNIT_LAYOUT_CACHE_MAX_ENTRIES
+        && cache.read_ids.len() < UNIT_LAYOUT_CACHE_MAX_READ_IDS
+}
+
+priv fn UnitLayoutCache.next_gen(mut cache: UnitLayoutCache) -> u32 {
+    if cache.gen == std.u32.MAX {
+        for i in 0..cache.seen_gen.len() { cache.seen_gen[i] = 0u32 }
+        cache.gen = 1u32
+    } else {
+        cache.gen += 1u32
+    }
+    cache.gen
+}
+
+/// Mark already-pooled reads at `gen` so hit replay skips duplicates; returns `true` on conflict.
+fn UnitLayoutCache.mark_seen(
+    mut cache: UnitLayoutCache,
+    reads: [blood_core.Read],
+    gen: u32,
+) -> bool {
+    if cache.reads_pool.len() == 0 { return false }
+    let conflict = false
+    for rd in reads {
+        if cache.read_index.get_cloned(rd.selector) is .Some(existing) {
+            let eu = existing.to_u64()
+            if cache.reads_pool[eu].seen == rd.seen {
+                cache.seen_gen[eu] = gen
+            } else {
+                conflict = true
+            }
+        }
+    }
+    conflict
+}
+
+priv fn UnitLayoutCache.replay_span(
+    mut cache: UnitLayoutCache,
+    start: u32,
+    len: u32,
+    gen: u32,
+    mut out: Vec<blood_core.Read>,
+) {
+    let lo = start.to_u64()
+    let hi = lo + len.to_u64()
+    for i in lo..hi {
+        let rid = cache.read_ids[i].to_u64()
+        if cache.seen_gen[rid] != gen {
+            cache.seen_gen[rid] = gen
+            out.push(cache.reads_pool[rid])
+        }
+    }
+}
+
+fn UnitLayoutCache.insert(
+    mut cache: UnitLayoutCache,
+    key: UnitLayoutKey,
+    stamp: blood.Hash,
+    bits: u64,
+    cost: blood.link.NominalStampCost,
+    flags: u8,
+    ids: [u32],
+) {
+    if cache.entries.len() >= UNIT_LAYOUT_CACHE_MAX_ENTRIES { return }
+    if cache.entries.contains(key) { return }
+    if ids.len() > UNIT_LAYOUT_CACHE_MAX_READ_IDS - cache.read_ids.len() { return }
+    let start = cache.read_ids.len().to_u32()
+    let len = ids.len().to_u32()
+    for rid in ids { cache.read_ids.push(rid) }
+    let cost_idx = cache.costs.len().to_u32()
+    cache.costs.push(cost)
+    cache.entries.insert(key, UnitLayoutEntry {
+        stamp, bits, reads_start: start, reads_len: len, cost_idx, flags,
+    })
+}
+
+priv fn restore_unit_layout_cache(mut slot: UnitLayoutCache, move cache: UnitLayoutCache) {
+    if slot.invalidated { cache.clear() }
+    cache.invalidated = false
+    slot = move cache
+}
+
+@derive(Copy)
+priv struct DistinctLayoutRoot {
+    priv key: UnitLayoutKey
+    priv first_idx: u64
+    priv in_own: bool
+}
+
+@derive(Copy)
+priv enum LayoutCacheWrite { Record, Skip }
+
+priv struct StampAccum {
+    priv bits: u64 = 0
+    priv cost: blood.link.NominalStampCost = blood.link.NominalStampCost {}
+    priv nopad: bool = false
+    priv own_target_abi: bool = false
+}
+
+priv struct MissReadIndex {
+    priv row_of_def: Map<blood_core.DefId, u32> = Map.new()
+    priv row_reads: Vec<(u32, u32)> = []
+    priv write: LayoutCacheWrite = .Skip
+    priv conflict: bool = false
+}
+
+priv struct MissPrep {
+    priv has_nopad: bool
+    priv has_target_abi: bool = false
+    priv sigs_match: bool = false
+    priv complete: bool = true
+    priv read_ids: Vec<u32> = []
+}
+
+priv struct StampBatch {
+    priv distinct: Vec<DistinctLayoutRoot>
+    priv stamps: Vec<Option<blood.Hash>>
+    priv miss_pos: Vec<u64>
+    priv acc: StampAccum = StampAccum {}
+    priv const_sigs: Option<blood.Sigs> = .None
+    priv baked: Vec<blood.Baked> = []
+    priv miss_sigs: Option<blood.Sigs> = .None
+    priv miss_index: MissReadIndex = MissReadIndex {}
+}
+
+/// Whether every layout key names only `DefSubject.Definition` subjects so each root's closure is
+/// self-contained in `SigsView`.
+priv fn unit_layouts_all_defs(layouts: Vec<blood.link.CanonInstKey>) -> bool {
+    for key in layouts {
+        if inst_lineage(key.def) is .None { return false }
+        for dep in key.defs {
+            if inst_lineage(dep) is .None { return false }
+        }
+    }
+    true
+}
+
+priv fn unit_layout_key_of(key: blood.link.CanonInstKey, mut scratch: Vec<u8>) -> UnitLayoutKey {
+    if key.is_plain() && key.sigs.len() == 0 {
+        if inst_lineage(key.def) is .Some(lin) { return .Plain(as_id(lin)) }
+    }
+    scratch.clear()
+    bind.Pack.pack(key, mut scratch.items)
+    .Full(blood.digest(blood.UNIT_LAYOUT_KEY_DOMAIN, scratch.view_of()))
+}
+
+priv fn unit_layouts_dedup(
+    layouts: Vec<blood.link.CanonInstKey>,
+    own_start: u64,
+) -> Vec<DistinctLayoutRoot> {
+    let n = layouts.len()
+    let out: Vec<DistinctLayoutRoot> = Vec.with_capacity(n)
+    let scratch: Vec<u8> = []
+    if n <= UNIT_LAYOUT_DEDUP_LINEAR_MAX {
+        for i in 0..n {
+            let key = unit_layout_key_of(layouts[i], mut scratch)
+            let in_own = i >= own_start
+            let hit: Option<u64> = for j in 0..out.len() {
+                if out[j].key == key { break .Some(j) }
+            } else { .None }
+            match hit {
+                .Some(j) => if in_own { out[j].in_own = true }
+                .None => out.push(DistinctLayoutRoot { key, first_idx: i, in_own })
+            }
+        }
+        return out
+    }
+    let pos_of = Map.with_capacity<UnitLayoutKey, u64>(n)
+    for i in 0..n {
+        let key = unit_layout_key_of(layouts[i], mut scratch)
+        let in_own = i >= own_start
+        match pos_of.get_cloned(key) {
+            .Some(pos) => if in_own { out[pos].in_own = true }
+            .None => {
+                let pos = out.len()
+                pos_of.insert(key, pos)
+                out.push(DistinctLayoutRoot { key, first_idx: i, in_own })
+            }
+        }
+    }
+    out
+}
+
+priv fn unit_layouts_finish_view(move view_rows: SigsView) -> blood.Sigs {
+    let sigs = SigsView.finish(move view_rows)
+    close_normalize(mut sigs)
+    sigs
+}
+
+priv fn unit_layouts_gather_consts<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    constants: Vec<blood.ingest.Lineage>,
+    mut waiting: Option<blood_core.ReadFault>,
+) -> (Option<SigsView>, Vec<blood.Baked>) fails { blood_core.ReadFault } {
+    if constants.len() == 0 { return (.None, []) }
+    let const_view = SigsView { dispatch_names: false }
+    let baked: Vec<blood.Baked> = Vec.with_capacity(constants.len())
+    try {
+        unit_layouts_gather(mut ctx, mut const_view, [], constants, mut baked)?
+    } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    (.Some(move const_view), move baked)
+}
+
+priv fn unit_layouts_gather_misses<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    layouts: Vec<blood.link.CanonInstKey>,
+    distinct: [DistinctLayoutRoot],
+    miss_pos: [u64],
+    mut waiting: Option<blood_core.ReadFault>,
+) -> Option<SigsView> fails { blood_core.ReadFault } {
+    if miss_pos.len() == 0 { return .None }
+    let view_rows = SigsView { dispatch_names: false }
+    for pos in miss_pos {
+        let idx = distinct[pos].first_idx
+        unit_layout_row(mut ctx, mut view_rows, layouts[idx].def, mut waiting)?
+        for dep in layouts[idx].defs {
+            unit_layout_row(mut ctx, mut view_rows, dep, mut waiting)?
+        }
+    }
+    try { SigsView.complete(mut view_rows, mut ctx)? } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    .Some(move view_rows)
+}
+
+priv fn unit_layout_row_map(sigs: blood.Sigs) -> Map<blood_core.DefId, u32> {
+    let n = sigs.lineages.len()
+    let map = Map.with_capacity<blood_core.DefId, u32>(n)
+    for i in 0..n {
+        if inst_lineage(sigs.lineages[i]) is .Some(lin) {
+            map.insert(as_id(lin), i.to_u32())
+        }
+    }
+    map
+}
+
+priv fn unit_layout_contract_member(selector: blood_core.Selector) -> Option<blood_core.DefId> {
+    let .Output(ok) = selector else { return .None }
+    if !(ok.provider.phase is .Contract) || ok.provider.specialization is .Some { return .None }
+    if !(ok.facet is .Signature | .Fields) { return .None }
+    let .Member(id) = ok.provider.subject else { return .None }
+    .Some(id)
+}
+
+/// Index `reads` recorded while gathering `miss_sigs` into `cache.reads_pool`, marking already-seen
+/// entries at `gen` so subsequent hit replay skips duplicates.
+priv fn unit_layout_index_reads(
+    mut cache: UnitLayoutCache,
+    sigs: blood.Sigs,
+    reads: [blood_core.Read],
+    gen: u32,
+    initial: LayoutCacheWrite,
+) -> MissReadIndex {
+    let base_len = sigs.sig_count()
+    let row_of_def = unit_layout_row_map(sigs)
+    let can_write = initial is .Record && cache.has_room()
+    let row_reads: Vec<(u32, u32)> = if can_write {
+        Vec.filled(base_len, (UNIT_LAYOUT_NO_READ, UNIT_LAYOUT_NO_READ))
+    } else {
+        []
+    }
+    let conflict = false
+    for rd in reads {
+        let rid_opt: Option<u32> = match cache.read_index.get_cloned(rd.selector) {
+            .Some(existing) => {
+                if cache.reads_pool[existing.to_u64()].seen == rd.seen {
+                    cache.seen_gen[existing.to_u64()] = gen
+                    .Some(existing)
+                } else {
+                    conflict = true
+                    can_write = false
+                    .None
+                }
+            }
+            .None => if can_write && cache.reads_pool.len() < UNIT_LAYOUT_CACHE_MAX_POOL {
+                let rid = cache.reads_pool.len().to_u32()
+                cache.reads_pool.push(rd)
+                cache.seen_gen.push(gen)
+                cache.read_index.insert(rd.selector, rid)
+                .Some(rid)
+            } else {
+                can_write = false
+                .None
+            }
+        }
+        if !can_write { continue }
+        let .Some(rid) = rid_opt else { can_write = false; continue }
+        let .Some(id) = unit_layout_contract_member(rd.selector) else {
+            can_write = false
+            continue
+        }
+        let .Some(row) = row_of_def.get_cloned(id) else { can_write = false; continue }
+        let ru = row.to_u64()
+        let (r0, r1) = row_reads[ru]
+        if r0 == UNIT_LAYOUT_NO_READ {
+            row_reads[ru] = (rid, r1)
+        } else if r0 != rid && r1 == UNIT_LAYOUT_NO_READ {
+            row_reads[ru] = (r0, rid)
+        } else if r0 != rid && r1 != rid {
+            can_write = false
+        }
+    }
+    if can_write {
+        for i in 0..base_len {
+            let (r0, _) = row_reads[i]
+            if r0 == UNIT_LAYOUT_NO_READ { can_write = false; break }
+        }
+    }
+    let write: LayoutCacheWrite = if can_write { .Record } else { .Skip }
+    MissReadIndex { row_of_def, row_reads, write, conflict }
+}
+
+priv fn unit_layout_sigs_has_nopad(sigs: blood.Sigs) -> bool {
+    for i in 0..sigs.sig_count() {
+        let sig = sigs.sig_view(i)
+        if sig.generics.len() > 0 && blood.sig_is_nopad_struct(sig) { return true }
+    }
+    false
+}
+
+priv fn unit_layout_sigs_match(
+    key: blood.link.CanonInstKey,
+    sigs: blood.Sigs,
+    row_of_def: Map<blood_core.DefId, u32>,
+) -> bool {
+    if key.sigs.len() != key.defs.len() { return false }
+    for i in 0..key.defs.len() {
+        let .Some(lin) = inst_lineage(key.defs[i]) else { return false }
+        let .Some(row) = row_of_def.get_cloned(as_id(lin)) else { return false }
+        if sigs.sig_view(row.to_u64()).hash != key.sigs[i] { return false }
+    }
+    true
+}
+
+priv fn unit_layout_seed_row(
+    subj: blood.DefSubject,
+    row_of_def: Map<blood_core.DefId, u32>,
+    mark: u64,
+    mut seen: Vec<u64>,
+    mut work: Vec<u32>,
+) -> bool {
+    let .Some(lin) = inst_lineage(subj) else { return false }
+    let .Some(row) = row_of_def.get_cloned(as_id(lin)) else { return false }
+    let ru = row.to_u64()
+    if seen[ru] != mark {
+        seen[ru] = mark
+        work.push(row)
+    }
+    true
+}
+
+priv fn unit_layout_prep_misses(
+    layouts: Vec<blood.link.CanonInstKey>,
+    distinct: [DistinctLayoutRoot],
+    miss_pos: [u64],
+    sigs: blood.Sigs,
+    index: MissReadIndex,
+) -> Vec<MissPrep> {
+    let base_len = sigs.sig_count()
+    let row_nopad: Vec<bool> = Vec.with_capacity(base_len)
+    for i in 0..base_len {
+        let sig = sigs.sig_view(i)
+        row_nopad.push(sig.generics.len() > 0 && blood.sig_is_nopad_struct(sig))
+    }
+    let record = index.write is .Record
+    let seen: Vec<u64> = Vec.filled(base_len, 0u64)
+    let work: Vec<u32> = Vec.with_capacity(base_len)
+    let preps: Vec<MissPrep> = Vec.with_capacity(miss_pos.len())
+    for mi in 0..miss_pos.len() {
+        let idx = distinct[miss_pos[mi]].first_idx
+        let mark = mi + 1u64
+        work.clear()
+        let complete = unit_layout_seed_row(
+            layouts[idx].def, index.row_of_def, mark, mut seen, mut work,
+        )
+        for dep in layouts[idx].defs {
+            if !unit_layout_seed_row(dep, index.row_of_def, mark, mut seen, mut work) {
+                complete = false
+            }
+        }
+        let has_nopad = false
+        let read_ids: Vec<u32> = []
+        let at: u64 = 0
+        while at < work.len() {
+            let ru = work[at].to_u64()
+            at += 1
+            if row_nopad[ru] { has_nopad = true }
+            if record {
+                let (r0, r1) = index.row_reads[ru]
+                if r0 != UNIT_LAYOUT_NO_READ { read_ids.push(r0) }
+                if r1 != UNIT_LAYOUT_NO_READ { read_ids.push(r1) }
+            }
+            for edge in sigs.edges[ru] {
+                if edge is .Some(next) {
+                    let nu = next.to_u64()
+                    if nu < base_len && seen[nu] != mark {
+                        seen[nu] = mark
+                        work.push(next)
+                    }
+                }
+            }
+        }
+        preps.push(MissPrep { has_nopad, complete, read_ids })
+    }
+    preps
+}
+
+priv fn unit_layout_stamp_solo<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    key: blood.link.CanonInstKey,
+) -> (u64, Option<blood.Hash>, blood.link.NominalStampCost) fails {
+    blood_core.ReadFault, blood.Unsupported,
+} {
+    let view_rows = SigsView { dispatch_names: false }
+    let baked: Vec<blood.Baked> = []
+    let one: Vec<blood.link.CanonInstKey> = [key.clone()]
+    unit_layouts_gather(mut ctx, mut view_rows, one, [], mut baked)?
+    let sigs = unit_layouts_finish_view(move view_rows)
+    let rows = blood.link.hash_rows(sigs.defs)
+    blood.link.nominal_closure_stamp_with_cost([], one, mut sigs, mut rows, .AllowWithProof)?
+}
+
+/// Run the combined closure to expand generic-typed constant roots alongside `layouts`, or to
+/// preserve exact aggregate-budget (`NominalDepth`), `CallbackResult` collision (`BadResult`), and
+/// first-refusal error ordering.
+priv fn unit_layouts_run_combined<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    layouts: Vec<blood.link.CanonInstKey>,
+    own_abi_start: Option<u64>,
+    constants: Vec<blood.ingest.Lineage>,
+    const_layouts: Vec<blood.link.LayoutId>,
+) -> (u64, blood.Hash, bool) fails { blood_core.ReadFault, blood.Unsupported } {
+    let view_rows = SigsView { dispatch_names: false }
+    let baked: Vec<blood.Baked> = Vec.with_capacity(constants.len())
+    unit_layouts_gather(mut ctx, mut view_rows, layouts, constants, mut baked)?
+    let sigs = unit_layouts_finish_view(move view_rows)
+    let own_abi = match own_abi_start {
+        .Some(start) => start < layouts.len()
+            && unit_nominals_target_abi(sigs, layouts.view_of()[start..layouts.len()], true)
+        .None => false
+    }
+    let rows = blood.link.hash_rows(sigs.defs)
+    let (bits, stamp) = blood.link.nominal_closure_stamp(
+        const_layouts, layouts, mut sigs, mut rows, .AllowWithProof,
+    )?
+    (bits, stamp, own_abi)
+}
+
+priv fn unit_layouts_apply_combined<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut scope: UnitScope,
+    constants: Vec<blood.ingest.Lineage>,
+    const_layouts: Vec<blood.link.LayoutId>,
+) fails { blood_core.ReadFault, blood.Unsupported } {
+    let own_start: Option<u64> = if scope.check_target_abi {
+        .Some(scope.own_layouts_start)
+    } else {
+        .None
+    }
+    let (bits, stamp, own_abi) = unit_layouts_run_combined(
+        mut ctx, scope.layouts, own_start, constants, const_layouts,
+    )?
+    scope.needs_bits = scope.needs_bits | bits
+    if own_abi { scope.has_target_abi = true }
+    scope.nominal_stamp = .Combined(stamp)
+}
+
+priv fn unit_layouts_apply_per_root<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut scope: UnitScope,
+    constants: Vec<blood.ingest.Lineage>,
+    const_layouts: Vec<blood.link.LayoutId>,
+    const_stamp: Option<blood.Hash>,
+    acc: StampAccum,
+    move roots: Vec<Option<blood.Hash>>,
+) fails { blood_core.ReadFault, blood.Unsupported } {
+    let groups = roots.len() + if const_layouts.len() > 0 { 1u64 } else { 0u64 }
+    if groups > 1u64 && !acc.cost.fits_combined_limits() {
+        let _ = unit_layouts_run_combined(
+            mut ctx, scope.layouts, .None, constants, const_layouts,
+        )?
+    }
+    scope.needs_bits = scope.needs_bits | acc.bits
+    if scope.check_target_abi && acc.own_target_abi { scope.has_target_abi = true }
+    scope.nominal_stamp = .PerRoot { const_stamp, roots }
+}
+
+priv fn unit_layouts_finish_stamp<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut cache: UnitLayoutCache,
+    mut scope: UnitScope,
+    constants: Vec<blood.ingest.Lineage>,
+    move batch: StampBatch,
+) fails { blood_core.ReadFault, blood.Unsupported, compiler.BodyGap } {
+    let StampBatch {
+        distinct, stamps, miss_pos, acc, const_sigs, baked, miss_sigs, miss_index,
+    } = move batch
+    if const_sigs is .Some(cs) && unit_layout_sigs_has_nopad(cs) { acc.nopad = true }
+    let preps: Vec<MissPrep> = match miss_sigs {
+        .Some(ms) => unit_layout_prep_misses(
+            scope.layouts, distinct.view_of(), miss_pos.view_of(), ms, miss_index,
+        )
+        .None => []
+    }
+    let can_record = miss_index.write is .Record
+    for mi in 0..preps.len() {
+        if preps[mi].has_nopad {
+            acc.nopad = true
+            if can_record && preps[mi].complete {
+                cache.insert(
+                    distinct[miss_pos[mi]].key,
+                    blood.zero_hash(),
+                    0u64,
+                    blood.link.NominalStampCost {},
+                    UNIT_LAYOUT_FLAG_NOPAD,
+                    preps[mi].read_ids.view_of(),
+                )
+            }
+        }
+    }
+    if acc.nopad {
+        scope.has_nopad = true
+        return
+    }
+    let const_layouts: Vec<blood.link.LayoutId> = []
+    let const_stamp: Option<blood.Hash> = .None
+    let need_combined = false
+    if move const_sigs is .Some(cs) {
+        let const_rows = blood.link.hash_rows(cs.defs)
+        const_layouts = unit_layouts_record_baked_stamps(mut scope, baked, cs, const_rows)?
+        // A generic-typed constant (such as `Vec<T>`) emits an instantiated `LayoutId` that only
+        // `scope.layouts` expands into `rows`; stamp it in one combined closure deterministically.
+        let self_contained = for lh in const_layouts {
+            if !const_rows.contains(blood.link.layout_id_hash(lh)) { break false }
+        } else { true }
+        if !self_contained {
+            unit_layouts_apply_combined(mut ctx, mut scope, constants, const_layouts)?
+            return
+        }
+        if const_layouts.len() > 0 {
+            match try blood.link.nominal_closure_stamp_with_cost(
+                const_layouts, [], mut cs, mut const_rows, .AllowWithProof,
+            ) {
+                .Ok((cbits, cstamp, ccost)) => {
+                    acc.bits |= cbits
+                    acc.cost.add(ccost)
+                    const_stamp = cstamp
+                }
+                .Err(_) => need_combined = true
+            }
+        }
+    }
+    if !need_combined && move miss_sigs is .Some(ms) {
+        let multi = miss_pos.len() > 1
+        for mi in 0..miss_pos.len() {
+            let pos = miss_pos[mi]
+            let idx = distinct[pos].first_idx
+            let want_abi = (can_record && preps[mi].complete)
+                || (scope.check_target_abi && distinct[pos].in_own)
+            if want_abi {
+                let one = scope.layouts.view_of()[idx..idx + 1u64]
+                preps[mi].has_target_abi = unit_nominals_target_abi(ms, one, true)
+            }
+            if multi {
+                preps[mi].sigs_match = unit_layout_sigs_match(
+                    scope.layouts[idx], ms, miss_index.row_of_def,
+                )
+            }
+        }
+        let miss_rows = blood.link.hash_rows(ms.defs)
+        for mi in 0..miss_pos.len() {
+            let pos = miss_pos[mi]
+            let idx = distinct[pos].first_idx
+            let stamped: std.Result<
+                (u64, Option<blood.Hash>, blood.link.NominalStampCost), blood.Unsupported,
+            > = if multi && !preps[mi].sigs_match {
+                try {
+                    std.Result.Ok(unit_layout_stamp_solo(mut ctx, scope.layouts[idx])?)
+                } catch {
+                    blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
+                    blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
+                    blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
+                    err => std.Result.Err(err)
+                }
+            } else {
+                let one: Vec<blood.link.CanonInstKey> = [scope.layouts[idx].clone()]
+                try blood.link.nominal_closure_stamp_with_cost(
+                    [], one, mut ms, mut miss_rows, .AllowWithProof,
+                )
+            }
+            match stamped {
+                .Ok((bits, stamp_opt, cost)) => {
+                    let flags = (if preps[mi].has_target_abi {
+                        UNIT_LAYOUT_FLAG_TARGET_ABI
+                    } else {
+                        0u8
+                    }) | (if stamp_opt is .Some(_) { UNIT_LAYOUT_FLAG_HAS_STAMP } else { 0u8 })
+                    if can_record && preps[mi].complete {
+                        cache.insert(
+                            distinct[pos].key, stamp_opt ?? blood.zero_hash(), bits, cost, flags,
+                            preps[mi].read_ids.view_of(),
+                        )
+                    }
+                    stamps[pos] = stamp_opt
+                    acc.bits |= bits
+                    acc.cost.add(cost)
+                    if distinct[pos].in_own && preps[mi].has_target_abi {
+                        acc.own_target_abi = true
+                    }
+                }
+                .Err(_) => {
+                    need_combined = true
+                    break
+                }
+            }
+        }
+    }
+    if need_combined {
+        unit_layouts_apply_combined(mut ctx, mut scope, constants, const_layouts)?
+        return
+    }
+    unit_layouts_apply_per_root(
+        mut ctx, mut scope, constants, const_layouts, const_stamp, acc, move stamps,
+    )?
+}
+
+priv fn unit_layouts_stamp_cached(
+    mut r: WaveRecorder,
+    mut cache: UnitLayoutCache,
+    mut scope: UnitScope,
+    constants: Vec<blood.ingest.Lineage>,
+) fails { blood_core.ReadFault, blood.Unsupported, compiler.BodyGap } {
+    let distinct = unit_layouts_dedup(scope.layouts, scope.own_layouts_start)
+    let n = distinct.len()
+    let stamps: Vec<Option<blood.Hash>> = Vec.filled(n, .None)
+    let hit_spans: Vec<(u32, u32)> = Vec.with_capacity(n)
+    let miss_pos: Vec<u64> = []
+    let acc = StampAccum {}
+    for i in 0..n {
+        match cache.entries.get_cloned(distinct[i].key) {
+            .Some(entry) => {
+                stamps[i] = if (entry.flags & UNIT_LAYOUT_FLAG_HAS_STAMP) != 0u8 {
+                    .Some(entry.stamp)
+                } else {
+                    .None
+                }
+                acc.bits |= entry.bits
+                acc.cost.add(cache.costs[entry.cost_idx.to_u64()])
+                if (entry.flags & UNIT_LAYOUT_FLAG_NOPAD) != 0u8 { acc.nopad = true }
+                if distinct[i].in_own && (entry.flags & UNIT_LAYOUT_FLAG_TARGET_ABI) != 0u8 {
+                    acc.own_target_abi = true
+                }
+                hit_spans.push((entry.reads_start, entry.reads_len))
+            }
+            .None => miss_pos.push(i)
+        }
+    }
+    if miss_pos.len() == 0 && constants.len() == 0 {
+        let gen = cache.next_gen()
+        for (start, len) in hit_spans { cache.replay_span(start, len, gen, mut r.reads) }
+        if acc.nopad {
+            scope.has_nopad = true
+            return
+        }
+        unit_layouts_apply_per_root(mut r, mut scope, constants, [], .None, acc, move stamps)?
+        return
+    }
+    let waiting: Option<blood_core.ReadFault> = .None
+    let const_before = r.reads.len()
+    let (const_view, baked) = unit_layouts_gather_consts(mut r, constants, mut waiting)?
+    let reads_before = r.reads.len()
+    let miss_view = unit_layouts_gather_misses(
+        mut r, scope.layouts, distinct.view_of(), miss_pos.view_of(), mut waiting,
+    )?
+    let reads_after = r.reads.len()
+    if waiting is .Some(fault) { fail fault }
+    if r.memo.unit_layouts.invalidated {
+        cache.clear()
+        unit_layouts_stamp_uncached(mut r, mut scope, constants)?
+        return
+    }
+    let const_sigs: Option<blood.Sigs> = match move const_view {
+        .Some(cv) => .Some(unit_layouts_finish_view(move cv))
+        .None => .None
+    }
+    let gen = cache.next_gen()
+    let conflict = if constants.len() > 0 {
+        cache.mark_seen(r.reads.view_of()[const_before..reads_before], gen)
+    } else {
+        false
+    }
+    let miss_sigs: Option<blood.Sigs> = .None
+    let miss_index = MissReadIndex {}
+    if move miss_view is .Some(mv) {
+        let ms = unit_layouts_finish_view(move mv)
+        let clean = !conflict && !r.invalid && r.gap is .None && r.blocked is .None
+            && r.demands.len() == 0
+        let initial: LayoutCacheWrite = if clean { .Record } else { .Skip }
+        let recorded = r.reads.view_of()[reads_before..reads_after]
+        miss_index = unit_layout_index_reads(mut cache, ms, recorded, gen, initial)
+        if miss_index.conflict { conflict = true }
+        miss_sigs = .Some(move ms)
+    }
+    if conflict {
+        cache.clear()
+        r.invalid = true
+        fail blood_core.ReadFault.Inconsistent
+    }
+    for (start, len) in hit_spans { cache.replay_span(start, len, gen, mut r.reads) }
+    let batch = StampBatch {
+        distinct, stamps, miss_pos, acc, const_sigs, baked, miss_sigs, miss_index,
+    }
+    unit_layouts_finish_stamp(mut r, mut cache, mut scope, constants, move batch)?
+}
+
+priv fn unit_layouts_stamp_uncached<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut scope: UnitScope,
+    constants: Vec<blood.ingest.Lineage>,
+) fails { blood_core.ReadFault, blood.Unsupported, compiler.BodyGap } {
+    let distinct = unit_layouts_dedup(scope.layouts, scope.own_layouts_start)
+    let n = distinct.len()
+    let stamps: Vec<Option<blood.Hash>> = Vec.filled(n, .None)
+    let miss_pos: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { miss_pos.push(i) }
+    let waiting: Option<blood_core.ReadFault> = .None
+    let (const_view, baked) = unit_layouts_gather_consts(mut ctx, constants, mut waiting)?
+    let miss_view = unit_layouts_gather_misses(
+        mut ctx, scope.layouts, distinct.view_of(), miss_pos.view_of(), mut waiting,
+    )?
+    if waiting is .Some(fault) { fail fault }
+    let const_sigs: Option<blood.Sigs> = match move const_view {
+        .Some(cv) => .Some(unit_layouts_finish_view(move cv))
+        .None => .None
+    }
+    let miss_sigs: Option<blood.Sigs> = .None
+    let miss_index = MissReadIndex {}
+    if move miss_view is .Some(mv) {
+        let ms = unit_layouts_finish_view(move mv)
+        miss_index = MissReadIndex { row_of_def: unit_layout_row_map(ms) }
+        miss_sigs = .Some(move ms)
+    }
+    let scratch = UnitLayoutCache {}
+    let batch = StampBatch {
+        distinct, stamps, miss_pos, const_sigs, baked, miss_sigs, miss_index,
+    }
+    unit_layouts_finish_stamp(mut ctx, mut scratch, mut scope, constants, move batch)?
+}
