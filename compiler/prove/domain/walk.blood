@@ -513,12 +513,60 @@ priv fn vb_writes_in_with(ns: u64, wi: VbWriteInfo, mut sc: DiffScratch) -> (u32
 
 // --- Guards & Bellman-Ford / BoolArena predecessor joins ---
 
+/// True when `bi` has no instructions and no outgoing CFG edges (such as `emit_bir`'s shared
+/// `unmatched` `Trap` block, or an empty `Return`/`Interrupt` sink). Such a block cannot inspect
+/// joined proof facts, emit edits, or dominate any other block, so `vb_join_preds` is skipped and
+/// only predecessors shared with a live multi-predecessor block keep `SnapKind.ScaledOnly`
+/// snapshots for their original lifetime through `vb_finish_join`.
+@inline priv fn vb_is_empty_exit_block(f: compiler.BirFunction, cfg: BirCfg, bi: u64) -> bool {
+    f.blocks[bi].insts.len() == 0 && cfg.succ_off.get(bi) == cfg.succ_off.get(bi + 1)
+}
+
+/// Mark blocks with at least one reachable non-empty-exit multi-predecessor successor in `O(V+E)`.
+/// Returns an empty vector when none exist.
+priv fn vb_live_join_preds(f: compiler.BirFunction, cfg: BirCfg) -> Vec<bool> {
+    let nb = cfg.nb.to_u64()
+    let out: Vec<bool> = []
+    for s in 0..nb {
+        let sp0 = cfg.pred_off.get(s).to_u64()
+        let sp1 = cfg.pred_off.get(s + 1).to_u64()
+        if sp1 - sp0 < 2 || !cfg.reachable.get(s) || vb_is_empty_exit_block(f, cfg, s) { continue }
+        if out.len() == 0 { out = Vec.filled(nb, false) }
+        for pi in sp0..sp1 {
+            let p = cfg.pred_from.get(pi).to_u64()
+            if p < nb { out[p] = true }
+        }
+    }
+    move out
+}
+
+/// Drop dense snapshot payloads once the last writing consumer finishes, retaining only non-empty
+/// `scaled_edges` (and `span_len`) for remaining zero-write consumers.
+@inline priv fn vb_downgrade_pred_snap(move snap: Option<PredSnap>) -> Option<PredSnap> {
+    let .Some(s) = move snap else { return .None }
+    if s.scaled_edges.len() == 0 { return .None }
+    let scaled = std.mem.replace<Vec<ScaledEdge>>(mut s.scaled_edges, [])
+    .Some(PredSnap { span_len: s.span_len, scaled_edges: move scaled, kind: .ScaledOnly })
+}
+
 priv fn vb_finish_join(cfg: BirCfg, at: u64, mut st: BirWalkState) {
     if at >= st.pending_join.len() || !st.pending_join[at] { return () }
     st.pending_join[at] = false
-    for pi: u64 in cfg.pred_off.get(at).to_u64()..cfg.pred_off.get(at + 1).to_u64() {
+    let dense = at < st.join_w_end.len() && st.join_w_end[at] > st.join_w_off[at]
+    for pi in cfg.pred_off.get(at).to_u64()..cfg.pred_off.get(at + 1).to_u64() {
         let p = cfg.pred_from.get(pi).to_u64()
-        if p < st.pred_uses.len() { st.pred_uses[p] = st.pred_uses[p] - 1; if st.pred_uses[p] == 0 { st.pred_envs[p] = Option.None } }
+        if p >= st.pred_uses.len() { continue }
+        if !dense && (p >= st.exit_shared_pred.len() || !st.exit_shared_pred[p]) { continue }
+        if st.pred_uses[p] > 0 { st.pred_uses[p] -= 1 }
+        if dense && p < st.pred_dense_uses.len() && st.pred_dense_uses[p] > 0 {
+            st.pred_dense_uses[p] -= 1
+        }
+        if st.pred_uses[p] == 0 {
+            st.pred_envs[p] = .None
+        } else if dense && p < st.pred_dense_uses.len() && st.pred_dense_uses[p] == 0 {
+            let prev = std.mem.replace<Option<PredSnap>>(mut st.pred_envs[p], .None)
+            st.pred_envs[p] = vb_downgrade_pred_snap(move prev)
+        }
     }
 }
 
@@ -797,6 +845,16 @@ priv fn vb_walk_block_body(
         }
     }
     if at < st.pred_envs.len() && st.pred_uses[at] > 0 {
+        if at >= st.pred_dense_uses.len() || st.pred_dense_uses[at] == 0 {
+            if env.facts.scaled_edges.len() > 0 {
+                st.pred_envs[at] = .Some(PredSnap {
+                    span_len: env.facts.spans.len(),
+                    scaled_edges: env.facts.scaled_edges.clone(),
+                    kind: .ScaledOnly,
+                })
+            }
+            return true
+        }
         let has_se = st.pool.slot_field_local.len() > 0 && env.slot_ep.len() > 0
         let nb_u = f.blocks.len()
         st.pred_envs[at] = Option.Some { value: match block.term {
@@ -1012,7 +1070,7 @@ priv fn vb_walk_joined(
                     vb_mark_subtree_dead(cfg, mode, child, mut st)
                     if mode is Mode.Infer { return false }
                 }
-                if live_p.len() > 0 && all_ready {
+                if live_p.len() > 0 && all_ready && !vb_is_empty_exit_block(f, cfg, child) {
                     let site = JoinSite { stop: at, join_bb: child, ns, wmark, haz }
                     vb_join_preds(
                         cx.fn_cx, st.block_guard, live_p, st.pred_envs, site,
@@ -1631,15 +1689,32 @@ priv fn walk_bir_cfg_once(
             pool.elem.sym_mask = Vec.filled(cfg.slot_elem_cand.len(), full_mask)
         }
     }
-    let pred_uses: Vec<u64> = []; let pending_join: Vec<bool> = []
+    let pred_uses: Vec<u64> = []; let pred_dense_uses: Vec<u64> = []
+    let pending_join: Vec<bool> = []; let exit_shared_pred: Vec<bool> = []
+    let any_exit_pj = false
     let join_w_off: Vec<u64> = []; let join_w_end: Vec<u64> = []
     let join_w_slots: Vec<u32> = []
     if has_join {
         let ns = f.slots.len()
+        let checked_live = false
         for bi: u64 in 0..nb {
             let p0 = cfg.pred_off.get(bi).to_u64(); let p1 = cfg.pred_off.get(bi + 1).to_u64()
             if p1 - p0 >= 2 && cfg.reachable.get(bi) {
-                let cyc = for pi: u64 in p0..p1 { if cfg_dominates(cfg, bi, cfg.pred_from.get(pi).to_u64()) { break true } } else { false }
+                let empty_exit = vb_is_empty_exit_block(f, cfg, bi)
+                if empty_exit {
+                    if !checked_live {
+                        exit_shared_pred = vb_live_join_preds(f, cfg)
+                        checked_live = true
+                    }
+                    let shared = exit_shared_pred.len() > 0 && (for pi in p0..p1 {
+                        let p = cfg.pred_from.get(pi).to_u64()
+                        if p < nb && exit_shared_pred[p] { break true }
+                    } else { false })
+                    if !shared { continue }
+                }
+                let cyc = !empty_exit && (for pi in p0..p1 {
+                    if cfg_dominates(cfg, bi, cfg.pred_from.get(pi).to_u64()) { break true }
+                } else { false })
                 if !cyc {
                     let dom_b = cfg.idom.get(bi).to_u64()
                     let stop_opt = if dom_b < nb { Option<u64>.Some { value: dom_b } } else { Option<u64>.None }
@@ -1647,12 +1722,30 @@ priv fn walk_bir_cfg_once(
                     let (_, _) = vb_writes_in_with(ns, wi, mut pool.sc)
                     let wl = pool.sc.written_list.len()
                     if wl > 0 {
-                        if pending_join.len() == 0 { pred_uses = Vec.filled(nb, 0u64); pending_join = Vec.filled(nb, false); join_w_off = Vec.filled(nb, 0u64); join_w_end = Vec.filled(nb, 0u64) }
+                        if pending_join.len() == 0 {
+                            pred_uses = Vec.filled(nb, 0u64)
+                            pred_dense_uses = Vec.filled(nb, 0u64)
+                            pending_join = Vec.filled(nb, false)
+                            join_w_off = Vec.filled(nb, 0u64)
+                            join_w_end = Vec.filled(nb, 0u64)
+                        }
                         pending_join[bi] = true
-                        join_w_off[bi] = join_w_slots.len()
-                        for wi_i: u64 in 0..wl { join_w_slots.push(pool.sc.written_list.items.get(wi_i).to_u32()) }
-                        join_w_end[bi] = join_w_slots.len()
-                        for pi: u64 in p0..p1 { let p = cfg.pred_from.get(pi).to_u64(); if p < nb { pred_uses[p] = pred_uses[p] + 1 } }
+                        if empty_exit {
+                            any_exit_pj = true
+                        } else {
+                            join_w_off[bi] = join_w_slots.len()
+                            for wi_i in 0..wl {
+                                join_w_slots.push(pool.sc.written_list.items.get(wi_i).to_u32())
+                            }
+                            join_w_end[bi] = join_w_slots.len()
+                        }
+                        for pi in p0..p1 {
+                            let p = cfg.pred_from.get(pi).to_u64()
+                            if p < nb && (!empty_exit || exit_shared_pred[p]) {
+                                pred_uses[p] += 1
+                                if !empty_exit { pred_dense_uses[p] += 1 }
+                            }
+                        }
                     }
                 }
             }
@@ -1661,6 +1754,7 @@ priv fn walk_bir_cfg_once(
     let any_pj = pending_join.len() > 0
     let st = BirWalkState {
         pool, pred_envs: if any_pj { Vec.filled(nb, Option<PredSnap>.None) } else { [] }, pred_uses, pending_join,
+        pred_dense_uses, exit_shared_pred: if any_exit_pj { move exit_shared_pred } else { [] },
         join_w_off, join_w_end, join_w_slots,
         dom_ne: if any_pj { Vec.filled(nb, 0u64) } else { [] },
         dom_eu: if any_pj { Vec.filled(nb, 0u64) } else { [] },
@@ -1770,7 +1864,7 @@ priv fn walk_bir_cfg_pass(
             walk_bir_cfg_once(cx, mode, move const_vals, wrap, move elem_pass)?
         } catch {
             ProofInvalid { block, inst, kind, origin } => {
-                if kind is ProofSite.NonEmptyBuf {
+                if kind is ProofSite.NonEmptyBuf | ProofSite.ScalarRange {
                     let _ = walk_bir_cfg_pass(cx, .Check, move saved_consts, WalkOptions {})?
                     return []
                 }
@@ -1791,7 +1885,9 @@ priv fn walk_bir_cfg_pass(
     // `Mode.Infer` skips infeasible subtrees that `Mode.Check` still checks; replay `Mode.Check`
     // when any skipped block (here or in an outer pass) holds a `NonEmptyBuf` obligation so both
     // modes give the same verdict.
-    let dead_neb = vb_dead_has_non_empty_vec(types, f, cfg.non_empty_vec_defs, st.dead_block)
+    let dead_neb = vb_dead_has_mandatory_proof(
+        types, f, cfg.non_empty_vec_defs, cfg.flags.has_proof_sites, st.dead_block,
+    )
     let check_neb = must_check_neb || dead_neb
     if need_verify || check_neb {
         let cand = f.to_owned()
@@ -1808,7 +1904,7 @@ priv fn walk_bir_cfg_pass(
                 if !need_verify {
                     fail ProofInvalid { block, inst, kind, origin }
                 }
-                if kind is ProofSite.NonEmptyBuf { saw_neb_fail = true }
+                if kind is ProofSite.NonEmptyBuf | ProofSite.ScalarRange { saw_neb_fail = true }
                 false
             }
         }
@@ -1840,13 +1936,20 @@ priv fn walk_bir_cfg_pass(
     move st.edits
 }
 
-priv fn vb_dead_has_non_empty_vec(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, defs: Set<u32>, dead_block: Vec<bool>) -> bool {
-    if defs.len() == 0 || dead_block.len() == 0 { return false }
+priv fn vb_dead_has_mandatory_proof(
+    types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
+    defs: Set<u32>, has_proof_sites: bool, dead_block: Vec<bool>,
+) -> bool {
+    if (defs.len() == 0 && !has_proof_sites) || dead_block.len() == 0 { return false }
     let n = std.num.min(dead_block.len(), f.blocks.len())
     for bi: u64 in 0..n {
         if !dead_block[bi] { continue }
         for inst in f.blocks[bi].insts {
-            if vb_op_checks_non_empty_vec(types, f, defs, inst.op) { return true }
+            if (defs.len() > 0 && vb_op_checks_non_empty_vec(types, f, defs, inst.op))
+                || inst.op is compiler.BirOp.Cast { kind: .RangeProved, .. }
+            {
+                return true
+            }
         }
     }
     false

@@ -1,0 +1,445 @@
+/// Checked unsigned-overflow guard-target discovery for `loop_version.blood`.
+///
+/// For innermost counted unsigned loops, collects the pre-loop unsigned values
+/// (the header upper bound plus any non-constant loop-invariant or
+/// read-before-write loop-carried unsigned slots) that flow into checked
+/// arithmetic or spliced `LvLeaf` call sites. `loop_version.blood` pairs those
+/// targets with the shared `LV_GUARD_CAPS` table and accepts the largest cap
+/// that `blood.prove.VerifiedModule.infer_unit` proves and replays on the
+/// cloned fast path; no bound-arithmetic rules are duplicated here.
+namespace blood.emit
+
+priv const LV_MAX_LOOP_BLOCKS: u64 = 16
+priv const LV_MAX_LOOP_INSTS: u64 = 96
+priv const LV_MAX_GUARDS_PER_LOOP: u64 = 4
+priv const LV_MAX_CAND_SLOTS: u64 = 63
+priv const LV_MAX_PRE_STEPS: u64 = 8
+
+/// Candidate unsigned upper-bound caps (`2^63 - 1`, `2^56 - 1`, `2^48 - 1`,
+/// `2^32 - 1`, `2^31 - 1`, `2^24 - 1`, `2^16 - 1`), ordered largest-first.
+priv const LV_GUARD_CAPS: [u64; 7] = [
+    9223372036854775807,
+    72057594037927935,
+    281474976710655,
+    4294967295,
+    2147483647,
+    16777215,
+    65535,
+]
+
+/// Whether a loop bound originates from a slice/buffer/string length (`< CAP_LIMIT`).
+@derive(Copy, Eq)
+priv enum LvLenCap { Uncapped, BelowCapLimit }
+
+/// Loop header upper bound, either a constant or a guardable invariant value.
+priv enum LvBound {
+    Const(u64)
+    Val(LvVal)
+}
+
+/// Parsed unsigned counted-loop header (`iv < bound` or `iv <= bound`).
+priv struct LvHeader {
+    priv iv_slot: u32
+    priv bound: LvBound
+    priv bound_scalar: compiler.BirScalar
+    priv len_cap: LvLenCap
+}
+
+/// Origin of a value stored into a slot before the loop header.
+@derive(Copy)
+priv enum LvPreOrigin {
+    Unknown
+    Const(u64)
+    Len
+}
+
+/// Per-loop inputs shared by guard-dependency discovery.
+priv struct LvLoopScan {
+    priv iv_slot: u32
+    priv written: Vec<bool>
+    priv pre_exit: Vec<compiler.SlotState>
+    priv inlines: Vec<LvInlineSite>
+}
+
+/// Topological order of `lp.blocks` ignoring back-edges to `lp.head`, derived from
+/// `cfg.dom.rpo`. Returns `None` if the loop body contains a secondary cycle.
+priv fn lv_loop_topo(cfg: LvCfg, lp: LvLoop, nb: u64) -> Option<(Vec<u64>, Vec<Option<u64>>)> {
+    let order: Vec<u64> = Vec.with_capacity(lp.blocks.len())
+    let pos: Vec<Option<u64>> = Vec.filled(nb, .None)
+    for r in cfg.dom.rpo {
+        let bi = r.to_u64()
+        if lp.in_loop[bi] {
+            pos[bi] = .Some(order.len())
+            order.push(bi)
+        }
+    }
+    if order.len() != lp.blocks.len() || order[0] != lp.head { return .None }
+    for bi in order {
+        let rb = cfg.dom.rank[bi]
+        for s in cfg.succs[bi] {
+            let su = s.to_u64()
+            if lp.in_loop[su] && su != lp.head && cfg.dom.rank[su] <= rb { return .None }
+        }
+    }
+    .Some((order, pos))
+}
+
+/// Trace a slot's value at exit of `start_bb` backwards through single-predecessor
+/// blocks to spot constant initializers and slice/buffer/string lengths.
+priv fn lv_pre_slot_origin(
+    f: compiler.BirFunction,
+    cfg: LvCfg,
+    start_bb: u64,
+    start_slot: u32,
+) -> LvPreOrigin {
+    let bb = start_bb
+    let slot = start_slot
+    let limit_ii = f.blocks[bb].insts.len()
+    let loc = lv_empty_locals()
+    for _ in 0..LV_MAX_PRE_STEPS {
+        let insts = f.blocks[bb].insts
+        let k = limit_ii
+        let redirected = false
+        while k > 0 {
+            k -= 1
+            let inst = insts[k]
+            if inst.op is .StorePlace { place, src }
+                && place.projections.is_empty() && place.root == slot
+            {
+                let cur = src
+                for _ in 0..4 {
+                    let ru = cur.to_u64()
+                    if ru >= cfg.def_loc.len() { return .Unknown }
+                    let .Some((db, di)) = cfg.def_loc[ru] else { return .Unknown }
+                    match f.blocks[db.to_u64()].insts[di.to_u64()].op {
+                        .Const { value: .Scalar { scalar, bits }, .. }
+                            if !compiler.is_float(scalar) && !compiler.is_signed_int(scalar) =>
+                            return .Const(compiler.mask_scalar(bits, scalar))
+                        .SliceLen { .. } | .StrLen { .. }
+                        | .BufLen { source: .Place { .. }, .. } => return .Len
+                        .Copy { src: nxt, .. } => { cur = nxt }
+                        .LoadPlace { place: lp, .. }
+                            if lp.projections.is_empty() && db.to_u64() == bb && di.to_u64() < k =>
+                        {
+                            slot = lp.root
+                            limit_ii = di.to_u64()
+                            redirected = true
+                            break
+                        }
+                        _ => return .Unknown
+                    }
+                }
+                if redirected { break }
+                return .Unknown
+            }
+            if inst.op is .LendPlace { place, .. } && place.root == slot { return .Unknown }
+            cbr_clear_locals(mut loc)
+            compiler.BirIds.push_locals(inst.op, mut loc)
+            if loc.writes.contains(slot) { return .Unknown }
+        }
+        if redirected { continue }
+        if cfg.preds[bb].len() != 1 { return .Unknown }
+        let p = cfg.preds[bb][0].to_u64()
+        if p == bb || !lv_reached(cfg, p) { return .Unknown }
+        bb = p
+        limit_ii = f.blocks[bb].insts.len()
+    }
+    .Unknown
+}
+
+priv fn lv_bare_load_in_block(
+    f: compiler.BirFunction,
+    cfg: LvCfg,
+    bi: u64,
+    reg: u32,
+) -> Option<u32> {
+    let cur = reg
+    for _ in 0..4 {
+        let ru = cur.to_u64()
+        if ru >= cfg.def_loc.len() { return .None }
+        let (db, di) = cfg.def_loc[ru]?
+        if db.to_u64() != bi { return .None }
+        match f.blocks[bi].insts[di.to_u64()].op {
+            .LoadPlace { place, .. } if place.projections.is_empty() => return .Some(place.root)
+            .Copy { src, .. } => { cur = src }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn lv_match_header(
+    uin: compiler.UnitInput,
+    own: compiler.FnOwnership,
+    cfg: LvCfg,
+    lp: LvLoop,
+    written: [bool],
+    pre_exit: [compiler.SlotState],
+) -> Option<LvHeader> {
+    let f = uin.function
+    let types = uin.types.view_of()
+    let hblk = f.blocks[lp.head]
+    let .Branch { cond, then_bb, else_bb, .. } = hblk.term else { return .None }
+    let t_in = lp.in_loop[then_bb.to_u64()]
+    let e_in = lp.in_loop[else_bb.to_u64()]
+    if t_in == e_in { return .None }
+    let creg = cond
+    let sense = t_in
+    for _ in 0..4 {
+        if creg.to_u64() >= cfg.def_loc.len() { return .None }
+        let (db, di) = cfg.def_loc[creg.to_u64()]?
+        if db.to_u64() != lp.head { return .None }
+        match hblk.insts[di.to_u64()].op {
+            .Copy { src, .. } => { creg = src }
+            .Unary { op: .BoolNot, src, .. } => {
+                creg = src
+                sense = !sense
+            }
+            _ => break
+        }
+    }
+    if creg.to_u64() >= cfg.def_loc.len() { return .None }
+    let (db, di) = cfg.def_loc[creg.to_u64()]?
+    if db.to_u64() != lp.head { return .None }
+    let .Binary { operand_ty, op, lhs, rhs, .. } = hblk.insts[di.to_u64()].op else { return .None }
+    let bnd_scalar = lv_unsigned_scalar(types, operand_ty)?
+    let (iv_reg, bnd_reg): (u32, u32) = match (op, sense) {
+        (.Lt, true) | (.Ge, false) | (.Le, true) | (.Gt, false) => (lhs, rhs)
+        (.Gt, true) | (.Le, false) | (.Ge, true) | (.Lt, false) => (rhs, lhs)
+        _ => return .None
+    }
+    let iv_slot = lv_bare_load_in_block(f, cfg, lp.head, iv_reg)?
+    if iv_slot.to_u64() >= written.len() || !written[iv_slot.to_u64()] { return .None }
+    let cur = bnd_reg
+    for _ in 0..4 {
+        if cur.to_u64() >= cfg.def_loc.len() { return .None }
+        let (bdb, bdi) = cfg.def_loc[cur.to_u64()]?
+        let bop = f.blocks[bdb.to_u64()].insts[bdi.to_u64()].op
+        match bop {
+            .Copy { src, .. } => { cur = src }
+            .Const { value: .Scalar { scalar, bits }, .. } if scalar == bnd_scalar => {
+                let c = compiler.mask_scalar(bits, scalar)
+                let lc: LvLenCap = if c < compiler.CAP_LIMIT { .BelowCapLimit } else { .Uncapped }
+                return .Some(LvHeader {
+                    iv_slot, bound: .Const(c), bound_scalar: bnd_scalar, len_cap: lc,
+                })
+            }
+            .LoadPlace { place, .. }
+                if place.projections.is_empty() && bdb.to_u64() == lp.head =>
+            {
+                let su = place.root.to_u64()
+                if su >= written.len() || written[su] { return .None }
+                let sty = f.slots[su].ty
+                let ss = lv_unsigned_scalar(types, sty)?
+                if ss != bnd_scalar { return .None }
+                let val = LvVal.Slot { slot: place.root, ty: sty, scalar: ss }
+                if !lv_val_safe_at_pre(f, own, pre_exit, val) { return .None }
+                let lc: LvLenCap = match lv_pre_slot_origin(f, cfg, lp.pre, place.root) {
+                    .Len => .BelowCapLimit
+                    _ => .Uncapped
+                }
+                return .Some(LvHeader {
+                    iv_slot, bound: .Val(val), bound_scalar: bnd_scalar, len_cap: lc,
+                })
+            }
+            .SliceLen { place, .. }
+                if place.projections.is_empty() && bnd_scalar is .U64 && bdb.to_u64() == lp.head =>
+            {
+                let su = place.root.to_u64()
+                if su >= written.len() || written[su] { return .None }
+                let val = LvVal.SliceLen { place: place.clone() }
+                if !lv_val_safe_at_pre(f, own, pre_exit, val) { return .None }
+                return .Some(LvHeader {
+                    iv_slot, bound: .Val(val), bound_scalar: .U64, len_cap: .BelowCapLimit,
+                })
+            }
+            .BufLen { source: .Place { place }, .. }
+                if bnd_scalar is .U64 && bdb.to_u64() == lp.head =>
+            {
+                let su = place.root.to_u64()
+                if su >= written.len() || written[su] { return .None }
+                let val = LvVal.BufLen { place: place.clone() }
+                if !lv_val_safe_at_pre(f, own, pre_exit, val) { return .None }
+                return .Some(LvHeader {
+                    iv_slot, bound: .Val(val), bound_scalar: .U64, len_cap: .BelowCapLimit,
+                })
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Forward dependency-bitmask pass over one loop iteration. Bit 0 marks the
+/// loop counter / trip count (seeded on `iv_slot` and on written unsigned slots
+/// so accumulators pull in the header bound); bits `1..=63` mark non-constant
+/// unsigned slots safe to read at `lp.pre`. Bare stores overwrite a slot's
+/// entry bits, so loop-local temps written before read are not guarded.
+priv fn lv_collect_guard_deps(
+    uin: compiler.UnitInput,
+    own: compiler.FnOwnership,
+    cfg: LvCfg,
+    lp: LvLoop,
+    scan: LvLoopScan,
+) -> Option<(bool, Vec<u32>)> {
+    let f = uin.function
+    let types = uin.types.view_of()
+    let ns = f.slots.len()
+    let (rpo, rpo_pos) = lv_loop_topo(cfg, lp, f.blocks.len())?
+    let loaded = Vec.filled(ns, false)
+    for bi in lp.blocks {
+        for inst in f.blocks[bi].insts {
+            if inst.op is .LoadPlace { place, .. } && place.projections.is_empty() {
+                loaded[place.root.to_u64()] = true
+            }
+        }
+    }
+    let iv_u = scan.iv_slot.to_u64()
+    let init = Vec.filled(ns, 0u64)
+    init[iv_u] = 1u64
+    let cand_slots: Vec<u32> = []
+    for si in 0..ns {
+        if si == iv_u || !loaded[si] { continue }
+        let sty = f.slots[si].ty
+        let .Some(sc) = lv_unsigned_scalar(types, sty) else { continue }
+        let d: u64 = if scan.written[si] { 1u64 } else { 0u64 }
+        let slot = si.to_u32()
+        if !(lv_pre_slot_origin(f, cfg, lp.pre, slot) is .Const(_)) {
+            let val = LvVal.Slot { slot, ty: sty, scalar: sc }
+            if lv_val_safe_at_pre(f, own, scan.pre_exit.view_of(), val) {
+                if cand_slots.len() >= LV_MAX_CAND_SLOTS { return .None }
+                d = d | (1u64 << (1 + cand_slots.len()))
+                cand_slots.push(slot)
+            }
+        }
+        init[si] = d
+    }
+    let m = rpo.len()
+    let entry_dep: Vec<Vec<u64>> = Vec.with_capacity(m)
+    let seen = Vec.filled(m, false)
+    for _ in 0..m { entry_dep.push([]) }
+    entry_dep[0] = init
+    seen[0] = true
+    let rdep = Vec.filled(f.reg_types.len(), 0u64)
+    let needed: u64 = 0
+    let any_target = false
+    for oi in 0..m {
+        if !seen[oi] { continue }
+        let bi = rpo[oi]
+        let cur = entry_dep[oi].clone()
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let op = insts[ii].op
+            if lv_lookup_inline(scan.inlines.view_of(), bi.to_u32(), ii.to_u32()) is .Some {
+                let .Call { dst, args, .. } = op else { return .None }
+                let d: u64 = 0
+                for a in args {
+                    if a is .ByValue { reg, .. } { d = d | rdep[reg.to_u64()] }
+                }
+                needed = needed | d
+                any_target = true
+                rdep[dst.to_u64()] = d
+                continue
+            }
+            match op {
+                .Copy { dst, src } | .Unary { dst, src, .. }
+                | .Cast { dst, src, .. } | .MathUnary { dst, src, .. } => {
+                    rdep[dst.to_u64()] = rdep[src.to_u64()]
+                }
+                .LoadPlace { dst, place } if place.projections.is_empty() => {
+                    rdep[dst.to_u64()] = cur[place.root.to_u64()]
+                }
+                .StorePlace { place, src } if place.projections.is_empty() => {
+                    cur[place.root.to_u64()] = rdep[src.to_u64()]
+                }
+                .Binary { dst, op: bop, lhs, rhs, .. } => {
+                    let d = rdep[lhs.to_u64()] | rdep[rhs.to_u64()]
+                    rdep[dst.to_u64()] = d
+                    if lv_bin_checked_arith(bop) {
+                        needed = needed | d
+                        any_target = true
+                    }
+                }
+                _ => ()
+            }
+        }
+        for s in cfg.succs[bi] {
+            let su = s.to_u64()
+            if !lp.in_loop[su] || su == lp.head { continue }
+            let .Some(sp) = rpo_pos[su] else { continue }
+            if !seen[sp] {
+                entry_dep[sp] = cur.clone()
+                seen[sp] = true
+            } else {
+                for si in 0..ns { entry_dep[sp][si] = entry_dep[sp][si] | cur[si] }
+            }
+        }
+    }
+    if !any_target { return .None }
+    let slot_deps: Vec<u32> = []
+    for k in 0..cand_slots.len() {
+        if (needed & (1u64 << (1 + k))) != 0 { slot_deps.push(cand_slots[k]) }
+    }
+    .Some(((needed & 1) != 0, slot_deps))
+}
+
+/// Plan overflow-check versioning for one innermost natural loop.
+priv fn lv_plan_overflow_loop(
+    uin: compiler.UnitInput,
+    own: compiler.FnOwnership,
+    cfg: LvCfg,
+    lp: LvLoop,
+    loop_idx: u64,
+    lv_pool: LvLeafPool,
+    lv_callees: [(u32, u64)],
+) -> Option<LvPlan> {
+    if lp.has_inner_loop || lp.blocks.len() > LV_MAX_LOOP_BLOCKS
+        || lp.inst_count > LV_MAX_LOOP_INSTS || lp.pre >= own.blocks.len()
+    {
+        return .None
+    }
+    let (written, inlines) = lv_check_loop_cloneable(uin, own, lp, lv_pool, lv_callees)?
+    let has_checked = !inlines.is_empty()
+    if !has_checked {
+        for bi in lp.blocks {
+            for inst in uin.function.blocks[bi].insts {
+                if inst.op is .Binary { op: .IntAddChecked | .IntMulChecked, .. } {
+                    has_checked = true
+                    break
+                }
+            }
+            if has_checked { break }
+        }
+    }
+    if !has_checked { return .None }
+    let pre_exit = cbr_jtm_pred_exit_states(own, lp.pre)
+    let hdr = lv_match_header(uin, own, cfg, lp, written.view_of(), pre_exit.view_of())?
+    let scan = LvLoopScan { iv_slot: hdr.iv_slot, written, pre_exit, inlines }
+    let (needs_bound, slot_deps) = lv_collect_guard_deps(uin, own, cfg, lp, scan)?
+    let f = uin.function
+    let types = uin.types.view_of()
+    let targets: Vec<LvGuardTarget> = []
+    if needs_bound && hdr.bound is .Val(bv) {
+        let bnd_umax = lv_umax(hdr.bound_scalar)
+        let cap_hi = compiler.CAP_LIMIT - 1
+        let ceiling = if hdr.len_cap is .BelowCapLimit && cap_hi < bnd_umax {
+            cap_hi
+        } else {
+            bnd_umax
+        }
+        lv_push_target(mut targets, bv, ceiling)
+    }
+    for s in slot_deps {
+        let sty = f.slots[s.to_u64()].ty
+        let sc = lv_unsigned_scalar(types, sty)?
+        lv_push_target(mut targets, .Slot { slot: s, ty: sty, scalar: sc }, lv_umax(sc))
+    }
+    if targets.is_empty() || targets.len() > LV_MAX_GUARDS_PER_LOOP { return .None }
+    let min_cap = LV_GUARD_CAPS[LV_GUARD_CAPS.len() - 1]
+    let any_active = for t in targets {
+        if min_cap < t.ceiling { break true }
+    } else { false }
+    if !any_active { return .None }
+    let LvLoopScan { inlines: kept_inlines, .. } = move scan
+    .Some(LvPlan { loop_idx, targets, inlines: kept_inlines })
+}

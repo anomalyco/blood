@@ -317,6 +317,7 @@ priv struct ClientSlot {
     reused: bool,
     saw_any_byte: bool,
     counts_host_active: bool,
+    priv watch_stale_token: bool,
     timeout: http.ClientTimeout,
     connect_ns: Option<u64>,
     headers_ns: Option<u64>,
@@ -439,6 +440,7 @@ priv fn reactor_empty_slot() -> ClientSlot {
         reused: false,
         saw_any_byte: false,
         counts_host_active: false,
+        watch_stale_token: false,
         timeout: http.ClientTimeout.default(),
         connect_ns: Option.None,
         headers_ns: Option.None,
@@ -971,7 +973,8 @@ priv fn reactor_drop_slot(move s: ClientSlot) needs { std.sys.Net, tls.Tls } {
             phase,
             method: _, url_text, secure, allow_private_ips: _, origin: _, port: _, server_name: _,
             head_bytes, body, deferred_body: _, body_fully_sent: _, body_withheld: _, keep_alive_req: _,
-            skip_pool_checkout: _, reused: _, saw_any_byte: _, counts_host_active: _, timeout: _,
+            skip_pool_checkout: _, reused: _, saw_any_byte: _, counts_host_active: _,
+            watch_stale_token: _, timeout: _,
             connect_ns: _, headers_ns: _, total_ns: _, deadline: _,
             addrs: _, roots, roots_digest: _, scan: _, interim: _, continued: _,
             rx, body_buf, upload: _, upload_written: _,
@@ -1003,9 +1006,23 @@ priv fn put_slot_phase(mut c: ClientReactorState, slot: u64, move next: ClientSl
 }
 
 priv fn unwatch_slot_fd(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
-    if c.watched[slot].is_empty() { return }
+    if c.watched[slot].is_empty() {
+        c.slots[slot].watch_stale_token = false
+        return
+    }
     std.sys.Poll.deregister_fd(mut poll, fd) ?? ()
     c.watched[slot] = std.sys.Interest.empty()
+    c.slots[slot].watch_stale_token = false
+}
+
+/// Moves `src`'s live poll registration ownership to `dst` without deregistering the fd.
+/// The next `watch_slot_fd` on `dst` updates the token in place via `Poll.modify_fd`.
+priv fn transfer_slot_watch(mut c: ClientReactorState, src: u64, dst: u64) {
+    let prev: std.sys.Interest = c.watched[src]
+    c.watched[src] = std.sys.Interest.empty()
+    c.slots[src].watch_stale_token = false
+    c.watched[dst] = prev
+    c.slots[dst].watch_stale_token = !prev.is_empty()
 }
 
 priv fn watch_slot_fd(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, fd: std.os.BorrowedFd, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
@@ -1014,7 +1031,7 @@ priv fn watch_slot_fd(mut c: ClientReactorState, mut poll: std.sys.Poller, slot:
         if !cur.is_empty() { unwatch_slot_fd(mut c, mut poll, slot, fd) }
         return true
     }
-    if cur == interest { return true }
+    if cur == interest && !c.slots[slot].watch_stale_token { return true }
     let tok: std.sys.Token = std.sys.Token { raw: c.token_mask | slot_token(slot, c.gens[slot]).raw }
     let ok: bool = if cur.is_empty() {
         try { std.sys.Poll.register_fd(mut poll, fd, tok, interest)?; true }
@@ -1023,7 +1040,10 @@ priv fn watch_slot_fd(mut c: ClientReactorState, mut poll: std.sys.Poller, slot:
         try { std.sys.Poll.modify_fd(mut poll, fd, tok, interest)?; true }
         catch { std.sys.IoError { .. } => false }
     }
-    if ok { c.watched[slot] = interest }
+    if ok {
+        c.watched[slot] = interest
+        c.slots[slot].watch_stale_token = false
+    }
     ok
 }
 
@@ -1133,6 +1153,7 @@ priv fn alloc_slot(mut c: ClientReactorState) -> Option<u64> {
             pool_compact_all(mut c)
         }
         c.watched[idx] = std.sys.Interest.empty()
+        c.slots[idx].watch_stale_token = false
         return Option.Some(idx)
     }
     let idx: u64 = c.slots.len_linear()
@@ -1147,6 +1168,7 @@ priv fn release_slot(mut c: ClientReactorState, slot: u64) {
     assert c.slots[slot].phase is ClientSlotPhase.Free
     clear_slot_deadline(mut c, slot)
     c.watched[slot] = std.sys.Interest.empty()
+    c.slots[slot].watch_stale_token = false
     wipe_slot_request_data(mut c, slot)
     let secure: bool = c.slots[slot].secure
     let rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.slots[slot].rx, std.bytes.Bytes.new())
@@ -1363,11 +1385,10 @@ priv fn finish_transport_clean(
     head: http.ReplyHead,
     now_ns: u64,
 ) -> Option<ReactorTicket> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    unwatch_transport(mut c, mut poll, slot, t)
     let eligible: bool = can_pool_response(c, slot, head, t)
     let leftover: Option<LiveTransport> = if eligible {
         let key: PoolKey = reactor_slot_pool_key(c, slot)
-        pool_insert(mut c, mut poll, move key, move t, now_ns)
+        pool_insert_from(mut c, mut poll, .Some(slot), move key, move t, now_ns)
     } else {
         Option.Some(move t)
     }
@@ -1376,6 +1397,7 @@ priv fn finish_transport_clean(
         if pool_release_host(mut c, slot) { pool_schedule_origin(mut c, orig) }
         return Option.None
     }
+    unwatch_transport(mut c, mut poll, slot, to_close)
     match move to_close {
         LiveTransport.Clear { fd } => {
             std.sys.Net.close_quiet(move fd)
@@ -2603,7 +2625,7 @@ priv fn start_slot_connection(mut c: ClientReactorState, mut poll: std.sys.Polle
     }
     if pool_enabled(c.cfg) && c.slots[slot].keep_alive_req && !c.slots[slot].skip_pool_checkout {
         let key: PoolKey = reactor_slot_pool_key(c, slot)
-        if pool_checkout(mut c, mut poll, key, check_ns) is .Some(transport) {
+        if pool_checkout_into(mut c, mut poll, .Some(slot), key, check_ns) is .Some(transport) {
             c.reuses += 1u64
             c.slots[slot].reused = true
             begin_sending_head(mut c, mut poll, slot, move transport, now_ns)

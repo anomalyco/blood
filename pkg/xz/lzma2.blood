@@ -1,0 +1,326 @@
+/// LZMA2 / LZMA range decoder used by XZ blocks. Bounded by the caller's output cap and the
+/// decoded slice's input length; no allocations depend on untrusted declared sizes.
+namespace xz
+
+/// Probability model offsets in `Lzma2.probs`; probabilities are 11-bit (`0..2048`).
+priv const OFF_IS_MATCH: u64 = 0u64
+priv const IS_MATCH_SIZE: u64 = 12u64 * 16u64
+priv const OFF_IS_REP: u64 = OFF_IS_MATCH + IS_MATCH_SIZE
+priv const OFF_IS_REP_G0: u64 = 204u64
+priv const OFF_IS_REP_G1: u64 = 216u64
+priv const OFF_IS_REP_G2: u64 = 228u64
+priv const OFF_IS_REP0_LONG: u64 = 240u64
+priv const OFF_POS_SLOT: u64 = OFF_IS_REP0_LONG + IS_MATCH_SIZE
+priv const OFF_POS_DECODERS: u64 = 688u64
+priv const OFF_ALIGN: u64 = 816u64
+priv const OFF_LEN: u64 = 832u64
+priv const LEN_MODEL_SIZE: u64 = 514u64
+priv const OFF_REP_LEN: u64 = OFF_LEN + LEN_MODEL_SIZE
+priv const OFF_LITERAL: u64 = OFF_REP_LEN + LEN_MODEL_SIZE
+
+priv const STATE_LIT_NEXT: [u64; 16] = [
+    0u64, 0u64, 0u64, 0u64, 1u64, 2u64, 3u64, 4u64,
+    5u64, 6u64, 4u64, 5u64, 0u64, 0u64, 0u64, 0u64,
+]
+priv const STATE_MATCH_NEXT: [u64; 16] = [
+    7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 10u64,
+    10u64, 10u64, 10u64, 10u64, 0u64, 0u64, 0u64, 0u64,
+]
+priv const STATE_REP0_SHORT_NEXT: [u64; 16] = [
+    9u64, 9u64, 9u64, 9u64, 9u64, 9u64, 9u64, 11u64,
+    11u64, 11u64, 11u64, 11u64, 0u64, 0u64, 0u64, 0u64,
+]
+priv const STATE_REP_LONG_NEXT: [u64; 16] = [
+    8u64, 8u64, 8u64, 8u64, 8u64, 8u64, 8u64, 11u64,
+    11u64, 11u64, 11u64, 11u64, 0u64, 0u64, 0u64, 0u64,
+]
+
+
+priv const PROB_INIT: u16 = 1024u16
+priv const PROB_TOTAL: u32 = 2048u32
+priv const PROB_MOVE_BITS: u32 = 5u32
+priv const RANGE_TOP: u32 = 0x0100_0000u32
+priv const LZMA_MAX_MATCH: u64 = 273u64
+priv const LZMA2_MAX_UNPACK: u64 = 2_097_152u64
+priv const LZMA_INIT_GROW: u64 = 4096u64
+
+/// Shared LZMA2 dictionary-size formula for a known 0..=40 property value.
+priv fn lzma2_dict_size_value(p: u64) -> u64 {
+    if p == 40u64 { return 0xffff_ffffu64 }
+    let exponent: u64 = (p >> 1u64) + 11u64
+    (2u64 | (p & 1u64)) << exponent
+}
+
+/// Decoded dictionary size from the one-byte LZMA2 filter property.
+pub fn lzma2_dict_size(prop: u8) -> u64 fails { Error } {
+    let p: u64 = prop.to_u64()
+    if p > 40u64 { fail Error.Malformed }
+    lzma2_dict_size_value(p)
+}
+
+/// Shared lookup from an exact valid dictionary size to its property byte.
+priv fn lzma2_dict_prop_lookup(dict_size: u64) -> Option<u8> {
+    let p: u64 = 0u64
+    while p <= 40u64 {
+        if lzma2_dict_size_value(p) == dict_size { return .Some(p.to_u8()) }
+        p += 1u64
+    }
+    .None
+}
+
+/// Dictionary property byte for a supported dictionary size (power-of-two/1.5x form).
+pub fn lzma2_dict_prop(dict_size: u64) -> u8 fails { Error } {
+    let found: Option<u8> = lzma2_dict_prop_lookup(dict_size)
+    if found is .Some(prop) { return prop }
+    fail Error.Malformed
+}
+
+/// Round a validated 32-bit XZ dictionary size up to the next supported 2^n or
+/// 2^n + 2^(n-1) value. The 32-bit sentinel 0xffff_ffff maps to itself. Callers validate
+/// their dictionary ranges first, so the assertion rejects out-of-domain internal calls
+/// instead of wrapping.
+priv fn lzma_dict_size_ceil(dict_size: u64) -> u64 {
+    assert dict_size >= 1u64 && dict_size <= 0xffff_ffffu64
+    let d: u64 = dict_size - 1u64
+    d |= d >> 2u64
+    d |= d >> 3u64
+    d |= d >> 4u64
+    d |= d >> 8u64
+    d |= d >> 16u64
+    if d != 0xffff_ffffu64 {
+        return d + 1u64
+    }
+    d
+}
+
+/// Round a validated 32-bit dictionary size like XZ Utils and return the matching LZMA2
+/// property byte, if the rounded size is representable.
+priv fn lzma2_dict_prop_for_size_lookup(dict_size: u64) -> Option<u8> {
+    lzma2_dict_prop_lookup(lzma_dict_size_ceil(dict_size))
+}
+
+/// Shared LZMA1 lc/lp/pb property-byte formula for validated inputs.
+priv fn lzma1_props_byte_value(lc: u64, lp: u64, pb: u64) -> u8 {
+    ((pb * 5u64 + lp) * 9u64 + lc).to_u8()
+}
+
+/// Validated raw LZMA1 properties (lc + lp <= 4, pb <= 4) used internally by raw decoding.
+@derive(Eq, Show, Copy)
+priv struct Lzma1Props {
+    priv lc: u8,
+    priv lp: u8,
+    priv pb: u8,
+}
+
+/// Decodes and validates one LZMA1 properties byte ((pb * 5 + lp) * 9 + lc).
+priv fn lzma1_props_decode(prop: u8) -> Lzma1Props fails { Error } {
+    let p: u64 = prop.to_u64()
+    if p > 224u64 { fail Error.Malformed }
+    let lc: u64 = p % 9u64
+    let rest: u64 = p / 9u64
+    let lp: u64 = rest % 5u64
+    let pb: u64 = rest / 5u64
+    if lc + lp > 4u64 { fail Error.Malformed }
+    Lzma1Props { lc: lc.to_u8(), lp: lp.to_u8(), pb: pb.to_u8() }
+}
+
+/// Encodes and validates LZMA1 properties into one properties byte.
+priv fn lzma1_props_byte(lc: u8, lp: u8, pb: u8) -> u8 fails { Error } {
+    let l: u64 = lc.to_u64()
+    let p: u64 = lp.to_u64()
+    let b: u64 = pb.to_u64()
+    if l > 4u64 || p > 4u64 || b > 4u64 || l + p > 4u64 { fail Error.Malformed }
+    lzma1_props_byte_value(l, p, b)
+}
+
+/// liblzma's LZ decoder minimum dictionary size and 16-byte alignment: sizes below 4 KiB
+/// are raised to 4 KiB and all sizes are rounded up to a multiple of 16. This matches xz
+/// 5.8.4's effective distance-validation window for LZMA1/LZMA2 streams.
+priv fn lzma_effective_dict_size(dict_size: u64) -> u64 {
+    let d: u64 = if dict_size < 4096u64 { 4096u64 } else { dict_size }
+    // 0xffff_ffff is the XZ LZMA2 dictionary-property sentinel (4 GiB - 1); keep it exact
+    // rather than rounding past u32 range. Values near u64.MAX cannot round up without
+    // overflowing, so return them unchanged.
+    if d == 0xffff_ffffu64 { return d }
+    if d > std.u64.MAX - 15u64 { return d }
+    ((d + 15u64) / 16u64) * 16u64
+}
+
+/// Result of one raw LZMA decode call: bytes consumed from the input and bytes appended to
+/// the output buffer.
+@derive(Eq, Show, Copy)
+pub struct DecodeResult {
+    /// Bytes of input consumed by this call (end of the decoded stream).
+    pub consumed: u64,
+    /// Bytes appended to the caller's output buffer by this call.
+    pub written: u64,
+}
+
+/// Safe limits and stream policy for raw LZMA1 decoding.
+@derive(Eq, Show, Copy)
+pub struct Lzma1Options {
+    /// Hard cap on decoded bytes appended by this call (0 admits only empty output).
+    pub max_out: u64 = DEFAULT_MAX_OUT
+    /// Hard cap on the effective (rounded) dictionary size used for distance validation.
+    pub max_dict: u64 = DEFAULT_MAX_DICT
+    /// Dictionary size in bytes (0 is invalid; checked after 4096-byte minimum and 16-byte
+    /// rounding against max_dict).
+    pub dict_size: u64 = 8_388_608u64
+    pub lc: u8 = 3u8
+    pub lp: u8 = 0u8
+    pub pb: u8 = 2u8
+    /// Known uncompressed size; `.None` requires an end-of-payload marker.
+    pub uncompressed_size: Option<u64> = .None
+    /// If true, stop after one stream and ignore trailing input; consumed reports its end.
+    pub single_stream: bool = false
+}
+
+/// Safe limits and stream policy for raw LZMA2 decoding.
+@derive(Eq, Show, Copy)
+pub struct Lzma2Options {
+    /// Hard cap on decoded bytes appended by this call (0 admits only empty output).
+    pub max_out: u64 = DEFAULT_MAX_OUT
+    /// Hard cap on the effective (rounded) dictionary size.
+    pub max_dict: u64 = DEFAULT_MAX_DICT
+    /// Dictionary size in bytes supplied externally for the raw LZMA2 stream (0 is invalid;
+    /// checked after 4096-byte minimum and 16-byte rounding against max_dict).
+    pub dict_size: u64 = 8_388_608u64
+    /// If true, stop after the LZMA2 end marker and ignore trailing input.
+    pub single_stream: bool = false
+}
+
+/// Range coder state for one LZMA2 chunk; kept separate from the probability array so the
+/// hot bit loop can keep it in registers without aliasing `probs`. `corrupt` marks a range
+/// invariant violation (`code >= range`); `lookahead` is an explicit optional real byte after
+/// `end` used only by partial corrupt-prefix decoding and stays `.None` on strict and raw paths.
+@derive(Copy)
+priv struct RangeDec {
+    priv range: u32,
+    priv code: u32,
+    priv at: u64,
+    priv end: u64,
+    priv overrun: bool,
+    priv corrupt: bool,
+    priv lookahead: Option<u8>,
+}
+
+priv struct Lzma2 {
+    priv probs: [u16; 14336],
+}
+
+priv struct LzmaState {
+    priv state: u64,
+    priv rep0: u64,
+    priv rep1: u64,
+    priv rep2: u64,
+    priv rep3: u64,
+    priv lc: u64,
+    priv lp: u64,
+    priv pb: u64,
+    priv lit_probs: u64,
+    priv dict_size: u64,
+    priv props_set: bool,
+    priv state_set: bool,
+    priv need_dict_reset: bool,
+}
+
+priv fn lzma2_new() -> Lzma2 {
+    Lzma2 { probs: [1024u16; 14336] }
+}
+
+priv fn lzma2_state_new(dict_size: u64) -> LzmaState {
+    LzmaState {
+        state: 0u64,
+        rep0: 0u64,
+        rep1: 0u64,
+        rep2: 0u64,
+        rep3: 0u64,
+        lc: 3u64,
+        lp: 0u64,
+        pb: 2u64,
+        lit_probs: 0u64,
+        dict_size: dict_size,
+        props_set: false,
+        state_set: false,
+        need_dict_reset: true,
+    }
+}
+
+priv fn lzma_apply_props(mut st: LzmaState, props: Lzma1Props) {
+    st.lc = props.lc.to_u64()
+    st.lp = props.lp.to_u64()
+    st.pb = props.pb.to_u64()
+    st.lit_probs = 0x300u64 << (st.lc + st.lp)
+    st.props_set = true
+}
+
+priv fn lzma2_set_props(mut st: LzmaState, prop: u8) fails { Error } {
+    let p: u64 = prop.to_u64()
+    let lc: u64 = p % 9u64
+    let rest: u64 = p / 9u64
+    let lp: u64 = rest % 5u64
+    let pb: u64 = rest / 5u64
+    if lc + lp > 4u64 || lp > 4u64 || pb > 4u64 { fail Error.Corrupt }
+    lzma_apply_props(mut st, Lzma1Props { lc: lc.to_u8(), lp: lp.to_u8(), pb: pb.to_u8() })
+}
+
+priv fn lzma2_reset_state(mut probs: Lzma2, mut st: LzmaState) {
+    st.state = 0u64
+    st.rep0 = 0u64
+    st.rep1 = 0u64
+    st.rep2 = 0u64
+    st.rep3 = 0u64
+    let n: u64 = OFF_LITERAL + st.lit_probs
+    let i: u64 = 0u64
+    while i < n {
+        probs.probs[i] = PROB_INIT
+        i += 1u64
+    }
+    st.state_set = true
+}
+
+/// Decodes one raw LZMA1 stream (no header or container) onto the end of out. On failure out
+/// is restored to its prior contents. Options supply properties, dictionary size, optional
+/// known uncompressed size, safe limits, and single-stream/trailing policy. The dictionary
+/// cap is checked after liblzma's 4096-byte minimum and 16-byte rounding.
+pub fn decode_lzma1_raw_into(input: [u8], mut out: Vec<u8>, options: Lzma1Options = Lzma1Options {}) -> DecodeResult fails { Error } {
+    let base: u64 = out.len()
+    errdefer out.truncate(base)
+    let prop: u8 = lzma1_props_byte(options.lc, options.lp, options.pb)?
+    let props: Lzma1Props = lzma1_props_decode(prop)?
+    if options.dict_size == 0u64 { fail Error.Malformed }
+    let eff_dict: u64 = lzma_effective_dict_size(options.dict_size)
+    if eff_dict > options.max_dict { fail Error.DictionaryTooLarge }
+    let r: DecodeResult = lzma1_decode_stream(
+        input, 0u64, input.len, eff_dict, props, options.uncompressed_size, options.max_out, mut out)?
+    if !options.single_stream && r.consumed != input.len { fail Error.TrailingData }
+    DecodeResult { consumed: r.consumed, written: out.len() - base }
+}
+
+/// Decodes one raw LZMA1 stream into a fresh Vec.
+pub fn decode_lzma1_raw(input: [u8], options: Lzma1Options = Lzma1Options {}) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let _: DecodeResult = decode_lzma1_raw_into(input, mut out, options)?
+    out
+}
+
+/// Decodes one raw LZMA2 stream onto the end of out. Options supply the external dictionary
+/// size, safe limits, and single-stream/trailing policy. On failure out is restored. The
+/// dictionary cap is checked after liblzma's 4096-byte minimum and 16-byte rounding.
+pub fn decode_lzma2_raw_into(input: [u8], mut out: Vec<u8>, options: Lzma2Options = Lzma2Options {}) -> DecodeResult fails { Error } {
+    let base: u64 = out.len()
+    errdefer out.truncate(base)
+    if options.dict_size == 0u64 { fail Error.Malformed }
+    let eff_dict: u64 = lzma_effective_dict_size(options.dict_size)
+    if eff_dict > options.max_dict { fail Error.DictionaryTooLarge }
+    let consumed: u64 = decode_lzma2(input, eff_dict, base, options.max_out, Error.Truncated, mut out)?
+    if !options.single_stream && consumed != input.len { fail Error.TrailingData }
+    DecodeResult { consumed: consumed, written: out.len() - base }
+}
+
+/// Decodes one raw LZMA2 stream into a fresh Vec.
+pub fn decode_lzma2_raw(input: [u8], options: Lzma2Options = Lzma2Options {}) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let _: DecodeResult = decode_lzma2_raw_into(input, mut out, options)?
+    out
+}
