@@ -1,8 +1,8 @@
 /*
  * Narrow C11 shim bridging Blood's `pkg/crypto/awslc` asymmetric operations (RSA PKCS#1 v1.5 /
- * PSS and NIST P-256 / P-384 ECDSA) to symbol-prefixed AWS-LC (`libanomaly_awslc_crypto`).
+ * PSS and NIST P-256 / P-384 ECDSA and ECDH) to symbol-prefixed AWS-LC (`libanomaly_awslc_crypto`).
  *
- * - Exports strictly the 6 asymmetric `blood_crypto_*` entry points; all helpers are `static`.
+ * - Exports strictly the 7 asymmetric `blood_crypto_*` entry points; all helpers are `static`.
  * - Completely stateless: no global mutable state, no handle table, no lock, no inline assembly,
  *   and no `OSSL_LIB_CTX` / config-file loading.
  * - Clears the thread-local AWS-LC error queue (`ERR_clear_error()`) on entry and exit.
@@ -20,6 +20,7 @@
 #include <openssl/digest.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
+#include <openssl/ecdh.h>
 #include <openssl/ecdsa.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -571,6 +572,89 @@ done:
     BN_free(s);
     EC_POINT_free(pub);
     EC_KEY_free(eckey);
+    ERR_clear_error();
+    return ret;
+}
+
+int32_t blood_crypto_ecdh(
+    uint32_t curve,
+    const uint8_t *scalar, size_t scalar_len,
+    const uint8_t *peer_xy, size_t peer_xy_len,
+    uint8_t *out, size_t out_len
+) {
+    static const uint8_t ZERO48[48] = {0};
+    ERR_clear_error();
+    int nid = 0;
+    size_t coord_len = 0;
+    if (!select_curve(curve, &nid, &coord_len) ||
+        scalar == NULL || scalar_len != coord_len ||
+        peer_xy == NULL || peer_xy_len != 2u * coord_len ||
+        out == NULL || out_len != coord_len) {
+        return BC_ERR_BACKEND;
+    }
+
+    int32_t ret = BC_ERR_BACKEND;
+    uint8_t sec1[97];
+    sec1[0] = 0x04u;
+    memcpy(sec1 + 1, peer_xy, 2u * coord_len);
+
+    EC_KEY *priv_key = EC_KEY_new_by_curve_name(nid);
+    EC_KEY *peer_key = EC_KEY_new_by_curve_name(nid);
+    EC_POINT *peer_pt = NULL;
+    BIGNUM *d = NULL;
+
+    if (priv_key == NULL || peer_key == NULL) {
+        goto done;
+    }
+    const EC_GROUP *group = EC_KEY_get0_group(priv_key);
+    const BIGNUM *order = group != NULL ? EC_GROUP_get0_order(group) : NULL;
+    d = BN_bin2bn(scalar, coord_len, NULL);
+    if (group == NULL || order == NULL || d == NULL) {
+        goto done;
+    }
+    if (BN_is_zero(d) || BN_ucmp(d, order) >= 0) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
+    if (EC_KEY_set_private_key(priv_key, d) != 1) {
+        goto done;
+    }
+
+    peer_pt = EC_POINT_new(group);
+    if (peer_pt == NULL) {
+        goto done;
+    }
+    if (EC_POINT_oct2point(group, peer_pt, sec1, 1u + 2u * coord_len, NULL) != 1 ||
+        EC_POINT_is_at_infinity(group, peer_pt)) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
+    if (EC_KEY_set_public_key(peer_key, peer_pt) != 1) {
+        goto done;
+    }
+    if (EC_KEY_check_key(peer_key) != 1) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
+
+    int written = ECDH_compute_key(out, coord_len, peer_pt, priv_key, NULL);
+    if (written < 0 || (size_t)written != coord_len) {
+        goto done;
+    }
+    if (CRYPTO_memcmp(out, ZERO48, coord_len) == 0) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
+    ret = BC_OK;
+
+done:
+    if (ret != BC_OK) {
+        cleanse_opt(out, out_len);
+    }
+    EC_POINT_free(peer_pt);
+    BN_clear_free(d);
+    EC_KEY_free(peer_key);
+    EC_KEY_free(priv_key);
     ERR_clear_error();
     return ret;
 }
