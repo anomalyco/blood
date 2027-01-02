@@ -3,7 +3,7 @@
 // (also imported by `tools/ui-preview/replay.js`).
 import assert from 'node:assert/strict'
 import {
-  ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, FLAG_POINTER_CAPTURE, SURFACE_VISIBLE, SURFACE_OVERLAY,
+  ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, FLAG_POINTER_CAPTURE, FLAG_SCROLL_CONSUMED, RESIZE_SCALE_SHIFT, RESIZE_SCALE_ONE, SURFACE_VISIBLE, SURFACE_OVERLAY,
   WHEEL_PHASE, WHEEL_PHASE_SHIFT, WHEEL_MOMENTUM_SHIFT, WHEEL_PRECISE,
   CTRL_OVERLAY, ROLE, EV, A11Y, A11Y_FLAG, A11Y_ACT, SURFACE, HEADER, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY,
   QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
@@ -4821,15 +4821,27 @@ await withGpuTextureUsage(async () => {
   await runHost({}, async ({ hDoc, body, html, surface, hAccess, hOv, extBtn, extLink, extArea, extInp, extDiv, fake, winObj, triggerResize, setScrollMax }) => {
     const [innerBtnA, innerBtnB, innerInp] = hAccess.children
 
-    // DPR clamped to 3 (5 -> 3), supports fractional 1.25 and falls back to 1 for 0/NaN.
+    // DPR clamped to 3 (5 -> 3), supports fractional 1.25 and 4/3, and falls back to 1 for 0/NaN;
+    // EV.resize forwards the clamped scale as 8.16 fixed-point in mods bits 8..31.
+    const packScale = s => (Math.round(s * RESIZE_SCALE_ONE) << RESIZE_SCALE_SHIFT) >>> 0
+    const lastResizeMods = () => fake.calls.steps.filter(s => s.kind === EV.resize).at(-1)?.mods
     assert.equal(hDoc.getElementById('back').width, 600)
     assert.equal(hDoc.getElementById('back').height, 300)
+    assert.equal(lastResizeMods(), packScale(3))
     globalThis.devicePixelRatio = 1.25; triggerResize()
     assert.equal(hDoc.getElementById('back').width, 250)
+    assert.equal(lastResizeMods(), packScale(1.25))
+    globalThis.devicePixelRatio = 4 / 3; triggerResize()
+    assert.equal(hDoc.getElementById('back').width, 267)
+    assert.equal(lastResizeMods(), packScale(4 / 3))
+    assert.equal(lastResizeMods() & 0xff, 0)
+    assert.ok(Math.abs(((lastResizeMods() >>> RESIZE_SCALE_SHIFT) / RESIZE_SCALE_ONE) - 4 / 3) < 1e-5)
     globalThis.devicePixelRatio = 0; triggerResize()
     assert.equal(hDoc.getElementById('back').width, 200)
+    assert.equal(lastResizeMods(), packScale(1))
     globalThis.devicePixelRatio = NaN; triggerResize()
     assert.equal(hDoc.getElementById('back').width, 200)
+    assert.equal(lastResizeMods(), packScale(1))
 
     // wheel listener is registered with { passive: false }.
     const [wheelFn] = [...surface.listeners.get('wheel')]
@@ -4884,6 +4896,60 @@ await withGpuTextureUsage(async () => {
     assert.equal(wClampHit.prevented, true)
     assert.equal(wAtBottom.prevented, false)
     setScrollMax(0)
+
+    // FLAG_SCROLL_CONSUMED calls preventDefault even when pixel-snapped frameDigest is identical
+    // (including alongside FLAG_UNCHANGED), with captureScroll: false.
+    {
+      const prevFlags = fake.headerState.flags
+      fake.headerState.flags = prevFlags | FLAG_SCROLL_CONSUMED
+      const wSub = mkWheel({ deltaY: 0.25 })
+      emitEvent(surface, 'wheel', wSub)
+      assert.equal(wSub.prevented, true)
+
+      fake.headerState.flags = prevFlags | FLAG_UNCHANGED | FLAG_SCROLL_CONSUMED
+      const wSubUnch = mkWheel({ deltaY: 0.25 })
+      emitEvent(surface, 'wheel', wSubUnch)
+      assert.equal(wSubUnch.prevented, true)
+
+      // A reentrant send() inside sync() (sendSeq !== scrollSeq) must not let the nested frame's
+      // scrollConsumed flag mark an unconsumed outer wheel event as consumed.
+      fake.headerState.flags = prevFlags
+      const prevStep = fake.exports.step_surface
+      const prevFocusB = innerBtnB.focus
+      const prevActive = hDoc.activeElement
+      let reentered = false
+      hDoc.activeElement = innerBtnA
+      fake.exports.step_surface = (h, nowNs, kind, mods, a, b, headerPtr) => {
+        if (kind === EV.scroll && !reentered) {
+          fake.headerState.focus = 10n
+          fake.headerState.flags = prevFlags
+        }
+        return prevStep(h, nowNs, kind, mods, a, b, headerPtr)
+      }
+      innerBtnB.focus = function (...args) {
+        if (!reentered) {
+          reentered = true
+          fake.headerState.flags = prevFlags | FLAG_SCROLL_CONSUMED
+          emitEvent(surface, 'pointermove', { pointerId: 1, pointerType: 'mouse', isPrimary: true, clientX: 60, clientY: 45, buttons: 0 })
+        }
+        return prevFocusB.apply(this, args)
+      }
+      const stepsBeforeReent = fake.calls.steps.length
+      const wReent = mkWheel({ deltaY: 0.25 })
+      try {
+        emitEvent(surface, 'wheel', wReent)
+      } finally {
+        fake.exports.step_surface = prevStep
+        innerBtnB.focus = prevFocusB
+        fake.headerState.flags = prevFlags
+        fake.headerState.focus = 9n
+        hDoc.activeElement = prevActive
+      }
+      assert.equal(reentered, true)
+      assert.equal(fake.calls.steps.length - stepsBeforeReent, 3)
+      assert.equal(fake.calls.steps.at(-1).kind, EV.move)
+      assert.equal(wReent.prevented, false)
+    }
 
     // Pointer click -> Tab inside #access (bubbling to window) emits EV.key(0,0) once and clears modality for next focus.
     const clickDown = pid => {
@@ -10217,6 +10283,7 @@ await withGpuTextureUsage(async () => {
     assert.equal(f1.unchanged, true)
     assert.equal(f1.planesReused, false)
     assert.equal(f1.pointerCapture, false)
+    assert.equal(f1.scrollConsumed, false)
     assert.equal(f1.quads[0], 0x11)
     assert.equal(f1.runs[0].text, 'hello')
     assert.equal(f1.controls[0].name, 'ok')
@@ -10225,7 +10292,7 @@ await withGpuTextureUsage(async () => {
 
     // Matching FLAG_UNCHANGED skips all pulls and reuses views/decoded arrays while updating scalars.
     quadByte = 0x22
-    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_RING | FLAG_MODAL | FLAG_ANIMATING | FLAG_POINTER_CAPTURE
+    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_RING | FLAG_MODAL | FLAG_ANIMATING | FLAG_POINTER_CAPTURE | FLAG_SCROLL_CONSUMED
     fake.headerState.focusRev = 4n
     extra.anchor = 3; extra.caret = 5; extra.glass = 2; extra.glyph = 3
     const f2 = win.step(2)
@@ -10242,6 +10309,7 @@ await withGpuTextureUsage(async () => {
     assert.equal(f2.ring, true)
     assert.equal(f2.modal, true)
     assert.equal(f2.pointerCapture, true)
+    assert.equal(f2.scrollConsumed, true)
     assert.equal(f2.wakeup.kind, 'now')
     assert.equal(f2.glassLayers, 2)
     assert.equal(f2.glyphLayers, 3)
@@ -10264,12 +10332,13 @@ await withGpuTextureUsage(async () => {
 
     // memory.grow inside step_surface also refreshes borrowed views with zero pulls;
     // clearing FLAG_POINTER_CAPTURE on FLAG_UNCHANGED updates pointerCapture without re-pulling.
-    fake.headerState.flags &= ~FLAG_POINTER_CAPTURE
+    fake.headerState.flags &= ~(FLAG_POINTER_CAPTURE | FLAG_SCROLL_CONSUMED)
     growInStep = true
     const f4 = win.step(4)
     assert.deepEqual([f4.unchanged, f4.planesReused], [true, true])
     assert.equal(totalReads(), 6)
     assert.equal(f4.pointerCapture, false)
+    assert.equal(f4.scrollConsumed, false)
     assert.notEqual(f4.quads, f3.quads)
     assert.equal(f4.quads.buffer, fake.memory.buffer)
     assert.equal(f4.quads[0], 0x11)
@@ -10355,11 +10424,12 @@ await withGpuTextureUsage(async () => {
     assert.equal(totalReads(), before19 + 6)
 
     // FLAG_QUIT suppresses FLAG_UNCHANGED and does not populate the cache.
-    fake.headerState.flags = FLAG_QUIT | FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_POINTER_CAPTURE
+    fake.headerState.flags = FLAG_QUIT | FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_POINTER_CAPTURE | FLAG_SCROLL_CONSUMED
     const fq = win.step(20)
     assert.equal(fq.quit, true)
     assert.deepEqual([fq.unchanged, fq.planesReused], [false, false])
     assert.equal(fq.pointerCapture, false)
+    assert.equal(fq.scrollConsumed, false)
     assert.equal(totalReads(), before19 + 12)
     fake.headerState.flags = FLAG_UNCHANGED
     { const f = win.step(21); assert.deepEqual([f.unchanged, f.planesReused], [true, false]) }

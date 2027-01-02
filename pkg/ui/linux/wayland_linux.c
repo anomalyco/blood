@@ -2170,10 +2170,10 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
     if (s->wl_viewport && s->wl_frac_scale_120 > 0u) {
         geom_sc = (float)s->wl_frac_scale_120 / 120.0f;
         back_sc = s->wl_render_scale > 0.0f ? s->wl_render_scale : geom_sc;
+    } else if (s->wl_comp_ver >= 3u && s->gpu && s->wl_buffer_scale >= 1) {
+        back_sc = (float)s->wl_buffer_scale;
     } else if (s->wl_comp_ver >= 3u && s->wl_pref_buf_scale >= 1) {
-        back_sc = (s->gpu && s->wl_buffer_scale >= 1)
-            ? (float)s->wl_buffer_scale
-            : (float)s->wl_pref_buf_scale;
+        back_sc = (float)s->wl_pref_buf_scale;
     }
     float w_pt = (float)w_px / geom_sc;
     float h_pt = (float)h_px / geom_sc;

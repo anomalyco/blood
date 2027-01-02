@@ -1,4 +1,4 @@
-import { EV, WHEEL_PHASE, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
+import { EV, WHEEL_PHASE, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE, RESIZE_SCALE_SHIFT, RESIZE_SCALE_ONE } from './abi.js'
 import { bindEditor } from './editor.js'
 import { bindVisualViewport } from './viewport.js'
 import { createTouchScroller } from './touch.js'
@@ -1636,7 +1636,10 @@ async function attachHost(surface, cfg, previewNodes) {
     if (!after) return false
     if (captureScroll) return true
     // A reentrant send() inside sync() returns the nested frame, not the scroll step's own frame.
-    if (sendSeq === scrollSeq && after.unchanged) return false
+    if (sendSeq === scrollSeq) {
+      if (after.scrollConsumed) return true
+      if (after.unchanged) return false
+    }
     return before !== null && frameDigest(after) !== before
   }
 
@@ -1657,7 +1660,9 @@ async function attachHost(surface, cfg, previewNodes) {
     }
     // Resizing a canvas clears its backing store even on DPR-only changes with unchanged logical size.
     needsPaint = true
-    send(ev.resize, 0, Math.round(width * 16), Math.round(height * 16))
+    // Pack clamped backing scale as 8.16 fixed-point in EV_RESIZE mods bits 8..31; 0 keeps current.
+    const fp = Math.max(1, Math.min(0xffffff, Math.round(scale * RESIZE_SCALE_ONE)))
+    send(ev.resize, (fp << RESIZE_SCALE_SHIFT) >>> 0, Math.round(width * 16), Math.round(height * 16))
   }
 
   function readPoint(e) {
