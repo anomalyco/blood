@@ -71,7 +71,8 @@ layer in `provide { ... }`:
   best-effort legacy session `DELETE` on `Client.close` (reuses the last `Authorization` header and
   never triggers token refresh).
 - **Auth and session expiry:** `401` and `403` fail with `Execution.NotStarted` and preserve
-  `WWW-Authenticate` on `Client.Error.www_authenticate` (multiple headers joined with `", "`) for
+  `WWW-Authenticate` on `Client.Error.www_authenticate` (multiple headers joined with `", "`;
+  `.None` if any value is non-UTF-8) for
   `pkg/mcp/oauth`. Legacy `404` (and uninitialized `400`) session expiry clears `session_id` and
   returns `HttpKind.SessionExpired`.
 - **Secret redaction:** `Show` on `Client.Config` redacts `bearer` and `Authorization`,

@@ -22,8 +22,8 @@ workers), `http.files` (static files, `caps: [.Fs]`), `http.h3` (HTTP/3 over `pk
 - `ClientResponse`: `.status` (`u16`), `.is_ok()`, `.filter_status_ok(move r)`
   (`fails { ClientError }`), `.bytes() -> [u8]`, `.text() -> str` and `.json<T: std.Json>() -> T`
   (both `fails { ClientError }`), `.header(name) -> Option<str>`.
-- `ClientHeaders`: `.new`, `.len`, `.contains`, `.get`, `.get_bytes`, `.get_all`, `.entries`,
-  `.append`, `.set`, `.remove`. URLs use `http.Url`, `http.Scheme`, and `http.BadUrl`.
+- `ClientHeaders`: `.new/.len/.contains/.get/.get_bytes/.get_all` (`fails { std.Malformed }`),
+  `.get_all_bytes/.entries/.append/.set/.remove`. URLs: `http.{Url, Scheme, BadUrl}`.
 - `ClientError`: `.Request { method, url, kind }` or `.Response { method, url, status, headers, body, kind }`,
   with `.status()` and `.describe()`.
 
