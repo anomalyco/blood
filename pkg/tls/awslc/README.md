@@ -57,9 +57,20 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   representable in `tls.CipherSuite`, `tls.Group`, and the 6 `tls.SigScheme` variants supported by AWS-LC (`EcdsaP256Sha256`, `EcdsaP384Sha384`, `Ed25519`, `RsaPssRsaeSha{256,384,512}`; `RsaPssPss*` is not supported by AWS-LC and is rejected if passed explicitly). Offered
   `signature_algorithms` also append `tls.SIG_CERT_ONLY` (`rsa_pkcs1_sha256`, `rsa_pkcs1_sha384`,
   `rsa_pkcs1_sha512`) for certificate chains, never accepted in TLS 1.3 `CertificateVerify`.
-- **No automatic AEAD key rotation:** unlike `tls.Unaudited`, `tls.awslc.Live` does not
-  automatically rotate AEAD traffic keys at `2^23` records. Callers on very long connections must
-  call `Tls.update_keys`.
+- **Automatic AEAD key rotation and read limit (RFC 8446 §5.5):** matching `tls.Unaudited`,
+  `tls.awslc.Live` tracks AWS-LC's per-epoch `SSL_get_write_sequence` and `SSL_get_read_sequence`.
+  `seal_pair` emits `KeyUpdate(update_not_requested)` before sealing once `2^23` records have been
+  written under the current key (including mid-call across multi-record `seal_pair`; empty
+  `seal_pair` does not rotate, and application data immediately clears the queued `KeyUpdate` tail).
+  `open_record` emits `KeyUpdate(update_requested)` once per read-key epoch at `2^23 + 2^20`
+  inbound records (skipping `close_notify`, resetting when a peer `KeyUpdate` arrives, and deferring
+  until a later `open_record` if the 864 B undrained `KeyUpdate` tail cannot fit 27 B). At `2^24`
+  inbound records under one key, `open_record` rejects every complete frame and malformed header
+  locally before reaching AWS-LC (`Rule.SeqOverflow` for `application_data`,
+  `Rule.BadChangeCipherSpec` for `change_cipher_spec`, `Rule.BadRecord` for `alert` or `handshake`,
+  and `Rule.BadRecord`/`Rule.RecordOverflow` for invalid headers, all at `Phase.Connected`), leaving
+  `rx` unconsumed and `plain` untouched with no fatal alert (partial frames still return
+  `NeedMore`).
 - **Idle records and queued `KeyUpdate` records:** like `tls.Unaudited`, `Live` rejects more than
   32 consecutive inbound records or post-handshake messages delivering no application data
   (`Rule.UnexpectedMessage` at `Phase.Connected`, reset on non-empty inbound data or non-empty

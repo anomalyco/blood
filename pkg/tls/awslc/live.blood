@@ -11,7 +11,37 @@ priv const RECORD_OVERHEAD: u64 = tls.RECORD_HEADER_LEN + 1 + tls.AEAD_TAG_LEN
 priv const MAX_IDLE_RECORDS: u64 = 32
 priv const KEY_UPDATE_RECORD_LEN: u64 = RECORD_OVERHEAD + 5
 priv const MAX_QUEUED_KEY_UPDATE_BYTES: u64 = MAX_IDLE_RECORDS * KEY_UPDATE_RECORD_LEN
+// Mirrors pkg/tls/record.blood and pkg/tls/handshake/client.blood; kept local (like
+// MAX_IDLE_RECORDS) because pkg/tls is a separate package and tls.internal widens api-diff.
+priv const KEY_UPDATE_AFTER: u64 = 8_388_608
+priv const READ_UPDATE_AFTER: u64 = KEY_UPDATE_AFTER + 1_048_576
+priv const RECORD_READ_LIMIT: u64 = 16_777_216
 priv const NANOS_PER_SEC: i64 = 1_000_000_000
+
+@derive(Copy, Eq)
+priv struct KeyLimits {
+    priv write_after: u64,
+    priv read_after: u64,
+    priv read_limit: u64,
+}
+
+priv const DEFAULT_KEY_LIMITS: KeyLimits = KeyLimits {
+    write_after: KEY_UPDATE_AFTER,
+    read_after: READ_UPDATE_AFTER,
+    read_limit: RECORD_READ_LIMIT,
+}
+
+@derive(Copy, Eq)
+priv struct KeyEpoch {
+    priv read_seq: u64,
+    priv write_seq: u64,
+    priv limits: KeyLimits,
+    priv read_key_update_requested: bool,
+}
+
+priv fn new_key_epoch(read_seq: u64, write_seq: u64, limits: KeyLimits) -> KeyEpoch {
+    KeyEpoch { read_seq, write_seq, limits, read_key_update_requested: false }
+}
 
 /// Trailing 16-byte public AEAD tag of the last `KeyUpdate` appended to `tx`, the `tx` length it
 /// ended at, and the trailing byte count of that undrained `KeyUpdate` run.
@@ -41,6 +71,7 @@ priv enum ConnSlot {
         peer_closed: bool,
         has_pending: bool,
         key_update_tail: Option<KeyUpdateTail>,
+        epoch: KeyEpoch,
     },
     Leased,
     Closing,
@@ -309,14 +340,14 @@ priv fn claim_open(
     state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
-) -> (std.SlotMap.Key<ConnSlot>, ConnHandle, u8, bool, bool, Option<KeyUpdateTail>)
+) -> (std.SlotMap.Key<ConnSlot>, ConnHandle, u8, bool, bool, Option<KeyUpdateTail>, KeyEpoch)
     needs { Sys }
     fails { tls.Error }
 {
     let (key, entry) = claim_slot(state, issuer, c, .Connected)?
     match move entry {
-        .Open { handle, chain_len, peer_closed, has_pending, key_update_tail } => {
-            (key, handle, chain_len, peer_closed, has_pending, key_update_tail)
+        .Open { handle, chain_len, peer_closed, has_pending, key_update_tail, epoch } => {
+            (key, handle, chain_len, peer_closed, has_pending, key_update_tail, epoch)
         }
         .Handshaking { handle, roots, verify } => {
             finish_slot(state, key, .Handshaking { handle, roots, verify })
@@ -432,30 +463,50 @@ priv fn encode_sig_codes(sig_schemes: [tls.SigScheme]) -> Vec<u16> fails { tls.E
     out
 }
 
-priv fn checked_part_sealed_len(n: u64) -> Option<u64> {
-    if n == 0 { return .Some(0) }
-    let records = 1 + (n - 1) / MAX_PLAIN_RECORD
-    if records > std.u64.MAX / RECORD_OVERHEAD { return .None }
-    let extra = records * RECORD_OVERHEAD
-    if extra > std.u64.MAX - n { return .None }
-    .Some(n + extra)
+priv fn part_record_count(n: u64) -> u64 {
+    if n == 0 { 0 } else { 1 + (n - 1) / MAX_PLAIN_RECORD }
+}
+
+priv fn seal_record_count(head_len: u64, body_len: u64) -> u64 {
+    if head_len == 0 && body_len == 0 { return 0 }
+    if head_len <= MAX_PLAIN_RECORD && body_len <= MAX_PLAIN_RECORD - head_len {
+        return 1
+    }
+    part_record_count(head_len) + part_record_count(body_len)
 }
 
 /// Upper bound on ciphertext appended by `seal_pair`, returning `None` if `tx_len + need` wraps.
 priv fn checked_seal_spare(head_len: u64, body_len: u64, tx_len: u64) -> Option<u64> {
     if head_len > std.u64.MAX - body_len { return .None }
     let total = head_len + body_len
-    if total == 0 { return .Some(0) }
-    let need = if total <= MAX_PLAIN_RECORD {
-        total + RECORD_OVERHEAD
-    } else {
-        let .Some(h) = checked_part_sealed_len(head_len) else { return .None }
-        let .Some(b) = checked_part_sealed_len(body_len) else { return .None }
-        if h > std.u64.MAX - b { return .None }
-        h + b
-    }
+    let records = seal_record_count(head_len, body_len)
+    if records > std.u64.MAX / RECORD_OVERHEAD { return .None }
+    let extra = records * RECORD_OVERHEAD
+    if extra > std.u64.MAX - total { return .None }
+    let need = total + extra
     if need > std.u64.MAX - tx_len { return .None }
     .Some(need)
+}
+
+priv fn planned_key_updates(write_seq: u64, max_recs: u64, write_after: u64) -> u64 {
+    if max_recs == 0 { return 0 }
+    if write_seq < write_after && max_recs <= write_after - write_seq { return 0 }
+    let step = std.num.max(write_after, 1)
+    let after = if write_seq >= write_after {
+        max_recs
+    } else {
+        max_recs - (write_after - write_seq)
+    }
+    1 + (after - 1) / step
+}
+
+priv fn checked_add_key_updates(base_need: u64, updates: u64, tx_len: u64) -> Option<u64> {
+    if updates > std.u64.MAX / KEY_UPDATE_RECORD_LEN { return .None }
+    let extra = updates * KEY_UPDATE_RECORD_LEN
+    if extra > std.u64.MAX - base_need { return .None }
+    let total = base_need + extra
+    if total > std.u64.MAX - tx_len { return .None }
+    .Some(total)
 }
 
 priv fn record_key_update_tail(tx: [u8], run_bytes: u64) -> Option<KeyUpdateTail> {
@@ -897,6 +948,7 @@ priv fn step_handshake(
     state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
+    limits: KeyLimits,
     mut rx: Vec<u8>,
     mut tx: Vec<u8>,
 ) -> tls.Step needs { Sys } fails { tls.Error } {
@@ -957,6 +1009,7 @@ priv fn step_handshake(
                     peer_closed: false,
                     has_pending: false,
                     key_update_tail: .None,
+                    epoch: new_key_epoch(out.read_seq, out.write_seq, limits),
                 }
                 finish_slot(state, key, move opened)
                 return .Established { peer }
@@ -1006,6 +1059,7 @@ priv fn step_handshake(
                     peer_closed: false,
                     has_pending: false,
                     key_update_tail: .None,
+                    epoch: new_key_epoch(out.read_seq, out.write_seq, limits),
                 }
                 finish_slot(state, key, move opened)
                 return .ServerEstablished { peer }
@@ -1014,13 +1068,40 @@ priv fn step_handshake(
             retire_slot(state, key, handle, .Handshake)
             fail decode_error(err, .ClientHello)
         }
-        .Open { handle, chain_len, peer_closed, has_pending, key_update_tail } => {
-            let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail }
+        .Open { handle, chain_len, peer_closed, has_pending, key_update_tail, epoch } => {
+            let keep = ConnSlot.Open {
+                handle, chain_len, peer_closed, has_pending, key_update_tail, epoch,
+            }
             finish_slot(state, key, move keep)
             fail internal_error(.Connected)
         }
         .Leased | .Closing | .Failed { .. } => fail internal_error(.ClientHello)
     }
+}
+
+priv fn request_read_key_update(
+    handle: ConnHandle,
+    mut tail: Option<KeyUpdateTail>,
+    mut epoch: KeyEpoch,
+    mut tx: Vec<u8>,
+) needs { Sys } fails { tls.Error } {
+    let cur_run = key_update_run_bytes(tail)
+    // Defer while the undrained KeyUpdate tail is full; read_limit still hard-caps inbound records.
+    if !queued_key_update_fits(cur_run, KEY_UPDATE_RECORD_LEN) { return }
+    let out = empty_seal_out()
+    let err = empty_error()
+    let rc = Sys.conn_update_keys(handle, 1, mut out, mut err)
+    if rc != STATUS_OK {
+        let _ = drain_tx(handle, out.tx_pending, mut tx)
+        fail decode_error(err, .Connected)
+    }
+    if !queued_key_update_fits(cur_run, out.tx_pending) { fail internal_error(.Connected) }
+    if out.write_seq != 0 { fail dead_session_error() }
+    let tx_before = tx.len()
+    if !drain_tx(handle, out.tx_pending, mut tx) { fail internal_error(.Connected) }
+    tail = advance_key_update_tail(tail, tx.len() - tx_before, tx.view_of())
+    epoch.write_seq = 0
+    epoch.read_key_update_requested = true
 }
 
 priv fn open_one_record(
@@ -1031,7 +1112,8 @@ priv fn open_one_record(
     mut plain: Vec<u8>,
     mut tx: Vec<u8>,
 ) -> tls.Opened needs { Sys } fails { tls.Error } {
-    let (key, handle, chain_len, peer_closed, has_pending, saved_tail) = claim_open(state, issuer, c)?
+    let (key, handle, chain_len, peer_closed, has_pending, saved_tail, epoch) =
+        claim_open(state, issuer, c)?
     let cur_tail = sync_key_update_tail(saved_tail, tx.view_of())
     if peer_closed && !has_pending {
         let keep = ConnSlot.Open {
@@ -1040,6 +1122,7 @@ priv fn open_one_record(
             peer_closed: true,
             has_pending: false,
             key_update_tail: cur_tail,
+            epoch,
         }
         finish_slot(state, key, move keep)
         return .PeerClosed
@@ -1055,20 +1138,45 @@ priv fn open_one_record(
                     peer_closed,
                     has_pending: false,
                     key_update_tail: cur_tail,
+                    epoch,
                 }
                 finish_slot(state, key, move keep)
                 return .NeedMore
             }
-            .Ok(.Whole { len, .. }) => (
-                tls.RECORD_HEADER_LEN + len,
-                std.num.min(MAX_PLAIN_RECORD, std.num.max(len, 1)),
-                .None,
-            )
-            .Err(tls.RuleBroken { rule }) => (tls.RECORD_HEADER_LEN, 1, .Some(rule))
+            .Ok(.Whole { kind, len }) => {
+                // Reject every complete frame locally at read_limit: AWS-LC attempts AEAD opening
+                // before checking the outer content type. Rules match Session.open / HalfConn.open.
+                if epoch.read_seq >= epoch.limits.read_limit {
+                    retire_slot(state, key, handle, .Session)
+                    match kind {
+                        .ApplicationData => fail dead_session_error()
+                        .ChangeCipherSpec => fail .Protocol {
+                            rule: .BadChangeCipherSpec, at: .Connected,
+                        }
+                        .Alert | .Handshake => fail .Protocol {
+                            rule: .BadRecord, at: .Connected,
+                        }
+                    }
+                }
+                (
+                    tls.RECORD_HEADER_LEN + len,
+                    std.num.min(MAX_PLAIN_RECORD, std.num.max(len, 1)),
+                    .None,
+                )
+            }
+            .Err(tls.RuleBroken { rule }) => {
+                if epoch.read_seq >= epoch.limits.read_limit {
+                    retire_slot(state, key, handle, .Session)
+                    fail .Protocol { rule, at: .Connected }
+                }
+                (tls.RECORD_HEADER_LEN, 1, .Some(rule))
+            }
         }
     }
     if read_cap > std.u64.MAX - plain.len() {
-        let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail: cur_tail }
+        let keep = ConnSlot.Open {
+            handle, chain_len, peer_closed, has_pending, key_update_tail: cur_tail, epoch,
+        }
         finish_slot(state, key, move keep)
         fail internal_error(.Connected)
     }
@@ -1122,12 +1230,35 @@ priv fn open_one_record(
     let drained = drain_tx(handle, out.tx_pending, mut tx)
     if opened is .Some(what) && drained && consumed_ok {
         let next_tail = advance_key_update_tail(cur_tail, tx.len() - tx_before, tx.view_of())
+        let next_epoch = epoch
+        next_epoch.write_seq = out.write_seq
+        // Only set when read_seq >= read_after >= 1, and each call feeds at most one record, so a
+        // peer KeyUpdate resets SSL_get_read_sequence to 0 < epoch.read_seq.
+        if out.read_seq < epoch.read_seq {
+            next_epoch.read_key_update_requested = false
+        }
+        next_epoch.read_seq = out.read_seq
+        if out.consumed > 0
+            && !next_closed
+            && !next_epoch.read_key_update_requested
+            && next_epoch.read_seq >= std.num.max(next_epoch.limits.read_after, 1)
+            && (what is .Data | .Handled)
+        {
+            let ku_res: Result<(), tls.Error> =
+                try request_read_key_update(handle, mut next_tail, mut next_epoch, mut tx)
+            if ku_res is .Err(ku_err) {
+                plain.truncate_zeroize(start)
+                retire_slot(state, key, handle, .Session)
+                fail ku_err
+            }
+        }
         let next = ConnSlot.Open {
             handle,
             chain_len,
             peer_closed: next_closed,
             has_pending: next_pending,
             key_update_tail: next_tail,
+            epoch: next_epoch,
         }
         finish_slot(state, key, move next)
         return what
@@ -1138,6 +1269,64 @@ priv fn open_one_record(
     fail internal_error(.Connected)
 }
 
+priv fn seal_one_call(
+    handle: ConnHandle,
+    head: [u8],
+    body: [u8],
+    mut write_seq: u64,
+    mut tx: Vec<u8>,
+) needs { Sys } fails { tls.Error } {
+    let out = empty_seal_out()
+    let err = empty_error()
+    let rc = Sys.conn_seal_pair(handle, head, body, mut out, mut err)
+    let drained = drain_tx(handle, out.tx_pending, mut tx)
+    if rc != STATUS_OK { fail decode_error(err, .Connected) }
+    if !drained { fail internal_error(.Connected) }
+    write_seq = out.write_seq
+}
+
+priv fn seal_chunk_rotating(
+    handle: ConnHandle,
+    head: [u8],
+    body: [u8],
+    write_after: u64,
+    mut write_seq: u64,
+    mut tx: Vec<u8>,
+) needs { Sys } fails { tls.Error } {
+    if write_seq >= write_after {
+        // App data immediately follows and clears key_update_tail, matching Session.seal_pair.
+        let ku_out = empty_seal_out()
+        let ku_err = empty_error()
+        let ku_rc = Sys.conn_update_keys(handle, 0, mut ku_out, mut ku_err)
+        if ku_rc != STATUS_OK {
+            let _ = drain_tx(handle, ku_out.tx_pending, mut tx)
+            fail decode_error(ku_err, .Connected)
+        }
+        if ku_out.write_seq != 0 { fail dead_session_error() }
+        if !drain_tx(handle, ku_out.tx_pending, mut tx) { fail internal_error(.Connected) }
+        write_seq = 0
+    }
+    seal_one_call(handle, head, body, mut write_seq, mut tx)?
+}
+
+priv fn seal_slice_rotating(
+    handle: ConnHandle,
+    data: [u8],
+    write_after: u64,
+    mut write_seq: u64,
+    mut tx: Vec<u8>,
+) needs { Sys } fails { tls.Error } {
+    let off: u64 = 0
+    let empty: [u8] = []
+    while off < data.len() {
+        let take = std.num.min(data.len() - off, MAX_PLAIN_RECORD)
+        seal_chunk_rotating(
+            handle, data[off..off + take], empty, write_after, mut write_seq, mut tx,
+        )?
+        off += take
+    }
+}
+
 priv fn seal_chunks(
     state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
     issuer: tls.Conn.Issuer,
@@ -1146,31 +1335,54 @@ priv fn seal_chunks(
     body: [u8],
     mut tx: Vec<u8>,
 ) needs { Sys } fails { tls.Error } {
-    let (key, handle, chain_len, peer_closed, has_pending, key_update_tail) =
+    let (key, handle, chain_len, peer_closed, has_pending, key_update_tail, epoch) =
         claim_open(state, issuer, c)?
     if head.is_empty() && body.is_empty() {
-        let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail }
+        let keep = ConnSlot.Open {
+            handle, chain_len, peer_closed, has_pending, key_update_tail, epoch,
+        }
         finish_slot(state, key, move keep)
         return
     }
-    let .Some(need) = checked_seal_spare(head.len(), body.len(), tx.len()) else {
-        let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail }
+    let max_recs = seal_record_count(head.len(), body.len())
+    let updates = planned_key_updates(epoch.write_seq, max_recs, epoch.limits.write_after)
+    let spare: Option<u64> = match checked_seal_spare(head.len(), body.len(), tx.len()) {
+        .Some(base_need) => checked_add_key_updates(base_need, updates, tx.len())
+        .None => .None
+    }
+    let .Some(need) = spare else {
+        let keep = ConnSlot.Open {
+            handle, chain_len, peer_closed, has_pending, key_update_tail, epoch,
+        }
         finish_slot(state, key, move keep)
         fail internal_error(.Connected)
     }
     tx.reserve_u8(need)
-    let tx_pending: u64 = 0
-    let err = empty_error()
-    let rc = Sys.conn_seal_pair(handle, head, body, mut tx_pending, mut err)
-    let drained = drain_tx(handle, tx_pending, mut tx)
-    if rc == STATUS_OK && drained {
-        let next = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail: .None }
-        finish_slot(state, key, move next)
-        return
+    let next_write_seq = epoch.write_seq
+    let write_after = epoch.limits.write_after
+    let res: Result<(), tls.Error> = try {
+        if updates == 0 {
+            seal_one_call(handle, head, body, mut next_write_seq, mut tx)?
+        } else if head.len() <= MAX_PLAIN_RECORD && body.len() <= MAX_PLAIN_RECORD - head.len() {
+            seal_chunk_rotating(handle, head, body, write_after, mut next_write_seq, mut tx)?
+        } else {
+            seal_slice_rotating(handle, head, write_after, mut next_write_seq, mut tx)?
+            seal_slice_rotating(handle, body, write_after, mut next_write_seq, mut tx)?
+        }
+        .Ok(())
+    } catch {
+        seal_err => .Err(seal_err)
     }
-    retire_slot(state, key, handle, .Session)
-    if rc != STATUS_OK { fail decode_error(err, .Connected) }
-    fail internal_error(.Connected)
+    if res is .Err(seal_err) {
+        retire_slot(state, key, handle, .Session)
+        fail seal_err
+    }
+    let next_epoch = epoch
+    next_epoch.write_seq = next_write_seq
+    let next = ConnSlot.Open {
+        handle, chain_len, peer_closed, has_pending, key_update_tail: .None, epoch: next_epoch,
+    }
+    finish_slot(state, key, move next)
 }
 
 priv fn rotate_keys(
@@ -1180,30 +1392,41 @@ priv fn rotate_keys(
     request: tls.UpdateRequest,
     mut tx: Vec<u8>,
 ) needs { Sys } fails { tls.Error } {
-    let (key, handle, chain_len, peer_closed, has_pending, saved_tail) =
+    let (key, handle, chain_len, peer_closed, has_pending, saved_tail, epoch) =
         claim_open(state, issuer, c)?
     let cur_tail = sync_key_update_tail(saved_tail, tx.view_of())
     let prev_run = key_update_run_bytes(cur_tail)
     if !queued_key_update_fits(prev_run, KEY_UPDATE_RECORD_LEN) {
         // Refuse before rotating OpenSSL's write key so the caller can drain tx and retry.
-        let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail: cur_tail }
+        let keep = ConnSlot.Open {
+            handle, chain_len, peer_closed, has_pending, key_update_tail: cur_tail, epoch,
+        }
         finish_slot(state, key, move keep)
         fail internal_error(.Connected)
     }
     let req_code: u32 = match request { .NotRequested => 0, .Requested => 1 }
-    let tx_pending: u64 = 0
+    let out = empty_seal_out()
     let err = empty_error()
-    let rc = Sys.conn_update_keys(handle, req_code, mut tx_pending, mut err)
-    if rc == STATUS_OK && !queued_key_update_fits(prev_run, tx_pending) {
+    let rc = Sys.conn_update_keys(handle, req_code, mut out, mut err)
+    if rc == STATUS_OK && !queued_key_update_fits(prev_run, out.tx_pending) {
         // OpenSSL already rotated the write key; retire without draining so keys cannot desync.
         retire_slot(state, key, handle, .Session)
         fail internal_error(.Connected)
     }
     let tx_before = tx.len()
-    let drained = drain_tx(handle, tx_pending, mut tx)
+    let drained = drain_tx(handle, out.tx_pending, mut tx)
     if rc == STATUS_OK && drained {
         let next_tail = advance_key_update_tail(cur_tail, tx.len() - tx_before, tx.view_of())
-        let next = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail: next_tail }
+        let next_epoch = epoch
+        next_epoch.write_seq = out.write_seq
+        let next = ConnSlot.Open {
+            handle,
+            chain_len,
+            peer_closed,
+            has_pending,
+            key_update_tail: next_tail,
+            epoch: next_epoch,
+        }
         finish_slot(state, key, move next)
         return
     }
@@ -1239,7 +1462,7 @@ priv fn read_peer_certs(
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
 ) -> Vec<Vec<u8>> needs { Sys } fails { tls.Error } {
-    let (key, handle, chain_len, peer_closed, has_pending, key_update_tail) =
+    let (key, handle, chain_len, peer_closed, has_pending, key_update_tail, epoch) =
         claim_open(state, issuer, c)?
     let res: Result<Vec<Vec<u8>>, tls.Error> = if chain_len == 0 {
         .Ok([])
@@ -1256,7 +1479,9 @@ priv fn read_peer_certs(
             err => .Err(err)
         }
     }
-    let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail }
+    let keep = ConnSlot.Open {
+        handle, chain_len, peer_closed, has_pending, key_update_tail, epoch,
+    }
     finish_slot(state, key, move keep)
     res?
 }
@@ -1266,12 +1491,14 @@ priv fn read_client_finished(
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
 ) -> Vec<u8> needs { Sys } fails { tls.Error } {
-    let (key, handle, chain_len, peer_closed, has_pending, key_update_tail) =
+    let (key, handle, chain_len, peer_closed, has_pending, key_update_tail, epoch) =
         claim_open(state, issuer, c)?
     let buf: Vec<u8> = Vec.filled(48, 0)
     let out_len: u64 = 0
     let rc = Sys.conn_client_finished(handle, mut buf.slice_mut(0, 48), mut out_len)
-    let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail }
+    let keep = ConnSlot.Open {
+        handle, chain_len, peer_closed, has_pending, key_update_tail, epoch,
+    }
     finish_slot(state, key, move keep)
     if rc != STATUS_OK || (out_len != 32 && out_len != 48) {
         buf.truncate_zeroize(0)
@@ -1642,7 +1869,12 @@ priv fn close_server_now(
 /// client `Finished`. Server contexts validate `ServerConfig` via `ServerConfig.validate`, own
 /// one `SSL_CTX` per `tls.Server` (refcounted across accepted connections so `close_server` leaves
 /// live connections intact), wipe `ServerConfig` on every exit path, and send no session tickets.
-/// Unlike `tls.Unaudited`, AEAD keys are not rotated automatically at `2^23` records.
+/// Matching `tls.Unaudited` (RFC 8446 §5.5), `seal_pair` rotates write keys via
+/// `KeyUpdate(update_not_requested)` at `2^23` records, `open_record` requests
+/// `KeyUpdate(update_requested)` once per read-key epoch at `2^23 + 2^20` records (deferred
+/// while the 864 B `KeyUpdate` tail is full), and at `2^24` records rejects every complete frame
+/// and malformed header locally before AWS-LC (`Rule.SeqOverflow` for `application_data`, the
+/// matching framing rule otherwise, `rx` unconsumed, `plain` untouched, no fatal alert).
 pub layer Live: tls.Tls needs { Sys } {
     let issuer: tls.Conn.Issuer = tls.Conn.Issuer.next()
     let ctx: OwnedCtx = open_ctx()
@@ -1676,7 +1908,7 @@ pub layer Live: tls.Tls needs { Sys } {
     }
 
     fn step(c: tls.Conn, mut rx: Vec<u8>, mut tx: Vec<u8>) -> tls.Step fails { tls.Error } {
-        step_handshake(state, issuer, c, mut rx, mut tx)?
+        step_handshake(state, issuer, c, DEFAULT_KEY_LIMITS, mut rx, mut tx)?
     }
 
     fn open_record(

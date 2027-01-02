@@ -77,7 +77,7 @@ authentication.
 `session.update_keys(.Requested, mut tx)` appends KeyUpdate under the current write key then
 switches to the next at sequence zero; `.NotRequested` rotates only sending. `open` handles peer
 updates, replying in `tx`; flush `tx` even with no app data. Writes rotate at 2²³ records; `open`
-requests `KeyUpdate(update_requested)` once per epoch at 2²³ and fails `SeqOverflow`
+requests `KeyUpdate(update_requested)` once per epoch at 2²³ + 2²⁰ and fails `SeqOverflow`
 (`internal_error`) before decrypting at 2²⁴ (§5.5).
 
 A peer `KeyUpdate(update_requested)` is answered once. While its answer sits at `tx`'s tail
