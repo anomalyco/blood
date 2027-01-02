@@ -95,8 +95,9 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   leaf certificate (`SSL_get0_peer_certificates`) with `SHA256` and compares against the 32-byte pin
   with `CRYPTO_memcmp`. Works with self-signed certificates and an empty `TrustStore` (anchors are
   not loaded and intermediates are not walked), and skips `server_name` SAN matching while still
-  sending DNS SNI. Rejects empty chains and mismatches (`CertError.UnknownIssuer` at depth 0, with
-  `unknown_ca` alert) before client `Finished`, and still enforces `TrustStore.is_denied` on the
+  sending DNS SNI. Rejects empty chains (`CertError.BadEncoding` at depth 0) and fingerprint
+  mismatches (`CertError.UnknownIssuer` at depth 0, with `unknown_ca` alert) before client
+  `Finished`, and still enforces `TrustStore.is_denied` on the
   exact wire-DER leaf (checked before draining `wbio`, discarding client `Finished` with no alert),
   the shim's certificate policy (X.509 v3, key/signature/curve allowlist, and unhandled critical
   extensions), the 32-certificate wire-chain cap, leaf usage policy (`CA:TRUE`, `nameConstraints`,
@@ -113,20 +114,32 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   `tls.awslc` (`live.blood` does not re-parse certificates in Blood). Wire-chain reads
   (`CHAIN_WIRE`, pinned leaves, and bypassed `peer_certs()`) copy exact wire bytes from
   `SSL_get0_peer_certificates`, and wire chains are capped at 32 entries (`Rule.ChainTooLarge` at
-  `Phase.Certificate`). Both `verify_record_cb` (including under `DangerAcceptInvalidCerts`) and
-  `verify_pin_cb` enforce X.509 v3, RSA `2048..=8192` bits (divisible by 8, odd `n`, odd `e` in
-  `65537..2^33`, or `3..2^33` on issuing trust anchors), EC P-256/P-384, Ed25519, SHA-2/Ed25519
-  signature algorithms (RSA-PSS requiring matching SHA-2 digest, MGF1 hash, and salt length; SHA-1
-  allowed only on issuing trust anchors), `EXFLAG_INVALID` rejection, and an explicit 5-extension
-  critical-extension allowlist (`basicConstraints`, `keyUsage`, `extKeyUsage`, `subjectAltName`,
-  and `nameConstraints`; any other critical extension fails with
+  `Phase.Certificate`). Every received wire `CRYPTO_BUFFER` (including unused extras, across all
+  three `VerifyPolicy` modes) is checked for strict DER outer `Certificate` framing with AWS-LC
+  `CBS` (outer `SEQUENCE`, non-empty `TBSCertificate` `SEQUENCE`, `AlgorithmIdentifier` with OID and
+  at most one bounded strict-DER parameter TLV, non-empty primitive `BIT STRING` signature with 0
+  unused bits, and no trailing bytes), and parsed wire certificates are checked for `i2d_X509`
+  byte-equality against their wire bytes (the pinned leaf in `verify_pin_cb`, and every entry of
+  `SSL_get_peer_cert_chain` in `extract_peer_info` for `Strict` and `DangerAcceptInvalidCerts`).
+  Both `verify_record_cb` (including under `DangerAcceptInvalidCerts`) and `verify_pin_cb` enforce
+  positive peer serial numbers of at most 20 DER content octets, non-empty issuer, `notBefore <=
+  notAfter`, subject/critical-SAN rules, X.509 v3, RSA `2048..=8192` bits (divisible by 8, odd `n`,
+  odd `e` in `65537..2^33`, or `3..2^33` on issuing trust anchors), EC P-256/P-384, Ed25519 (absent
+  SPKI parameters), SHA-2/Ed25519 signature algorithms and `AlgorithmIdentifier` parameters (absent
+  for Ed25519 and ECDSA, NULL or absent for PKCS#1, 64-byte Ed25519 signatures, RSA-PSS requiring
+  matching SHA-2 digest, MGF1 hash, salt length, omitted default trailerField, and canonical DER;
+  SHA-1 allowed only on issuing trust anchors), `EXFLAG_INVALID` rejection, and an explicit
+  5-extension critical-extension allowlist (`basicConstraints`, `keyUsage`, `extKeyUsage`,
+  `subjectAltName`, and `nameConstraints`; any other critical extension fails with
   `CertError.UnknownCriticalExtension`). When `DangerAcceptInvalidCerts` bypasses a verification
   fault, `extract_peer_info` also enforces certificate policy on every presented wire certificate
   (including unused extras) before draining client `Finished`, discarding unsent bytes with no fatal
   alert on unused-extra rejections.
-  Non-minimal encodings accepted by AWS-LC `d2i_X509` do not have 1:1 parity with `tls.Unaudited`,
-  malformed extra wire entries report `depth: 0`, and certificate policy rejections during
-  verification emit a fatal alert without sending client `Finished`.
+  Non-minimal encodings deep inside `TBSCertificate` accepted by AWS-LC `d2i_X509` do not have 1:1
+  parity with `tls.Unaudited`, malformed intermediate or extra wire entries rejected earlier by
+  AWS-LC `d2i_X509` report `depth: 0` (entries caught by the `CBS` check report their wire index),
+  and certificate policy rejections during verification emit a fatal alert without sending client
+  `Finished`.
   RFC 8879 receive certificate compression is disabled when `SSL_OP_NO_RX_CERTIFICATE_COMPRESSION`
   is available.
 

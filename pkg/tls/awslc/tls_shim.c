@@ -27,6 +27,7 @@
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/bytestring.h>
 #include <openssl/crypto.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
@@ -474,6 +475,73 @@ static int check_pss_params_struct(const RSA_PSS_PARAMS *pss) {
     return 1;
 }
 
+#define DER_PARAM_MAX_DEPTH 8u
+
+/* Validates one ASN.1 TLV (and nested constructed children up to DER_PARAM_MAX_DEPTH) with
+ * AWS-LC's strict-DER CBS parser, rejecting indefinite and non-minimal length encodings. */
+static int cbs_check_strict_der_one(CBS *in, unsigned depth) {
+    if (depth > DER_PARAM_MAX_DEPTH) return 0;
+    CBS body;
+    CBS_ASN1_TAG tag = 0u;
+    if (!CBS_get_any_asn1(in, &body, &tag)) return 0;
+    if (tag == CBS_ASN1_NULL && CBS_len(&body) != 0u) return 0;
+    if ((tag & CBS_ASN1_CONSTRUCTED) != 0u) {
+        while (CBS_len(&body) > 0u) {
+            if (!cbs_check_strict_der_one(&body, depth + 1u)) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Checks strict DER outer Certificate framing (SEQUENCE { tbs SEQUENCE, alg SEQUENCE { OID,
+ * optional strict-DER param }, sig BIT STRING (0 unused bits, non-empty) }) with no trailing
+ * bytes, using AWS-LC CBS with zero allocation. */
+static int check_wire_cert_der(const uint8_t *der, size_t len) {
+    if (der == NULL || len == 0u) return 0;
+    CBS in, cert, tbs, alg, oid, sig;
+    CBS_init(&in, der, len);
+    if (!CBS_get_asn1(&in, &cert, CBS_ASN1_SEQUENCE) || CBS_len(&in) != 0u) return 0;
+    if (!CBS_get_asn1(&cert, &tbs, CBS_ASN1_SEQUENCE) || CBS_len(&tbs) == 0u) return 0;
+    if (!CBS_get_asn1(&cert, &alg, CBS_ASN1_SEQUENCE)) return 0;
+    if (!CBS_get_asn1(&alg, &oid, CBS_ASN1_OBJECT) || CBS_len(&oid) == 0u) return 0;
+    if (CBS_len(&alg) > 0u) {
+        if (!cbs_check_strict_der_one(&alg, 0u) || CBS_len(&alg) != 0u) return 0;
+    }
+    uint8_t unused = 0u;
+    if (!CBS_get_asn1(&cert, &sig, CBS_ASN1_BITSTRING) ||
+        !CBS_get_u8(&sig, &unused) || unused != 0u || CBS_len(&sig) == 0u) {
+        return 0;
+    }
+    return CBS_len(&cert) == 0u;
+}
+
+/* Checks check_wire_cert_der on every CRYPTO_BUFFER in certs (caller enforces HS_MAX_CERTS first).
+ * Returns 1 on success, or 0 with *bad_idx set to the first failing wire index. */
+static int check_wire_chain_der(const STACK_OF(CRYPTO_BUFFER) *certs, uint8_t *bad_idx) {
+    if (certs == NULL) return 1;
+    size_t n = sk_CRYPTO_BUFFER_num(certs);
+    for (size_t i = 0u; i < n; i++) {
+        const CRYPTO_BUFFER *buf = sk_CRYPTO_BUFFER_value(certs, i);
+        const uint8_t *data = (buf != NULL) ? CRYPTO_BUFFER_data(buf) : NULL;
+        size_t len = (buf != NULL) ? CRYPTO_BUFFER_len(buf) : 0u;
+        if (!check_wire_cert_der(data, len)) {
+            if (bad_idx != NULL) *bad_idx = (i > 255u) ? 255u : (uint8_t)i;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Returns 1 iff i2d_X509(cert) reproduces the exact wire bytes [der, der + der_len). */
+static int check_x509_matches_wire(X509 *cert, const uint8_t *der, size_t der_len) {
+    if (cert == NULL || der == NULL || der_len == 0u) return 0;
+    uint8_t *enc = NULL;
+    int n = i2d_X509(cert, &enc);
+    int ok = (n > 0 && enc != NULL && (size_t)n == der_len && memcmp(enc, der, der_len) == 0);
+    OPENSSL_free(enc);
+    return ok;
+}
+
 static int check_pss_algor(const X509_ALGOR *alg) {
     if (alg == NULL) return 0;
     int ptype = V_ASN1_UNDEF;
@@ -484,6 +552,9 @@ static int check_pss_algor(const X509_ALGOR *alg) {
     const uint8_t *data = ASN1_STRING_get0_data(seq);
     int len = ASN1_STRING_length(seq);
     if (data == NULL || len <= 0) return 0;
+    CBS pss_cbs;
+    CBS_init(&pss_cbs, data, (size_t)len);
+    if (!cbs_check_strict_der_one(&pss_cbs, 0u) || CBS_len(&pss_cbs) != 0u) return 0;
     const uint8_t *p = data;
     RSA_PSS_PARAMS *pss = d2i_RSA_PSS_PARAMS(NULL, &p, (long)len);
     if (pss == NULL || p != data + len) {
@@ -491,6 +562,12 @@ static int check_pss_algor(const X509_ALGOR *alg) {
         return 0;
     }
     int ok = check_pss_params_struct(pss);
+    if (ok) {
+        uint8_t *enc = NULL;
+        int elen = i2d_RSA_PSS_PARAMS(pss, &enc);
+        ok = (elen == len && enc != NULL && memcmp(enc, data, (size_t)len) == 0);
+        OPENSSL_free(enc);
+    }
     RSA_PSS_PARAMS_free(pss);
     return ok;
 }
@@ -499,26 +576,46 @@ static int check_pss_algor(const X509_ALGOR *alg) {
  * SHA-1 is permitted only on an issuing trust anchor (RFC 5280 section 6.1 never verifies an
  * anchor's own signature); MD5, SHA-224, DSA, and unknown algorithms are always rejected. */
 static int check_sig_alg_policy(const X509 *cert, int is_trust_anchor) {
+    const ASN1_BIT_STRING *sig = NULL;
     const X509_ALGOR *sig_alg = NULL;
-    X509_get0_signature(NULL, &sig_alg, cert);
+    X509_get0_signature(&sig, &sig_alg, cert);
+    if (sig == NULL || sig->data == NULL || sig->length <= 0 ||
+        (sig->flags & ASN1_STRING_FLAG_BITS_LEFT) == 0 || (sig->flags & 0x07) != 0) {
+        return X509_V_ERR_INVALID_EXTENSION;
+    }
     const X509_ALGOR *tbs_alg = X509_get0_tbs_sigalg(cert);
     if (sig_alg == NULL || tbs_alg == NULL || X509_ALGOR_cmp(sig_alg, tbs_alg) != 0) {
         return X509_V_ERR_CA_MD_TOO_WEAK;
     }
+    int sig_ptype = V_ASN1_UNDEF;
+    int tbs_ptype = V_ASN1_UNDEF;
+    X509_ALGOR_get0(NULL, &sig_ptype, NULL, sig_alg);
+    X509_ALGOR_get0(NULL, &tbs_ptype, NULL, tbs_alg);
+    int both_absent = (sig_ptype == V_ASN1_UNDEF && tbs_ptype == V_ASN1_UNDEF);
+    int both_null_or_absent =
+        (sig_ptype == V_ASN1_UNDEF || sig_ptype == V_ASN1_NULL) &&
+        (tbs_ptype == V_ASN1_UNDEF || tbs_ptype == V_ASN1_NULL) &&
+        (sig_ptype == tbs_ptype);
     switch (X509_get_signature_nid(cert)) {
         case NID_sha256WithRSAEncryption:
         case NID_sha384WithRSAEncryption:
         case NID_sha512WithRSAEncryption:
+            return both_null_or_absent ? X509_V_OK : X509_V_ERR_CA_MD_TOO_WEAK;
         case NID_ecdsa_with_SHA256:
         case NID_ecdsa_with_SHA384:
         case NID_ecdsa_with_SHA512:
+            return both_absent ? X509_V_OK : X509_V_ERR_CA_MD_TOO_WEAK;
         case NID_ED25519:
-            return X509_V_OK;
+            if (!both_absent) return X509_V_ERR_CA_MD_TOO_WEAK;
+            return (sig->length == 64) ? X509_V_OK : X509_V_ERR_INVALID_EXTENSION;
         case NID_rsassaPss:
-            return check_pss_algor(sig_alg) ? X509_V_OK : X509_V_ERR_CA_MD_TOO_WEAK;
+            return (check_pss_algor(sig_alg) && check_pss_algor(tbs_alg))
+                ? X509_V_OK
+                : X509_V_ERR_CA_MD_TOO_WEAK;
         case NID_sha1WithRSAEncryption:
+            return (is_trust_anchor && both_null_or_absent) ? X509_V_OK : X509_V_ERR_CA_MD_TOO_WEAK;
         case NID_ecdsa_with_SHA1:
-            return is_trust_anchor ? X509_V_OK : X509_V_ERR_CA_MD_TOO_WEAK;
+            return (is_trust_anchor && both_absent) ? X509_V_OK : X509_V_ERR_CA_MD_TOO_WEAK;
         default:
             return X509_V_ERR_CA_MD_TOO_WEAK;
     }
@@ -575,7 +672,15 @@ static int check_pubkey_policy(const X509 *cert, int is_trust_anchor) {
         return X509_V_OK;
     }
     if (id == EVP_PKEY_ED25519) {
-        return X509_V_OK;
+        X509_PUBKEY *xpk = X509_get_X509_PUBKEY(cert);
+        X509_ALGOR *spki_alg = NULL;
+        if (xpk == NULL || X509_PUBKEY_get0_param(NULL, NULL, NULL, &spki_alg, xpk) != 1 ||
+            spki_alg == NULL) {
+            return X509_V_ERR_EE_KEY_TOO_SMALL;
+        }
+        int ptype = V_ASN1_UNDEF;
+        X509_ALGOR_get0(NULL, &ptype, NULL, spki_alg);
+        return (ptype == V_ASN1_UNDEF) ? X509_V_OK : X509_V_ERR_EE_KEY_TOO_SMALL;
     }
     return X509_V_ERR_EE_KEY_TOO_SMALL;
 }
@@ -595,10 +700,55 @@ static int is_allowed_critical_ext(int nid) {
     }
 }
 
-/* Enforces X.509 v3, signature algorithm, public key, and critical-extension policy on cert.
- * Returns X509_V_OK or a non-bypassable X509_V_ERR_* code mapped by map_verify_error. */
+/* tls.awslc intentionally stays a single-parser AWS-LC backend (without calling tls.Cert.parse),
+ * so this small policy floor over X509 * stays in tls_shim.c.
+ * Enforces serial, issuer, validity order, subject/SAN, X.509 v3, signature algorithm, public key,
+ * and critical-extension policy on cert. Returns X509_V_OK or a non-bypassable X509_V_ERR_* code
+ * mapped by map_verify_error. */
 static int check_cert_policy(X509 *cert, int is_trust_anchor) {
     if (cert == NULL) return X509_V_ERR_INVALID_EXTENSION;
+    if (!is_trust_anchor) {
+        const ASN1_INTEGER *serial = X509_get0_serialNumber(cert);
+        if (serial == NULL || ASN1_STRING_type(serial) != V_ASN1_INTEGER) {
+            return X509_V_ERR_INVALID_EXTENSION;
+        }
+        const uint8_t *sdata = ASN1_STRING_get0_data(serial);
+        int slen = ASN1_STRING_length(serial);
+        if (sdata == NULL || slen <= 0) return X509_V_ERR_INVALID_EXTENSION;
+        size_t off = 0u;
+        size_t rem = (size_t)slen;
+        while (off < rem && sdata[off] == 0u) off++;
+        if (off == rem) return X509_V_ERR_INVALID_EXTENSION;
+        /* RFC 5280 section 4.1.2.2: at most 20 DER content octets, including a 0x00 sign pad when
+         * the MSB is set (AWS-LC strips leading zeros from ASN1_INTEGER.data). */
+        size_t der_len = (rem - off) + (((sdata[off] & 0x80u) != 0u) ? 1u : 0u);
+        if (der_len > 20u) return X509_V_ERR_INVALID_EXTENSION;
+    }
+    const X509_NAME *issuer = X509_get_issuer_name(cert);
+    if (issuer == NULL || X509_NAME_entry_count(issuer) <= 0) {
+        return X509_V_ERR_INVALID_EXTENSION;
+    }
+    const ASN1_TIME *nb = X509_get0_notBefore(cert);
+    const ASN1_TIME *na = X509_get0_notAfter(cert);
+    int vdays = 0;
+    int vsecs = 0;
+    if (nb == NULL || na == NULL || ASN1_TIME_diff(&vdays, &vsecs, nb, na) != 1 ||
+        vdays < 0 || vsecs < 0) {
+        return X509_V_ERR_INVALID_EXTENSION;
+    }
+    uint32_t ex_flags = X509_get_extension_flags(cert);
+    if ((ex_flags & EXFLAG_INVALID) != 0u) return X509_V_ERR_INVALID_EXTENSION;
+    const X509_NAME *subject = X509_get_subject_name(cert);
+    int subj_entries = (subject != NULL) ? X509_NAME_entry_count(subject) : -1;
+    if (subj_entries < 0) return X509_V_ERR_INVALID_EXTENSION;
+    int san_idx = X509_get_ext_by_NID(cert, NID_subject_alt_name, -1);
+    const X509_EXTENSION *san_ext = (san_idx >= 0) ? X509_get_ext(cert, san_idx) : NULL;
+    int san_crit = (san_ext != NULL) && (X509_EXTENSION_get_critical(san_ext) != 0);
+    int is_ca = (ex_flags & EXFLAG_CA) != 0u;
+    if ((subj_entries == 0 && (is_ca || !san_crit)) ||
+        (!is_trust_anchor && subj_entries > 0 && san_crit)) {
+        return X509_V_ERR_INVALID_EXTENSION;
+    }
     if (X509_get_version(cert) != X509_VERSION_3) {
         return X509_V_ERR_APPLICATION_VERIFICATION;
     }
@@ -606,8 +756,6 @@ static int check_cert_policy(X509 *cert, int is_trust_anchor) {
     if (verr != X509_V_OK) return verr;
     verr = check_pubkey_policy(cert, is_trust_anchor);
     if (verr != X509_V_OK) return verr;
-    uint32_t ex_flags = X509_get_extension_flags(cert);
-    if ((ex_flags & EXFLAG_INVALID) != 0u) return X509_V_ERR_INVALID_EXTENSION;
     if ((ex_flags & EXFLAG_CRITICAL) != 0u) return X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION;
     /* AWS-LC does not set EXFLAG_CRITICAL for policy or CRL extensions (such as policyConstraints,
      * inhibitAnyPolicy, policyMappings, certificatePolicies, and cRLDistributionPoints), and
@@ -694,6 +842,13 @@ static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
         X509_STORE_CTX_set_error(xctx, X509_V_ERR_CERT_CHAIN_TOO_LONG);
         c->verify_err = X509_V_ERR_CERT_CHAIN_TOO_LONG;
         c->verify_depth = 0u;
+        return 0;
+    }
+    uint8_t bad_wire_idx = 0u;
+    if (!check_wire_chain_der(wire_certs, &bad_wire_idx)) {
+        X509_STORE_CTX_set_error(xctx, X509_V_ERR_INVALID_EXTENSION);
+        c->verify_err = X509_V_ERR_INVALID_EXTENSION;
+        c->verify_depth = bad_wire_idx;
         return 0;
     }
     int depth = X509_STORE_CTX_get_error_depth(xctx);
@@ -795,6 +950,11 @@ static enum ssl_verify_result_t verify_pin_cb(SSL *ssl, uint8_t *out_alert) {
         return fail_pin_verify(ssl, c, X509_V_ERR_CERT_CHAIN_TOO_LONG, 0u,
                                SSL_AD_BAD_CERTIFICATE, out_alert);
     }
+    uint8_t bad_wire_idx = 0u;
+    if (!check_wire_chain_der(certs, &bad_wire_idx)) {
+        return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_EXTENSION, bad_wire_idx,
+                               SSL_AD_BAD_CERTIFICATE, out_alert);
+    }
     const CRYPTO_BUFFER *leaf_buf = sk_CRYPTO_BUFFER_value(certs, 0u);
     const uint8_t *der = (leaf_buf != NULL) ? CRYPTO_BUFFER_data(leaf_buf) : NULL;
     size_t der_len = (leaf_buf != NULL) ? CRYPTO_BUFFER_len(leaf_buf) : 0u;
@@ -820,7 +980,7 @@ static enum ssl_verify_result_t verify_pin_cb(SSL *ssl, uint8_t *out_alert) {
     }
     const uint8_t *p = der;
     X509 *leaf = d2i_X509(NULL, &p, (long)der_len);
-    if (leaf == NULL || p != der + der_len) {
+    if (leaf == NULL || p != der + der_len || !check_x509_matches_wire(leaf, der, der_len)) {
         if (leaf != NULL) X509_free(leaf);
         return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_EXTENSION, 0u,
                                SSL_AD_BAD_CERTIFICATE, out_alert);
@@ -1304,6 +1464,11 @@ static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_c
         set_proto_err(err, RULE_CHAIN_TOO_LARGE, PHASE_CERTIFICATE);
         return 0;
     }
+    uint8_t bad_wire_idx = 0u;
+    if (!check_wire_chain_der(wbufs, &bad_wire_idx)) {
+        set_cert_err(err, CERT_BAD_ENCODING, (uint32_t)bad_wire_idx);
+        return 0;
+    }
     STACK_OF(X509) *wchain = SSL_get_peer_cert_chain(c->ssl);
     size_t vcount = 0u;
     STACK_OF(X509) *chain = NULL;
@@ -1363,13 +1528,26 @@ static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_c
             set_cert_err(err, CERT_CHAIN_TOO_DEEP, 255u);
             return 0;
         }
+        if (wcount > 0u) {
+            if (wchain == NULL || sk_X509_num(wchain) != wcount) {
+                set_cert_err(err, CERT_BAD_ENCODING, 0u);
+                return 0;
+            }
+            /* Guarantee every parsed wire certificate re-encodes identically to its wire bytes so
+             * CHAIN_VERIFIED entries match CHAIN_WIRE before live.blood checks TrustStore.is_denied. */
+            for (size_t i = 0u; i < wcount; i++) {
+                const CRYPTO_BUFFER *wbuf = sk_CRYPTO_BUFFER_value(wbufs, i);
+                const uint8_t *wdata = (wbuf != NULL) ? CRYPTO_BUFFER_data(wbuf) : NULL;
+                size_t wlen = (wbuf != NULL) ? CRYPTO_BUFFER_len(wbuf) : 0u;
+                if (!check_x509_matches_wire(sk_X509_value(wchain, i), wdata, wlen)) {
+                    set_cert_err(err, CERT_BAD_ENCODING, (uint32_t)i);
+                    return 0;
+                }
+            }
+        }
         if (has_unverified_fault != 0u) {
             if (wcount == 0u || wchain == NULL || sk_X509_num(wchain) == 0u) {
                 set_cert_err(err, CERT_UNKNOWN_ISSUER, 0u);
-                return 0;
-            }
-            if (sk_X509_num(wchain) != wcount) {
-                set_cert_err(err, CERT_BAD_ENCODING, 0u);
                 return 0;
             }
             /* Match pkg/tls: enforce certificate policy on every presented wire certificate
