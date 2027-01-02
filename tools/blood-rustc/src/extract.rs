@@ -115,6 +115,18 @@ enum RustTy {
         index: u32,
         name: String,
     },
+    DynTrait {
+        def: DefKey,
+        region: RustRegion,
+        send: bool,
+        sync: bool,
+    },
+    DynFn {
+        kind: &'static str,
+        region: RustRegion,
+        params: Vec<u32>,
+        ret: u32,
+    },
     Unsupported {
         reason: String,
     },
@@ -253,11 +265,49 @@ struct FnRec {
     outlives: Vec<OutlivesRec>,
     type_params: Vec<String>,
     type_outlives_static: Vec<u32>,
+    type_bounds: Vec<TypeBoundRec>,
     has_const_params: bool,
     has_unmodeled_predicates: bool,
     params: Vec<ParamRec>,
     ret: u32,
     self_kind: Option<&'static str>,
+}
+
+enum TypeBoundRec {
+    Callback {
+        param: u32,
+        kind: &'static str,
+        params: Vec<u32>,
+        ret: u32,
+    },
+    Trait {
+        param: u32,
+        trait_def: DefKey,
+    },
+}
+
+struct TraitMethodRec {
+    name: String,
+    is_safe: bool,
+    has_default: bool,
+    has_generics: bool,
+    has_unmodeled_predicates: bool,
+    self_kind: &'static str,
+    params: Vec<ParamRec>,
+    ret: u32,
+}
+
+struct TraitRec {
+    def: DefKey,
+    rust_path: String,
+    is_safe: bool,
+    has_generics: bool,
+    has_assoc_items: bool,
+    has_unmodeled_supertraits: bool,
+    requires_send: bool,
+    requires_sync: bool,
+    requires_debug: bool,
+    methods: Vec<TraitMethodRec>,
 }
 
 #[derive(Clone)]
@@ -287,9 +337,23 @@ struct ParamScope {
     ty_names: Vec<String>,
     has_const_params: bool,
     has_unmodeled_bound_vars: bool,
+    erase_non_static_regions: bool,
 }
 
 impl ParamScope {
+    fn erased_regions() -> Self {
+        Self {
+            early_lt: BTreeMap::new(),
+            late_lt: BTreeMap::new(),
+            ty_param: BTreeMap::new(),
+            lt_names: Vec::new(),
+            ty_names: Vec::new(),
+            has_const_params: false,
+            has_unmodeled_bound_vars: false,
+            erase_non_static_regions: true,
+        }
+    }
+
     fn for_item(tcx: TyCtxt<'_>, did: DefId) -> Self {
         let mut chain = Vec::new();
         let mut cur = Some(did);
@@ -308,6 +372,7 @@ impl ParamScope {
             ty_names: Vec::new(),
             has_const_params: false,
             has_unmodeled_bound_vars: false,
+            erase_non_static_regions: false,
         };
         for g in chain {
             for p in &g.own_params {
@@ -349,6 +414,12 @@ impl ParamScope {
     }
 
     fn map_region(&self, r: ty::Region<'_>) -> RustRegion {
+        if self.erase_non_static_regions {
+            return match r.kind() {
+                RegionKind::ReStatic => RustRegion::Static,
+                _ => RustRegion::Erased,
+            };
+        }
         match r.kind() {
             RegionKind::ReStatic => RustRegion::Static,
             RegionKind::ReErased => RustRegion::Erased,
@@ -497,37 +568,6 @@ fn is_impl_unspecialized<'tcx>(tcx: TyCtxt<'tcx>, imp: DefId, adt_did: DefId) ->
     true
 }
 
-fn collect_referenced_adts<'tcx>(ty: Ty<'tcx>, out: &mut Vec<DefId>, depth: usize) {
-    if depth > MAX_TY_DEPTH {
-        return;
-    }
-    match ty.kind() {
-        TyKind::Ref(_, inner, _) | TyKind::Slice(inner) | TyKind::Array(inner, _) => {
-            collect_referenced_adts(*inner, out, depth + 1);
-        }
-        TyKind::Tuple(items) => {
-            for it in items.iter() {
-                collect_referenced_adts(it, out, depth + 1);
-            }
-        }
-        TyKind::Adt(adt, args) => {
-            if args
-                .iter()
-                .any(|a| matches!(a.kind(), GenericArgKind::Const(_)))
-            {
-                return;
-            }
-            out.push(adt.did());
-            for a in args.iter() {
-                if let GenericArgKind::Type(t) = a.kind() {
-                    collect_referenced_adts(t, out, depth + 1);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 fn lower_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     arena: &mut TypeArena,
@@ -674,9 +714,9 @@ fn lower_ty<'tcx>(
         TyKind::FnPtr(_, _) | TyKind::FnDef(_, _) => RustTy::Unsupported {
             reason: "fn_ptr".to_string(),
         },
-        TyKind::Dynamic(_, _) => RustTy::Unsupported {
-            reason: "dyn_trait".to_string(),
-        },
+        TyKind::Dynamic(preds, region) => {
+            lower_dynamic_ty(tcx, arena, scope, preds, *region, depth)?
+        }
         TyKind::Alias(_, alias_ty)
             if matches!(alias_ty.kind(tcx), ty::AliasTyKind::Opaque { .. }) =>
         {
@@ -1093,6 +1133,556 @@ fn is_unstable_item(tcx: TyCtxt<'_>, did: DefId) -> bool {
 fn has_target_features(tcx: TyCtxt<'_>, did: DefId) -> bool {
     !tcx.codegen_fn_attrs(did).target_features.is_empty()
 }
+
+fn fn_trait_kind(tcx: TyCtxt<'_>, did: DefId) -> Option<(u8, &'static str)> {
+    let li = tcx.lang_items();
+    if Some(did) == li.fn_trait() {
+        Some((3, "fn"))
+    } else if Some(did) == li.fn_mut_trait() {
+        Some((2, "fn_mut"))
+    } else if Some(did) == li.fn_once_trait() {
+        Some((1, "fn_once"))
+    } else {
+        None
+    }
+}
+
+fn is_send_trait(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.is_diagnostic_item(sym::Send, did)
+}
+
+fn is_sync_trait(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    Some(did) == tcx.lang_items().sync_trait()
+}
+
+fn is_debug_trait(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.is_diagnostic_item(sym::Debug, did)
+}
+
+/// Lower a type inside a scoped callback or trait-method signature, erasing inner/outer
+/// lifetime binders to `RustRegion::Erased` (while keeping `'static` distinct and rejecting
+/// non-region bound vars or unresolved type params). Blood's lowering only admits these for
+/// strictly scoped, non-borrow-returning callback/trait-method parameters.
+fn lower_scoped_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arena: &mut TypeArena,
+    ty: Ty<'tcx>,
+    depth: usize,
+) -> Result<u32, String> {
+    let empty = ParamScope::erased_regions();
+    lower_ty(tcx, arena, &empty, ty, depth)
+}
+
+fn lower_dynamic_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arena: &mut TypeArena,
+    scope: &ParamScope,
+    preds: &'tcx ty::List<ty::PolyExistentialPredicate<'tcx>>,
+    region: ty::Region<'tcx>,
+    depth: usize,
+) -> Result<RustTy, String> {
+    let mut principal: Option<(DefId, Vec<GenericArgKind<'tcx>>)> = None;
+    let mut fn_output: Option<Ty<'tcx>> = None;
+    let mut send = false;
+    let mut sync = false;
+    let fn_once_out = tcx.lang_items().fn_once_output();
+    for pred in preds.iter() {
+        if pred
+            .bound_vars()
+            .iter()
+            .any(|bv| !matches!(bv, BoundVariableKind::Region(_)))
+        {
+            return Ok(RustTy::Unsupported {
+                reason: "dyn_trait_bound_var".to_string(),
+            });
+        }
+        match pred.skip_binder() {
+            ty::ExistentialPredicate::Trait(et) => {
+                if principal.is_some() {
+                    return Ok(RustTy::Unsupported {
+                        reason: "dyn_trait_multi_principal".to_string(),
+                    });
+                }
+                principal = Some((et.def_id, et.args.iter().map(|a| a.kind()).collect()));
+            }
+            ty::ExistentialPredicate::Projection(ep) => {
+                if Some(ep.def_id) == fn_once_out
+                    && fn_output.is_none()
+                    && let Some(out_ty) = ep.term.as_type()
+                {
+                    fn_output = Some(out_ty);
+                } else {
+                    return Ok(RustTy::Unsupported {
+                        reason: "dyn_trait_projection".to_string(),
+                    });
+                }
+            }
+            ty::ExistentialPredicate::AutoTrait(adid) => {
+                if is_send_trait(tcx, adid) {
+                    send = true;
+                } else if is_sync_trait(tcx, adid) {
+                    sync = true;
+                } else {
+                    return Ok(RustTy::Unsupported {
+                        reason: "dyn_trait_auto_trait".to_string(),
+                    });
+                }
+            }
+        }
+    }
+    let Some((pdid, pargs)) = principal else {
+        return Ok(RustTy::Unsupported {
+            reason: "dyn_trait_no_principal".to_string(),
+        });
+    };
+    if let Some((_, kind)) = fn_trait_kind(tcx, pdid) {
+        if send || sync || pargs.len() != 1 {
+            return Ok(RustTy::Unsupported {
+                reason: "dyn_fn_unsupported".to_string(),
+            });
+        }
+        let Some(out_ty) = fn_output else {
+            return Ok(RustTy::Unsupported {
+                reason: "dyn_fn_missing_output".to_string(),
+            });
+        };
+        let GenericArgKind::Type(tup_ty) = pargs[0] else {
+            return Ok(RustTy::Unsupported {
+                reason: "dyn_fn_args".to_string(),
+            });
+        };
+        let TyKind::Tuple(items) = tup_ty.kind() else {
+            return Ok(RustTy::Unsupported {
+                reason: "dyn_fn_args".to_string(),
+            });
+        };
+        let mut params = Vec::with_capacity(items.len());
+        for it in items.iter() {
+            params.push(lower_scoped_ty(tcx, arena, it, depth + 1)?);
+        }
+        let ret = lower_scoped_ty(tcx, arena, out_ty, depth + 1)?;
+        return Ok(RustTy::DynFn {
+            kind,
+            region: scope.map_region(region),
+            params,
+            ret,
+        });
+    }
+    if !pargs.is_empty() || fn_output.is_some() {
+        return Ok(RustTy::Unsupported {
+            reason: "dyn_trait_generic".to_string(),
+        });
+    }
+    Ok(RustTy::DynTrait {
+        def: def_key(tcx, pdid),
+        region: scope.map_region(region),
+        send,
+        sync,
+    })
+}
+
+fn collect_referenced_traits_and_adts<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    adts: &mut Vec<DefId>,
+    traits: &mut Vec<DefId>,
+    depth: usize,
+) {
+    if depth > MAX_TY_DEPTH {
+        return;
+    }
+    match ty.kind() {
+        TyKind::Ref(_, inner, _) | TyKind::Slice(inner) | TyKind::Array(inner, _) => {
+            collect_referenced_traits_and_adts(tcx, *inner, adts, traits, depth + 1);
+        }
+        TyKind::Tuple(items) => {
+            for it in items.iter() {
+                collect_referenced_traits_and_adts(tcx, it, adts, traits, depth + 1);
+            }
+        }
+        TyKind::Adt(adt, args) => {
+            if args
+                .iter()
+                .any(|a| matches!(a.kind(), GenericArgKind::Const(_)))
+            {
+                return;
+            }
+            adts.push(adt.did());
+            for a in args.iter() {
+                if let GenericArgKind::Type(t) = a.kind() {
+                    collect_referenced_traits_and_adts(tcx, t, adts, traits, depth + 1);
+                }
+            }
+        }
+        TyKind::Dynamic(preds, _) => {
+            for pred in preds.iter() {
+                match pred.skip_binder() {
+                    ty::ExistentialPredicate::Trait(et) => {
+                        if fn_trait_kind(tcx, et.def_id).is_some() {
+                            for a in et.args.iter() {
+                                if let GenericArgKind::Type(t) = a.kind() {
+                                    collect_referenced_traits_and_adts(
+                                        tcx,
+                                        t,
+                                        adts,
+                                        traits,
+                                        depth + 1,
+                                    );
+                                }
+                            }
+                        } else if et.args.is_empty() {
+                            traits.push(et.def_id);
+                        }
+                    }
+                    ty::ExistentialPredicate::Projection(ep) => {
+                        if let Some(t) = ep.term.as_type() {
+                            collect_referenced_traits_and_adts(tcx, t, adts, traits, depth + 1);
+                        }
+                    }
+                    ty::ExistentialPredicate::AutoTrait(_) => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+struct FnCbAccum {
+    rank: u8,
+    kind: &'static str,
+    params: Vec<u32>,
+    ret: Option<u32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_fn_predicates<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    did: DefId,
+    scope: &ParamScope,
+    arena: &mut TypeArena,
+    outlives: &mut BTreeSet<(RustRegion, RustRegion)>,
+    type_outlives_static: &mut BTreeSet<u32>,
+    cbs: &mut BTreeMap<u32, FnCbAccum>,
+    trait_bounds: &mut BTreeSet<(u32, DefKey)>,
+    has_unmodeled: &mut bool,
+) -> Result<(), String> {
+    let sized_trait = tcx.lang_items().sized_trait();
+    let meta_sized = tcx.lang_items().meta_sized_trait();
+    let fn_once_out = tcx.lang_items().fn_once_output();
+    let preds = tcx.predicates_of(did);
+    for (clause, _) in preds.predicates {
+        let binder = clause.kind();
+        if binder
+            .bound_vars()
+            .iter()
+            .any(|bv| !matches!(bv, BoundVariableKind::Region(_)))
+        {
+            *has_unmodeled = true;
+            continue;
+        }
+        let has_hrtb = !binder.bound_vars().is_empty();
+        match binder.skip_binder() {
+            ClauseKind::RegionOutlives(pred) if !has_hrtb => {
+                let longer = scope.map_region(pred.0);
+                let shorter = scope.map_region(pred.1);
+                outlives.insert((longer, shorter));
+            }
+            ClauseKind::TypeOutlives(pred) if !has_hrtb => {
+                if let TyKind::Param(p) = pred.0.kind()
+                    && matches!(pred.1.kind(), RegionKind::ReStatic)
+                    && let Some(&idx) = scope.ty_param.get(&p.index)
+                {
+                    type_outlives_static.insert(idx);
+                } else {
+                    *has_unmodeled = true;
+                }
+            }
+            ClauseKind::Trait(tp) if tp.polarity == ty::PredicatePolarity::Positive => {
+                let TyKind::Param(p) = tp.self_ty().kind() else {
+                    *has_unmodeled = true;
+                    continue;
+                };
+                let Some(&pidx) = scope.ty_param.get(&p.index) else {
+                    *has_unmodeled = true;
+                    continue;
+                };
+                let tdid = tp.def_id();
+                if !has_hrtb && (Some(tdid) == sized_trait || Some(tdid) == meta_sized) {
+                    continue;
+                }
+                if let Some((rank, kind)) = fn_trait_kind(tcx, tdid) {
+                    let args = tp.trait_ref.args;
+                    if args.len() != 2 {
+                        *has_unmodeled = true;
+                        continue;
+                    }
+                    let Some(tup_ty) = args[1].as_type() else {
+                        *has_unmodeled = true;
+                        continue;
+                    };
+                    let TyKind::Tuple(items) = tup_ty.kind() else {
+                        *has_unmodeled = true;
+                        continue;
+                    };
+                    let mut p_ids = Vec::with_capacity(items.len());
+                    for it in items.iter() {
+                        p_ids.push(lower_scoped_ty(tcx, arena, it, 0)?);
+                    }
+                    match cbs.get_mut(&pidx) {
+                        Some(acc) => {
+                            if acc.params != p_ids {
+                                *has_unmodeled = true;
+                            } else if rank > acc.rank {
+                                acc.rank = rank;
+                                acc.kind = kind;
+                            }
+                        }
+                        None => {
+                            cbs.insert(
+                                pidx,
+                                FnCbAccum {
+                                    rank,
+                                    kind,
+                                    params: p_ids,
+                                    ret: None,
+                                },
+                            );
+                        }
+                    }
+                } else if !has_hrtb
+                    && tp.trait_ref.args.len() == 1
+                    && !is_send_trait(tcx, tdid)
+                    && !is_sync_trait(tcx, tdid)
+                    && !is_debug_trait(tcx, tdid)
+                {
+                    trait_bounds.insert((pidx, def_key(tcx, tdid)));
+                } else {
+                    *has_unmodeled = true;
+                }
+            }
+            ClauseKind::Projection(pp) if matches!(pp.projection_term.kind, ty::AliasTermKind::ProjectionTy { def_id } if Some(def_id) == fn_once_out) =>
+            {
+                let args = pp.projection_term.args;
+                if args.len() != 2 {
+                    *has_unmodeled = true;
+                    continue;
+                }
+                let Some(self_ty) = args[0].as_type() else {
+                    *has_unmodeled = true;
+                    continue;
+                };
+                let TyKind::Param(p) = self_ty.kind() else {
+                    *has_unmodeled = true;
+                    continue;
+                };
+                let Some(&pidx) = scope.ty_param.get(&p.index) else {
+                    *has_unmodeled = true;
+                    continue;
+                };
+                let Some(tup_ty) = args[1].as_type() else {
+                    *has_unmodeled = true;
+                    continue;
+                };
+                let TyKind::Tuple(items) = tup_ty.kind() else {
+                    *has_unmodeled = true;
+                    continue;
+                };
+                let Some(out_ty) = pp.term.as_type() else {
+                    *has_unmodeled = true;
+                    continue;
+                };
+                let mut p_ids = Vec::with_capacity(items.len());
+                for it in items.iter() {
+                    p_ids.push(lower_scoped_ty(tcx, arena, it, 0)?);
+                }
+                let ret_id = lower_scoped_ty(tcx, arena, out_ty, 0)?;
+                match cbs.get_mut(&pidx) {
+                    Some(acc) => {
+                        if acc.params != p_ids || (acc.ret.is_some() && acc.ret != Some(ret_id)) {
+                            *has_unmodeled = true;
+                        } else {
+                            acc.ret = Some(ret_id);
+                        }
+                    }
+                    None => {
+                        cbs.insert(
+                            pidx,
+                            FnCbAccum {
+                                rank: 0,
+                                kind: "fn_once",
+                                params: p_ids,
+                                ret: Some(ret_id),
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {
+                *has_unmodeled = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_trait<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    key: DefKey,
+    did: DefId,
+    arena: &mut TypeArena,
+) -> Result<TraitRec, String> {
+    let tdef = tcx.trait_def(did);
+    let is_safe = tdef.safety == Safety::Safe;
+    let generics = tcx.generics_of(did);
+    // `own_params[0]` is always the implicit `Self` type parameter.
+    let has_generics = generics.parent.is_some() || generics.own_params.len() > 1;
+    let sized_trait = tcx.lang_items().sized_trait();
+    let meta_sized = tcx.lang_items().meta_sized_trait();
+    let mut requires_send = false;
+    let mut requires_sync = false;
+    let mut requires_debug = false;
+    let mut has_unmodeled_supertraits = false;
+    for (clause, _) in tcx.predicates_of(did).predicates {
+        let Some(kind) = clause.kind().no_bound_vars() else {
+            has_unmodeled_supertraits = true;
+            continue;
+        };
+        match kind {
+            ClauseKind::Trait(tp)
+                if tp.polarity == ty::PredicatePolarity::Positive
+                    && matches!(tp.self_ty().kind(), TyKind::Param(p) if p.index == 0) =>
+            {
+                let sd = tp.def_id();
+                if sd == did || Some(sd) == sized_trait || Some(sd) == meta_sized {
+                    continue;
+                } else if is_send_trait(tcx, sd) {
+                    requires_send = true;
+                } else if is_sync_trait(tcx, sd) {
+                    requires_sync = true;
+                } else if is_debug_trait(tcx, sd) {
+                    requires_debug = true;
+                } else {
+                    has_unmodeled_supertraits = true;
+                }
+            }
+            _ => {
+                has_unmodeled_supertraits = true;
+            }
+        }
+    }
+    let mut has_assoc_items = false;
+    let mut methods = Vec::new();
+    for assoc in tcx.associated_items(did).in_definition_order() {
+        if !matches!(assoc.kind, ty::AssocKind::Fn { .. }) {
+            has_assoc_items = true;
+            continue;
+        }
+        let mdid = assoc.def_id;
+        let mname = assoc.name().as_str().to_string();
+        if !is_valid_ident(&mname) {
+            has_assoc_items = true;
+            continue;
+        }
+        let mg = tcx.generics_of(mdid);
+        let m_has_generics = mg.own_params.iter().any(|p| {
+            matches!(
+                p.kind,
+                GenericParamDefKind::Type { .. } | GenericParamDefKind::Const { .. }
+            )
+        });
+        let mut m_unmodeled = is_unstable_item(tcx, mdid);
+        for (clause, _) in tcx.predicates_of(mdid).predicates {
+            let Some(ck) = clause.kind().no_bound_vars() else {
+                m_unmodeled = true;
+                continue;
+            };
+            let ok = matches!(
+                ck,
+                ClauseKind::Trait(tp)
+                    if tp.polarity == ty::PredicatePolarity::Positive
+                        && (Some(tp.def_id()) == sized_trait || Some(tp.def_id()) == meta_sized)
+                        && matches!(tp.self_ty().kind(), TyKind::Param(p) if p.index == 0)
+            );
+            if !ok {
+                m_unmodeled = true;
+            }
+        }
+        let poly = tcx.fn_sig(mdid).instantiate_identity().skip_normalization();
+        if poly
+            .bound_vars()
+            .iter()
+            .any(|bv| !matches!(bv, BoundVariableKind::Region(_)))
+        {
+            m_unmodeled = true;
+        }
+        let sig = poly.skip_binder();
+        let m_safe = sig.safety() == Safety::Safe
+            && !sig.c_variadic()
+            && !tcx.asyncness(mdid).is_async()
+            && matches!(sig.abi(), ExternAbi::Rust);
+        let self_kind = if !assoc.is_method() {
+            "other"
+        } else if let Some(&first) = sig.inputs().first() {
+            match first.kind() {
+                TyKind::Ref(r, inner, Mutability::Not)
+                    if !matches!(r.kind(), RegionKind::ReStatic)
+                        && matches!(inner.kind(), TyKind::Param(p) if p.index == 0) =>
+                {
+                    "ref"
+                }
+                TyKind::Ref(r, inner, Mutability::Mut)
+                    if !matches!(r.kind(), RegionKind::ReStatic)
+                        && matches!(inner.kind(), TyKind::Param(p) if p.index == 0) =>
+                {
+                    "ref_mut"
+                }
+                _ => "other",
+            }
+        } else {
+            "other"
+        };
+        let arg_idents = tcx.fn_arg_idents(mdid);
+        let skip = usize::from(self_kind != "other");
+        let mut params = Vec::new();
+        for (i, &pty) in sig.inputs().iter().enumerate().skip(skip) {
+            let pname = arg_idents
+                .get(i)
+                .and_then(|o| *o)
+                .map(|id| id.as_str().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("arg{i}"));
+            let tid = lower_scoped_ty(tcx, arena, pty, 0)?;
+            params.push(ParamRec {
+                name: pname,
+                ty: tid,
+            });
+        }
+        let ret = lower_scoped_ty(tcx, arena, sig.output(), 0)?;
+        methods.push(TraitMethodRec {
+            name: mname,
+            is_safe: m_safe,
+            has_default: assoc.defaultness(tcx).has_value(),
+            has_generics: m_has_generics,
+            has_unmodeled_predicates: m_unmodeled,
+            self_kind,
+            params,
+            ret,
+        });
+    }
+    Ok(TraitRec {
+        def: key,
+        rust_path: tcx.def_path_str(did),
+        is_safe,
+        has_generics,
+        has_assoc_items,
+        has_unmodeled_supertraits,
+        requires_send,
+        requires_sync,
+        requires_debug,
+        methods,
+    })
+}
+
 fn insert_export(
     map: &mut BTreeMap<(String, String), ExportRec>,
     collided: &mut BTreeSet<(String, String)>,
@@ -1129,6 +1719,7 @@ pub fn extract_json<'tcx>(
     let mut adt_dids: BTreeMap<DefKey, DefId> = BTreeMap::new();
     let mut adt_queue: BTreeMap<DefKey, DefId> = BTreeMap::new();
     let mut fn_metas: BTreeMap<DefKey, FnMeta> = BTreeMap::new();
+    let mut trait_dids: BTreeMap<DefKey, DefId> = BTreeMap::new();
     let mut exports: BTreeMap<(String, String), ExportRec> = BTreeMap::new();
     let mut collided: BTreeSet<(String, String)> = BTreeSet::new();
     let mut crate_names: BTreeMap<u64, String> = BTreeMap::new();
@@ -1266,6 +1857,28 @@ pub fn extract_json<'tcx>(
                             }
                         }
                     }
+                    Res::Def(DefKind::Trait, did) => {
+                        if tcx.is_doc_hidden(did)
+                            || is_unstable_item(tcx, did)
+                            || tcx.trait_def(did).safety != Safety::Safe
+                        {
+                            continue;
+                        }
+                        let tk = def_key(tcx, did);
+                        trait_dids.entry(tk).or_insert(did);
+                        insert_export(
+                            &mut exports,
+                            &mut collided,
+                            ExportRec {
+                                crate_id: root_scid,
+                                ns: ns.clone(),
+                                name: ident.to_string(),
+                                kind: "trait",
+                                target: tk,
+                                rust_path: format!("{rpath}::{ident}"),
+                            },
+                        );
+                    }
                     Res::Def(DefKind::Fn, did) => {
                         if tcx.is_doc_hidden(did)
                             || is_unstable_item(tcx, did)
@@ -1310,13 +1923,84 @@ pub fn extract_json<'tcx>(
             .skip_normalization()
             .skip_binder();
         let mut refs = Vec::new();
+        let mut trefs = Vec::new();
         for &t in sig.inputs() {
-            collect_referenced_adts(t, &mut refs, 0);
+            collect_referenced_traits_and_adts(tcx, t, &mut refs, &mut trefs, 0);
         }
-        collect_referenced_adts(sig.output(), &mut refs, 0);
+        collect_referenced_traits_and_adts(tcx, sig.output(), &mut refs, &mut trefs, 0);
+        let sized_trait = tcx.lang_items().sized_trait();
+        let meta_sized = tcx.lang_items().meta_sized_trait();
+        let fn_once_out = tcx.lang_items().fn_once_output();
+        for pred_owner in [meta.impl_did, Some(meta.did)].into_iter().flatten() {
+            for (clause, _) in tcx.predicates_of(pred_owner).predicates {
+                match clause.kind().skip_binder() {
+                    ClauseKind::Trait(tp) if tp.polarity == ty::PredicatePolarity::Positive => {
+                        let tdid = tp.def_id();
+                        if fn_trait_kind(tcx, tdid).is_some() {
+                            if let Some(t) = tp.trait_ref.args.get(1).and_then(|a| a.as_type()) {
+                                collect_referenced_traits_and_adts(
+                                    tcx, t, &mut refs, &mut trefs, 0,
+                                );
+                            }
+                        } else if tp.trait_ref.args.len() == 1
+                            && Some(tdid) != sized_trait
+                            && Some(tdid) != meta_sized
+                            && !is_send_trait(tcx, tdid)
+                            && !is_sync_trait(tcx, tdid)
+                            && !is_debug_trait(tcx, tdid)
+                        {
+                            trefs.push(tdid);
+                        }
+                    }
+                    ClauseKind::Projection(pp) if matches!(pp.projection_term.kind, ty::AliasTermKind::ProjectionTy { def_id } if Some(def_id) == fn_once_out) => {
+                        if let Some(t) = pp.term.as_type() {
+                            collect_referenced_traits_and_adts(tcx, t, &mut refs, &mut trefs, 0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         for rdid in refs {
             enqueue_adt(rdid, &mut adt_dids, &mut adt_queue);
         }
+        for tdid in trefs {
+            trait_dids.entry(def_key(tcx, tdid)).or_insert(tdid);
+        }
+    }
+    // Also close over ADTs referenced by discovered trait method signatures.
+    let mut trait_adt_refs = Vec::new();
+    let mut trait_nested_refs = Vec::new();
+    for &tdid in trait_dids.values() {
+        for assoc in tcx.associated_items(tdid).in_definition_order() {
+            if !matches!(assoc.kind, ty::AssocKind::Fn { .. }) {
+                continue;
+            }
+            let msig = tcx
+                .fn_sig(assoc.def_id)
+                .instantiate_identity()
+                .skip_normalization()
+                .skip_binder();
+            for &t in msig.inputs() {
+                collect_referenced_traits_and_adts(
+                    tcx,
+                    t,
+                    &mut trait_adt_refs,
+                    &mut trait_nested_refs,
+                    0,
+                );
+            }
+            collect_referenced_traits_and_adts(
+                tcx,
+                msig.output(),
+                &mut trait_adt_refs,
+                &mut trait_nested_refs,
+                0,
+            );
+        }
+    }
+    for rdid in trait_adt_refs {
+        enqueue_adt(rdid, &mut adt_dids, &mut adt_queue);
     }
     while let Some((_, did)) = adt_queue.pop_first() {
         let adt = tcx.adt_def(did);
@@ -1326,13 +2010,27 @@ pub fn extract_json<'tcx>(
             let v = adt.non_enum_variant();
             for f in &v.fields {
                 if f.vis.is_public() {
-                    collect_referenced_adts(f.ty(tcx, id_args).skip_normalization(), &mut refs, 0);
+                    let mut tr_tmp = Vec::new();
+                    collect_referenced_traits_and_adts(
+                        tcx,
+                        f.ty(tcx, id_args).skip_normalization(),
+                        &mut refs,
+                        &mut tr_tmp,
+                        0,
+                    );
                 }
             }
         } else if adt.is_enum() {
             for v in adt.variants() {
                 for f in &v.fields {
-                    collect_referenced_adts(f.ty(tcx, id_args).skip_normalization(), &mut refs, 0);
+                    let mut tr_tmp = Vec::new();
+                    collect_referenced_traits_and_adts(
+                        tcx,
+                        f.ty(tcx, id_args).skip_normalization(),
+                        &mut refs,
+                        &mut tr_tmp,
+                        0,
+                    );
                 }
             }
         }
@@ -1353,6 +2051,12 @@ pub fn extract_json<'tcx>(
         crate_names
             .entry(scid)
             .or_insert_with(|| tcx.crate_name(meta.did.krate).as_str().to_string());
+    }
+    for &tdid in trait_dids.values() {
+        let scid = tcx.stable_crate_id(tdid.krate).as_u64();
+        crate_names
+            .entry(scid)
+            .or_insert_with(|| tcx.crate_name(tdid.krate).as_str().to_string());
     }
 
     // Phase 2: build sorted ADTs, separate layouts, and sorted fns over one deterministic arena.
@@ -1536,25 +2240,51 @@ pub fn extract_json<'tcx>(
 
         let mut outlives_set = BTreeSet::new();
         let mut ty_static_set = BTreeSet::new();
+        let mut cbs: BTreeMap<u32, FnCbAccum> = BTreeMap::new();
+        let mut tbounds: BTreeSet<(u32, DefKey)> = BTreeSet::new();
         let mut has_unmodeled = scope.has_unmodeled_bound_vars;
         if let Some(imp) = meta.impl_did {
-            collect_predicates(
+            collect_fn_predicates(
                 tcx,
                 imp,
                 &scope,
+                &mut arena,
                 &mut outlives_set,
                 &mut ty_static_set,
+                &mut cbs,
+                &mut tbounds,
                 &mut has_unmodeled,
-            );
+            )?;
         }
-        collect_predicates(
+        collect_fn_predicates(
             tcx,
             did,
             &scope,
+            &mut arena,
             &mut outlives_set,
             &mut ty_static_set,
+            &mut cbs,
+            &mut tbounds,
             &mut has_unmodeled,
-        );
+        )?;
+        let mut type_bounds = Vec::new();
+        for (param, acc) in cbs {
+            if acc.rank == 0 {
+                has_unmodeled = true;
+            } else if let Some(ret) = acc.ret {
+                type_bounds.push(TypeBoundRec::Callback {
+                    param,
+                    kind: acc.kind,
+                    params: acc.params,
+                    ret,
+                });
+            } else {
+                has_unmodeled = true;
+            }
+        }
+        for (param, trait_def) in tbounds {
+            type_bounds.push(TypeBoundRec::Trait { param, trait_def });
+        }
 
         let arg_idents = tcx.fn_arg_idents(did);
         let mut params = Vec::with_capacity(sig.inputs().len());
@@ -1614,12 +2344,18 @@ pub fn extract_json<'tcx>(
             outlives,
             type_params: scope.ty_names,
             type_outlives_static: ty_static_set.into_iter().collect(),
+            type_bounds,
             has_const_params: scope.has_const_params,
             has_unmodeled_predicates: has_unmodeled,
             params,
             ret,
             self_kind,
         });
+    }
+
+    let mut traits = Vec::with_capacity(trait_dids.len());
+    for (&key, &tdid) in &trait_dids {
+        traits.push(extract_trait(tcx, key, tdid, &mut arena)?);
     }
 
     let crates: Vec<CrateRec> = crate_names
@@ -1648,6 +2384,7 @@ pub fn extract_json<'tcx>(
         &arena.nodes,
         &adts,
         &fns,
+        &traits,
         &export_list,
         &layouts,
     ))
@@ -1747,6 +2484,38 @@ fn write_ty(w: &mut JsonWriter, t: &RustTy) {
             w.field_u32("index", *index);
             w.field_str("name", name);
         }
+        RustTy::DynTrait {
+            def,
+            region,
+            send,
+            sync,
+        } => {
+            w.field_str("kind", "dyn_trait");
+            w.key("def");
+            write_def_key(w, *def);
+            w.key("lifetime");
+            write_region(w, region);
+            w.field_bool("send", *send);
+            w.field_bool("sync", *sync);
+        }
+        RustTy::DynFn {
+            kind,
+            region,
+            params,
+            ret,
+        } => {
+            w.field_str("kind", "dyn_fn");
+            w.field_str("fn_kind", kind);
+            w.key("lifetime");
+            write_region(w, region);
+            w.key("params");
+            w.begin_arr();
+            for &p in params {
+                w.u32_val(p);
+            }
+            w.end_arr();
+            w.field_u32("ret", *ret);
+        }
         RustTy::Unsupported { reason } => {
             w.field_str("kind", "unsupported");
             w.field_str("reason", reason);
@@ -1772,6 +2541,7 @@ fn write_json(
     types: &[RustTy],
     adts: &[AdtRec],
     fns: &[FnRec],
+    traits: &[TraitRec],
     exports: &[ExportRec],
     layouts: &[LayoutRec],
 ) -> String {
@@ -1941,6 +2711,38 @@ fn write_json(
             w.u32_val(idx);
         }
         w.end_arr();
+        w.key("type_bounds");
+        w.begin_arr();
+        for tb in &f.type_bounds {
+            w.begin_obj();
+            match tb {
+                TypeBoundRec::Callback {
+                    param,
+                    kind,
+                    params,
+                    ret,
+                } => {
+                    w.field_str("kind", "callback");
+                    w.field_u32("param", *param);
+                    w.field_str("fn_kind", kind);
+                    w.key("params");
+                    w.begin_arr();
+                    for &p in params {
+                        w.u32_val(p);
+                    }
+                    w.end_arr();
+                    w.field_u32("ret", *ret);
+                }
+                TypeBoundRec::Trait { param, trait_def } => {
+                    w.field_str("kind", "trait");
+                    w.field_u32("param", *param);
+                    w.key("trait_def");
+                    write_def_key(&mut w, *trait_def);
+                }
+            }
+            w.end_obj();
+        }
+        w.end_arr();
         w.field_bool("has_const_params", f.has_const_params);
         w.field_bool("has_unmodeled_predicates", f.has_unmodeled_predicates);
         w.key("params");
@@ -1954,6 +2756,47 @@ fn write_json(
         w.end_arr();
         w.field_u32("ret", f.ret);
         w.field_opt_str("self_kind", f.self_kind);
+        w.end_obj();
+    }
+    w.end_arr();
+
+    w.key("traits");
+    w.begin_arr();
+    for tr in traits {
+        w.begin_obj();
+        w.key("def");
+        write_def_key(&mut w, tr.def);
+        w.field_str("rust_path", &tr.rust_path);
+        w.field_bool("is_safe", tr.is_safe);
+        w.field_bool("has_generics", tr.has_generics);
+        w.field_bool("has_assoc_items", tr.has_assoc_items);
+        w.field_bool("has_unmodeled_supertraits", tr.has_unmodeled_supertraits);
+        w.field_bool("requires_send", tr.requires_send);
+        w.field_bool("requires_sync", tr.requires_sync);
+        w.field_bool("requires_debug", tr.requires_debug);
+        w.key("methods");
+        w.begin_arr();
+        for m in &tr.methods {
+            w.begin_obj();
+            w.field_str("name", &m.name);
+            w.field_bool("is_safe", m.is_safe);
+            w.field_bool("has_default", m.has_default);
+            w.field_bool("has_generics", m.has_generics);
+            w.field_bool("has_unmodeled_predicates", m.has_unmodeled_predicates);
+            w.field_str("self_kind", m.self_kind);
+            w.key("params");
+            w.begin_arr();
+            for p in &m.params {
+                w.begin_obj();
+                w.field_str("name", &p.name);
+                w.field_u32("ty", p.ty);
+                w.end_obj();
+            }
+            w.end_arr();
+            w.field_u32("ret", m.ret);
+            w.end_obj();
+        }
+        w.end_arr();
         w.end_obj();
     }
     w.end_arr();

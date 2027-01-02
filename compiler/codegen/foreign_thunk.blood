@@ -24,6 +24,60 @@ pub enum ForeignThunkAccess {
     Move
 }
 
+/// Whether parameter 0 of a `ForeignThunk` callback is an opaque `BloodT` trait-method receiver
+/// passed from Rust as a raw pointer (`ctx_params`) rather than a simplified-ABI value.
+@derive(Eq, Copy)
+pub enum ForeignCbRecv {
+    Plain
+    OpaqueFirst
+}
+
+/// Lowering shape of one formal parameter inside a `Rust -> Blood` `ForeignThunk` callback or
+/// trait-method trampoline.
+@derive(Eq, Copy)
+pub enum ForeignCbParam {
+    Unit
+    BoolVal
+    ScalarVal { scalar: BirScalar }
+    BoolPtr
+    ScalarPtr { scalar: BirScalar }
+    /// Read-borrowed 24-byte Blood `str` passed as `(ptr, usize)` (`STR_CAP_BORROWED`).
+    BorrowedStr
+    /// `view str`, `[T]`, `view [T]`, or `mut [T]` passed as `(ptr, usize)`.
+    SlicePair { writable: bool }
+    /// Thin `view T` or `mut T` passed directly as `ptr`.
+    ThinRef { writable: bool }
+    /// `BirRepr.Foreign` struct, inline-safe `[T; N]`, or opaque `BloodT` receiver (`OpaqueFirst`)
+    /// passed by address.
+    PlacePtr { ty: u32, writable: bool }
+}
+
+/// Non-borrowing return payload of a `Rust -> Blood` `ForeignThunk` callback or trait method.
+@derive(Eq, Copy)
+pub enum ForeignCbLeaf {
+    Unit
+    Bool
+    Scalar { scalar: BirScalar }
+    Direct { ty: u32 }
+}
+
+/// Return shape of a `Rust -> Blood` `ForeignThunk` callback or trait method.
+@derive(Eq, Copy)
+pub enum ForeignCbRet {
+    Leaf(ForeignCbLeaf)
+    OptionEnum { def: u32, some: ForeignCbLeaf }
+    ResultEnum { def: u32, ok: ForeignCbLeaf, err: ForeignCbLeaf }
+    DeferredEnum { def: u32 }
+}
+
+/// Complete simplified-ABI plan for one `Rust -> Blood` callback or trait-method trampoline.
+pub struct ForeignCbPlan {
+    pub ty: u32
+    pub recv: ForeignCbRecv
+    pub params: Vec<ForeignCbParam>
+    pub ret: ForeignCbRet
+}
+
 /// Lowering shape of one logical `BirCallArg` in a `ForeignThunk` call.
 @derive(Eq)
 pub enum ForeignThunkArg {
@@ -44,6 +98,11 @@ pub enum ForeignThunkArg {
     /// Tuple flattened to one `ptr` per element at Blood's own `field_offset`, so `repr(Rust)`
     /// tuple reordering never leaks across the ABI.
     TuplePtrs { items: Vec<u32>, offsets: Vec<u64>, access: ForeignThunkAccess }
+    /// Opaque `BloodT` trait-receiver place pointer (admitted only when listed in `ctx_params`).
+    OpaquePtr { ty: u32, writable: bool }
+    /// Scoped `BirTypeNode.Fn` or non-forwarding `BirTypeNode.Closure` passed as `(tramp, ctx)`
+    /// (two `CParam.StructPtr`s). `recv` is `.OpaqueFirst` when listed in `ctx_params`.
+    Callback { ty: u32, recv: ForeignCbRecv }
 }
 
 /// Payload shape of an `Option.Some`, `Result.Ok`, or `Result.Err` out-pointer slot.
@@ -88,6 +147,9 @@ pub struct ForeignThunkPlan {
     pub ret: ForeignThunkRet
     pub c_params: Vec<CParam>
     pub c_ret: CRet
+    /// Strictly ascending logical `args` indices flagged as opaque trait receivers or
+    /// `OpaqueFirst` trait-method callbacks (mirrors `CSignature.ctx_params`).
+    pub ctx_params: Vec<u8>
     /// Number of leading `c_params` contributed by logical input `args` (the remainder are
     /// trailing return out-pointers).
     pub in_c_params: u64
@@ -238,6 +300,161 @@ priv fn ft_cret_eq(a: CRet, b: CRet) -> bool {
     }
 }
 
+/// Whether `ty` may be passed as an opaque `BloodT` trait-method receiver pointer (`ctx_params`)
+/// and reloaded through `trampoline_cell_ptr` (excludes `UnpackedSlice`/`ThinView`/callable/cell).
+priv fn ft_opaque_recv_ty_ok(m: BirModule, mut memo: AbiMemo, ty: u32, mode: ForeignThunkMode) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Unit | .Bool | .Scalar { .. } | .Simd { .. } | .Str | .Buf { .. } | .Array { .. } | .Tuple { .. } => true
+        .Struct { def } => match memo_struct_row(memo, def) {
+            .None => mode is .Deferred
+            .Some(_) => mode is .Deferred || struct_plan(m, mut memo, def) is .Some(_)
+        }
+        .Enum { def } => match memo_enum_row(memo, def) {
+            .None => mode is .Deferred
+            .Some(_) => mode is .Deferred || enum_layout(m, mut memo, def) is .Some(_)
+        }
+        .Slice { .. } | .View { .. } | .Mut { .. } | .Fn { .. } | .Closure { .. } | .RuntimeCell { .. } => false
+    }
+}
+
+priv fn ft_plan_cb_leaf(m: BirModule, mut memo: AbiMemo, ty: u32, mode: ForeignThunkMode) -> Option<ForeignCbLeaf> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        .Unit => .Some(.Unit)
+        .Bool => .Some(.Bool)
+        .Scalar { scalar, .. } => if ft_scalar_ok(scalar) { .Some(.Scalar { scalar }) } else { .None }
+        .Struct { def } => if ft_foreign_struct_ok(m, mut memo, def, mode) { .Some(.Direct { ty }) } else { .None }
+        .Array { elem, .. } => if ft_inline_ty_ok(m, mut memo, elem, mode, 1u32) { .Some(.Direct { ty }) } else { .None }
+        _ => .None
+    }
+}
+
+/// Plan the simplified-ABI `extern "C"` reverse trampoline for a `BirTypeNode.Fn` or
+/// non-forwarding `BirTypeNode.Closure` argument passed to a `FfiKind.ForeignThunk` call.
+/// Callback returns are strictly non-borrowing so Rust never receives a borrow into a Blood frame.
+pub fn plan_foreign_callback(
+    m: BirModule,
+    mut memo: AbiMemo,
+    ty: u32,
+    recv: ForeignCbRecv,
+    mode: ForeignThunkMode,
+) -> Option<ForeignCbPlan> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let (fn_params, ret_ty): (Vec<BirFnParam>, u32) = match m.types[ty.to_u64()] {
+        .Fn { params, ret } => (params.clone(), ret)
+        .Closure { params, ret, forwards_fails } => {
+            if forwards_fails { return .None }
+            (params.clone(), ret)
+        }
+        _ => return .None
+    }
+    let out_params: Vec<ForeignCbParam> = Vec.with_capacity(fn_params.len())
+    let start: u64 = 0u64
+    if recv is .OpaqueFirst {
+        if fn_params.len() == 0u64 { return .None }
+        let p0 = fn_params[0u64]
+        if p0.convention is .Move || !ft_opaque_recv_ty_ok(m, mut memo, p0.ty, mode) { return .None }
+        out_params.push(.PlacePtr { ty: p0.ty, writable: p0.convention is .Inout })
+        start = 1u64
+    }
+    for j in start..fn_params.len() {
+        let p = fn_params[j]
+        let pty = p.ty
+        let conv = p.convention
+        if pty.to_u64() >= m.types.len() { return .None }
+        let cp: ForeignCbParam = match m.types[pty.to_u64()] {
+            .Unit => {
+                if conv is .Inout { return .None }
+                .Unit
+            }
+            .Bool => if conv is .Inout { .BoolPtr } else { .BoolVal }
+            .Scalar { scalar, .. } => {
+                if !ft_scalar_ok(scalar) { return .None }
+                if conv is .Inout { .ScalarPtr { scalar } } else { .ScalarVal { scalar } }
+            }
+            .Str => {
+                if !(conv is .Read) { return .None }
+                .BorrowedStr
+            }
+            .Slice { elem } => {
+                if conv is .Move || !ft_inline_ty_ok(m, mut memo, elem, mode, 0u32) { return .None }
+                .SlicePair { writable: conv is .Inout }
+            }
+            .View { elem } => {
+                if elem.to_u64() >= m.types.len() || conv is .Inout { return .None }
+                match m.types[elem.to_u64()] {
+                    .Str => .SlicePair { writable: false }
+                    .Slice { elem: se } => if ft_inline_ty_ok(m, mut memo, se, mode, 0u32) { .SlicePair { writable: false } } else { return .None }
+                    _ => if ft_inline_ty_ok(m, mut memo, elem, mode, 0u32) { .ThinRef { writable: false } } else { return .None }
+                }
+            }
+            .Mut { elem } => {
+                if elem.to_u64() >= m.types.len() { return .None }
+                match m.types[elem.to_u64()] {
+                    .Slice { elem: se } => if ft_inline_ty_ok(m, mut memo, se, mode, 0u32) { .SlicePair { writable: true } } else { return .None }
+                    _ => if ft_inline_ty_ok(m, mut memo, elem, mode, 0u32) { .ThinRef { writable: true } } else { return .None }
+                }
+            }
+            .Struct { def } => {
+                if !ft_foreign_struct_ok(m, mut memo, def, mode) { return .None }
+                .PlacePtr { ty: pty, writable: conv is .Inout }
+            }
+            .Array { elem, .. } => {
+                if !ft_inline_ty_ok(m, mut memo, elem, mode, 1u32) { return .None }
+                .PlacePtr { ty: pty, writable: conv is .Inout }
+            }
+            _ => return .None
+        }
+        out_params.push(cp)
+    }
+    if ret_ty.to_u64() >= m.types.len() { return .None }
+    let ret: ForeignCbRet = match m.types[ret_ty.to_u64()] {
+        .Enum { def } => match memo_enum_row(memo, def) {
+            .None => {
+                if mode is .Concrete { return .None }
+                .DeferredEnum { def }
+            }
+            .Some(ei) => {
+                let e = m.enums[ei.to_u64()]
+                if is_bir_option(e) {
+                    let some = ft_plan_cb_leaf(m, mut memo, e.variants[1].fields[0].ty, mode) ?? return .None
+                    if mode is .Concrete && enum_layout(m, mut memo, def) is .None { return .None }
+                    .OptionEnum { def, some }
+                } else if is_bir_result(e) {
+                    let ok = ft_plan_cb_leaf(m, mut memo, e.variants[0].fields[0].ty, mode) ?? return .None
+                    let err = ft_plan_cb_leaf(m, mut memo, e.variants[1].fields[0].ty, mode) ?? return .None
+                    if mode is .Concrete && enum_layout(m, mut memo, def) is .None { return .None }
+                    .ResultEnum { def, ok, err }
+                } else {
+                    return .None
+                }
+            }
+        }
+        _ => .Leaf(ft_plan_cb_leaf(m, mut memo, ret_ty, mode) ?? return .None)
+    }
+    .Some(ForeignCbPlan { ty, recv, params: out_params, ret })
+}
+
+/// Logical BIR type of one `BirCallArg` inside `f`, or `.None` if its register/slot is out of range.
+pub fn foreign_thunk_arg_ty(f: BirFunction, arg: BirCallArg) -> Option<u32> {
+    match arg {
+        .ByValue { reg, .. } => if reg.to_u64() < f.reg_types.len() { .Some(f.reg_types[reg.to_u64()]) } else { .None }
+        .ByPlace { place, .. } => if place.root.to_u64() < f.slots.len() { .Some(place_ty(f, place)) } else { .None }
+    }
+}
+
+/// Whether any logical argument in `args` is a `BirTypeNode.Fn` or `BirTypeNode.Closure` (so the
+/// `ForeignThunk` unit emits a reverse callback trampoline).
+pub fn foreign_thunk_has_callback_arg(types: [BirTypeNode], f: BirFunction, args: [BirCallArg]) -> bool {
+    for arg in args {
+        if foreign_thunk_arg_ty(f, arg) is .Some(ty) && ty.to_u64() < types.len() {
+            if types[ty.to_u64()] is .Fn { .. } | .Closure { .. } { return true }
+        }
+    }
+    false
+}
+
 /// Plan the simplified-ABI `extern "C"` call for a `FfiKind.ForeignThunk` `BirOp.CCall`.
 /// Returns `.None` if any operand, convention, or return type falls outside the thunk ABI.
 pub fn plan_foreign_thunk(
@@ -247,12 +464,22 @@ pub fn plan_foreign_thunk(
     dst_ty: u32,
     args: [BirCallArg],
     mode: ForeignThunkMode,
+    ctx_params: [u8] = [],
 ) -> Option<ForeignThunkPlan> {
     if dst_ty.to_u64() >= m.types.len() { return .None }
+    for ci in 0..ctx_params.len() {
+        let idx = ctx_params[ci]
+        if idx.to_u64() >= args.len() { return .None }
+        if ci > 0u64 && idx <= ctx_params[ci - 1u64] { return .None }
+    }
     let out_args: Vec<ForeignThunkArg> = Vec.with_capacity(args.len())
     let c_params: Vec<CParam> = []
+    let ctx_cur: u64 = 0u64
 
-    for arg in args {
+    for ai in 0..args.len() {
+        let arg = args[ai]
+        let is_ctx = ctx_cur < ctx_params.len() && ctx_params[ctx_cur].to_u64() == ai
+        if is_ctx { ctx_cur += 1u64 }
         let (aty, conv, is_place): (u32, ParamConvention, bool) = match arg {
             .ByValue { reg, convention } => {
                 if reg.to_u64() >= f.reg_types.len() { return .None }
@@ -265,6 +492,23 @@ pub fn plan_foreign_thunk(
         }
         if aty.to_u64() >= m.types.len() { return .None }
         if conv is .Inout && !is_place { return .None }
+        if m.types[aty.to_u64()] is .Fn { .. } | .Closure { .. } {
+            if !(conv is .Read) { return .None }
+            let recv: ForeignCbRecv = if is_ctx { .OpaqueFirst } else { .Plain }
+            if plan_foreign_callback(m, mut memo, aty, recv, mode) is .None { return .None }
+            c_params.push(CParam.StructPtr { writable: false, nullable: false })
+            c_params.push(CParam.StructPtr { writable: false, nullable: false })
+            out_args.push(.Callback { ty: aty, recv })
+            continue
+        }
+        if is_ctx {
+            if !is_place || conv is .Move { return .None }
+            if !ft_opaque_recv_ty_ok(m, mut memo, aty, mode) { return .None }
+            let w = conv is .Inout
+            c_params.push(CParam.StructPtr { writable: w, nullable: false })
+            out_args.push(.OpaquePtr { ty: aty, writable: w })
+            continue
+        }
         match m.types[aty.to_u64()] {
             .Unit => {
                 if conv is .Inout { return .None }
@@ -433,7 +677,8 @@ pub fn plan_foreign_thunk(
         }
     }
 
-    .Some(ForeignThunkPlan { args: out_args, ret, c_params, c_ret, in_c_params, deferred_ret })
+    let out_ctx: Vec<u8> = [x for x in ctx_params]
+    .Some(ForeignThunkPlan { args: out_args, ret, c_params, c_ret, ctx_params: out_ctx, in_c_params, deferred_ret })
 }
 
 /// Whether `sig` is a well-formed `FfiKind.ForeignThunk` signature matching `plan`'s exact
@@ -441,7 +686,7 @@ pub fn plan_foreign_thunk(
 pub fn foreign_thunk_sig_matches(plan: ForeignThunkPlan, sig: CSignature) -> bool {
     if !(sig.kind is FfiKind.ForeignThunk) { return false }
     if !bir_foreign_sym_ok(sig.symbol) { return false }
-    if sig.errno || sig.variadic_from is .Some || sig.callbacks.len() != 0u64 || sig.ctx_params.len() != 0u64 {
+    if sig.errno || sig.variadic_from is .Some || sig.callbacks.len() != 0u64 || sig.ctx_params != plan.ctx_params {
         return false
     }
     if !ft_cret_eq(plan.c_ret, sig.ret) { return false }
