@@ -128,6 +128,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `ffv1` (early): reads and writes FFV1 lossless video frames
 - `flac` (early): reads and writes FLAC audio
 - `gpu`: building blocks for GPU hosts, with a simulator for tests
+- `gpu.cuda` (early): Linux CUDA Driver API host runtime and embedded-cubin loader
 - `image`, `image.cabi`: decodes, resizes and encodes images, also from C and WebAssembly
 - `materials`: twenty OpenPBR materials and procedural surfaces
 - `motion`: springs, easing curves and sequences

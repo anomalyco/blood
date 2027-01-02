@@ -1,0 +1,236 @@
+namespace blood.drive
+
+pub struct GpuKernelRef {
+    pub id: blood_core.DefId,
+    pub sym: str,
+    pub arch_mask: u16,
+    pub path: str,
+}
+
+pub struct GpuPkgKernels {
+    pub pkg: str,
+    pub kernels: Vec<GpuKernelRef>,
+}
+
+pub struct GpuEmbedOptions {
+    pub cli_gpu_arch: str = "",
+    pub is_cross: bool = false,
+    pub allow_empty_arch: bool = false,
+    pub symbols: bool = false,
+    pub opt_flag: str = "-O3",
+    pub keep_ptx: bool = false,
+    pub cache_dir: Option<str> = .None,
+    pub cache_writable: bool = true,
+    pub read_only_store: bool = false,
+}
+
+pub struct GpuEmbedResult {
+    pub record: Vec<u8> = [],
+    pub entries: Vec<blood.emit.GpuImageEntry> = [],
+    pub reports: Vec<blood.emit.NvptxReport> = [],
+    pub warnings: Vec<str> = [],
+    pub arches: Vec<str> = [],
+}
+
+pub enum GpuEmbedError {
+    Rendered(blood.diag.Rendered)
+    Refused(str)
+}
+
+/// Collect non-test kernels in the packages reachable from the selected entry files. The
+/// catalog bit makes the CPU-only path a single linear scan with no form reads.
+pub fn collect_gpu_kernel_pkgs(
+    mut owner: blood.store_v2.Session,
+    decls: [V2Decl],
+    program: blood.drive_core.PkgProgram,
+    entry_paths: [str],
+) -> Vec<GpuPkgKernels> needs { std.sys.Fs } fails { HostRefusal } {
+    let has_kernel = for d in decls {
+        if d.is_kernel { break true }
+    } else { false }
+    if !has_kernel { return [] }
+
+    let reachable = Set.new<blood.PackageId>()
+    let wanted = Set.new<str>()
+    let entry_set = Set.new<str>()
+    for ep in entry_paths {
+        let _ = entry_set.insert(ep.clone())
+        let _ = reachable.insert(blood.ingest.pkg_id_of_path(program.pkgs, ep))
+    }
+    for d in decls {
+        if entry_set.contains(d.path) { let _ = wanted.insert(d.name.pkg.clone()) }
+    }
+    loop {
+        let before = reachable.len()
+        for (from, to) in program.dependencies {
+            if reachable.contains(from) { let _ = reachable.insert(to) }
+        }
+        if reachable.len() == before { break }
+    }
+    for id in reachable.items_view() {
+        if program.names.get_cloned(id) is .Some(name) { let _ = wanted.insert(name) }
+    }
+    if wanted.len() == 0 { return [] }
+
+    let rows: Vec<(str, str, GpuKernelRef)> = []
+    for d in decls {
+        if !d.is_kernel || d.is_test || blood.emit.cdylib_is_test_file(d.path) || !wanted.contains(d.name.pkg) {
+            continue
+        }
+        let id = qv2_id(mut owner, d.name)?
+        let def = qv2_member_def(mut owner, d.name, id)
+            ?? fail HostRefusal { text: "cannot read @kernel declaration '${d.store_name}'" }
+        let .Fn { func } = def.kind else {
+            fail HostRefusal { text: "kernel catalog row is not a function: '${d.store_name}'" }
+        }
+        let .Some(kernel) = compiler.bir_kernel_unbox(func.kernel) else {
+            fail HostRefusal { text: "kernel catalog row is stale: '${d.store_name}'" }
+        }
+        rows.push((
+            d.name.pkg.clone(),
+            qv2_target_decl_key(d),
+            GpuKernelRef {
+                id,
+                sym: kernel.sym.clone(),
+                arch_mask: kernel.arch_mask,
+                path: d.path.clone(),
+            },
+        ))
+    }
+    rows.sort_by({ a: (str, str, GpuKernelRef), b: (str, str, GpuKernelRef) =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    })
+    let out: Vec<GpuPkgKernels> = []
+    for (pkg, _, kernel) in move rows {
+        if out.len() == 0 || out[out.len() - 1].pkg != pkg {
+            out.push(GpuPkgKernels { pkg: pkg.clone(), kernels: [] })
+        }
+        out[out.len() - 1].kernels.push(move kernel)
+    }
+    out
+}
+
+priv fn gpu_query_refused(why: blood.query.QueryFault) -> GpuEmbedError {
+    .Refused(qv2_query_fault_text(why))
+}
+
+/// Close and compile every requested package/architecture pair, then pack the cubins into one
+/// BLDGPU01 record. Query inspection is read-only and uses a cloned request and owner.
+pub fn build_gpu_images(
+    owner: blood.store_v2.Session,
+    base_request: blood.query.QueryRequest,
+    pkgs: [GpuPkgKernels],
+    opts: GpuEmbedOptions,
+    sites: ImportSites,
+    script_source: Option<ScriptSourceOverride>,
+    fmt: blood.diag.RenderFormat,
+    verb: str,
+) -> Result<GpuEmbedResult, GpuEmbedError> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let arches = match blood.emit.nvptx_resolve_gpu_arches(opts.cli_gpu_arch, blood.emit.NvptxArchOptions { is_cross: opts.is_cross, allow_empty: opts.allow_empty_arch }) {
+        .Ok(value) => value,
+        .Err(err) => return .Err(.Refused(err.message)),
+    }
+    let result = GpuEmbedResult { arches: arches.clone() }
+    for arch in arches {
+        let seen_syms = Map.new<str, str>()
+        for pkg in pkgs {
+            let matching: Vec<GpuKernelRef> = []
+            for kernel in pkg.kernels {
+                if compiler.nvptx_arch_matches(kernel.arch_mask, arch) {
+                    if seen_syms.lookup(kernel.sym) is .Some(prev_pkg) {
+                        return .Err(.Refused("duplicate @kernel symbol '${kernel.sym}' for $arch in packages '$prev_pkg' and '${pkg.pkg}'; give one an explicit @kernel(\"...\") name"))
+                    }
+                    seen_syms.insert(kernel.sym.clone(), pkg.pkg.clone())
+                    matching.push(kernel.clone())
+                }
+            }
+            if matching.len() == 0 { continue }
+            let ids: Vec<blood_core.DefId> = [kernel.id for kernel in matching]
+            let product = blood.query.member_product(ids[0], .Link)
+            let kreq = base_request.clone()
+            // Selection requires an IMAGE_WRITER owner; build and test owners are BranchGreen.
+            kreq.scope = .Roots([product])
+            kreq.copy_answers = false
+            if opts.cache_dir is .Some(dir) {
+                kreq.cache_dir = blood.drive_core.path_join_sep(dir, "gpu-query")
+            }
+            if opts.read_only_store {
+                kreq.backing_access = .ReadOnly
+            }
+            let close = blood.query.CloseTarget {
+                triple: blood.drive_core.physical_host_target().triple(),
+                exports: ids.clone(),
+                dev_image: false,
+                state: .None,
+                ffi_packages: [],
+                native_callbacks: [],
+            }
+            kreq.parameters.insert(blood.query.close_target_key(), blood_core.packed(close))
+            let kcs = match (try blood.query.QuerySession.inspect(owner.clone(), kreq)) {
+                .Ok(value) => value,
+                .Err(why) => return .Err(gpu_query_refused(why)),
+            }
+            if !kcs.is_clean() {
+                let contexts = query_issue_contexts(mut kcs, sites)
+                if script_source is .Some(source) { script_source_remap_contexts(source, mut contexts) }
+                let rendered = if fmt is .Json {
+                    qv2_json_with_output(mut kcs, 0, kreq, contexts, [], .None, false, .None)
+                } else {
+                    qv2_render_verdict(kcs.result.issues.view_of(), fmt, verb, contexts)
+                }
+                kcs.close()
+                return .Err(.Rendered(rendered))
+            }
+            let link = match (try kcs.selected_link(product)) {
+                .Ok(value) => value,
+                .Err(why) => {
+                    kcs.close()
+                    return .Err(gpu_query_refused(why))
+                }
+            }
+            let prog = match (try kcs.closed_with_link(product, link)) {
+                .Ok(value) => value,
+                .Err(why) => {
+                    kcs.close()
+                    return .Err(gpu_query_refused(why))
+                }
+            }
+            kcs.close()
+            let library = qv2_target_program(prog, .CDylib)
+            let (data, report) = match (try blood.emit.emit_nvptx_cached_cubin(
+                library,
+                blood.emit.NvptxBuildOptions {
+                    kind: .Cubin,
+                    gpu_arch: arch.clone(),
+                    out: "",
+                    symbols: opts.symbols,
+                    opt_flag: opts.opt_flag.clone(),
+                    keep_ptx: opts.keep_ptx,
+                    source_file: matching[0].path.clone(),
+                },
+                opts.cache_dir,
+                if opts.cache_writable && !opts.read_only_store { .ReadWrite } else { .ReadOnly },
+            )) {
+                .Ok(value) => value,
+                .Err(why) => {
+                    let text = blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, pkg.pkg), .Compact)
+                    return .Err(.Refused(text))
+                }
+            }
+            for warning in report.warnings {
+                result.warnings.push(warning.clone())
+            }
+            result.entries.push(blood.emit.GpuImageEntry {
+                pkg: pkg.pkg.clone(),
+                arch: arch.clone(),
+                data,
+            })
+            result.reports.push(report)
+        }
+    }
+    result.record = blood.emit.pack_gpu_images_record(result.entries.view_of())
+    if result.entries.len() != 0 && result.record.len() == 0 {
+        return .Err(.Refused("embedded GPU image table exceeds the BLDGPU01 size limit or contains an invalid package/arch entry"))
+    }
+    .Ok(result)
+}
