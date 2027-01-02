@@ -27,7 +27,8 @@ putting a bound value right after an open `$`/`$tag` dollar-quote prefix, fails 
 leaves an enclosing clause-joiner guard unclosed). So do holes that would merge with an adjacent
 token: `sql.ident` next to the dialect's identifier quote byte or right after a token-start
 `U&`/`u&` prefix on PostgreSQL/DuckDB (which would lex as a Unicode identifier instead of bitwise
-AND), a bound value right after a PostgreSQL identifier byte on PostgreSQL/DuckDB (excluding a
+AND; a closing dollar-quote `$` counts as an identifier byte), a bound value right after a
+PostgreSQL identifier byte on PostgreSQL/DuckDB (excluding a
 standalone `$N`), or a bound value right before an ASCII digit on PostgreSQL/DuckDB (`$12`) or
 SQLite (`?1`). Write `$days * interval '1 day'`, `make_interval(days => $days)`, or `concat(...)`
 instead.
