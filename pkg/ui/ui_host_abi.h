@@ -79,7 +79,7 @@
 #define UI_ALERT_CANCEL   0
 #define UI_ALERT_CONFIRM  1
 // Internal host-to-shell accessibility activation signal (22..25 are reserved for file
-// drag-and-drop). a is 1 when assistive technology is active (or BLOOD_UI_A11Y_EAGER=1),
+// drag-and-drop). a is 1 when assistive technology is active,
 // 0 when inactive; b and mods are 0. Consumed internally by ui.Window, RouteDriver, and
 // ui.ios.route; never forwarded to app input handlers.
 #define UI_EV_A11Y_ACTIVE 26u

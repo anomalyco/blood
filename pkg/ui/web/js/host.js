@@ -355,6 +355,7 @@ export function semantics(
 ) {
   const containers = accessOverlay ? [access, accessOverlay] : [access]
   const nodes = new Map()
+  const lastRects = new WeakMap()
   const pendingMoves = new Map()
   const pendingBlurDrops = new Map()
   const parked = new Set()
@@ -434,6 +435,7 @@ export function semantics(
   }
   const setClass = (name, on) => { for (const c of containers) c.classList.toggle(name, on) }
   const parkNode = b => {
+    lastRects.delete(b)
     b.dataset.offscreen = '1'
     b.style.position = 'fixed'
     b.style.left = '-9999px'
@@ -446,6 +448,7 @@ export function semantics(
     b.style.transform = ''
   }
   const unparkNode = b => {
+    lastRects.delete(b)
     delete b.dataset.offscreen
     b.style.position = ''
     b.style.left = ''
@@ -464,6 +467,7 @@ export function semantics(
     return entry.id
   }
   const dropNode = (id, b) => {
+    lastRects.delete(b)
     parked.delete(id)
     pendingMoves.delete(id)
     clearBlurDrop(b)
@@ -724,12 +728,27 @@ export function semantics(
           unparkNode(b)
         }
         const [x, y, w, h] = c.rect
-        const transform = `translate3d(${x}px,${y}px,0)`
-        const width = `${w}px`
-        const height = `${h}px`
-        if (b.style.transform !== transform) b.style.transform = transform
-        if (b.style.width !== width) b.style.width = width
-        if (b.style.height !== height) b.style.height = height
+        const prevRect = lastRects.get(b)
+        if (!prevRect) {
+          b.style.transform = `translate3d(${x}px,${y}px,0)`
+          b.style.width = `${w}px`
+          b.style.height = `${h}px`
+          lastRects.set(b, [x, y, w, h])
+        } else {
+          if (!Object.is(prevRect[0], x) || !Object.is(prevRect[1], y)) {
+            b.style.transform = `translate3d(${x}px,${y}px,0)`
+            prevRect[0] = x
+            prevRect[1] = y
+          }
+          if (!Object.is(prevRect[2], w)) {
+            b.style.width = `${w}px`
+            prevRect[2] = w
+          }
+          if (!Object.is(prevRect[3], h)) {
+            b.style.height = `${h}px`
+            prevRect[3] = h
+          }
+        }
         const disabled = !!(c.flags & A11Y_FLAG.disabled)
         if (b.disabled !== disabled) b.disabled = disabled
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)

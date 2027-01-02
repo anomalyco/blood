@@ -221,8 +221,6 @@ typedef struct MacShell {
     atomic_bool        a11y_active;
     // Guarded by s->mu: latched when UI_EV_A11Y_ACTIVE cannot fit in a full inbox.
     bool               a11y_active_pending;
-    // NSWorkspace notification observer token (cleared in detach_appkit).
-    id                 a11y_ws_observer;
     UiImeCursor        ime_cursor;
     UiImeBuf           ime_preedit;
     uint32_t           ime_preedit_sel_start;
@@ -1281,18 +1279,12 @@ static NSCursor *ns_cursor_for(uint32_t kind) {
     }
 }
 
-static bool mac_a11y_eager_env(void) {
-    const char *v = getenv("BLOOD_UI_A11Y_EAGER");
-    return v && v[0] == '1' && v[1] == '\0';
-}
-
 static bool mac_a11y_at_running(void) {
-    if (mac_a11y_eager_env()) return true;
     NSWorkspace *ws = [NSWorkspace sharedWorkspace];
     return ws.isVoiceOverEnabled || ws.isSwitchControlEnabled;
 }
 
-// Latches accessibility active on first AX query or AT-on notification. Releases the shell borrow
+// Latches accessibility active on first AX query. Releases the shell borrow
 // and holds neither a11y_mu nor s->mu before invoking tl_live_poll.fn so blood_ui_a11y_update can
 // re-enter cleanly; falls back to the inbox (with a11y_active_pending retry latch) otherwise.
 static void mac_request_a11y_active(uint64_t handle) {
@@ -2834,10 +2826,6 @@ static void detach_appkit(MacShell *s) {
             [dl invalidate];
         }
     }
-    if (s->a11y_ws_observer) {
-        [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:s->a11y_ws_observer];
-        s->a11y_ws_observer = nil;
-    }
     pthread_mutex_lock(&s->a11y_mu);
     if (s->a11y) ui_mac_a11y_detach(s->a11y);
     pthread_mutex_unlock(&s->a11y_mu);
@@ -3298,12 +3286,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             }
             s->metal_trace = ui_metal_trace_enabled(s->metal);
             s->a11y = ui_mac_a11y_create(NULL, on_a11y_action, s);
-            if (mac_a11y_eager_env()) {
-                atomic_store_explicit(&s->a11y_active, true, memory_order_release);
-                pthread_mutex_lock(&s->mu);
-                (void)mac_enqueue_a11y_active_locked(s);
-                pthread_mutex_unlock(&s->mu);
-            }
             ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
             return handle;
         }
@@ -3453,16 +3435,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             pthread_mutex_lock(&s->mu);
             (void)mac_enqueue_a11y_active_locked(s);
             pthread_mutex_unlock(&s->mu);
-        } else {
-            uint64_t obs_handle = handle;
-            s->a11y_ws_observer = [[NSWorkspace sharedWorkspace].notificationCenter
-                addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
-                            object:nil
-                             queue:[NSOperationQueue mainQueue]
-                        usingBlock:^(NSNotification *note) {
-                            (void)note;
-                            if (mac_a11y_at_running()) mac_request_a11y_active(obs_handle);
-                        }];
         }
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
@@ -5447,8 +5419,11 @@ uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t tex
     BORROW_SHELL(s, host);
     if (!s || !text || text_len == 0u) return 0u;
     pthread_mutex_lock(&s->a11y_mu);
+    bool prev_in_a11y = tl_in_a11y_update;
+    tl_in_a11y_update = true;
     UiMacA11y *a = s->a11y;
     uint64_t ok = (a && ui_mac_a11y_announce(a, text, text_len, polite != 0uLL)) ? 1u : 0u;
+    tl_in_a11y_update = prev_in_a11y;
     pthread_mutex_unlock(&s->a11y_mu);
     return ok;
 }

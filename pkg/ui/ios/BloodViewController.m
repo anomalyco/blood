@@ -22,8 +22,6 @@ enum { Select = 256 };
 enum { ResizeKeepTouch = 1u << 24, ResizeA11yLazy = 1u << 25 };
 
 static BOOL bloodIosAtActive(void) {
-    const char *eager = getenv("BLOOD_UI_A11Y_EAGER");
-    if (eager && eager[0] == '1' && eager[1] == '\0') return YES;
 #if TARGET_OS_IPHONE
     if (UIAccessibilityIsVoiceOverRunning() ||
         UIAccessibilityIsSwitchControlRunning() ||
@@ -1343,9 +1341,8 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
     uint32_t mods = _finger ? ResizeKeepTouch : 0;
     if (!_sentA11yInit && !_a11yActive) mods |= ResizeA11yLazy;
-    if ([self send:Resize mods:mods a:fixed(size.width) b:fixed(size.height) text:nil]) {
-        _sentA11yInit = YES;
-    } else if (!_suspended && _callbacks.event && !lastTrapCode(&_callbacks)) {
+    if (![self send:Resize mods:mods a:fixed(size.width) b:fixed(size.height) text:nil] &&
+        !_suspended && _callbacks.event && !lastTrapCode(&_callbacks)) {
         _retry = YES;
     }
     _flushingResize = wasFlushing;
@@ -1483,9 +1480,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     if (_retry) {
         uint32_t mods = _finger ? ResizeKeepTouch : 0;
         if (!_sentA11yInit && !_a11yActive) mods |= ResizeA11yLazy;
-        if ([self send:Resize mods:mods a:fixed(_size.width) b:fixed(_size.height) text:nil]) {
-            _sentA11yInit = YES;
-        } else {
+        if (![self send:Resize mods:mods a:fixed(_size.width) b:fixed(_size.height) text:nil]) {
             [self updateLinkPaused];
         }
         return;
@@ -1615,7 +1610,11 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     NSNumber *key = @(handle);
     NSMapTable<NSNumber *, BloodSurface *> *active = activeSurfaces();
     if ([active objectForKey:key]) return NO;
-    if (kind == Resize) _retry = NO;
+    BOOL prevSentA11yInit = _sentA11yInit;
+    if (kind == Resize) {
+        _retry = NO;
+        _sentA11yInit = YES;
+    }
     _inFlight = YES;
     [active setObject:self forKey:key];
     uint32_t requests = _callbacks.event(handle, kind, mods, a, b, nowNs,
@@ -1629,6 +1628,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         NSLog(@"Blood frame failed: %s", lastTrapMsg(&_callbacks));
         [self clearActiveTextInputResponder];
         [self clearFling];
+        _sentA11yInit = prevSentA11yInit;
         _pendingResize = NO;
         _pendingEnv = NO;
         _pendingInsets = NO;

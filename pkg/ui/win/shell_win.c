@@ -662,7 +662,7 @@ typedef struct WinShell {
     bool              quit_pending;
     uint32_t          quit_pending_mods;
     uint64_t          quit_pending_ns;
-    // Guarded by s->mu: latched once AT is detected, BLOOD_UI_A11Y_EAGER=1, or WM_GETOBJECT runs.
+    // Guarded by s->mu: latched once AT is detected or WM_GETOBJECT runs.
     bool              a11y_active;
     bool              a11y_active_pending;
     bool              queued_resize_synthetic;
@@ -1941,14 +1941,7 @@ static void dispatch_live_resize(WinShell *s, HostEvent ev) {
     (void)push_event_shell(s, ev);
 }
 
-static bool win_a11y_eager_env(void) {
-    wchar_t buf[4];
-    DWORD n = GetEnvironmentVariableW(L"BLOOD_UI_A11Y_EAGER", buf, 4u);
-    return n == 1u && buf[0] == L'1';
-}
-
 static bool win_a11y_at_running(bool headless) {
-    if (win_a11y_eager_env()) return true;
     if (headless) return false;
     BOOL sr = FALSE;
     return SystemParametersInfoW(SPI_GETSCREENREADER, 0u, &sr, 0u) && sr;
@@ -3984,8 +3977,10 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     pub_s->self_handle = handle;
     if (win_a11y_at_running(pub_s->headless)) {
         AcquireSRWLockExclusive(&pub_s->mu);
-        pub_s->a11y_active = true;
-        win_enqueue_a11y_active_locked(pub_s);
+        if (!pub_s->a11y_active) {
+            pub_s->a11y_active = true;
+            win_enqueue_a11y_active_locked(pub_s);
+        }
         ReleaseSRWLockExclusive(&pub_s->mu);
     }
 
@@ -4371,7 +4366,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
     if (s->headless) {
         AcquireSRWLockExclusive(&s->mu);
         bool custom = s->custom_headless;
-        bool empty = (s->head == s->tail) && !s->quit_pending;
+        bool empty = (s->head == s->tail) && !s->quit_pending && !s->a11y_active_pending;
         bool explicit_wake = s->wake_signaled;
         s->wake_signaled = false;
         if (empty && !explicit_wake && s->wake_event) (void)ResetEvent(s->wake_event);
@@ -4407,7 +4402,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
 
     uint64_t now = mono_ns();
     AcquireSRWLockExclusive(&s->mu);
-    bool empty = (s->head == s->tail) && !s->quit_pending;
+    bool empty = (s->head == s->tail) && !s->quit_pending && !s->a11y_active_pending;
     bool explicit_wake = s->wake_signaled;
     s->wake_signaled = false;
     if (empty && !explicit_wake && s->wake_event) (void)ResetEvent(s->wake_event);

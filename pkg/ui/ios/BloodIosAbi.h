@@ -31,6 +31,7 @@ enum {
 // Range table (disjoint across core, iOS, and Android):
 //   1..=21    core HostEvent kinds (alerts use core UI_EV_ALERT = 21)
 //   22..=25   reserved for file-drop events
+//   26        internal core UI_EV_A11Y_ACTIVE (host-to-shell, not forwarded)
 //   256..=272 existing iOS / Android mobile events (shared only on exact match)
 //   273..=319 reserved for shared mobile events
 //   320..=383 iOS-only events
