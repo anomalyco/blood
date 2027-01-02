@@ -1,0 +1,1122 @@
+/// Structural `Value`/`Object` classification, `is_plain`, and `Api` snapshot diffing.
+/// Every traversal is cycle-safe, bounded, and indexed with `std.BTreeMap`/`std.BTreeSet`.
+namespace abi
+
+/// Host-boundary role of a type: copied/packed `Value` or handle-backed `Object`.
+@derive(Copy, std.Json, Eq, Ord, Hash, Show)
+pub enum Role { Value, Object }
+
+/// Compatibility class of a single `Change`.
+@derive(Copy, std.Json, Eq, Ord, Hash, Show)
+pub enum Change.Kind { Breaking, Additive, WireOnly, DocOnly }
+
+/// Structured cause of a `Change`.
+@derive(std.Json, Eq, Ord)
+pub enum Change.Reason {
+    Added
+    Removed
+    KindChanged
+    RoleFlipped { before: Role, after: Role }
+    SignatureChanged
+    GenericChanged
+    DefaultChanged
+    FieldAdded
+    FieldRemoved
+    FieldChanged
+    FieldReordered
+    VariantAdded
+    VariantRemoved
+    VariantChanged
+    VariantReordered
+    ReprChanged
+    PropertyDropped { name: str }
+    PropertyAdded { name: str }
+    FailsChanged
+    NeedsChanged
+    CapsChanged
+    LinkageChanged
+    TargetGuardChanged
+    ConstChanged
+    ContractChanged
+    LayoutChanged { triple: str }
+    TargetAdded { triple: str }
+    TargetRemoved { triple: str }
+    DocChanged
+}
+
+/// One difference found between two `Api` snapshots.
+@derive(std.Json, Eq)
+pub struct Change {
+    pub kind: Change.Kind
+    pub path: str
+    pub reason: Change.Reason
+    pub message: str
+}
+
+/// Deterministic comparison result between two validated `Api` snapshots.
+/// `ok` is `true` iff `breaking == 0`.
+@derive(std.Json, Eq)
+pub struct Diff {
+    pub schema_version: u32 = 1
+    pub ok: bool
+    pub breaking: u64
+    pub additive: u64
+    pub wire_only: u64
+    pub doc_only: u64
+    pub changes: Vec<Change>
+}
+
+priv const MAX_TYPE_STEPS: u64 = 8192
+priv const MAX_FORMAT_DEPTH: u64 = 64
+priv const MAX_FORMAT_NODES: u64 = 512
+
+@derive(Copy)
+priv struct PlainFrame { priv ty: u32, priv exit: bool }
+
+@derive(Copy)
+priv enum Polarity { Positive, Restrictive }
+
+priv fn is_value_props(p: Type.Properties) -> bool {
+    !p.has_hidden_fields && p.discard && !p.interior_mut && p.portable && !p.contains_secret
+}
+
+/// Classifies `ty` as `Role.Value` or `Role.Object`, returning `.None` if `ty` (or a reachable
+/// child on an unvalidated snapshot) is out of bounds. Cycle-safe and iterative.
+/// Independent of `has_mut_methods`; `Opaque`, `Closure`, `FnPtr`, `View`, `Mut`, `RawPtr`,
+/// `CFn`, and `CStr` always classify as `Object`.
+pub fn classify(api: Api, ty: u32) -> Option<Role> {
+    if ty.to_u64() >= api.types.len() { return .None }
+    let visited = std.BTreeSet.new<u32>()
+    let work: Vec<u32> = [ty]
+    while !work.is_empty() {
+        let cur = work.pop() ?? 0u32
+        if !visited.insert(cur) { continue }
+        let idx = cur.to_u64()
+        if idx >= api.types.len() { return .None }
+        let t = api.types[idx]
+        if !is_value_props(t.properties) { return .Some(.Object) }
+        match t.shape {
+            .Unit | .Never | .Bool | .Scalar | .Str | .Duration | .Param | .CInt => {}
+            .Opaque | .Closure | .FnPtr | .View | .Mut | .RawPtr | .CFn | .CStr => return .Some(.Object)
+            .Slice { element } | .Buf { element } | .Array { element, .. } | .Vec { element }
+            | .Box { element } | .Option { element } | .Set { element } => work.push(element)
+            .Simd { lane, .. } => work.push(lane)
+            .Result { ok, error } => {
+                work.push(ok)
+                work.push(error)
+            }
+            .Tuple { items } => { for x in items { work.push(x) } }
+            .Map { key, value, .. } => {
+                work.push(key)
+                work.push(value)
+            }
+            .Record { fields } => { for f in fields { work.push(f.ty) } }
+            .Sum { variants } => {
+                for v in variants {
+                    for f in v.fields { work.push(f.ty) }
+                }
+            }
+            .Refined { base, .. } => work.push(base)
+        }
+    }
+    .Some(.Value)
+}
+
+/// Whether `ty` is eligible for zero-copy plain-byte slice loans: a `Value` numeric `Scalar`,
+/// a non-bool `Simd` over a `Scalar`, or a `@repr(C, nopad)` `Value` `Record` of plain fields
+/// with `all_bits_valid == true`. When `api.targets` is non-empty, every target must carry a
+/// `Layout` for each such record with `padding_free == true` (a missing layout fails closed to
+/// `false`). When `api.targets` is empty, `Repr.CNopad` and `all_bits_valid` suffice without
+/// per-target layout entries. Returns `false` on out-of-bounds indices or cycles.
+pub fn is_plain(api: Api, ty: u32) -> bool {
+    if ty.to_u64() >= api.types.len() { return false }
+    let active = std.BTreeSet.new<u32>()
+    let done = std.BTreeSet.new<u32>()
+    let stack: Vec<PlainFrame> = [PlainFrame { ty, exit: false }]
+    while !stack.is_empty() {
+        let frame = stack.pop() ?? PlainFrame { ty: 0, exit: true }
+        if frame.exit {
+            let _ = active.remove(frame.ty)
+            let _ = done.insert(frame.ty)
+            continue
+        }
+        if active.contains(frame.ty) { return false }
+        if done.contains(frame.ty) { continue }
+        let idx = frame.ty.to_u64()
+        if idx >= api.types.len() { return false }
+        let t = api.types[idx]
+        if !is_value_props(t.properties) { return false }
+        match t.shape {
+            .Scalar => { let _ = done.insert(frame.ty) }
+            .Simd { lane, .. } => {
+                let li = lane.to_u64()
+                if li >= api.types.len() { return false }
+                let lt = api.types[li]
+                if !(lt.shape is .Scalar) || !is_value_props(lt.properties) { return false }
+                let _ = done.insert(frame.ty)
+            }
+            .Record { fields } => {
+                if !(t.repr is .CNopad) || !t.properties.all_bits_valid { return false }
+                if !all_targets_padding_free(api, frame.ty) { return false }
+                let _ = active.insert(frame.ty)
+                stack.push(PlainFrame { ty: frame.ty, exit: true })
+                for f in fields {
+                    stack.push(PlainFrame { ty: f.ty, exit: false })
+                }
+            }
+            .Unit | .Never | .Bool | .Str | .Duration | .Param | .Slice | .Buf | .Array
+            | .Vec | .Box | .View | .Mut | .Option | .Result | .Tuple | .Map | .Set
+            | .Sum | .Refined | .Closure | .FnPtr | .RawPtr | .CFn | .CStr | .CInt | .Opaque => return false
+        }
+    }
+    true
+}
+
+priv fn all_targets_padding_free(api: Api, ty: u32) -> bool {
+    for tf in api.targets {
+        let found = for lay in tf.layouts {
+            if lay.ty == ty {
+                if !lay.padding_free { return false }
+                break true
+            }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+/// Validates and structurally compares `before` against `after`.
+/// Ignores `Origin.{source, digest}`, `compiler_format`, `compiler_version`, `inputs`, and `omitted`.
+/// Nominal types match by declaration path and type arguments, so re-numbered arenas compare equal.
+pub fn compare(before: Api, after: Api) -> Diff fails { Error } {
+    before.validate()?
+    after.validate()?
+    let changes: Vec<Change> = []
+
+    compare_caps_and_packages(before, after, mut changes)
+    compare_roots(before, after, mut changes)
+    compare_targets(before, after, mut changes)
+
+    changes.sort_by { a, b =>
+        let c1 = std.Ord.cmp(a.kind, b.kind)
+        if !(c1 is .Equal) { return c1 }
+        let c2 = std.text.cmp(a.path, b.path)
+        if !(c2 is .Equal) { return c2 }
+        let c3 = std.Ord.cmp(a.reason, b.reason)
+        if !(c3 is .Equal) { return c3 }
+        std.text.cmp(a.message, b.message)
+    }
+
+    let breaking: u64 = 0
+    let additive: u64 = 0
+    let wire_only: u64 = 0
+    let doc_only: u64 = 0
+    for ch in changes {
+        match ch.kind {
+            .Breaking => breaking += 1
+            .Additive => additive += 1
+            .WireOnly => wire_only += 1
+            .DocOnly => doc_only += 1
+        }
+    }
+    Diff { schema_version: SCHEMA_VERSION, ok: breaking == 0, breaking, additive, wire_only, doc_only, changes }
+}
+
+priv fn emit(mut out: Vec<Change>, kind: Change.Kind, path: str, move reason: Change.Reason, move message: str) {
+    out.push(Change { kind, path: path.clone(), reason, message })
+}
+
+priv fn decl_path(d: Decl) -> str { std.text.join(d.path, ".") }
+
+priv fn str_set(items: [str]) -> std.BTreeSet<str> {
+    let s = std.BTreeSet.new<str>()
+    for x in items { let _ = s.insert(x.clone()) }
+    s
+}
+
+priv fn decl_path_set(api: Api, ids: [u32]) -> std.BTreeSet<str> {
+    let s = std.BTreeSet.new<str>()
+    for id in ids { let _ = s.insert(decl_path(api.decls[id.to_u64()])) }
+    s
+}
+
+priv fn type_key_set(api: Api, ids: [u32]) -> std.BTreeSet<str> {
+    let s = std.BTreeSet.new<str>()
+    for id in ids { let _ = s.insert(format_type(api, id)) }
+    s
+}
+
+priv fn compare_str_sets(
+    a: std.BTreeSet<str>, b: std.BTreeSet<str>,
+    path: str, reason: Change.Reason, label: str,
+    add_kind: Change.Kind, remove_kind: Change.Kind,
+    mut out: Vec<Change>,
+) {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for x in b.to_vec_cloned() { if !a.contains(x) { added.push(x.clone()) } }
+    for x in a.to_vec_cloned() { if !b.contains(x) { removed.push(x.clone()) } }
+    if !added.is_empty() {
+        emit(mut out, add_kind, path, reason.clone(), "$label added: ${std.text.join(added, ", ")}")
+    }
+    if !removed.is_empty() {
+        emit(mut out, remove_kind, path, reason.clone(), "$label removed: ${std.text.join(removed, ", ")}")
+    }
+}
+
+priv fn compare_flag(
+    a: bool, b: bool, path: str, name: str, polarity: Polarity, mut out: Vec<Change>,
+) {
+    if a == b { return }
+    if b {
+        let kind: Change.Kind = match polarity { .Positive => .Additive, .Restrictive => .Breaking }
+        emit(mut out, kind, path, .PropertyAdded { name: name.clone() }, "property '$name' enabled")
+    } else {
+        let kind: Change.Kind = match polarity { .Positive => .Breaking, .Restrictive => .Additive }
+        emit(mut out, kind, path, .PropertyDropped { name: name.clone() }, "property '$name' dropped")
+    }
+}
+
+priv fn compare_target_os(a: [str], b: [str], path: str, mut out: Vec<Change>) {
+    let sa = str_set(a)
+    let sb = str_set(b)
+    let va = sa.to_vec_cloned()
+    let vb = sb.to_vec_cloned()
+    if va == vb { return }
+    if va.is_empty() {
+        emit(mut out, .Breaking, path, .TargetGuardChanged, "target_os narrowed from all to [${std.text.join(vb, ", ")}]")
+        return
+    }
+    if vb.is_empty() {
+        emit(mut out, .Additive, path, .TargetGuardChanged, "target_os widened from [${std.text.join(va, ", ")}] to all")
+        return
+    }
+    let dropped = for os in va {
+        if !sb.contains(os) { break true }
+    } else { false }
+    let kind: Change.Kind = if dropped { .Breaking } else { .Additive }
+    emit(mut out, kind, path, .TargetGuardChanged, "target_os changed from [${std.text.join(va, ", ")}] to [${std.text.join(vb, ", ")}]")
+}
+
+priv fn compare_caps_and_packages(before: Api, after: Api, mut out: Vec<Change>) {
+    compare_str_sets(
+        str_set(before.caps_closure), str_set(after.caps_closure),
+        "<api>", .CapsChanged, "caps_closure", .Breaking, .Additive, mut out,
+    )
+    let pa = std.BTreeMap.new<str, u64>()
+    let pb = std.BTreeMap.new<str, u64>()
+    for i in 0..before.packages.len() { pa.insert(before.packages[i].name.clone(), i) }
+    for i in 0..after.packages.len() { pb.insert(after.packages[i].name.clone(), i) }
+    for name in pb.keys_cloned() {
+        let bi = pb.get_cloned(name) ?? 0
+        let pkg_b = after.packages[bi]
+        let label = "package:$name"
+        if pa.get_cloned(name) is .Some(ai) {
+            let pkg_a = before.packages[ai]
+            compare_str_sets(str_set(pkg_a.caps), str_set(pkg_b.caps), label, .CapsChanged, "caps", .Breaking, .Additive, mut out)
+            if pkg_a.allow_ffi != pkg_b.allow_ffi {
+                let kind: Change.Kind = if pkg_b.allow_ffi { .Breaking } else { .Additive }
+                emit(mut out, kind, label, .CapsChanged, "allow_ffi changed from ${pkg_a.allow_ffi} to ${pkg_b.allow_ffi}")
+            }
+        } else if !pkg_b.caps.is_empty() || pkg_b.allow_ffi {
+            emit(mut out, .Breaking, label, .CapsChanged, "new package declares capabilities or allow_ffi")
+        }
+    }
+}
+
+priv fn root_base_key(api: Api, d: Decl) -> str {
+    if d.body is .Impl { value } {
+        return format_impl_key(api, d, value)
+    }
+    decl_path(d)
+}
+
+priv fn bump_count(mut counts: std.BTreeMap<str, u64>, move key: str) {
+    let prev = counts.get_cloned(key) ?? 0
+    counts.insert(key, prev + 1)
+}
+
+priv fn insert_os_keyed(
+    mut map: std.BTreeMap<str, u64>,
+    mut next_suffix: std.BTreeMap<str, u64>,
+    move base: str,
+    target_os: [str],
+    counts_a: std.BTreeMap<str, u64>,
+    counts_b: std.BTreeMap<str, u64>,
+    value: u64,
+) {
+    let dup = (counts_a.get_cloned(base) ?? 0) > 1 || (counts_b.get_cloned(base) ?? 0) > 1
+    let key = if dup {
+        let os = str_set(target_os).to_vec_cloned()
+        let os_text = if os.is_empty() { "*" } else { std.text.join(os, ",") }
+        "$base@os=$os_text"
+    } else {
+        base
+    }
+    if map.contains(key) {
+        let n = next_suffix.get_cloned(key) ?? 2
+        let cand = "$key#$n"
+        while map.contains(cand) {
+            n += 1
+            cand = "$key#$n"
+        }
+        next_suffix.insert(key, n + 1)
+        map.insert(cand, value)
+    } else {
+        map.insert(key, value)
+    }
+}
+
+priv fn index_roots(
+    api: Api, counts_a: std.BTreeMap<str, u64>, counts_b: std.BTreeMap<str, u64>,
+) -> std.BTreeMap<str, u64> {
+    let map = std.BTreeMap.new<str, u64>()
+    let next_suffix = std.BTreeMap.new<str, u64>()
+    for r in api.roots {
+        let idx = r.to_u64()
+        let d = api.decls[idx]
+        insert_os_keyed(mut map, mut next_suffix, root_base_key(api, d), d.target_os, counts_a, counts_b, idx)
+    }
+    map
+}
+
+priv fn compare_roots(before: Api, after: Api, mut out: Vec<Change>) {
+    let counts_a = std.BTreeMap.new<str, u64>()
+    let counts_b = std.BTreeMap.new<str, u64>()
+    for r in before.roots { bump_count(mut counts_a, root_base_key(before, before.decls[r.to_u64()])) }
+    for r in after.roots { bump_count(mut counts_b, root_base_key(after, after.decls[r.to_u64()])) }
+    let ma = index_roots(before, counts_a, counts_b)
+    let mb = index_roots(after, counts_a, counts_b)
+
+    for key in ma.keys_cloned() {
+        let ai = ma.get_cloned(key) ?? 0
+        if mb.get_cloned(key) is .Some(bi) {
+            compare_decl(before, before.decls[ai], after, after.decls[bi], key, mut out)
+        } else {
+            emit(mut out, .Breaking, key, .Removed, "declaration removed")
+        }
+    }
+    for key in mb.keys_cloned() {
+        if !ma.contains(key) {
+            emit(mut out, .Additive, key, .Added, "declaration added")
+        }
+    }
+}
+
+priv fn compare_decl(before: Api, da: Decl, after: Api, db: Decl, path: str, mut out: Vec<Change>) {
+    if da.docs != db.docs {
+        emit(mut out, .DocOnly, path, .DocChanged, "documentation changed")
+    }
+    compare_target_os(da.target_os, db.target_os, path, mut out)
+    if !(da.body is .Impl && db.body is .Impl) {
+        compare_type_params(before, da.type_params, after, db.type_params, path, mut out)
+    }
+    match da.body {
+        .Function { value: fa } => {
+            if db.body is .Function { value: fb } { compare_function(before, fa, after, fb, path, mut out) }
+            else { emit(mut out, .Breaking, path, .KindChanged, "declaration kind changed") }
+        }
+        .Const { value: ca } => {
+            if db.body is .Const { value: cb } { compare_const(before, ca, after, cb, path, mut out) }
+            else { emit(mut out, .Breaking, path, .KindChanged, "declaration kind changed") }
+        }
+        .Type { ty: ta } => {
+            if db.body is .Type { ty: tb } { compare_type_decl(before, ta, after, tb, path, mut out) }
+            else { emit(mut out, .Breaking, path, .KindChanged, "declaration kind changed") }
+        }
+        .Service { value: sa } => {
+            if db.body is .Service { value: sb } { compare_service(before, sa, after, sb, path, mut out) }
+            else { emit(mut out, .Breaking, path, .KindChanged, "declaration kind changed") }
+        }
+        .Layer { value: la } => {
+            if db.body is .Layer { value: lb } { compare_layer(before, la, after, lb, path, mut out) }
+            else { emit(mut out, .Breaking, path, .KindChanged, "declaration kind changed") }
+        }
+        .Trait { value: ta } => {
+            if db.body is .Trait { value: tb } {
+                compare_flag(ta.sealed, tb.sealed, path, "sealed", .Restrictive, mut out)
+                compare_ops(before, ta.ops, after, tb.ops, path, ta.sealed && tb.sealed, mut out)
+            } else {
+                emit(mut out, .Breaking, path, .KindChanged, "declaration kind changed")
+            }
+        }
+        .Impl => {
+            if !(db.body is .Impl) {
+                emit(mut out, .Breaking, path, .KindChanged, "declaration kind changed")
+            }
+        }
+    }
+}
+
+priv fn bound_set(api: Api, bounds: [TraitBound]) -> std.BTreeSet<str> {
+    let s = std.BTreeSet.new<str>()
+    for b in bounds {
+        let text = decl_path(api.decls[b.target.to_u64()])
+        if !b.args.is_empty() {
+            let parts: Vec<str> = []
+            for a in b.args { parts.push(format_type(api, a)) }
+            text.push("<${std.text.join(parts, ", ")}>")
+        }
+        let _ = s.insert(text)
+    }
+    s
+}
+
+priv fn compare_type_params(
+    before: Api, a: [TypeParam], after: Api, b: [TypeParam], path: str, mut out: Vec<Change>,
+) {
+    if a.len() > b.len() {
+        emit(mut out, .Breaking, path, .GenericChanged, "type parameter count decreased from ${a.len()} to ${b.len()}")
+    } else if b.len() > a.len() {
+        let all_defaulted = true
+        for i in a.len()..b.len() { if b[i].default.is_none() { all_defaulted = false } }
+        let kind: Change.Kind = if all_defaulted { .Additive } else { .Breaking }
+        emit(mut out, kind, path, .GenericChanged, "type parameter count increased from ${a.len()} to ${b.len()}")
+    }
+    let shared = std.num.min(a.len(), b.len())
+    for i in 0..shared {
+        let pa = a[i]
+        let pb = b[i]
+        compare_str_sets(bound_set(before, pa.bounds), bound_set(after, pb.bounds), path, .GenericChanged, "type param #$i bounds", .Breaking, .Additive, mut out)
+        if pa.allows_linear != pb.allows_linear {
+            let kind: Change.Kind = if pb.allows_linear { .Additive } else { .Breaking }
+            emit(mut out, kind, path, .GenericChanged, "type param #$i allows_linear changed")
+        }
+        match pa.default {
+            .None => if pb.default is .Some {
+                emit(mut out, .Additive, path, .GenericChanged, "type param #$i gained a default")
+            }
+            .Some(da) => match pb.default {
+                .None => emit(mut out, .Breaking, path, .GenericChanged, "type param #$i default removed")
+                .Some(db) => if !types_equal(before, da, after, db) {
+                    emit(mut out, .Breaking, path, .GenericChanged, "type param #$i default changed")
+                }
+            }
+        }
+    }
+}
+
+priv fn compare_params(before: Api, a: [Param], after: Api, b: [Param], path: str, mut out: Vec<Change>) {
+    if a.len() != b.len() {
+        emit(mut out, .Breaking, path, .SignatureChanged, "parameter count changed from ${a.len()} to ${b.len()}")
+        return
+    }
+    for i in 0..a.len() {
+        let pa = a[i]
+        let pb = b[i]
+        if pa.name != pb.name {
+            emit(mut out, .Breaking, path, .SignatureChanged, "parameter #$i renamed from '${pa.name}' to '${pb.name}'")
+        }
+        if pa.pass != pb.pass || !types_equal(before, pa.ty, after, pb.ty) {
+            emit(mut out, .Breaking, path, .SignatureChanged, "parameter #$i type or passing mode changed")
+        }
+        if pa.default != pb.default {
+            let kind: Change.Kind = if pa.default is .None && pb.default is .Some { .Additive } else { .Breaking }
+            emit(mut out, kind, path, .DefaultChanged, "parameter #$i default changed")
+        }
+    }
+}
+
+priv fn compare_lenders(a: [u32], b: [u32], path: str, mut out: Vec<Change>) {
+    let sa = std.BTreeSet.new<u32>()
+    let sb = std.BTreeSet.new<u32>()
+    for x in a { let _ = sa.insert(x) }
+    for x in b { let _ = sb.insert(x) }
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for x in sb.to_vec_cloned() { if !sa.contains(x) { added.push("$x") } }
+    for x in sa.to_vec_cloned() { if !sb.contains(x) { removed.push("$x") } }
+    if !added.is_empty() {
+        emit(mut out, .Breaking, path, .SignatureChanged, "return lenders added: ${std.text.join(added, ", ")}")
+    }
+    if !removed.is_empty() {
+        emit(mut out, .Additive, path, .SignatureChanged, "return lenders removed: ${std.text.join(removed, ", ")}")
+    }
+}
+
+priv fn compare_function(before: Api, a: Function, after: Api, b: Function, path: str, mut out: Vec<Change>) {
+    compare_params(before, a.params, after, b.params, path, mut out)
+    if !types_equal(before, a.result, after, b.result) {
+        emit(mut out, .Breaking, path, .SignatureChanged, "return type changed")
+    }
+    compare_lenders(a.lenders, b.lenders, path, mut out)
+    if a.forwards_fails != b.forwards_fails {
+        emit(mut out, .Breaking, path, .SignatureChanged, "forwards_fails changed")
+    }
+    compare_str_sets(decl_path_set(before, a.needs), decl_path_set(after, b.needs), path, .NeedsChanged, "needs", .Breaking, .Additive, mut out)
+    compare_str_sets(type_key_set(before, a.fails), type_key_set(after, b.fails), path, .FailsChanged, "fails", .Breaking, .Additive, mut out)
+    compare_str_sets(str_set(a.preconditions), str_set(b.preconditions), path, .ContractChanged, "preconditions", .Breaking, .Additive, mut out)
+    compare_str_sets(str_set(a.postconditions), str_set(b.postconditions), path, .ContractChanged, "postconditions", .Additive, .Breaking, mut out)
+    if a.linkage != b.linkage {
+        emit(mut out, .Breaking, path, .LinkageChanged, "linkage changed")
+    }
+    if a.signal_safe != b.signal_safe {
+        let kind: Change.Kind = if b.signal_safe { .Additive } else { .Breaking }
+        emit(mut out, kind, path, .LinkageChanged, "signal_safe changed from ${a.signal_safe} to ${b.signal_safe}")
+    }
+}
+
+priv fn compare_const(before: Api, a: Const, after: Api, b: Const, path: str, mut out: Vec<Change>) {
+    if !types_equal(before, a.ty, after, b.ty) {
+        emit(mut out, .Breaking, path, .ConstChanged, "constant type changed")
+    }
+    let value_changed = match (a.value, b.value) {
+        (.Some(va), .Some(vb)) => va != vb
+        (.None, .None) => a.value_digest != b.value_digest
+        (.Some, .None) | (.None, .Some) => true
+    }
+    if value_changed {
+        emit(mut out, .Breaking, path, .ConstChanged, "constant value changed")
+    }
+    if a.export_name != b.export_name {
+        let kind: Change.Kind = if a.export_name.is_none() && b.export_name.is_some() { .Additive } else { .Breaking }
+        emit(mut out, kind, path, .LinkageChanged, "constant export_name changed")
+    }
+}
+
+priv fn compare_service(before: Api, a: Service, after: Api, b: Service, path: str, mut out: Vec<Change>) {
+    compare_flag(a.shareable, b.shareable, path, "shareable", .Positive, mut out)
+    compare_flag(a.sealed, b.sealed, path, "sealed", .Restrictive, mut out)
+    if a.foreign != b.foreign {
+        emit(mut out, .Breaking, path, .LinkageChanged, "service foreign flag changed")
+    }
+    if a.host_cap != b.host_cap {
+        let kind: Change.Kind = if a.host_cap.is_some() && b.host_cap.is_none() { .Additive } else { .Breaking }
+        emit(mut out, kind, path, .CapsChanged, "service host_cap changed")
+    }
+    let dla: Option<str> = if a.default_layer is .Some(id) { .Some(decl_path(before.decls[id.to_u64()])) } else { .None }
+    let dlb: Option<str> = if b.default_layer is .Some(id) { .Some(decl_path(after.decls[id.to_u64()])) } else { .None }
+    if dla != dlb {
+        let kind: Change.Kind = if dla.is_none() && dlb.is_some() { .Additive } else { .Breaking }
+        emit(mut out, kind, path, .DefaultChanged, "service default_layer changed")
+    }
+    compare_ops(before, a.ops, after, b.ops, path, a.sealed && b.sealed, mut out)
+}
+
+priv fn compare_layer(before: Api, a: Layer, after: Api, b: Layer, path: str, mut out: Vec<Change>) {
+    compare_str_sets(decl_path_set(before, a.provides), decl_path_set(after, b.provides), path, .SignatureChanged, "provides", .Additive, .Breaking, mut out)
+    compare_str_sets(decl_path_set(before, a.needs), decl_path_set(after, b.needs), path, .NeedsChanged, "needs", .Breaking, .Additive, mut out)
+    compare_params(before, a.params, after, b.params, path, mut out)
+    compare_str_sets(type_key_set(before, a.fails), type_key_set(after, b.fails), path, .FailsChanged, "fails", .Breaking, .Additive, mut out)
+    compare_str_sets(str_set(a.ambient_caps), str_set(b.ambient_caps), path, .CapsChanged, "ambient_caps", .Breaking, .Additive, mut out)
+}
+
+priv fn index_ops(
+    ops: [Operation], counts_a: std.BTreeMap<str, u64>, counts_b: std.BTreeMap<str, u64>,
+) -> std.BTreeMap<str, u64> {
+    let map = std.BTreeMap.new<str, u64>()
+    let next_suffix = std.BTreeMap.new<str, u64>()
+    for i in 0..ops.len() {
+        insert_os_keyed(mut map, mut next_suffix, ops[i].name.clone(), ops[i].target_os, counts_a, counts_b, i)
+    }
+    map
+}
+
+priv fn compare_ops(
+    before: Api, a: [Operation], after: Api, b: [Operation], path: str, sealed: bool, mut out: Vec<Change>,
+) {
+    let counts_a = std.BTreeMap.new<str, u64>()
+    let counts_b = std.BTreeMap.new<str, u64>()
+    for op in a { bump_count(mut counts_a, op.name.clone()) }
+    for op in b { bump_count(mut counts_b, op.name.clone()) }
+    let ma = index_ops(a, counts_a, counts_b)
+    let mb = index_ops(b, counts_a, counts_b)
+    for name in ma.keys_cloned() {
+        let oa = a[ma.get_cloned(name) ?? 0]
+        let op_path = "$path.$name"
+        if mb.get_cloned(name) is .Some(bi) {
+            let ob = b[bi]
+            compare_params(before, oa.params, after, ob.params, op_path, mut out)
+            if !types_equal(before, oa.result, after, ob.result) || oa.variadic_from != ob.variadic_from {
+                emit(mut out, .Breaking, op_path, .SignatureChanged, "operation signature changed")
+            }
+            compare_lenders(oa.lenders, ob.lenders, op_path, mut out)
+            compare_str_sets(type_key_set(before, oa.fails), type_key_set(after, ob.fails), op_path, .FailsChanged, "fails", .Breaking, .Additive, mut out)
+            if oa.has_default != ob.has_default {
+                let kind: Change.Kind = if ob.has_default { .Additive } else { .Breaking }
+                emit(mut out, kind, op_path, .DefaultChanged, "operation default implementation changed")
+            }
+            if oa.symbol != ob.symbol {
+                emit(mut out, .Breaking, op_path, .LinkageChanged, "operation symbol changed")
+            }
+            compare_target_os(oa.target_os, ob.target_os, op_path, mut out)
+        } else {
+            emit(mut out, .Breaking, op_path, .Removed, "operation removed")
+        }
+    }
+    for name in mb.keys_cloned() {
+        if !ma.contains(name) {
+            let ob = b[mb.get_cloned(name) ?? 0]
+            let kind: Change.Kind = if sealed || ob.has_default { .Additive } else { .Breaking }
+            emit(mut out, kind, "$path.$name", .Added, "operation added")
+        }
+    }
+}
+
+priv fn compare_type_decl(before: Api, ia: u32, after: Api, ib: u32, path: str, mut out: Vec<Change>) {
+    let ta = before.types[ia.to_u64()]
+    let tb = after.types[ib.to_u64()]
+    let ra = classify(before, ia) ?? .Object
+    let rb = classify(after, ib) ?? .Object
+    if ra != rb {
+        emit(mut out, .Breaking, path, .RoleFlipped { before: ra, after: rb }, "role flipped from $ra to $rb")
+    }
+    if ta.repr != tb.repr || ta.align != tb.align {
+        emit(mut out, .Breaking, path, .ReprChanged, "representation or alignment changed")
+    }
+    let pa = ta.properties
+    let pb = tb.properties
+    compare_flag(pa.copy, pb.copy, path, "copy", .Positive, mut out)
+    compare_flag(pa.clone, pb.clone, path, "clone", .Positive, mut out)
+    compare_flag(pa.discard, pb.discard, path, "discard", .Positive, mut out)
+    compare_flag(pa.storable, pb.storable, path, "storable", .Positive, mut out)
+    compare_flag(pa.portable, pb.portable, path, "portable", .Positive, mut out)
+    compare_flag(pa.shareable, pb.shareable, path, "shareable", .Positive, mut out)
+    compare_flag(pa.all_bits_valid, pb.all_bits_valid, path, "all_bits_valid", .Positive, mut out)
+    compare_flag(pa.eq, pb.eq, path, "eq", .Positive, mut out)
+    compare_flag(pa.ord, pb.ord, path, "ord", .Positive, mut out)
+    compare_flag(pa.hash, pb.hash, path, "hash", .Positive, mut out)
+    compare_flag(pa.show, pb.show, path, "show", .Positive, mut out)
+    compare_flag(pa.has_default, pb.has_default, path, "has_default", .Positive, mut out)
+    compare_flag(pa.has_mut_methods, pb.has_mut_methods, path, "has_mut_methods", .Positive, mut out)
+    compare_flag(pa.interior_mut, pb.interior_mut, path, "interior_mut", .Restrictive, mut out)
+    compare_flag(pa.has_hidden_fields, pb.has_hidden_fields, path, "has_hidden_fields", .Restrictive, mut out)
+    compare_flag(pa.contains_secret, pb.contains_secret, path, "contains_secret", .Restrictive, mut out)
+
+    if ta.shape is .Record { fields: fa } && tb.shape is .Record { fields: fb } {
+        let additive_add = ra is .Object && pa.has_hidden_fields && pb.has_hidden_fields
+        compare_fields(before, fa, after, fb, path, additive_add, mut out)
+    } else if ta.shape is .Sum { variants: va } && tb.shape is .Sum { variants: vb } {
+        compare_variants(before, va, after, vb, path, mut out)
+    } else if ta.shape is .Refined { base: ba, predicate_digest: da, rule_doc: rda }
+        && tb.shape is .Refined { base: bb, predicate_digest: db, rule_doc: rdb } {
+        if !types_equal(before, ba, after, bb) || da != db {
+            emit(mut out, .Breaking, path, .SignatureChanged, "refined base type or predicate changed")
+        }
+        if rda != rdb {
+            emit(mut out, .DocOnly, path, .DocChanged, "refined rule_doc changed")
+        }
+    } else if !shapes_equal(before, ta.shape, after, tb.shape) {
+        emit(mut out, .Breaking, path, .SignatureChanged, "type shape changed")
+    }
+}
+
+priv fn compare_fields(
+    before: Api, a: [Field], after: Api, b: [Field], path: str, additive_add: bool, mut out: Vec<Change>,
+) {
+    let ma = std.BTreeMap.new<str, u64>()
+    let mb = std.BTreeMap.new<str, u64>()
+    for i in 0..a.len() { ma.insert(a[i].name.clone(), i) }
+    for i in 0..b.len() { mb.insert(b[i].name.clone(), i) }
+    let order_a: Vec<str> = []
+    let order_b: Vec<str> = []
+    for fa in a {
+        if mb.get_cloned(fa.name) is .Some(bi) {
+            order_a.push(fa.name.clone())
+            let fb = b[bi]
+            let fp = "$path.${fa.name}"
+            if !types_equal(before, fa.ty, after, fb.ty) || fa.align != fb.align {
+                emit(mut out, .Breaking, fp, .FieldChanged, "field type or alignment changed")
+            }
+            if fa.default != fb.default {
+                let kind: Change.Kind = if fa.default is .None && fb.default is .Some { .Additive } else { .Breaking }
+                emit(mut out, kind, fp, .DefaultChanged, "field default changed")
+            }
+        } else {
+            emit(mut out, .Breaking, "$path.${fa.name}", .FieldRemoved, "field removed")
+        }
+    }
+    for fb in b {
+        if ma.contains(fb.name) {
+            order_b.push(fb.name.clone())
+        } else {
+            let kind: Change.Kind = if additive_add { .Additive } else { .Breaking }
+            emit(mut out, kind, "$path.${fb.name}", .FieldAdded, "field added")
+        }
+    }
+    if order_a != order_b {
+        emit(mut out, .Breaking, path, .FieldReordered, "fields reordered")
+    }
+}
+
+priv fn fields_exact(before: Api, a: [Field], after: Api, b: [Field]) -> bool {
+    let work: Vec<(u32, u32)> = []
+    push_field_pairs(a, b, mut work) && drain_type_pairs(before, after, mut work)
+}
+
+priv fn compare_variants(before: Api, a: [Variant], after: Api, b: [Variant], path: str, mut out: Vec<Change>) {
+    let ma = std.BTreeMap.new<str, u64>()
+    let mb = std.BTreeMap.new<str, u64>()
+    for i in 0..a.len() { ma.insert(a[i].name.clone(), i) }
+    for i in 0..b.len() { mb.insert(b[i].name.clone(), i) }
+    let order_a: Vec<str> = []
+    let order_b: Vec<str> = []
+    for va in a {
+        if mb.get_cloned(va.name) is .Some(bi) {
+            order_a.push(va.name.clone())
+            if !fields_exact(before, va.fields, after, b[bi].fields) {
+                emit(mut out, .Breaking, "$path.${va.name}", .VariantChanged, "variant fields changed")
+            }
+        } else {
+            emit(mut out, .Breaking, "$path.${va.name}", .VariantRemoved, "variant removed")
+        }
+    }
+    for vb in b {
+        if ma.contains(vb.name) { order_b.push(vb.name.clone()) }
+        else { emit(mut out, .Breaking, "$path.${vb.name}", .VariantAdded, "variant added") }
+    }
+    if order_a != order_b {
+        emit(mut out, .Breaking, path, .VariantReordered, "variants reordered")
+    }
+}
+
+priv fn layout_data_equal(a: Layout, b: Layout) -> bool {
+    a.size == b.size && a.align == b.align && a.padding_free == b.padding_free
+        && a.null_niche == b.null_niche && a.field_offsets == b.field_offsets
+        && a.tag_offset == b.tag_offset && a.payload_offset == b.payload_offset
+        && a.c_int_mismatch_bits == b.c_int_mismatch_bits
+}
+
+priv fn compare_targets(before: Api, after: Api, mut out: Vec<Change>) {
+    let ma = std.BTreeMap.new<str, u64>()
+    let mb = std.BTreeMap.new<str, u64>()
+    for i in 0..before.targets.len() { ma.insert(before.targets[i].triple.clone(), i) }
+    for i in 0..after.targets.len() { mb.insert(after.targets[i].triple.clone(), i) }
+    let after_types = std.BTreeSet.new<str>()
+    if !before.targets.is_empty() && !after.targets.is_empty() {
+        for i in 0..after.types.len() {
+            let _ = after_types.insert(format_type(after, i.to_u32()))
+        }
+    }
+    for triple in ma.keys_cloned() {
+        let ta = before.targets[ma.get_cloned(triple) ?? 0]
+        if mb.get_cloned(triple) is .Some(bi) {
+            let tb = after.targets[bi]
+            if ta.data_model != tb.data_model || ta.endian != tb.endian
+                || ta.pointer_bits != tb.pointer_bits || ta.calling_convention != tb.calling_convention {
+                emit(mut out, .Breaking, triple, .LayoutChanged { triple: triple.clone() }, "target ABI metadata changed")
+            }
+            let la = std.BTreeMap.new<str, u64>()
+            let lb = std.BTreeMap.new<str, u64>()
+            for i in 0..ta.layouts.len() { la.insert(format_type(before, ta.layouts[i].ty), i) }
+            for i in 0..tb.layouts.len() { lb.insert(format_type(after, tb.layouts[i].ty), i) }
+            for key in la.keys_cloned() {
+                let row_a = ta.layouts[la.get_cloned(key) ?? 0]
+                let repr_a = before.types[row_a.ty.to_u64()].repr
+                if lb.get_cloned(key) is .Some(lbi) {
+                    let row_b = tb.layouts[lbi]
+                    if !layout_data_equal(row_a, row_b) {
+                        let repr_b = after.types[row_b.ty.to_u64()].repr
+                        let kind: Change.Kind = if repr_a is .Default && repr_b is .Default { .WireOnly } else { .Breaking }
+                        emit(mut out, kind, key, .LayoutChanged { triple: triple.clone() }, "layout changed on $triple")
+                    }
+                } else if after_types.contains(key) {
+                    let kind: Change.Kind = if repr_a is .Default { .WireOnly } else { .Breaking }
+                    emit(mut out, kind, key, .LayoutChanged { triple: triple.clone() }, "layout removed on $triple")
+                }
+            }
+        } else {
+            emit(mut out, .Breaking, triple, .TargetRemoved { triple: triple.clone() }, "target removed")
+        }
+    }
+    for triple in mb.keys_cloned() {
+        if !ma.contains(triple) {
+            emit(mut out, .Additive, triple, .TargetAdded { triple: triple.clone() }, "target added")
+        }
+    }
+}
+
+priv fn shapes_equal(before: Api, sa: Shape, after: Api, sb: Shape) -> bool {
+    let work: Vec<(u32, u32)> = []
+    if !push_shape_pairs(sa, sb, mut work) { return false }
+    drain_type_pairs(before, after, mut work)
+}
+
+priv fn types_equal(before: Api, a: u32, after: Api, b: u32) -> bool {
+    let work: Vec<(u32, u32)> = [(a, b)]
+    drain_type_pairs(before, after, mut work)
+}
+
+priv fn drain_type_pairs(before: Api, after: Api, mut work: Vec<(u32, u32)>) -> bool {
+    let seen = std.BTreeSet.new<u64>()
+    let steps: u64 = 0
+    while !work.is_empty() {
+        steps += 1
+        if steps > MAX_TYPE_STEPS { return false }
+        let (a, b) = work.pop() ?? (0u32, 0u32)
+        let pair_key = (a.to_u64() << 32) | b.to_u64()
+        if !seen.insert(pair_key) { continue }
+        let ta = before.types[a.to_u64()]
+        let tb = after.types[b.to_u64()]
+        match ta.decl {
+            .Some(da) => {
+                let .Some(db) = tb.decl else { return false }
+                if before.decls[da.to_u64()].path != after.decls[db.to_u64()].path { return false }
+                if ta.type_args.len() != tb.type_args.len() { return false }
+                for i in 0..ta.type_args.len() { work.push((ta.type_args[i], tb.type_args[i])) }
+            }
+            .None => {
+                if tb.decl is .Some { return false }
+                if !push_shape_pairs(ta.shape, tb.shape, mut work) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn push_param_pairs(a: [Param], b: [Param], mut work: Vec<(u32, u32)>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].pass != b[i].pass { return false }
+        work.push((a[i].ty, b[i].ty))
+    }
+    true
+}
+
+priv fn push_field_pairs(a: [Field], b: [Field], mut work: Vec<(u32, u32)>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].align != b[i].align || a[i].default != b[i].default {
+            return false
+        }
+        work.push((a[i].ty, b[i].ty))
+    }
+    true
+}
+
+priv fn push_pair(a: u32, b: u32, mut work: Vec<(u32, u32)>) -> bool {
+    work.push((a, b))
+    true
+}
+
+priv fn push_shape_pairs(sa: Shape, sb: Shape, mut work: Vec<(u32, u32)>) -> bool {
+    match sa {
+        .Unit => sb is .Unit
+        .Never => sb is .Never
+        .Bool => sb is .Bool
+        .Str => sb is .Str
+        .Duration => sb is .Duration
+        .CStr => sb is .CStr
+        .Opaque => sb is .Opaque
+        .Scalar { scalar: a } => sb is .Scalar { scalar: b } && a == b
+        .Param { index: a } => sb is .Param { index: b } && a == b
+        .CInt { kind: a } => sb is .CInt { kind: b } && a == b
+        .Slice { element: a } => sb is .Slice { element: b } && push_pair(a, b, mut work)
+        .Buf { element: a } => sb is .Buf { element: b } && push_pair(a, b, mut work)
+        .Array { element: a, len: la } => sb is .Array { element: b, len: lb } && la == lb && push_pair(a, b, mut work)
+        .Simd { lane: a, width: wa } => sb is .Simd { lane: b, width: wb } && wa == wb && push_pair(a, b, mut work)
+        .Vec { element: a } => sb is .Vec { element: b } && push_pair(a, b, mut work)
+        .Box { element: a } => sb is .Box { element: b } && push_pair(a, b, mut work)
+        .View { element: a } => sb is .View { element: b } && push_pair(a, b, mut work)
+        .Mut { element: a } => sb is .Mut { element: b } && push_pair(a, b, mut work)
+        .Option { element: a } => sb is .Option { element: b } && push_pair(a, b, mut work)
+        .Set { element: a } => sb is .Set { element: b } && push_pair(a, b, mut work)
+        .Result { ok: oa, error: ea } => sb is .Result { ok: ob, error: eb } && push_pair(oa, ob, mut work) && push_pair(ea, eb, mut work)
+        .Map { key: ka, value: va, kind: kda } => sb is .Map { key: kb, value: vb, kind: kdb } && kda == kdb && push_pair(ka, kb, mut work) && push_pair(va, vb, mut work)
+        .Tuple { items: a } => {
+            if sb is .Tuple { items: b } && a.len() == b.len() {
+                for i in 0..a.len() { work.push((a[i], b[i])) }
+                true
+            } else { false }
+        }
+        .Record { fields: a } => sb is .Record { fields: b } && push_field_pairs(a, b, mut work)
+        .Sum { variants: a } => {
+            if sb is .Sum { variants: b } && a.len() == b.len() {
+                for i in 0..a.len() {
+                    if a[i].name != b[i].name || !push_field_pairs(a[i].fields, b[i].fields, mut work) { return false }
+                }
+                true
+            } else { false }
+        }
+        .Refined { base: a, predicate_digest: da, .. } => sb is .Refined { base: b, predicate_digest: db, .. } && da == db && push_pair(a, b, mut work)
+        .Closure { params: pa, result: ra, forwards_fails: fa } => {
+            if sb is .Closure { params: pb, result: rb, forwards_fails: fb } && fa == fb && push_param_pairs(pa, pb, mut work) {
+                work.push((ra, rb))
+                true
+            } else { false }
+        }
+        .FnPtr { params: pa, result: ra } => {
+            if sb is .FnPtr { params: pb, result: rb } && push_param_pairs(pa, pb, mut work) {
+                work.push((ra, rb))
+                true
+            } else { false }
+        }
+        .RawPtr { pointee: a, mutable: ma } => sb is .RawPtr { pointee: b, mutable: mb } && ma == mb && push_pair(a, b, mut work)
+        .CFn { signature: a } => sb is .CFn { signature: b } && push_pair(a, b, mut work)
+    }
+}
+
+priv fn format_impl_key(api: Api, d: Decl, imp: Impl) -> str {
+    let out = "impl"
+    if !d.type_params.is_empty() {
+        let tps: Vec<str> = []
+        for i in 0..d.type_params.len() {
+            let tp = d.type_params[i]
+            let part = if tp.allows_linear { "T$i:?Discard" } else { "T$i" }
+            let bs = bound_set(api, tp.bounds).to_vec_cloned()
+            if !bs.is_empty() { part.push(":${std.text.join(bs, "+")}") }
+            if tp.default is .Some(dt) { part.push("=${format_type(api, dt)}") }
+            tps.push(part)
+        }
+        out.push("<${std.text.join(tps, ", ")}>")
+    }
+    out.push(" ${decl_path(api.decls[imp.trait_decl.to_u64()])}")
+    if !imp.trait_args.is_empty() {
+        let args: Vec<str> = []
+        for a in imp.trait_args { args.push(format_type(api, a)) }
+        out.push("<${std.text.join(args, ", ")}>")
+    }
+    out.push(" for ${format_type(api, imp.self_ty)}")
+    out
+}
+
+priv fn format_type(api: Api, ty: u32) -> str {
+    let out = ""
+    let active = std.BTreeSet.new<u32>()
+    let budget: u64 = MAX_FORMAT_NODES
+    write_type(api, ty, 0, mut budget, mut active, mut out)
+    out
+}
+
+priv fn write_type_list(
+    api: Api, ids: [u32], depth: u64, mut budget: u64, mut active: std.BTreeSet<u32>, mut out: str,
+) {
+    for i in 0..ids.len() {
+        if i > 0 { out.push(", ") }
+        if budget == 0 { out.push("..."); return }
+        write_type(api, ids[i], depth + 1, mut budget, mut active, mut out)
+    }
+}
+
+priv fn write_param_list(
+    api: Api, params: [Param], depth: u64, mut budget: u64, mut active: std.BTreeSet<u32>, mut out: str,
+) {
+    for i in 0..params.len() {
+        if i > 0 { out.push(", ") }
+        if budget == 0 { out.push("..."); return }
+        match params[i].pass {
+            .Read => {}
+            .Mut => out.push("mut ")
+            .Move => out.push("move ")
+        }
+        write_type(api, params[i].ty, depth + 1, mut budget, mut active, mut out)
+    }
+}
+
+priv fn write_wrap(
+    api: Api, prefix: str, ty: u32, suffix: str,
+    depth: u64, mut budget: u64, mut active: std.BTreeSet<u32>, mut out: str,
+) {
+    out.push(prefix)
+    write_type(api, ty, depth + 1, mut budget, mut active, mut out)
+    out.push(suffix)
+}
+
+priv fn write_type(
+    api: Api, ty: u32, depth: u64, mut budget: u64, mut active: std.BTreeSet<u32>, mut out: str,
+) {
+    if depth >= MAX_FORMAT_DEPTH || budget == 0 {
+        out.push("...")
+        return
+    }
+    if active.contains(ty) {
+        out.push("<cycle>")
+        return
+    }
+    budget -= 1
+    let t = api.types[ty.to_u64()]
+    let _ = active.insert(ty)
+    if t.decl is .Some(di) {
+        out.push(decl_path(api.decls[di.to_u64()]))
+        if !t.type_args.is_empty() {
+            out.push("<")
+            write_type_list(api, t.type_args, depth, mut budget, mut active, mut out)
+            out.push(">")
+        }
+        let _ = active.remove(ty)
+        return
+    }
+    match t.shape {
+        .Unit => out.push("()")
+        .Never => out.push("!")
+        .Bool => out.push("bool")
+        .Scalar { scalar } => out.push("$scalar")
+        .Str => out.push("str")
+        .Duration => out.push("Duration")
+        .Param { index } => out.push("T$index")
+        .CStr => out.push("CStr")
+        .CInt { kind } => out.push("CInt($kind)")
+        .Opaque => out.push("Opaque")
+        .Slice { element } => write_wrap(api, "[", element, "]", depth, mut budget, mut active, mut out)
+        .Buf { element } => write_wrap(api, "buf<", element, ">", depth, mut budget, mut active, mut out)
+        .Array { element, len } => write_wrap(api, "[", element, "; $len]", depth, mut budget, mut active, mut out)
+        .Simd { lane, width } => write_wrap(api, "simd<", lane, ", $width>", depth, mut budget, mut active, mut out)
+        .Vec { element } => write_wrap(api, "Vec<", element, ">", depth, mut budget, mut active, mut out)
+        .Box { element } => write_wrap(api, "Box<", element, ">", depth, mut budget, mut active, mut out)
+        .View { element } => write_wrap(api, "view ", element, "", depth, mut budget, mut active, mut out)
+        .Mut { element } => write_wrap(api, "mut ", element, "", depth, mut budget, mut active, mut out)
+        .Option { element } => write_wrap(api, "Option<", element, ">", depth, mut budget, mut active, mut out)
+        .Set { element } => write_wrap(api, "Set<", element, ">", depth, mut budget, mut active, mut out)
+        .Result { ok, error } => {
+            out.push("Result<")
+            write_type(api, ok, depth + 1, mut budget, mut active, mut out)
+            out.push(", ")
+            write_type(api, error, depth + 1, mut budget, mut active, mut out)
+            out.push(">")
+        }
+        .Tuple { items } => {
+            out.push("(")
+            write_type_list(api, items, depth, mut budget, mut active, mut out)
+            out.push(")")
+        }
+        .Map { key, value, kind } => {
+            out.push("Map[$kind]<")
+            write_type(api, key, depth + 1, mut budget, mut active, mut out)
+            out.push(", ")
+            write_type(api, value, depth + 1, mut budget, mut active, mut out)
+            out.push(">")
+        }
+        .Record { fields } => {
+            out.push("{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(", ") }
+                out.push("${fields[i].name}: ")
+                write_type(api, fields[i].ty, depth + 1, mut budget, mut active, mut out)
+            }
+            out.push("}")
+        }
+        .Sum { variants } => {
+            out.push("enum{")
+            for i in 0..variants.len() {
+                if i > 0 { out.push(" | ") }
+                out.push(variants[i].name)
+            }
+            out.push("}")
+        }
+        .Refined { base, predicate_digest, .. } => {
+            out.push("refined(")
+            write_type(api, base, depth + 1, mut budget, mut active, mut out)
+            out.push(", $predicate_digest)")
+        }
+        .Closure { params, result, forwards_fails } => {
+            out.push("(")
+            write_param_list(api, params, depth, mut budget, mut active, mut out)
+            out.push(") -> ")
+            write_type(api, result, depth + 1, mut budget, mut active, mut out)
+            if forwards_fails { out.push(" fails *") }
+        }
+        .FnPtr { params, result } => {
+            out.push("fn(")
+            write_param_list(api, params, depth, mut budget, mut active, mut out)
+            out.push(") -> ")
+            write_type(api, result, depth + 1, mut budget, mut active, mut out)
+        }
+        .RawPtr { pointee, mutable } => {
+            out.push(if mutable { "MutPtr<" } else { "Ptr<" })
+            write_type(api, pointee, depth + 1, mut budget, mut active, mut out)
+            out.push(">")
+        }
+        .CFn { signature } => write_wrap(api, "CFn<", signature, ">", depth, mut budget, mut active, mut out)
+    }
+    let _ = active.remove(ty)
+}
