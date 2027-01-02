@@ -6459,7 +6459,7 @@ await withGpuTextureUsage(async () => {
     assert.equal(head.children[0], injected)
     assert.ok(injected.textContent.includes('margin: 0'))
     assert.match(injected.textContent, /font:\s*13px system-ui/)
-    assert.match(injected.textContent, /@media \(pointer: coarse\) \{\s*:is\(#access, #access-overlay\) input \{ font-size: 16px; \}\s*\}/)
+    assert.match(injected.textContent, /@media \(pointer: coarse\) \{\s*:is\(\.blood-ui-access, \.blood-ui-access-overlay\) input \{ font-size: 16px; \}\s*\}/)
     delete globalThis.document
     assert.doesNotThrow(() => rel())
     globalThis.document = doc
