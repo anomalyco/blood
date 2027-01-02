@@ -1,0 +1,162 @@
+/// Mach-O 64 (thin little-endian, including .dSYM) symbol and image-metadata readers for binfmt.
+namespace binfmt
+
+priv fn macho_is_stub_section(sec: Section64) -> bool {
+    if (sec.flags & SECTION_TYPE_MASK) == S_SYMBOL_STUBS { return true }
+    let nm = sec.name()
+    nm == "__stubs" || nm == "__auth_stubs" || nm == "__stub_helper"
+        || nm == "__symbol_stub" || nm == "__symbol_stub1"
+}
+
+priv fn macho_symbol_rank(n_type: u8, n_desc: u16) -> u8 {
+    let is_ext = (n_type & N_EXT) != 0
+    let is_pext = (n_type & N_PEXT) != 0
+    let is_weak = (n_desc & N_WEAK_DEF) != 0
+    let bind_rank: u8 = if is_ext && !is_pext {
+        if is_weak { 1u8 } else { 0u8 }
+    } else if is_pext {
+        if is_weak { 3u8 } else { 2u8 }
+    } else {
+        4u8
+    }
+    bind_rank * 2u8 + (if (n_desc & N_ALT_ENTRY) != 0 { 1u8 } else { 0u8 })
+}
+
+priv fn read_macho_function_starts(image: [u8], file: Mach64File, mut c: SymbolCollector) fails { Symbols.Error } {
+    let .Some(bounds) = load_commands(file) else { fail .Malformed { at: 0 } }
+    let text_base: Option<u64> = match segment_by_name(file, "__TEXT") {
+        .Some(seg) => .Some(seg.vmaddr),
+        .None => {
+            let found: Option<u64> = .None
+            for seg in file.segments {
+                if seg.fileoff == 0 && seg.filesize > 0 {
+                    found = .Some(seg.vmaddr)
+                    break
+                }
+            }
+            found
+        },
+    }
+    let cursor = bounds.cursor()
+    let seen = false
+    while !cursor.done() {
+        let .Some(lc) = cursor.next(image) else { fail .Malformed { at: cursor.at } }
+        if lc.cmd != LC_FUNCTION_STARTS { continue }
+        if seen || lc.size < 16 { fail .Malformed { at: lc.at } }
+        seen = true
+        let dataoff = (u32_le(image, lc.at + LINKEDIT_DATA_DATAOFF_OFF) ?? fail .Malformed { at: lc.at }).to_u64()
+        let datasize = (u32_le(image, lc.at + LINKEDIT_DATA_DATASIZE_OFF) ?? fail .Malformed { at: lc.at }).to_u64()
+        let .Some(data) = span(image, dataoff, datasize) else { fail .Malformed { at: lc.at } }
+        let r = std.bytes.Reader.new(data)
+        let addr: u64 = 0
+        let count: u64 = 0
+        while !r.is_empty() {
+            let pos = r.pos()
+            let .Some(delta) = read_uleb128(mut r) else { fail .Malformed { at: dataoff + pos } }
+            if delta == 0 { break }
+            if count == 0 {
+                let .Some(base) = text_base else { fail .Malformed { at: lc.at } }
+                addr = base
+            }
+            let .Some(next) = checked_add(addr, delta) else { fail .Malformed { at: dataoff + pos } }
+            if count >= c.options.max_symbols {
+                fail .TooLarge { message: "function starts exceed max_symbols" }
+            }
+            addr = next
+            count += 1
+            c.boundaries.push(addr)
+        }
+    }
+}
+
+priv fn parse_macho_symbols(image: [u8], options: Symbols.Options) -> Symbols fails { Symbols.Error } {
+    let .Some(file) = parse_macho64_at(image, 0, image.len()) else { fail .Malformed { at: 0 } }
+    let ft = file.header.filetype
+    if ft != MH_EXECUTE && ft != MH_DYLIB && ft != MH_DYLINKER && ft != MH_BUNDLE && ft != MH_DSYM {
+        fail .UnknownFormat
+    }
+    let build_id: Vec<u8> = []
+    if file.uuid is .Some(uuid) && !all_zero(uuid) {
+        build_id.push_bytes(uuid)
+    }
+    let segments: Vec<SegmentRange> = []
+    for seg in file.segments {
+        if checked_add(seg.vmaddr, seg.vmsize) is .None { fail .Malformed { at: seg.command_offset } }
+        if seg.filesize > 0 {
+            if span(image, seg.fileoff, seg.filesize) is .None { fail .Malformed { at: seg.command_offset } }
+            if seg.vmsize > 0 {
+                let mapped = if seg.filesize < seg.vmsize { seg.filesize } else { seg.vmsize }
+                segments.push(SegmentRange {
+                    file_off: seg.fileoff,
+                    file_size: mapped,
+                    vaddr: seg.vmaddr,
+                    exec: (seg.initprot & VM_PROT_EXECUTE) != 0,
+                })
+            }
+        }
+    }
+    let c = new_collector(options)
+    let secs: Vec<ExecSection> = Vec.with_capacity(file.sections.len())
+    for sec in file.sections {
+        let .Some(end) = checked_add(sec.addr, sec.size) else { fail .Malformed { at: 0 } }
+        let stype = sec.flags & SECTION_TYPE_MASK
+        let is_exec = sec.size > 0 && stype != S_ZEROFILL && stype != S_GB_ZEROFILL
+            && (sec.executable() || (sec.flags & S_ATTR_SOME_INSTRUCTIONS) != 0)
+        let is_stub = is_exec && macho_is_stub_section(sec)
+        if is_stub { push_extra_boundary(mut c, sec.addr)? }
+        secs.push(ExecSection { start: sec.addr, end, usable: is_exec && !is_stub })
+    }
+    read_macho_function_starts(image, file, mut c)?
+    if file.symtab is .Some(st) {
+        let symoff = st.symoff.to_u64()
+        let nsyms = st.nsyms.to_u64()
+        if nsyms > image.len() / NLIST64_LEN { fail .Malformed { at: symoff } }
+        let .Some(syms) = span(image, symoff, nsyms * NLIST64_LEN) else { fail .Malformed { at: symoff } }
+        let stroff = st.stroff.to_u64()
+        let .Some(strtab) = span(image, stroff, st.strsize.to_u64()) else { fail .Malformed { at: stroff } }
+        for i in 0..nsyms {
+            let rel = i * NLIST64_LEN
+            let entry_at = symoff + rel
+            let n_type = syms[rel + NLIST64_TYPE_OFF]
+            if (n_type & N_STAB) != 0 || (n_type & N_TYPE) != N_SECT { continue }
+            let n_sect = syms[rel + NLIST64_SECT_OFF].to_u64()
+            if n_sect == 0 || n_sect > secs.len() { fail .Malformed { at: entry_at } }
+            let sec = secs[n_sect - 1]
+            if !sec.usable { continue }
+            let n_value = std.bytes.load_u64_le(syms, rel + NLIST64_VALUE_OFF)
+            if n_value < sec.start || n_value >= sec.end { continue }
+            let n_strx = std.bytes.load_u32_le(syms, rel + NLIST64_STRX_OFF).to_u64()
+            if n_strx == 0 {
+                push_extra_boundary(mut c, n_value)?
+                continue
+            }
+            let name = read_symbol_name(strtab, entry_at, n_strx, mut c)?
+            if name.is_empty() {
+                push_extra_boundary(mut c, n_value)?
+                continue
+            }
+            let n_desc = std.bytes.load_u16_le(syms, rel + NLIST64_DESC_OFF)
+            push_raw_symbol(mut c, RawSymbol {
+                name: move name,
+                start: n_value,
+                size: 0,
+                sec_end: sec.end,
+                bound: .Inferred,
+                rank: macho_symbol_rank(n_type, n_desc),
+            })?
+        }
+    }
+    let debug_line: Option<[u8]> = if options.include_lines && section_by_name(file, "__DWARF", "__debug_line") is .Some(dsec) {
+        let stype = dsec.flags & SECTION_TYPE_MASK
+        if stype != S_ZEROFILL && stype != S_GB_ZEROFILL && dsec.size > 0 {
+            let off = dsec.offset.to_u64()
+            let .Some(raw) = span(image, off, dsec.size) else { fail .Malformed { at: off } }
+            .Some(raw)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    finalize_symbols(move c, move segments, move build_id, debug_line)?
+}

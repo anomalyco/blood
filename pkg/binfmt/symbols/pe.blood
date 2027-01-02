@@ -1,0 +1,423 @@
+/// PE32+ symbol and image-metadata readers for binfmt.
+namespace binfmt
+
+priv fn pe_data_dir(image: [u8], header: PeHeader, idx: u64) -> (u32, u32, u64) fails { Symbols.Error } {
+    if header.number_of_rva_and_sizes.to_u64() <= idx { return (0, 0, header.dirs_offset) }
+    let at = header.dirs_offset + idx * 8
+    let rva = u32_le(image, at) ?? fail .Malformed { at }
+    let size = u32_le(image, at + 4) ?? fail .Malformed { at }
+    if rva == 0 && size != 0 { fail .Malformed { at } }
+    (rva, size, at)
+}
+
+priv fn pe_map_rva(image: [u8], file: view PeFile, mut lookup: PeLookup, rva: u32, len: u64, err_at: u64) -> u64 fails { Symbols.Error } {
+    let .Some((off, avail)) = rva_contiguous_span(image, file, lookup.sorted.view_of(), mut lookup.slot, rva) else {
+        fail .Malformed { at: err_at }
+    }
+    if avail < len { fail .Malformed { at: err_at } }
+    off
+}
+
+priv fn read_pe_build_id(image: [u8], file: view PeFile, mut lookup: PeLookup) -> Vec<u8> fails { Symbols.Error } {
+    let build_id: Vec<u8> = []
+    let (dbg_rva, dbg_size_u32, dir_at) = pe_data_dir(image, file.header, PE_DIR_DEBUG)?
+    let dbg_size = dbg_size_u32.to_u64()
+    if dbg_rva == 0 || dbg_size == 0 { return build_id }
+    if dbg_size % PE_DEBUG_DIR_LEN != 0 { fail .Malformed { at: dir_at } }
+    let dbg_off = pe_map_rva(image, file, mut lookup, dbg_rva, dbg_size, dir_at)?
+    let count = dbg_size / PE_DEBUG_DIR_LEN
+    if count > MAX_PE_DEBUG_DIRS {
+        fail .TooLarge { message: "PE debug directory exceeds 1024 entries" }
+    }
+    for i in 0..count {
+        let eat = dbg_off + i * PE_DEBUG_DIR_LEN
+        let dbg_type = std.bytes.load_u32_le(image, eat + 12)
+        let data_size = std.bytes.load_u32_le(image, eat + 16).to_u64()
+        if dbg_type != PE_DEBUG_TYPE_CODEVIEW || data_size == 0 { continue }
+        let addr_raw = std.bytes.load_u32_le(image, eat + 20)
+        let ptr_raw = std.bytes.load_u32_le(image, eat + 24).to_u64()
+        let payload: [u8] = if ptr_raw != 0 {
+            span(image, ptr_raw, data_size) ?? fail .Malformed { at: eat }
+        } else if addr_raw != 0 {
+            let off = pe_map_rva(image, file, mut lookup, addr_raw, data_size, eat)?
+            image[off..off + data_size]
+        } else {
+            fail .Malformed { at: eat }
+        }
+        if data_size >= 4 && std.bytes.eq(payload[0..4], b"RSDS") {
+            if data_size < 24 { fail .Malformed { at: eat } }
+            if !all_zero(payload[4..20]) {
+                record_build_id(mut build_id, payload[4..24], eat)?
+            }
+        }
+    }
+    build_id
+}
+
+/// Returns the parent `BeginAddress` virtual address for an x64 chained (`UNW_FLAG_CHAININFO`) or
+/// indirect (`RUNTIME_FUNCTION_INDIRECT`) `RUNTIME_FUNCTION`, or `.None` for a primary entry.
+priv fn pe_x64_chain_parent(
+    image: [u8],
+    file: view PeFile,
+    mut lookup: PeLookup,
+    unwind: u32,
+    eat: u64,
+) -> Option<u64> fails { Symbols.Error } {
+    if unwind == 0 { fail .Malformed { at: eat } }
+    let parent_off: u64 = if (unwind & PE_RUNTIME_FUNCTION_INDIRECT) != 0 {
+        let target_rva = unwind & 0xFFFF_FFFEu32
+        if target_rva == 0 { fail .Malformed { at: eat } }
+        pe_map_rva(image, file, mut lookup, target_rva, PE_PDATA_AMD64_LEN, eat)?
+    } else {
+        let uoff = pe_map_rva(image, file, mut lookup, unwind, 4, eat)?
+        let b0 = image[uoff]
+        let ver = b0 & 7u8
+        if (ver != 1u8 && ver != 2u8) || (b0 & PE_UNW_FLAG_CHAININFO) == 0 { return .None }
+        // `UNWIND_CODE` slots (2 bytes each) pad to an even count before the chained entry.
+        let code_count = image[uoff + 2].to_u64()
+        let parent_rel = 4 + ((code_count + 1) & 0xFFFF_FFFF_FFFF_FFFEu64) * 2
+        let full_off = pe_map_rva(image, file, mut lookup, unwind, parent_rel + PE_PDATA_AMD64_LEN, eat)?
+        full_off + parent_rel
+    }
+    let parent_begin = std.bytes.load_u32_le(image, parent_off)
+    let parent_end = std.bytes.load_u32_le(image, parent_off + 4)
+    if parent_end < parent_begin { fail .Malformed { at: eat } }
+    if parent_end == parent_begin { return .None }
+    .Some(checked_add(file.header.image_base, parent_begin.to_u64()) ?? fail .Malformed { at: eat })
+}
+
+priv fn read_pe_pdata(image: [u8], file: view PeFile, mut lookup: PeLookup, mut c: SymbolCollector) -> Vec<PdataRange> fails { Symbols.Error } {
+    let (exc_rva, exc_size_u32, dir_at) = pe_data_dir(image, file.header, PE_DIR_EXCEPTION)?
+    let exc_size = exc_size_u32.to_u64()
+    if exc_rva == 0 || exc_size == 0 { return [] }
+    let machine = file.header.machine
+    if machine != PE_MACHINE_AMD64 && machine != PE_MACHINE_ARM64 { return [] }
+    let stride = if machine == PE_MACHINE_AMD64 { PE_PDATA_AMD64_LEN } else { PE_PDATA_ARM64_LEN }
+    if exc_size % stride != 0 { fail .Malformed { at: dir_at } }
+    let exc_off = pe_map_rva(image, file, mut lookup, exc_rva, exc_size, dir_at)?
+    let count = exc_size / stride
+    if count > c.options.max_symbols {
+        fail .TooLarge { message: "PE exception table exceeds max_symbols" }
+    }
+    let base = file.header.image_base
+    let raw: Vec<PdataEntry> = Vec.with_capacity(count)
+    for i in 0..count {
+        let eat = exc_off + i * stride
+        let begin = std.bytes.load_u32_le(image, eat)
+        if machine == PE_MACHINE_AMD64 {
+            let end_rva = std.bytes.load_u32_le(image, eat + 4)
+            let unwind = std.bytes.load_u32_le(image, eat + 8)
+            if begin == 0 && end_rva == 0 && unwind == 0 { continue }
+            if end_rva < begin { fail .Malformed { at: eat } }
+            if end_rva == begin { continue }
+            let start = checked_add(base, begin.to_u64()) ?? fail .Malformed { at: eat }
+            let end = checked_add(base, end_rva.to_u64()) ?? fail .Malformed { at: eat }
+            let parent = pe_x64_chain_parent(image, file, mut lookup, unwind, eat)?
+            raw.push(PdataEntry { start, end, parent })
+        } else {
+            let unwind = std.bytes.load_u32_le(image, eat + 4)
+            if begin == 0 && unwind == 0 { continue }
+            let start = checked_add(base, begin.to_u64()) ?? fail .Malformed { at: eat }
+            let flag = unwind & 3u32
+            let fn_len: u64 = if flag == 1u32 || flag == 2u32 {
+                ((unwind >> 2u32) & 0x7FFu32).to_u64() * 4
+            } else if flag == 0u32 {
+                if unwind == 0 { fail .Malformed { at: eat } }
+                let xoff = pe_map_rva(image, file, mut lookup, unwind, 4, eat)?
+                let hdr = std.bytes.load_u32_le(image, xoff)
+                if ((hdr >> 18u32) & 3u32) == 0u32 { (hdr & 0x3_FFFFu32).to_u64() * 4 } else { 0 }
+            } else {
+                fail .Malformed { at: eat }
+            }
+            if fn_len > 0 {
+                let end = checked_add(start, fn_len) ?? fail .Malformed { at: eat }
+                raw.push(PdataEntry { start, end, parent: .None })
+            } else {
+                c.boundaries.push(start)
+            }
+        }
+    }
+    raw.sort_by({ a, b => a.start.cmp(b.start).then(a.end.cmp(b.end)) })
+    let out: Vec<PdataRange> = Vec.with_capacity(raw.len())
+    let chain_head: u64 = 0
+    for r in raw {
+        // Extend the chain head across contiguous x64 chained fragments whose parent sits inside
+        // it (keeping adjacent cold fragments of unrelated functions separate), while preserving
+        // each fragment's own range so a symbol at a secondary entry keeps its exact end.
+        let merged = if !out.is_empty() && r.parent is .Some(parent) {
+            let head = out[chain_head]
+            if r.start == head.end && parent >= head.start && parent < head.end {
+                out[chain_head] = PdataRange { start: head.start, end: r.end }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !merged {
+            if !out.is_empty() { c.boundaries.push(out[chain_head].end) }
+            chain_head = out.len()
+            c.boundaries.push(r.start)
+        }
+        out.push(PdataRange { start: r.start, end: r.end })
+    }
+    if !out.is_empty() { c.boundaries.push(out[chain_head].end) }
+    out
+}
+
+priv fn pe_symbol_bound(pdata: [PdataRange], start: u64, sec_end: u64) -> (u64, Symbols.Bound) {
+    let lo = std.slice.partition_point(pdata, { p => p.start <= start })
+    if lo == 0 || pdata[lo - 1].start != start { return (0, .Inferred) }
+    let p_end = pdata[lo - 1].end
+    if p_end <= sec_end { (p_end - start, .Exact) } else { (sec_end - start, .Inferred) }
+}
+
+priv fn read_pe_coff_symbols(
+    image: [u8],
+    header: PeHeader,
+    pe_off: u64,
+    secs: [ExecSection],
+    pdata: [PdataRange],
+    mut c: SymbolCollector,
+) -> (u64, u64) fails { Symbols.Error } {
+    let sym_ptr = header.pointer_to_symbol_table.to_u64()
+    let nsyms = header.number_of_symbols.to_u64()
+    if sym_ptr == 0 {
+        if nsyms != 0 { fail .Malformed { at: pe_off + 12 } }
+        return (0, 0)
+    }
+    if nsyms > image.len() / PE_COFF_SYM_LEN { fail .Malformed { at: sym_ptr } }
+    let sym_bytes = nsyms * PE_COFF_SYM_LEN
+    let .Some(syms) = span(image, sym_ptr, sym_bytes) else { fail .Malformed { at: sym_ptr } }
+    let str_off = sym_ptr + sym_bytes
+    let strtab: [u8] = if str_off < image.len() {
+        let str_size = (u32_le(image, str_off) ?? fail .Malformed { at: str_off }).to_u64()
+        if str_size == 0 {
+            image[0..0]
+        } else if str_size < 4 {
+            fail .Malformed { at: str_off }
+        } else {
+            span(image, str_off, str_size) ?? fail .Malformed { at: str_off }
+        }
+    } else {
+        image[0..0]
+    }
+    let i: u64 = 0
+    while i < nsyms {
+        let rel = i * PE_COFF_SYM_LEN
+        let eat = sym_ptr + rel
+        let num_aux = syms[rel + 17].to_u64()
+        if num_aux >= nsyms - i { fail .Malformed { at: eat } }
+        i += 1 + num_aux
+        let sec_raw = std.bytes.load_u16_le(syms, rel + 12)
+        if sec_raw == 0 || sec_raw == 0xFFFFu16 || sec_raw == 0xFFFEu16 { continue }
+        if sec_raw > 0x7FFFu16 { fail .Malformed { at: eat } }
+        let si = sec_raw.to_u64() - 1
+        if si >= secs.len() { fail .Malformed { at: eat } }
+        let sec = secs[si]
+        if !sec.usable { continue }
+        let sym_type = std.bytes.load_u16_le(syms, rel + 14)
+        let is_fn_type = (sym_type & PE_SYM_DTYPE_MASK) == PE_SYM_DTYPE_FUNCTION
+        let storage = syms[rel + 16]
+        let rank: u8 = if storage == PE_SYM_CLASS_EXTERNAL && (is_fn_type || sym_type == 0) {
+            0u8
+        } else if storage == PE_SYM_CLASS_WEAK_EXTERNAL && (is_fn_type || sym_type == 0) {
+            2u8
+        } else if storage == PE_SYM_CLASS_STATIC && is_fn_type {
+            3u8
+        } else {
+            continue
+        }
+        let val = std.bytes.load_u32_le(syms, rel + 8).to_u64()
+        if val >= sec.end - sec.start { continue }
+        let start = sec.start + val
+        let name: str = if std.bytes.load_u32_le(syms, rel) == 0 {
+            let off = std.bytes.load_u32_le(syms, rel + 4).to_u64()
+            if off < 4 { fail .Malformed { at: eat } }
+            read_symbol_name(strtab, eat, off, mut c)?
+        } else {
+            let short = syms[rel..rel + 8]
+            let nul = std.bytes.find_byte(short, 0, 8, 0u8)
+            decode_name_bytes(short[0..nul], mut c)?
+        }
+        if name.is_empty() {
+            push_extra_boundary(mut c, start)?
+            continue
+        }
+        let (size, bound) = pe_symbol_bound(pdata, start, sec.end)
+        push_raw_symbol(mut c, RawSymbol { name: move name, start, size, sec_end: sec.end, bound, rank })?
+    }
+    if strtab.is_empty() { (0, 0) } else { (str_off, strtab.len()) }
+}
+
+priv fn pe_section_for_rva(secs: [ExecSection], winners: [FlatSpan], rva: u32, va: u64) -> Option<ExecSection> {
+    if secs.len() <= PE_RVA_INDEX_THRESHOLD {
+        for sec in secs {
+            if va >= sec.start && va < sec.end { return .Some(sec) }
+        }
+        return .None
+    }
+    let idx = find_flat_span(winners, rva.to_u64())?
+    .Some(secs[idx])
+}
+
+priv fn pe_export_exec_target(
+    base: u64,
+    secs: [ExecSection],
+    winners: [FlatSpan],
+    fn_rva: u32,
+    exp_rva: u32,
+    exp_size: u32,
+) -> Option<(u64, ExecSection)> {
+    // Skip empty slots and forwarder RVAs pointing inside the export directory itself.
+    if fn_rva == 0 || (fn_rva >= exp_rva && fn_rva - exp_rva < exp_size) { return .None }
+    let start = checked_add(base, fn_rva.to_u64())?
+    let sec = pe_section_for_rva(secs, winners, fn_rva, start)?
+    if !sec.usable { return .None }
+    .Some((start, sec))
+}
+
+priv fn read_pe_exports(
+    image: [u8],
+    file: view PeFile,
+    mut lookup: PeLookup,
+    secs: [ExecSection],
+    pdata: [PdataRange],
+    mut c: SymbolCollector,
+) fails { Symbols.Error } {
+    let (exp_rva, exp_size, dir_at) = pe_data_dir(image, file.header, PE_DIR_EXPORT)?
+    if exp_rva == 0 || exp_size == 0 { return }
+    if exp_size.to_u64() < PE_EXPORT_DIR_LEN { fail .Malformed { at: dir_at } }
+    let exp_off = pe_map_rva(image, file, mut lookup, exp_rva, exp_size.to_u64(), dir_at)?
+    let num_funcs = std.bytes.load_u32_le(image, exp_off + 20).to_u64()
+    let num_names = std.bytes.load_u32_le(image, exp_off + 24).to_u64()
+    if num_funcs == 0 {
+        if num_names > 0 { fail .Malformed { at: exp_off + 20 } }
+        return
+    }
+    if num_funcs > image.len() / 4 { fail .Malformed { at: exp_off + 20 } }
+    let funcs_rva = std.bytes.load_u32_le(image, exp_off + 28)
+    let funcs_off = pe_map_rva(image, file, mut lookup, funcs_rva, num_funcs * 4, exp_off + 28)?
+    let limit = extra_limit(c.options.max_symbols)
+    if num_funcs > limit {
+        fail .TooLarge { message: "PE export functions exceed max_symbols" }
+    }
+    // Collect every executable, non-forwarder EAT entry as a boundary before reading names so
+    // ordinal-only leaf exports (including when `NumberOfNames == 0`) stop prior inferred ranges.
+    let base = file.header.image_base
+    for ord in 0..num_funcs {
+        let fn_rva = std.bytes.load_u32_le(image, funcs_off + ord * 4)
+        if pe_export_exec_target(base, secs, lookup.winners.view_of(), fn_rva, exp_rva, exp_size) is .Some((start, _)) {
+            // Already bounded by `num_funcs <= limit` above; avoid charging named exports to `extra_boundaries`.
+            c.boundaries.push(start)
+        }
+    }
+    if num_names == 0 { return }
+    if num_names > image.len() / 4 { fail .Malformed { at: exp_off + 24 } }
+    let names_rva = std.bytes.load_u32_le(image, exp_off + 32)
+    let ords_rva = std.bytes.load_u32_le(image, exp_off + 36)
+    let names_off = pe_map_rva(image, file, mut lookup, names_rva, num_names * 4, exp_off + 32)?
+    let ords_off = pe_map_rva(image, file, mut lookup, ords_rva, num_names * 2, exp_off + 36)?
+    if num_names > limit {
+        fail .TooLarge { message: "PE export names exceed max_symbols" }
+    }
+    for i in 0..num_names {
+        let ord = std.bytes.load_u16_le(image, ords_off + i * 2).to_u64()
+        if ord >= num_funcs { fail .Malformed { at: ords_off + i * 2 } }
+        let fn_rva = std.bytes.load_u32_le(image, funcs_off + ord * 4)
+        let .Some((start, sec)) = pe_export_exec_target(base, secs, lookup.winners.view_of(), fn_rva, exp_rva, exp_size) else { continue }
+        let name_entry_at = names_off + i * 4
+        let name_rva = std.bytes.load_u32_le(image, name_entry_at)
+        let .Some((name_off, name_avail)) = rva_contiguous_span(image, file, lookup.sorted.view_of(), mut lookup.slot, name_rva) else {
+            fail .Malformed { at: name_entry_at }
+        }
+        let name = read_symbol_name(image[name_off..name_off + name_avail], name_entry_at, 0, mut c)?
+        if name.is_empty() { continue }
+        let (size, bound) = pe_symbol_bound(pdata, start, sec.end)
+        push_raw_symbol(mut c, RawSymbol { name: move name, start, size, sec_end: sec.end, bound, rank: 1u8 })?
+    }
+}
+
+priv fn find_pe_debug_line(image: [u8], file: view PeFile, strtab: [u8], sec_table_at: u64) -> Option<[u8]> from { image } fails { Symbols.Error } {
+    if strtab.is_empty() { return .None }
+    for i in 0..file.sections.len() {
+        let sec = file.sections[i]
+        // `.debug_line` (11 bytes) exceeds PE's 8-byte name field and is stored as `/<offset>`.
+        if sec.name[0] != '/' { continue }
+        let end = std.bytes.find_byte(sec.name, 1, 8, 0u8)
+        let .Some(off) = parse_decimal_bytes(sec.name, 1, end) else { continue }
+        if off < 4 || off >= strtab.len() || strtab.len() - off < 12 { continue }
+        if !std.bytes.eq(strtab[off..off + 11], b".debug_line") || strtab[off + 11] != 0u8 { continue }
+        if (sec.characteristics & PE_SCN_CNT_UNINITIALIZED_DATA) != 0 { return .None }
+        let raw_off = sec.pointer_to_raw_data.to_u64()
+        let raw_sz = sec.size_of_raw_data.to_u64()
+        let vlen = pe_section_vlen(sec)
+        let len = if vlen < raw_sz { vlen } else { raw_sz }
+        if raw_off == 0 || len == 0 { return .None }
+        let .Some(raw) = span(image, raw_off, len) else { fail .Malformed { at: sec_table_at + i * PE_SECTION_ENTRY } }
+        return .Some(raw)
+    }
+    .None
+}
+
+priv fn parse_pe_symbols(image: [u8], options: Symbols.Options) -> Symbols fails { Symbols.Error } {
+    let .Some(pe_off) = pe_offset(image) else { fail .Malformed { at: 0 } }
+    if pe_off > image.len() || image.len() - pe_off < 4 { fail .Malformed { at: 0x3C } }
+    if u32_le(image, pe_off) != .Some(PE_SIGNATURE) { fail .UnknownFormat }
+    let .Some(file) = parse_pe(image) else { fail .Malformed { at: pe_off } }
+    if !file.header.pe32_plus { fail .UnknownFormat }
+
+    let base = file.header.image_base
+    let sec_table_at = pe_off + PE_OPTIONAL_OFFSET + file.header.size_of_optional_header.to_u64()
+    let segments: Vec<SegmentRange> = []
+    let secs: Vec<ExecSection> = Vec.with_capacity(file.sections.len())
+    for i in 0..file.sections.len() {
+        let sec = file.sections[i]
+        let hdr_at = sec_table_at + i * PE_SECTION_ENTRY
+        let vlen = pe_section_vlen(sec)
+        if sec.virtual_address.to_u64() + vlen > PE_RVA_LIMIT { fail .Malformed { at: hdr_at } }
+        let sec_va = checked_add(base, sec.virtual_address.to_u64()) ?? fail .Malformed { at: hdr_at }
+        let sec_end = checked_add(sec_va, vlen) ?? fail .Malformed { at: hdr_at }
+        let raw_off = sec.pointer_to_raw_data.to_u64()
+        let raw_sz = sec.size_of_raw_data.to_u64()
+        if raw_sz > 0 {
+            if raw_off == 0 {
+                if (sec.characteristics & PE_SCN_CNT_UNINITIALIZED_DATA) == 0 {
+                    fail .Malformed { at: hdr_at }
+                }
+            } else {
+                if span(image, raw_off, raw_sz) is .None { fail .Malformed { at: hdr_at } }
+                let mapped = if raw_sz < vlen { raw_sz } else { vlen }
+                if mapped > 0 {
+                    segments.push(SegmentRange {
+                        file_off: raw_off,
+                        file_size: mapped,
+                        vaddr: sec_va,
+                        exec: sec.executable(),
+                    })
+                }
+            }
+        }
+        secs.push(ExecSection { start: sec_va, end: sec_end, usable: vlen > 0 && sec.executable() })
+    }
+
+    let winners = build_pe_section_winners(file)
+    let sorted = pe_rva_spans_from_winners(file.sections.view_of(), winners.view_of())
+    let lookup = PeLookup {
+        winners: move winners,
+        sorted: move sorted,
+        slot: make_pe_rva_slot(file),
+    }
+    let build_id = read_pe_build_id(image, file, mut lookup)?
+    let c = new_collector(options)
+    let pdata = read_pe_pdata(image, file, mut lookup, mut c)?
+    let (str_off, str_len) = read_pe_coff_symbols(image, file.header, pe_off, secs.view_of(), pdata.view_of(), mut c)?
+    read_pe_exports(image, file, mut lookup, secs.view_of(), pdata.view_of(), mut c)?
+    let debug_line: Option<[u8]> = if options.include_lines {
+        find_pe_debug_line(image, file, image[str_off..str_off + str_len], sec_table_at)?
+    } else {
+        .None
+    }
+    finalize_symbols(move c, move segments, move build_id, debug_line)?
+}
