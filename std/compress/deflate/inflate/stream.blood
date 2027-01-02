@@ -1,0 +1,740 @@
+/// Incremental RFC 1951 DEFLATE and RFC 1950 zlib decoder.
+///
+/// The decoder keeps a resumable bit-level state machine, at most the last 32 KiB of decoded
+/// history, and no copy of the input or output. It stops on exact byte and bit boundaries, so
+/// callers may feed one byte at a time, cap each step at any number of output bytes, and keep
+/// trailing bytes after the stream unconsumed.
+namespace std.compress.deflate
+
+@derive(Copy)
+priv enum Phase {
+    ZlibHeader,
+    BlockHeader,
+    StoredLen,
+    StoredData,
+    DynamicHdr,
+    DynamicClLens,
+    DynamicLengths,
+    Compressed,
+    Trailer,
+    Done,
+}
+
+@derive(Copy)
+priv enum CStage {
+    Symbol,
+    LitExtra,
+    DistSymbol,
+    DistExtra,
+    Match,
+    Literal,
+}
+
+@derive(Copy)
+priv enum Feed { Chunk, Eof }
+
+priv struct Huff {
+    priv counts: [u16; 16],
+    priv first_code: [u32; 16],
+    priv first_idx: [u32; 16],
+    priv sorted: [u16; 288],
+    priv max_len: u64,
+}
+
+priv fn Huff.empty() -> Huff {
+    Huff {
+        counts: [0; 16],
+        first_code: [0; 16],
+        first_idx: [0; 16],
+        sorted: [0; 288],
+        max_len: 0,
+    }
+}
+
+/// Resumable incremental DEFLATE/zlib decoder with a bounded sliding history window.
+pub struct Decoder {
+    priv format: Format,
+    priv opts: Options,
+    priv phase: Phase,
+    priv bit_buf: u64,
+    priv bit_cnt: u64,
+    priv huff_code: u64,
+    priv huff_len: u64,
+    priv comp_stage: CStage,
+    priv pending_lit: u64,
+    priv len_idx: u64,
+    priv match_len_store: u64,
+    priv dist_idx: u64,
+    priv match_dist: u64,
+    priv match_rem: u64,
+    priv blocks: u64,
+    priv last_block: bool,
+    priv max_dist: u64,
+    priv stored_rem: u64,
+    priv part: u64,
+    priv have: u64,
+    priv hdr_val: u64,
+    priv dyn_hlit: u64,
+    priv dyn_hdist: u64,
+    priv dyn_hclen: u64,
+    priv dyn_total: u64,
+    priv dyn_pos: u64,
+    priv dyn_last: u64,
+    priv dyn_pending: Option<u64>,
+    priv trailer: u64,
+    priv cl_lengths: [u8; 19],
+    priv dyn_lengths: [u8; 320],
+    priv cl_huff: Huff,
+    priv lit_huff: Huff,
+    priv dist_huff: Huff,
+    priv hist: buf<u8>,
+    priv hist_pos: u64,
+    priv adler: u32,
+    priv adler_count: u64,
+    priv total: u64,
+    priv in_total: u64,
+    priv failed: Option<Error>,
+}
+
+/// A streaming decoder for `format` (raw DEFLATE by default) configured by `options`.
+pub fn Decoder.new(format: Format = .Raw, options: Options = Options {}) -> Decoder {
+    Decoder {
+        format: format,
+        opts: options,
+        phase: if format is .Zlib { .ZlibHeader } else { .BlockHeader },
+        bit_buf: 0,
+        bit_cnt: 0,
+        huff_code: 0,
+        huff_len: 0,
+        comp_stage: .Symbol,
+        pending_lit: 0,
+        len_idx: 0,
+        match_len_store: 0,
+        dist_idx: 0,
+        match_dist: 0,
+        match_rem: 0,
+        blocks: 0,
+        last_block: false,
+        max_dist: WINDOW,
+        stored_rem: 0,
+        part: 0,
+        have: 0,
+        hdr_val: 0,
+        dyn_hlit: 0,
+        dyn_hdist: 0,
+        dyn_hclen: 0,
+        dyn_total: 0,
+        dyn_pos: 0,
+        dyn_last: 0,
+        dyn_pending: .None,
+        trailer: 0,
+        cl_lengths: [0; 19],
+        dyn_lengths: [0; 320],
+        cl_huff: Huff.empty(),
+        lit_huff: Huff.empty(),
+        dist_huff: Huff.empty(),
+        hist: std.buf.new<u8>(),
+        hist_pos: 0,
+        adler: 1,
+        adler_count: 0,
+        total: 0,
+        in_total: 0,
+        failed: .None,
+    }
+}
+
+/// Clears all stream state for a fresh stream while reusing the decoder's history buffer and
+/// keeping its configured format and options.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.phase = if d.format is .Zlib { .ZlibHeader } else { .BlockHeader }
+    d.bit_buf = 0
+    d.bit_cnt = 0
+    d.huff_code = 0
+    d.huff_len = 0
+    d.comp_stage = .Symbol
+    d.pending_lit = 0
+    d.len_idx = 0
+    d.match_len_store = 0
+    d.dist_idx = 0
+    d.match_dist = 0
+    d.match_rem = 0
+    d.blocks = 0
+    d.last_block = false
+    d.max_dist = WINDOW
+    d.stored_rem = 0
+    d.part = 0
+    d.have = 0
+    d.hdr_val = 0
+    d.dyn_hlit = 0
+    d.dyn_hdist = 0
+    d.dyn_hclen = 0
+    d.dyn_total = 0
+    d.dyn_pos = 0
+    d.dyn_last = 0
+    d.dyn_pending = .None
+    d.trailer = 0
+    d.hist.truncate(0)
+    d.hist_pos = 0
+    d.adler = 1
+    d.adler_count = 0
+    d.total = 0
+    d.in_total = 0
+    d.failed = .None
+}
+
+/// Total input bytes consumed so far (framed bytes, including the zlib header and trailer).
+pub fn Decoder.bytes_in(d: Decoder) -> u64 { d.in_total }
+
+/// Total decoded bytes appended so far.
+pub fn Decoder.bytes_out(d: Decoder) -> u64 { d.total }
+
+/// True once the stream reached a clean end.
+pub fn Decoder.is_finished(d: Decoder) -> bool { d.phase is .Done }
+
+/// Consumes up to `chunk.len()` bytes and appends at most `max_step_out` decoded bytes to `out`.
+/// `max_step_out == 0` means `std.u64.MAX` (no per-step cap), matching `deflate.Encoder`,
+/// `gzip.Decoder`, and `zstd.Decoder`.
+///
+/// Never truncates bytes already in `out`. When the stream reaches `.Done`, `consumed` is the
+/// exact offset past the raw stream or zlib trailer, so trailing bytes remain unconsumed. When
+/// the per-step output cap is reached, `consumed` may be less than `chunk.len()`; pass the
+/// remainder on the next call, or an empty chunk to drain pending output. On hitting the lifetime
+/// `options.max_out` cap, the valid prefix up to `options.max_out` remains in `out` and the next
+/// byte past the cap fails with `Error.OutputTooLarge`. Any failure is recorded and re-raised by
+/// later `push_bounded`/`finish_bounded` calls until `reset()`.
+pub fn Decoder.push_bounded(
+    mut d: Decoder, chunk: [u8], max_step_out: u64, mut out: Vec<u8>,
+) -> Step fails { Error } {
+    let budget: u64 = if max_step_out == 0 { std.u64.MAX } else { max_step_out }
+    d.run_step(chunk, .Chunk, budget, mut out)?
+}
+
+/// Consumes all of `chunk` (or stops at `.Done`, returning consumed/written/status) with no
+/// per-step output cap, while still honoring `options.max_out`.
+pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) -> Step fails { Error } {
+    d.run_step(chunk, .Chunk, std.u64.MAX, mut out)?
+}
+
+/// Drains up to `max_step_out` remaining bytes at end of input; fails with `Error.Truncated` if
+/// the stream is incomplete once all available output has been drained. `max_step_out == 0`
+/// means `std.u64.MAX` (no per-step cap), matching `deflate.Encoder`, `gzip.Decoder`, and
+/// `zstd.Decoder`. A recorded failure is re-raised until `reset()`.
+pub fn Decoder.finish_bounded(
+    mut d: Decoder, max_step_out: u64, mut out: Vec<u8>,
+) -> Step fails { Error } {
+    let budget: u64 = if max_step_out == 0 { std.u64.MAX } else { max_step_out }
+    d.run_step(b"", .Eof, budget, mut out)?
+}
+
+/// Drains all remaining bytes at end of input and verifies that the stream reached `.Done`,
+/// leaving the decoder reusable after [[Decoder.reset]].
+pub fn Decoder.finish_reuse(mut d: Decoder, mut out: Vec<u8>) fails { Error } {
+    let _ = d.run_step(b"", .Eof, std.u64.MAX, mut out)?
+}
+
+/// Drains all remaining bytes at end of input, verifies that the stream reached `.Done`, and
+/// consumes `d`. See [[Decoder.finish_reuse]].
+pub fn Decoder.finish(move d: Decoder, mut out: Vec<u8>) fails { Error } {
+    Decoder.finish_reuse(mut d, mut out)?
+}
+
+priv fn Decoder.run_step(
+    mut d: Decoder, chunk: [u8], feed: Feed, budget: u64, mut out: Vec<u8>,
+) -> Step fails { Error } {
+    if d.failed is .Some(e) { fail e }
+    let base: u64 = out.len()
+    let at: u64 = 0
+    let status: Status = try {
+        d.engine(chunk, mut at, feed, budget, mut out)?
+    } catch { e => {
+        d.sync_adler(out.view_of())
+        d.in_total += at
+        d.failed = .Some(e)
+        fail e
+    } }
+    d.sync_adler(out.view_of())
+    d.in_total += at
+    Step { consumed: at, written: out.len() - base, status: status }
+}
+
+/// Continues an Adler-32 over every byte emitted so far that has not been hashed yet.
+priv fn Decoder.sync_adler(mut d: Decoder, out: [u8]) {
+    if !(d.format is .Zlib) { return }
+    if d.adler_count >= d.total { return }
+    let delta: u64 = d.total - d.adler_count
+    let n: u64 = out.len()
+    if delta > n { return }
+    d.adler = adler32_from(d.adler, out[n - delta..n])
+    d.adler_count = d.total
+}
+
+/// Reads `n` bits LSB-first, pulling single bytes from `input` only as the bits are needed.
+/// Returns `.None` when the current chunk runs out; any partial bits stay in the decoder.
+priv fn Decoder.read_bits(mut d: Decoder, input: [u8], mut at: u64, n: u64) -> Option<u64> {
+    if n == 0 { return .Some(0) }
+    while d.bit_cnt < n {
+        if at >= input.len() { return .None }
+        let b: u64 = input[at].to_u64()
+        d.bit_buf |= b << d.bit_cnt
+        at += 1
+        d.bit_cnt += 8
+    }
+    let mask: u64 = (1 << n) - 1
+    let v: u64 = d.bit_buf & mask
+    d.bit_buf >>= n
+    d.bit_cnt -= n
+    .Some(v)
+}
+
+/// Discards the unused bits of the current partial byte (RFC 1951 padding or byte alignment).
+priv fn Decoder.align(mut d: Decoder) {
+    let drop: u64 = d.bit_cnt & 7
+    d.bit_buf >>= drop
+    d.bit_cnt -= drop
+    if d.bit_cnt == 0 { d.bit_buf = 0 }
+}
+
+/// Builds a canonical Huffman decoder from `lengths[start .. start + size]` using shared Kraft
+/// validation from `kraft_counts`.
+priv fn build_huff(
+    lengths: [u8], start: u64, size: u64, alphabet: Alphabet,
+) -> Huff fails { Error } {
+    let slice: [u8] = lengths[start..start + size]
+    let (counts, _, max_len) = kraft_counts(slice, alphabet)?
+    if (alphabet is .CodeLengths) && max_len > 7 { fail .Malformed }
+    let h: Huff = Huff.empty()
+    h.counts = counts
+    h.max_len = max_len
+    let code: u32 = 0
+    let running: u32 = 0
+    let len: u64 = 1
+    while len < 16 {
+        code = (code + h.counts[len - 1].to_u32()) << 1
+        h.first_code[len] = code
+        h.first_idx[len] = running
+        running += h.counts[len].to_u32()
+        len += 1
+    }
+    let cur: [u32; 16] = [0; 16]
+    let l: u64 = 1
+    while l < 16 {
+        cur[l] = h.first_idx[l]
+        l += 1
+    }
+    let sym: u64 = 0
+    while sym < size {
+        let sl: u64 = slice[sym].to_u64()
+        if sl != 0 {
+            let idx: u64 = cur[sl].to_u64()
+            h.sorted[idx] = sym.to_u16()
+            cur[sl] = cur[sl] + 1
+        }
+        sym += 1
+    }
+    h
+}
+
+/// Decodes one canonical Huffman symbol bit by bit, keeping partial-code state across calls.
+priv fn Decoder.decode_sym(
+    mut d: Decoder, input: [u8], mut at: u64, alphabet: Alphabet,
+) -> Option<u16> fails { Error } {
+    let max_len: u64 = match alphabet {
+        .CodeLengths => d.cl_huff.max_len,
+        .Literals => d.lit_huff.max_len,
+        .Distances => d.dist_huff.max_len,
+    }
+    loop {
+        if d.huff_len >= max_len { fail .Malformed }
+        let bit: u64 = match d.read_bits(input, mut at, 1) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        d.huff_code = (d.huff_code << 1) | bit
+        d.huff_len += 1
+        let len: u64 = d.huff_len
+        let fc: u64 = match alphabet {
+            .CodeLengths => d.cl_huff.first_code[len].to_u64(),
+            .Literals => d.lit_huff.first_code[len].to_u64(),
+            .Distances => d.dist_huff.first_code[len].to_u64(),
+        }
+        let cnt: u64 = match alphabet {
+            .CodeLengths => d.cl_huff.counts[len].to_u64(),
+            .Literals => d.lit_huff.counts[len].to_u64(),
+            .Distances => d.dist_huff.counts[len].to_u64(),
+        }
+        if d.huff_code >= fc && d.huff_code - fc < cnt {
+            let off: u64 = d.huff_code - fc
+            let base: u64 = match alphabet {
+                .CodeLengths => d.cl_huff.first_idx[len].to_u64(),
+                .Literals => d.lit_huff.first_idx[len].to_u64(),
+                .Distances => d.dist_huff.first_idx[len].to_u64(),
+            }
+            let idx: u64 = base + off
+            let sym: u16 = match alphabet {
+                .CodeLengths => d.cl_huff.sorted[idx],
+                .Literals => d.lit_huff.sorted[idx],
+                .Distances => d.dist_huff.sorted[idx],
+            }
+            d.huff_code = 0
+            d.huff_len = 0
+            return .Some(sym)
+        }
+    }
+}
+
+/// Computes the RFC 1951 fixed literal/length and distance tables for a fixed block.
+priv fn Decoder.set_fixed(mut d: Decoder) fails { Error } {
+    let lit = fixed_lit_lengths()
+    d.lit_huff = build_huff(lit, 0, 288, .Literals)?
+    let dist = fixed_dist_lengths()
+    d.dist_huff = build_huff(dist, 0, 32, .Distances)?
+}
+
+/// Appends one decoded byte to `out` and to the bounded history window.
+priv fn Decoder.emit_byte(mut d: Decoder, b: u8, mut out: Vec<u8>) {
+    out.push(b)
+    d.total += 1
+    if d.hist.len() < WINDOW {
+        d.hist.push(b)
+        if d.hist.len() == WINDOW { d.hist_pos = 0 }
+    } else {
+        let p: u64 = d.hist_pos
+        d.hist[p] = b
+        d.hist_pos = (p + 1) & (WINDOW - 1)
+    }
+}
+
+/// Reads the byte at backward distance `dist` from the history window.
+priv fn Decoder.hist_read(d: Decoder, dist: u64) -> u8 {
+    let w: u64 = d.hist.len()
+    if w < WINDOW {
+        d.hist[w - dist]
+    } else {
+        d.hist[(d.hist_pos + WINDOW - dist) & (WINDOW - 1)]
+    }
+}
+
+/// Ends the current block: a final block aligns to a byte and moves to the raw end or zlib
+/// trailer, while a non-final block returns to the next block header.
+priv fn Decoder.finish_block(mut d: Decoder) {
+    d.comp_stage = .Symbol
+    d.huff_code = 0
+    d.huff_len = 0
+    if d.last_block {
+        d.align()
+        if d.format is .Zlib {
+            d.trailer = 0
+            d.have = 0
+            d.phase = .Trailer
+        } else {
+            d.phase = .Done
+        }
+    } else {
+        d.phase = .BlockHeader
+    }
+}
+
+/// Runs the resumable decoder until it needs input, reaches the step's output budget, or finishes.
+priv fn Decoder.engine(
+    mut d: Decoder, input: [u8], mut at: u64, feed: Feed, budget: u64, mut out: Vec<u8>,
+) -> Status fails { Error } {
+    let produced: u64 = 0
+    loop {
+        if d.phase is .Done {
+            return .Done
+        }
+        if produced >= budget {
+            return .OutputFull
+        }
+        if d.phase is .ZlibHeader {
+            while d.phase is .ZlibHeader {
+                let b: u64 = match d.read_bits(input, mut at, 8) {
+                    .Some(v) => v,
+                    .None => {
+                        if feed is .Eof { fail .Truncated }
+                        return .NeedInput
+                    },
+                }
+                if d.have == 0 {
+                    d.hdr_val = b
+                    d.have = 1
+                } else {
+                    d.max_dist = check_zlib_header(d.hdr_val, b)?
+                    d.have = 0
+                    d.phase = .BlockHeader
+                }
+            }
+        } else if d.phase is .BlockHeader {
+            if d.blocks >= d.opts.max_blocks { fail .BlockLimit }
+            let hdr: u64 = match d.read_bits(input, mut at, 3) {
+                .Some(v) => v,
+                .None => {
+                    if feed is .Eof { fail .Truncated }
+                    return .NeedInput
+                },
+            }
+            d.blocks += 1
+            d.last_block = (hdr & 1) != 0
+            let kind: u64 = (hdr >> 1) & 3
+            if kind == 0 {
+                d.align()
+                d.part = 0
+                d.have = 0
+                d.phase = .StoredLen
+            } else if kind == 1 {
+                d.set_fixed()?
+                d.comp_stage = .Symbol
+                d.huff_code = 0
+                d.huff_len = 0
+                d.match_rem = 0
+                d.phase = .Compressed
+            } else if kind == 2 {
+                d.phase = .DynamicHdr
+            } else {
+                fail .Malformed
+            }
+        } else if d.phase is .StoredLen {
+            while d.have < 4 {
+                let b: u64 = match d.read_bits(input, mut at, 8) {
+                    .Some(v) => v,
+                    .None => {
+                        if feed is .Eof { fail .Truncated }
+                        return .NeedInput
+                    },
+                }
+                d.part |= b << (d.have * 8)
+                d.have += 1
+            }
+            let len: u64 = d.part & 0xffff
+            let nlen: u64 = (d.part >> 16) & 0xffff
+            if (len ^ 0xffff) != nlen { fail .Malformed }
+            d.stored_rem = len
+            d.part = 0
+            d.have = 0
+            if len == 0 { d.finish_block() } else { d.phase = .StoredData }
+        } else if d.phase is .StoredData {
+            while d.stored_rem > 0 {
+                if at >= input.len() {
+                    if feed is .Eof { fail .Truncated }
+                    return .NeedInput
+                }
+                if d.total >= d.opts.max_out { fail .OutputTooLarge }
+                if produced >= budget { return .OutputFull }
+                let b: u8 = input[at]
+                at += 1
+                d.emit_byte(b, mut out)
+                produced += 1
+                d.stored_rem -= 1
+            }
+            d.finish_block()
+        } else if d.phase is .DynamicHdr {
+            let v: u64 = match d.read_bits(input, mut at, 14) {
+                .Some(x) => x,
+                .None => {
+                    if feed is .Eof { fail .Truncated }
+                    return .NeedInput
+                },
+            }
+            let hlit: u64 = (v & 31) + 257
+            let hdist: u64 = ((v >> 5) & 31) + 1
+            let hclen: u64 = ((v >> 10) & 15) + 4
+            if hlit > 286 || hdist > 30 { fail .Malformed }
+            d.dyn_hlit = hlit
+            d.dyn_hdist = hdist
+            d.dyn_hclen = hclen
+            d.dyn_total = hlit + hdist
+            let i: u64 = 0
+            while i < 19 { d.cl_lengths[i] = 0; i += 1 }
+            let j: u64 = 0
+            while j < 320 { d.dyn_lengths[j] = 0; j += 1 }
+            d.dyn_pos = 0
+            d.dyn_last = 0
+            d.dyn_pending = .None
+            d.phase = .DynamicClLens
+        } else if d.phase is .DynamicClLens {
+            while d.dyn_pos < d.dyn_hclen {
+                let v: u64 = match d.read_bits(input, mut at, 3) {
+                    .Some(x) => x,
+                    .None => {
+                        if feed is .Eof { fail .Truncated }
+                        return .NeedInput
+                    },
+                }
+                let idx: u64 = CL_ORDER[d.dyn_pos].to_u64()
+                d.cl_lengths[idx] = v.to_u8()
+                d.dyn_pos += 1
+            }
+            d.cl_huff = build_huff(d.cl_lengths, 0, 19, .CodeLengths)?
+            d.dyn_pos = 0
+            d.dyn_last = 0
+            d.dyn_pending = .None
+            d.huff_code = 0
+            d.huff_len = 0
+            d.phase = .DynamicLengths
+        } else if d.phase is .DynamicLengths {
+            loop {
+                if d.dyn_pos >= d.dyn_total {
+                    if d.dyn_lengths[256] == 0 { fail .Malformed }
+                    d.lit_huff = build_huff(d.dyn_lengths, 0, d.dyn_hlit, .Literals)?
+                    d.dist_huff = build_huff(d.dyn_lengths, d.dyn_hlit, d.dyn_hdist, .Distances)?
+                    d.comp_stage = .Symbol
+                    d.huff_code = 0
+                    d.huff_len = 0
+                    d.match_rem = 0
+                    d.phase = .Compressed
+                    break
+                }
+                if d.dyn_pending is .Some(sym) {
+                    let ex_n: u64 = RUN_EXTRAS[sym].to_u64()
+                    let ex: u64 = match d.read_bits(input, mut at, ex_n) {
+                        .Some(v) => v,
+                        .None => {
+                            if feed is .Eof { fail .Truncated }
+                            return .NeedInput
+                        },
+                    }
+                    let base: u64 = if sym == 18 { 11 } else { 3 }
+                    let rep: u64 = base + ex
+                    if sym == 16 && d.dyn_pos == 0 { fail .Malformed }
+                    if d.dyn_pos + rep > d.dyn_total { fail .Malformed }
+                    let fill: u8 = if sym == 16 { d.dyn_last.to_u8() } else { 0 }
+                    let k: u64 = 0
+                    while k < rep {
+                        d.dyn_lengths[d.dyn_pos + k] = fill
+                        k += 1
+                    }
+                    d.dyn_pos += rep
+                    d.dyn_last = fill.to_u64()
+                    d.dyn_pending = .None
+                    continue
+                }
+                let sym: u64 = match d.decode_sym(input, mut at, .CodeLengths)? {
+                    .Some(s) => s.to_u64(),
+                    .None => {
+                        if feed is .Eof { fail .Truncated }
+                        return .NeedInput
+                    },
+                }
+                if sym <= 15 {
+                    d.dyn_lengths[d.dyn_pos] = sym.to_u8()
+                    d.dyn_last = sym
+                    d.dyn_pos += 1
+                } else if sym <= 18 {
+                    d.dyn_pending = .Some(sym)
+                } else {
+                    fail .Malformed
+                }
+            }
+        } else if d.phase is .Compressed {
+            loop {
+                if produced >= budget {
+                    return .OutputFull
+                }
+                if d.comp_stage is .Literal {
+                    if d.total >= d.opts.max_out { fail .OutputTooLarge }
+                    let b: u8 = d.pending_lit.to_u8()
+                    d.emit_byte(b, mut out)
+                    produced += 1
+                    d.comp_stage = .Symbol
+                    continue
+                }
+                if d.comp_stage is .Match {
+                    if d.total >= d.opts.max_out { fail .OutputTooLarge }
+                    let b: u8 = d.hist_read(d.match_dist)
+                    d.emit_byte(b, mut out)
+                    produced += 1
+                    d.match_rem -= 1
+                    if d.match_rem == 0 { d.comp_stage = .Symbol }
+                    continue
+                }
+                if d.comp_stage is .Symbol {
+                    let sym: u64 = match d.decode_sym(input, mut at, .Literals)? {
+                        .Some(s) => s.to_u64(),
+                        .None => {
+                            if feed is .Eof { fail .Truncated }
+                            return .NeedInput
+                        },
+                    }
+                    if sym < 256 {
+                        d.pending_lit = sym
+                        d.comp_stage = .Literal
+                        continue
+                    }
+                    if sym == 256 {
+                        d.finish_block()
+                        break
+                    }
+                    if sym > 285 { fail .Malformed }
+                    let li: u64 = sym - 257
+                    d.len_idx = li
+                    d.match_len_store = LENGTH_BASE[li].to_u64()
+                    d.comp_stage = .LitExtra
+                    continue
+                }
+                if d.comp_stage is .LitExtra {
+                    let n: u64 = LENGTH_EXTRA[d.len_idx].to_u64()
+                    let ex: u64 = match d.read_bits(input, mut at, n) {
+                        .Some(v) => v,
+                        .None => {
+                            if feed is .Eof { fail .Truncated }
+                            return .NeedInput
+                        },
+                    }
+                    d.match_len_store += ex
+                    d.comp_stage = .DistSymbol
+                    d.huff_code = 0
+                    d.huff_len = 0
+                    continue
+                }
+                if d.comp_stage is .DistSymbol {
+                    let sym: u64 = match d.decode_sym(input, mut at, .Distances)? {
+                        .Some(s) => s.to_u64(),
+                        .None => {
+                            if feed is .Eof { fail .Truncated }
+                            return .NeedInput
+                        },
+                    }
+                    if sym > 29 { fail .Malformed }
+                    d.dist_idx = sym
+                    d.comp_stage = .DistExtra
+                    continue
+                }
+                if d.comp_stage is .DistExtra {
+                    let n: u64 = DIST_EXTRA[d.dist_idx].to_u64()
+                    let ex: u64 = match d.read_bits(input, mut at, n) {
+                        .Some(v) => v,
+                        .None => {
+                            if feed is .Eof { fail .Truncated }
+                            return .NeedInput
+                        },
+                    }
+                    let dist: u64 = DIST_BASE[d.dist_idx].to_u64() + ex
+                    if dist == 0 || dist > d.total || dist > d.max_dist { fail .Malformed }
+                    d.match_dist = dist
+                    d.match_rem = d.match_len_store
+                    d.comp_stage = .Match
+                    continue
+                }
+                fail .Malformed
+            }
+        } else if d.phase is .Trailer {
+            while d.have < 4 {
+                let b: u64 = match d.read_bits(input, mut at, 8) {
+                    .Some(v) => v,
+                    .None => {
+                        if feed is .Eof { fail .Truncated }
+                        return .NeedInput
+                    },
+                }
+                d.trailer = (d.trailer << 8) | b
+                d.have += 1
+            }
+            d.sync_adler(out.view_of())
+            if d.trailer != d.adler.to_u64() { fail .ChecksumMismatch }
+            d.have = 0
+            d.phase = .Done
+        } else {
+            fail .Malformed
+        }
+    }
+}

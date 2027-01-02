@@ -1,0 +1,260 @@
+/// Incremental RFC 1950/1951 encoder over the existing block compressors.
+///
+/// Input is buffered up to one [[BLOCK]] and emitted as a non-final DEFLATE block each time the
+/// buffer fills. One [[BitWriter]] spans every block so blocks stay bit-contiguous until a
+/// [[Encoder.flush]] sync-flush or the final block aligns to a byte boundary. Levels `0..=9`
+/// select the same block encoders as the one-shot path; levels above `9` clamp to `9`. Each
+/// emitted block is compressed standalone, so chunks may differ slightly from one-shot output.
+namespace std.compress.deflate
+
+/// Compression settings for [[Encoder]].
+@derive(Eq, Show, Copy)
+pub struct EncodeOptions {
+    /// Compression level in `0..=9`: `0` stores blocks, `1..=2` single-table, `3` dual-table,
+    /// `4..=5` lazy, and `6..=9` optimal parsing. Values above `9` clamp to `9`.
+    pub level: u8 = 6,
+}
+
+@derive(Copy)
+priv enum EncoderState { Open, Finishing, Finished }
+
+/// Streaming DEFLATE encoder with bounded memory: a one-block input buffer, one-block staged
+/// output buffer, a persistent bit writer, and reusable block-compression scratch.
+pub struct Encoder {
+    priv format: Format,
+    priv options: EncodeOptions,
+    priv bits: BitWriter,
+    priv sc: EncScratch,
+    priv input: Vec<u8>,
+    priv staged: Vec<u8>,
+    priv staged_pos: u64,
+    priv adler: u32,
+    priv header_done: bool,
+    priv state: EncoderState,
+    priv total_in: u64,
+    priv total_out: u64,
+}
+
+/// A streaming encoder for `format` (raw DEFLATE by default) configured by `options` (level
+/// `6` by default).
+pub fn Encoder.new(format: Format = .Raw, options: EncodeOptions = EncodeOptions {}) -> Encoder {
+    let level: u8 = clamp_deflate_level(options.level)
+    Encoder {
+        format: format,
+        options: EncodeOptions { level: level },
+        bits: BitWriter.new(),
+        sc: enc_scratch_new(),
+        input: Vec.with_capacity_u8(BLOCK),
+        staged: Vec.with_capacity_u8(BLOCK + 160),
+        staged_pos: 0,
+        adler: 1,
+        header_done: false,
+        state: .Open,
+        total_in: 0,
+        total_out: 0,
+    }
+}
+
+/// Clears all stream state for a fresh stream while reusing the encoder's buffers and scratch.
+/// Keeps the configured format and compression options.
+pub fn Encoder.reset(mut e: Encoder) {
+    e.bits = BitWriter.new()
+    e.input.clear()
+    e.staged.clear()
+    e.staged_pos = 0
+    e.adler = 1
+    e.header_done = false
+    e.state = .Open
+    e.total_in = 0
+    e.total_out = 0
+    e.sc.table_init = false
+    e.sc.copy_init = false
+}
+
+/// Appends the RFC 1950 header (`0x78` plus matching FLG) once before the first block.
+priv fn Encoder.ensure_header(mut e: Encoder) {
+    if e.header_done { return }
+    if e.format is .Zlib {
+        e.staged.push(0x78)
+        e.staged.push(zlib_flg(e.options.level))
+    }
+    e.header_done = true
+}
+
+/// Discards the staged output buffer; callers maintain that it is fully drained first.
+priv fn Encoder.clear_stage(mut e: Encoder) {
+    e.staged.clear()
+    e.staged_pos = 0
+}
+
+/// Emits the buffered input (if any, or an empty final block when `.Final`) into a fresh staged
+/// buffer. Staged output must already be drained.
+priv fn Encoder.encode_block(mut e: Encoder, end: BlockEnd) {
+    if (end is .More) && e.input.len() == 0 { return }
+    e.clear_stage()
+    e.ensure_header()
+    let n: u64 = e.input.len()
+    deflate_block_dispatch(
+        mut e.bits, mut e.staged, e.input[0..n], e.options.level, end, mut e.sc,
+    )
+    e.input.clear()
+}
+
+/// Stages the final block, byte alignment, and (for zlib) the big-endian Adler-32 trailer.
+priv fn Encoder.prepare_finish(mut e: Encoder) {
+    e.encode_block(.Final)
+    flush_bits(mut e.bits, mut e.staged)
+    if e.format is .Zlib {
+        e.staged.push_u32_be(e.adler)
+    }
+    e.state = .Finished
+}
+
+/// Appends up to `limit` staged bytes to `out`, clearing the stage once empty, and returns the
+/// number of bytes written.
+priv fn Encoder.drain_step(mut e: Encoder, limit: u64, mut out: Vec<u8>) -> u64 {
+    if limit == 0 || e.staged_pos >= e.staged.len() { return 0 }
+    let avail: u64 = e.staged.len() - e.staged_pos
+    let take: u64 = if avail < limit { avail } else { limit }
+    out.push_bytes(e.staged[e.staged_pos..e.staged_pos + take])
+    e.staged_pos += take
+    e.total_out += take
+    if e.staged_pos == e.staged.len() {
+        e.clear_stage()
+    }
+    take
+}
+
+/// Drains staged bytes once finishing has been latched, staging the final block and trailer as
+/// soon as any prior staged block empties, within `cap` bytes.
+priv fn Encoder.drain_closing(mut e: Encoder, cap: u64, mut out: Vec<u8>) -> Step {
+    let written: u64 = e.drain_step(cap, mut out)
+    if e.staged_pos < e.staged.len() {
+        return Step { consumed: 0, written: written, status: .OutputFull }
+    }
+    if e.state is .Finishing {
+        e.prepare_finish()
+        written += e.drain_step(cap - written, mut out)
+    }
+    let st: Status = if e.staged_pos < e.staged.len() { .OutputFull } else { .Done }
+    Step { consumed: 0, written: written, status: st }
+}
+
+/// Core push step shared by [[Encoder.push]] and [[Encoder.push_bounded]] with resolved `cap`.
+priv fn Encoder.step_push(mut e: Encoder, chunk: [u8], cap: u64, mut out: Vec<u8>) -> Step {
+    if !(e.state is .Open) {
+        return e.drain_closing(cap, mut out)
+    }
+    let consumed: u64 = 0
+    let written: u64 = 0
+    while consumed < chunk.len() {
+        if e.staged_pos < e.staged.len() {
+            let left: u64 = cap - written
+            if left == 0 {
+                return Step { consumed: consumed, written: written, status: .OutputFull }
+            }
+            written += e.drain_step(left, mut out)
+            if e.staged_pos < e.staged.len() {
+                return Step { consumed: consumed, written: written, status: .OutputFull }
+            }
+            continue
+        }
+        let room: u64 = BLOCK - e.input.len()
+        let rem: u64 = chunk.len() - consumed
+        let take: u64 = if rem < room { rem } else { room }
+        e.input.push_bytes(chunk[consumed..consumed + take])
+        if e.format is .Zlib {
+            e.adler = adler32_from(e.adler, chunk[consumed..consumed + take])
+        }
+        e.total_in += take
+        consumed += take
+        if e.input.len() == BLOCK {
+            e.encode_block(.More)
+        }
+    }
+    if e.staged_pos < e.staged.len() {
+        let left: u64 = cap - written
+        if left == 0 {
+            return Step { consumed: consumed, written: written, status: .OutputFull }
+        }
+        written += e.drain_step(left, mut out)
+        if e.staged_pos < e.staged.len() {
+            return Step { consumed: consumed, written: written, status: .OutputFull }
+        }
+    }
+    Step { consumed: consumed, written: written, status: .NeedInput }
+}
+
+/// Absorbs `chunk`, emitting a non-final DEFLATE block whenever the block buffer fills, and
+/// appends every resulting byte to `out`. Drains any staged bytes left by a prior bounded call;
+/// once finishing has started, no input is consumed and any pending finalization and staged bytes
+/// are drained to completion.
+pub fn Encoder.push(mut e: Encoder, chunk: [u8], mut out: Vec<u8>) {
+    let _ = e.step_push(chunk, std.u64.MAX, mut out)
+}
+
+/// Bounded-step [[Encoder.push]]: accepts input and appends at most `max_step_out` bytes to `out`
+/// (`0` means no step cap). Returns `.OutputFull` when staged bytes remain (call again, possibly
+/// with an empty chunk, to drain), `.NeedInput` when the whole chunk is accepted and nothing is
+/// staged, and `.Done` once the stream finished and all staged bytes are drained. Once finishing
+/// has started, no input is consumed; calls only finalize and drain remaining staged bytes.
+pub fn Encoder.push_bounded(
+    mut e: Encoder, chunk: [u8], max_step_out: u64, mut out: Vec<u8>,
+) -> Step {
+    let cap: u64 = if max_step_out == 0 { std.u64.MAX } else { max_step_out }
+    e.step_push(chunk, cap, mut out)
+}
+
+/// Emits all buffered input as a non-final block followed by an empty non-final stored block
+/// (`BFINAL=0`, `BTYPE=00`, zero-padded to a byte boundary, `LEN=0`, `NLEN=0xffff`) so all
+/// output written so far is immediately decodable. Once finishing has started, finalizes and
+/// drains any remaining staged bytes without emitting another sync block.
+pub fn Encoder.flush(mut e: Encoder, mut out: Vec<u8>) {
+    if !(e.state is .Open) {
+        let _ = e.drain_closing(std.u64.MAX, mut out)
+        return
+    }
+    let _ = e.drain_step(std.u64.MAX, mut out)
+    if e.input.len() > 0 {
+        e.encode_block(.More)
+        let _ = e.drain_step(std.u64.MAX, mut out)
+    }
+    e.clear_stage()
+    e.ensure_header()
+    let empty: [u8] = []
+    emit_stored(mut e.bits, mut e.staged, empty, 0, 0, false)
+    let _ = e.drain_step(std.u64.MAX, mut out)
+}
+
+/// Emits the final block (`BFINAL=1`), byte-aligns it, and appends the 4-byte big-endian Adler-32
+/// trailer for `Format.Zlib`; leaves the encoder reusable after [[Encoder.reset]]. A repeat call
+/// after finishing started only finalizes and drains remaining staged bytes.
+pub fn Encoder.finish_reuse(mut e: Encoder, mut out: Vec<u8>) {
+    if e.state is .Open {
+        e.state = .Finishing
+    }
+    let _ = e.drain_closing(std.u64.MAX, mut out)
+}
+
+/// Bounded-step finish: latches finishing on the first call (so subsequent pushes accept no
+/// further input), drains any prior staged bytes, then stages and drains the final block plus
+/// trailer, appending at most `max_step_out` bytes (`0` means no step cap). Returns `.OutputFull`
+/// while staged bytes remain or `.Done` once the stream is complete and drained.
+pub fn Encoder.finish_bounded(mut e: Encoder, max_step_out: u64, mut out: Vec<u8>) -> Step {
+    if e.state is .Open {
+        e.state = .Finishing
+    }
+    let cap: u64 = if max_step_out == 0 { std.u64.MAX } else { max_step_out }
+    e.drain_closing(cap, mut out)
+}
+
+/// Emits the final block and zlib trailer and consumes `e`. See [[Encoder.finish_reuse]].
+pub fn Encoder.finish(move e: Encoder, mut out: Vec<u8>) {
+    Encoder.finish_reuse(mut e, mut out)
+}
+
+/// Total uncompressed bytes accepted by [[Encoder.push]] or [[Encoder.push_bounded]].
+pub fn Encoder.bytes_in(e: Encoder) -> u64 { e.total_in }
+
+/// Total compressed bytes appended to callers' `out` buffers.
+pub fn Encoder.bytes_out(e: Encoder) -> u64 { e.total_out }
