@@ -1,6 +1,13 @@
 # Architecture
 
-`backend/*` (`bb`) is a zero-LLVM optimizing compiler backend written in pure Blood (`0.0.29`). It lives in the root workspace outside `tools/bootstrap-members.txt` (LLVM remains the default compiler backend). It takes SSA IR (native `.bbir` text, `.bbbin` binary IR, in-memory `ir.Module`, or imported `.ll` shards via the isolated `ll/` adapter) and emits relocatable native object files (ELF64 `ET_REL`, Mach-O64 `MH_OBJECT`), delegating final linking to the system linker (`ld.lld` / `ld64`).
+`backend/*` (`bb`) is a zero-LLVM optimizing compiler backend written in pure Blood (`0.0.29`).
+Ten of its eleven root-workspace packages (`arm64`, `codegen`, `driver`, `interp`, `ir`, `ll`,
+`obj`, `opt`, `ptx`, and `x64`) are listed in `tools/bootstrap-members.txt` for opt-in
+`--codegen=blood` (`backend/fuzz` stays outside; LLVM remains the default compiler backend).
+It takes SSA IR (native `.bbir` text, `.bbbin` binary IR, in-memory `ir.Module`, or imported
+`.ll` shards via the isolated `ll/` adapter) and emits relocatable native object files
+(ELF64 `ET_REL`, Mach-O64 `MH_OBJECT`), delegating final linking to the system linker
+(`ld.lld` / `ld64`).
 
 ## Workspace Packages
 

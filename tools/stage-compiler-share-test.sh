@@ -852,7 +852,7 @@ assert_ok "build-linux-compiler-release.sh cleans env before probes and clears i
     cat <<'SCRUB_EOF'
 reexec_clean_env "$@"
 [ "$#" -eq 2 ] && [ "$1" = "arg 1" ] && [ "$2" = "arg2" ] || { echo "lost argv" >&2; exit 1; }
-for v in BLOOD_TOOLCHAIN_AUTO BLOOD_NATIVE_TARGET BLOOD_LD BLOOD_EMIT_RELOCS \
+for v in BLOOD_TOOLCHAIN_AUTO BLOOD_NATIVE_TARGET BLOOD_LD BLOOD_EMIT_RELOCS BLOOD_CODEGEN \
          BLOOD_THREADS BLOOD_CC BLOOD_VERIFY BLOOD_TOOLCHAIN \
          LLVM_PROFILE_FILE XDG_CACHE_HOME XDG_STATE_HOME CPATH LD_LIBRARY_PATH \
          AWKPATH AWKLIBPATH MULTI MixedCase http_proxy https_proxy all_proxy no_proxy \
@@ -889,7 +889,7 @@ SCRUB_EOF
 run_ok "reexec_clean_env and clear_release_input_env isolate full env and preserve documented inputs" \
     env -i PATH="$PATH" TMPDIR=/tmp SOURCE_DATE_EPOCH=123 \
     BLOOD_JOBS=4 BLOOD_PGO_TRAIN_JOBS=2 BLOOD_CLANG='clang $(echo bad) * "q"' BLOOD_META_OUT="" \
-    BLOOD_TOOLCHAIN_AUTO=1 BLOOD_NATIVE_TARGET=wasm32-wasi BLOOD_LD=/bin/false \
+    BLOOD_TOOLCHAIN_AUTO=1 BLOOD_NATIVE_TARGET=wasm32-wasi BLOOD_LD=/bin/false BLOOD_CODEGEN=blood \
     BLOOD_EMIT_RELOCS=1 BLOOD_THREADS=9 BLOOD_CC=/bin/false BLOOD_VERIFY=1 \
     BLOOD_TOOLCHAIN=0.0.1 LLVM_PROFILE_FILE=/tmp/x XDG_CACHE_HOME=/tmp/x XDG_STATE_HOME=/tmp/x \
     CPATH=/tmp/bad LD_LIBRARY_PATH=/tmp/bad AWKPATH=/tmp/bad AWKLIBPATH=/tmp/bad \
@@ -920,10 +920,10 @@ echo "blood 0.0.0-stub"
 SEED_EOF
 chmod +x "$blcr_dir/bin/stub-seed" || exit 2
 env -i PATH="$PATH" CPATH=/tmp/bad BLOOD_EMIT_RELOCS=1 BLOOD_TOOLCHAIN_AUTO=1 \
-    BLOOD_NATIVE_TARGET=wasm32-wasi BLOOD_LD=/bin/false MixedCase=1 a-b=1 \
+    BLOOD_NATIVE_TARGET=wasm32-wasi BLOOD_LD=/bin/false BLOOD_CODEGEN=blood MixedCase=1 a-b=1 \
     sh "$blcr_root/tools/build-linux-compiler-release.sh" "$blcr_dir/bin/stub-seed" "$blcr_dir/no-such-sysroot" "$blcr_dir/out" >"$last_out" 2>"$last_err" || true
 assert_ok "build-linux-compiler-release.sh strips ambient env and sets BLOOD_TOOLCHAIN=local for seed --version" \
-    sh -c '[ -s "$1" ] && grep -qx "BLOOD_TOOLCHAIN=local" "$1" && ! grep -qE "^(CPATH|BLOOD_EMIT_RELOCS|BLOOD_TOOLCHAIN_AUTO|BLOOD_NATIVE_TARGET|BLOOD_LD|MixedCase|a-b)=" "$1"' _ "$blcr_dir/bin/stub-seed.env"
+    sh -c '[ -s "$1" ] && grep -qx "BLOOD_TOOLCHAIN=local" "$1" && ! grep -qE "^(CPATH|BLOOD_EMIT_RELOCS|BLOOD_TOOLCHAIN_AUTO|BLOOD_NATIVE_TARGET|BLOOD_LD|BLOOD_CODEGEN|MixedCase|a-b)=" "$1"' _ "$blcr_dir/bin/stub-seed.env"
 [ -s "$blcr_dir/bin/stub-seed.env" ] || sed 's/^/      stderr: /' "$last_err" >&2
 assert_ok "build-linux-compiler-release.sh sets BLOOD_TOOLCHAIN=local on BLOOD_HOST_BLOOD --version" \
     grep -qF 'hb_raw=$(BLOOD_TOOLCHAIN=local "$host_blood" --version 2>&1)' "$blcr"

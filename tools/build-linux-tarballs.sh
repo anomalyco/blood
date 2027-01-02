@@ -213,7 +213,8 @@ do_build() { # target, cpu, cc shim, triple ("" = host)
     printf '  build      %-22s ' "$1"
     rt_load "$work/db/$1" "$log" "$1"
     if [ -n "$4" ]; then
-        BLOOD_OBJ_CACHE=0 BLOOD_DIRECT_LD=0 BLOOD_NO_RELR=1 BLOOD_CPU=$2 BLOOD_CC=$3 \
+        BLOOD_OBJ_CACHE=0 BLOOD_CODEGEN=llvm \
+            BLOOD_DIRECT_LD=0 BLOOD_NO_RELR=1 BLOOD_CPU=$2 BLOOD_CC=$3 \
             "$blood" --db "$db" build --target "$4" "$entry" -o "$work/bin/$1/$tool" >> "$log" 2>&1 ||
             {
                 printf 'FAILED\n'
@@ -221,7 +222,8 @@ do_build() { # target, cpu, cc shim, triple ("" = host)
                 die "blood build failed for $1 (full log: $log)"
             }
     else
-        BLOOD_OBJ_CACHE=0 BLOOD_DIRECT_LD=0 BLOOD_NO_RELR=1 BLOOD_CPU=$2 BLOOD_CC=$3 \
+        BLOOD_OBJ_CACHE=0 BLOOD_CODEGEN=llvm \
+            BLOOD_DIRECT_LD=0 BLOOD_NO_RELR=1 BLOOD_CPU=$2 BLOOD_CC=$3 \
             "$blood" --db "$db" build "$entry" -o "$work/bin/$1/$tool" >> "$log" 2>&1 ||
             {
                 printf 'FAILED\n'
