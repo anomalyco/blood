@@ -211,11 +211,130 @@ static inline float3 ign_dither_srgb(float2 pixel_pos, float4 premul) {
     return max(premul.rgb + d * slope * premul.a, float3(0.0f));
 }
 
+// 1D counterpart of frag_pt used by quad_solid_vs to locate exact half-open pixel boundaries.
+static inline float frag_pt_1d(float pos, float vp, float px, float s, bool eq) {
+    return eq ? (pos / s) : ((pos * vp) / px);
+}
+
+// Smallest integer pixel index i in [0, px] whose center (i + 0.5) satisfies frag_pt_1d >= edge.
+// Emitting vertices on exact integer pixel boundaries keeps every pixel center 0.5 px away from
+// the edge, matching quad_fs's half-open [x0, x1) test with zero rasterizer tie-breaking drift.
+static inline float snap_edge_px(float edge, float vp, float px, float s, bool eq) {
+    if (!(edge > 0.0f)) return 0.0f;
+    if (frag_pt_1d(px - 0.5f, vp, px, s, eq) < edge) return px;
+    float est = eq ? (edge * s) : ((edge * px) / vp);
+    float i = clamp(floor(clamp(est, -2.0f, px + 2.0f) + 0.5f), 0.0f, px);
+    for (int k = 0; k < 4; ++k) {
+        if (i > 0.0f && frag_pt_1d(i - 0.5f, vp, px, s, eq) >= edge) i -= 1.0f;
+        else break;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (i < px && frag_pt_1d(i + 0.5f, vp, px, s, eq) < edge) i += 1.0f;
+        else break;
+    }
+    return i;
+}
+
+// Intersects [x0, x1] x [y0, y1] with q's active indexed or inline clip rect expanded by cpad
+// (zero for quad_solid_vs, conservative pixel margin for quad_vs). Rejects empty or NaN bounds
+// before max/min so fast_fmax/fast_fmin cannot turn NaN q.rect into the clip rect. For inline
+// clips with extent >= 1e9 or non-finite origin, quad_vs (strict_inline == false) leaves bounds
+// unclamped to match clip_reject; quad_solid_vs passes strict_inline == true.
+static inline bool clamp_quad_to_clip(
+    uint flags,
+    float4 inline_clip,
+    device const ClipRect *clips,
+    float2 cpad,
+    bool strict_inline,
+    thread float &x0,
+    thread float &y0,
+    thread float &x1,
+    thread float &y1
+) {
+    if (!(x1 > x0 && y1 > y0)) return false;
+    bool indexed = (flags & 32u) != 0u;
+    float4 c = inline_clip;
+    if (indexed) {
+        uint cslot = flags >> 16u;
+        if (cslot >= 16384u) return false;
+        c = clips[cslot].rect;
+    }
+    if (!any(c != 0.0f)) return true;
+    if (!(c.z > 0.0f && c.w > 0.0f)) return false;
+    if (!(c.z < 1e9f && c.w < 1e9f && isfinite(c.x) && isfinite(c.y))) {
+        return !indexed && !strict_inline;
+    }
+    float cx0 = c.x - cpad.x, cy0 = c.y - cpad.y;
+    float cx1 = c.x + c.z + cpad.x, cy1 = c.y + c.w + cpad.y;
+    if (isfinite(cx0) && isfinite(cx1)) { x0 = max(x0, cx0); x1 = min(x1, cx1); }
+    else if (strict_inline) return false;
+    if (isfinite(cy0) && isfinite(cy1)) { y0 = max(y0, cy0); y1 = min(y1, cy1); }
+    else if (strict_inline) return false;
+    return x1 > x0 && y1 > y0;
+}
+
+struct QuadSolidVOut {
+    float4 pos  [[position]];
+    half4  fill [[flat]];
+};
+
+// Fast path for QUAD_SOLID (and unhoisted QUAD_ROOT_CLEAR): opaque, sharp, borderless, shadowless
+// QUAD_RECT with a non-rounded clip. Clamps to the active clip, snaps to exact frag_pt pixel
+// boundaries, and emits degenerate offscreen vertices when empty so quad_solid_fs needs neither
+// blending nor discard_fragment().
+vertex QuadSolidVOut quad_solid_vs(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    device const QuadInst *quads [[buffer(0)]],
+    constant FrameUniforms &u    [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]],
+    constant float2 &target_px   [[buffer(3)]]
+) {
+    device const QuadInst &q = quads[iid];
+    QuadSolidVOut out;
+    out.fill = q.fill;
+    float x0 = q.rect.x;
+    float y0 = q.rect.y;
+    float x1 = q.rect.x + q.rect.z;
+    float y1 = q.rect.y + q.rect.w;
+    if (!(q.rect.z > 0.0f && q.rect.w > 0.0f) ||
+        !clamp_quad_to_clip(q.flags, q.clip, clips, float2(0.0f), true, x0, y0, x1, y1)) {
+        out.pos = float4(-2.0f, -2.0f, 0.0f, 1.0f);
+        return out;
+    }
+    float s = max(u.scale, 1e-4f);
+    float2 vp = max(u.viewport_pt, float2(1.0f));
+    float2 px = max(target_px, float2(1.0f));
+    bool eqx = (px.x == vp.x * s);
+    bool eqy = (px.y == vp.y * s);
+    float ix0 = snap_edge_px(x0, vp.x, px.x, s, eqx);
+    float ix1 = snap_edge_px(x1, vp.x, px.x, s, eqx);
+    float iy0 = snap_edge_px(y0, vp.y, px.y, s, eqy);
+    float iy1 = snap_edge_px(y1, vp.y, px.y, s, eqy);
+    if (!(ix1 > ix0 && iy1 > iy0)) {
+        out.pos = float4(-2.0f, -2.0f, 0.0f, 1.0f);
+        return out;
+    }
+    float2 corners[6] = {
+        float2(ix0, iy0), float2(ix1, iy0), float2(ix0, iy1),
+        float2(ix1, iy0), float2(ix1, iy1), float2(ix0, iy1)
+    };
+    float2 cp = corners[vid];
+    out.pos = float4((cp.x / px.x) * 2.0f - 1.0f, 1.0f - (cp.y / px.y) * 2.0f, 0.0f, 1.0f);
+    return out;
+}
+
+fragment float4 quad_solid_fs(QuadSolidVOut in [[stage_in]]) {
+    return float4(in.fill);
+}
+
 vertex QuadVOut quad_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
     device const QuadInst *quads [[buffer(0)]],
-    constant FrameUniforms &u    [[buffer(1)]]
+    constant FrameUniforms &u    [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]],
+    constant float2 &target_px   [[buffer(3)]]
 ) {
     device const QuadInst &q = quads[iid];
     float blur = float(q.shadow.x);
@@ -228,16 +347,27 @@ vertex QuadVOut quad_vs(
     float x1 = q.rect.x + q.rect.z + pad;
     float y1 = q.rect.y + q.rect.w + pad;
 
+    // Clamp padded bounds to the active clip rect plus a conservative pixel margin so clipped
+    // offscreen quads and wide shadow halos skip fragment shading without trimming any pixel
+    // accepted by frag_pt (including mid-resize targets where target_px != viewport_pt * scale).
+    float2 vp = max(u.viewport_pt, float2(1.0f));
+    float2 px = max(target_px, float2(1.0f));
+    float2 cpad = max(float2(1.5f / max(u.scale, 1.0f)), (1.5f * vp) / px) + 0.5f;
+    QuadVOut out;
+    out.iid = iid;
+    if (!clamp_quad_to_clip(q.flags, q.clip, clips, cpad, false, x0, y0, x1, y1)) {
+        out.pos = float4(-2.0f, -2.0f, 0.0f, 1.0f);
+        out.pt = float2(0.0f);
+        return out;
+    }
     float2 corners[6] = {
         float2(x0, y0), float2(x1, y0), float2(x0, y1),
         float2(x1, y0), float2(x1, y1), float2(x0, y1)
     };
     float2 pt = corners[vid];
     float2 ndc = to_ndc_pt(pt, u.viewport_pt);
-    QuadVOut out;
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.pt = pt;
-    out.iid = iid;
     return out;
 }
 
