@@ -6422,8 +6422,13 @@ bool ui_metal_drift_effective_active(UiMetal *m, bool any_active) {
 }
 
 static void drift_anchor(const DriftLift *e, double *out_x, double *out_y) {
-    *out_x = (double)e->rest.ctrl[0];
-    *out_y = (double)e->rest.ctrl[1];
+    if (e->rest.meta[3] == 2u) {
+        *out_x = (double)e->rest.ctrl[0];
+        *out_y = (double)e->rest.ctrl[1];
+        return;
+    }
+    *out_x = 0.5 * ((double)e->x0 + (double)e->x1);
+    *out_y = 0.5 * ((double)e->y0 + (double)e->y1);
 }
 
 static void drift_build_local(const DriftLift *e, DriftPending *p) {
@@ -6453,6 +6458,17 @@ static bool drift_anim_matches(const UiDriftLayer *e, uint32_t kind, uint64_t pe
            e->rad_per_s == rad_per_s && e->low == low;
 }
 
+static bool drift_local_matches(const StrokeInst *a, const StrokeInst *b) {
+    if (memcmp(&a->meta, &b->meta, sizeof(a->meta)) != 0 ||
+        memcmp(&a->arc, &b->arc, sizeof(a->arc)) != 0 ||
+        memcmp(&a->ink, &b->ink, sizeof(a->ink)) != 0) return false;
+    for (uint32_t k = 0u; k < 4u; k++) {
+        if (!(fabsf(a->ctrl[k] - b->ctrl[k]) <= 1.0e-4f)) return false;
+        if (!(fabsf(a->end_w[k] - b->end_w[k]) <= 1.0e-4f)) return false;
+    }
+    return true;
+}
+
 static void drift_layer_animate(UiDriftLayer *e, uint32_t kind, uint64_t period_ns, float rad_per_s, float low) {
     if (!e) return;
     e->has_anim = false;
@@ -6461,33 +6477,58 @@ static void drift_layer_animate(UiDriftLayer *e, uint32_t kind, uint64_t period_
     [l removeAnimationForKey:@"blood.drift"];
     l.transform = CATransform3DIdentity;
     l.opacity = 1.0f;
-    if (kind != UI_DRIFT_LIFT_SPIN) return;
-    double speed = fabs((double)rad_per_s);
-    double turn_d = (2.0 * M_PI / speed) * 1.0e9;
-    double period = 2.0 * M_PI / speed;
-    double sweep = 2.0 * M_PI;
-    if (turn_d >= 1.0 && turn_d < 1.8e19) {
-        uint64_t turn_ns = (uint64_t)turn_d;
-        if (turn_ns == 0uLL) return;
-        period = (double)turn_ns * 1.0e-9;
-        sweep = 2.0 * M_PI * ((double)turn_ns / turn_d);
-    }
-    if (!(period > 0.0) || !isfinite(period)) return;
     double now = CACurrentMediaTime();
-    double phase = fmod(now, period);
-    if (phase < 0.0) phase += period;
-    double sign = rad_per_s < 0.0f ? -1.0 : 1.0;
-    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
-    a.fromValue = @(0.0);
-    a.toValue = @(sign * sweep);
-    a.duration = period;
-    a.repeatCount = HUGE_VALF;
-    a.removedOnCompletion = NO;
-    a.fillMode = kCAFillModeBoth;
-    a.beginTime = now;
-    a.timeOffset = phase;
-    a.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
-    [l addAnimation:a forKey:@"blood.drift"];
+    if (kind == UI_DRIFT_LIFT_SPIN) {
+        double speed = fabs((double)rad_per_s);
+        double turn_d = (2.0 * M_PI / speed) * 1.0e9;
+        double period = 2.0 * M_PI / speed;
+        double sweep = 2.0 * M_PI;
+        if (turn_d >= 1.0 && turn_d < 1.8e19) {
+            uint64_t turn_ns = (uint64_t)turn_d;
+            if (turn_ns == 0uLL) return;
+            period = (double)turn_ns * 1.0e-9;
+            sweep = 2.0 * M_PI * ((double)turn_ns / turn_d);
+        }
+        if (!(period > 0.0) || !isfinite(period)) return;
+        double phase = fmod(now, period);
+        if (phase < 0.0) phase += period;
+        double sign = rad_per_s < 0.0f ? -1.0 : 1.0;
+        CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+        a.fromValue = @(0.0);
+        a.toValue = @(sign * sweep);
+        a.duration = period;
+        a.repeatCount = HUGE_VALF;
+        a.removedOnCompletion = NO;
+        a.fillMode = kCAFillModeBoth;
+        a.beginTime = now;
+        a.timeOffset = phase;
+        a.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+        [l addAnimation:a forKey:@"blood.drift"];
+    } else if (kind == UI_DRIFT_LIFT_BREATHE) {
+        double period = (double)period_ns * 1.0e-9;
+        if (!(period > 0.0) || !isfinite(period)) return;
+        double phase = fmod(now, period);
+        if (phase < 0.0) phase += period;
+        const NSUInteger steps = 64u;
+        NSMutableArray<NSNumber *> *vals = [NSMutableArray arrayWithCapacity:steps + 1u];
+        double lo = (double)low < 0.0 ? 0.0 : ((double)low > 1.0 ? 1.0 : (double)low);
+        for (NSUInteger k = 0u; k <= steps; k++) {
+            double wave = 0.5 + 0.5 * cos((double)k * (2.0 * M_PI / (double)steps));
+            [vals addObject:@(lo + (1.0 - lo) * wave)];
+        }
+        CAKeyframeAnimation *a = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+        a.values = vals;
+        a.calculationMode = kCAAnimationLinear;
+        a.duration = period;
+        a.repeatCount = HUGE_VALF;
+        a.removedOnCompletion = NO;
+        a.fillMode = kCAFillModeBoth;
+        a.beginTime = now;
+        a.timeOffset = phase;
+        [l addAnimation:a forKey:@"blood.drift"];
+    } else {
+        return;
+    }
     e->has_anim = true;
     e->kind = kind;
     e->period_ns = period_ns;
@@ -6684,7 +6725,7 @@ static bool drift_rasterize(UiMetal *m, const StrokeInst *local, uint32_t pw, ui
 }
 
 static bool drift_entry_prepare(UiMetal *m, const DriftLift *e, DriftPending *p) {
-    if (!m || !e || !p || e->kind != UI_DRIFT_LIFT_SPIN) return false;
+    if (!m || !e || !p) return false;
     double sc = m->scale > 0.0f ? (double)m->scale : 1.0;
     double ax = 0.0;
     double ay = 0.0;
@@ -6777,7 +6818,7 @@ static void drift_prepare_frame(
     }
     for (uint32_t i = 0u; i < lift_count; i++) {
         const DriftLift *e = &lifts[i];
-        if (!e || e->kind != UI_DRIFT_LIFT_SPIN || e->stroke_ix >= stroke_count) continue;
+        if (!e || e->stroke_ix >= stroke_count) continue;
         const StrokeInst *s = &strokes[e->stroke_ix];
         if ((s->meta[2] & UI_STROKE_OVERLAY) != 0u ||
             (s->meta[0] != UI_NO_CLIP && s->meta[0] >= fb_cn)) continue;
@@ -6860,7 +6901,7 @@ static void drift_prepare_frame(
             bool reuse = e->has_raster && e->layer &&
                 e->pw == p->pw && e->ph == p->ph && e->scale == p->scale &&
                 e->shader_gen == shader_gen &&
-                memcmp(&e->rest_local, &p->local, sizeof(StrokeInst)) == 0;
+                drift_local_matches(&e->rest_local, &p->local);
             if (!reuse) p->needs_contents = true;
             p->needs_anim = !drift_anim_matches(e, p->kind, p->period_ns, p->rad_per_s, p->low);
         } else {

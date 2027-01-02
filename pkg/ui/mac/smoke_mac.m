@@ -5944,6 +5944,26 @@ static StrokeInst drift_arc(float cx, float cy, float r, float a0, float sweep,
     return s;
 }
 
+static StrokeInst drift_curve(uint32_t kind, float x0, float y0, float cx, float cy,
+                              float x1, float y1, float half_w) {
+    StrokeInst s;
+    memset(&s, 0, sizeof(s));
+    s.ctrl = (blood_f32x4){ x0, y0, cx, cy };
+    s.end_w = (blood_f32x4){ x1, y1, half_w, 0.0f };
+    s.ink = (blood_f16x4){ (_Float16)0.8f, (_Float16)0.5f, (_Float16)0.05f, (_Float16)1.0f };
+    s.meta = (blood_u32x4){ UI_NO_CLIP, 255u, 1u, kind };
+    return s;
+}
+
+static StrokeInst drift_line(float x0, float y0, float x1, float y1, float half_w) {
+    return drift_curve(0u, x0, y0, 0.5f * (x0 + x1), 0.5f * (y0 + y1), x1, y1, half_w);
+}
+
+static StrokeInst drift_bezier(float x0, float y0, float cx, float cy,
+                               float x1, float y1, float half_w) {
+    return drift_curve(1u, x0, y0, cx, cy, x1, y1, half_w);
+}
+
 static void drift_rest_bounds(const StrokeInst *s, float *x0, float *y0, float *x1, float *y1) {
     float pad = drift_nn(s->end_w[2]) + 2.0f;
     if (s->meta[3] == 2u) {
@@ -6141,6 +6161,28 @@ static bool drift_phase_ok(double begin, double offset, double period, double t_
     double diff = fabs(got - want);
     if (diff > period * 0.5) diff = period - diff;
     return diff < 1.0e-4;
+}
+
+static bool drift_breathe_anim_ok(CALayer *l, uint64_t period_ns, double low, double t0, double t1) {
+    if (!l) return false;
+    CAKeyframeAnimation *ka = (CAKeyframeAnimation *)[l animationForKey:@"blood.drift"];
+    double period = (double)period_ns * 1.0e-9;
+    if (![ka isKindOfClass:[CAKeyframeAnimation class]] ||
+        ![ka.keyPath isEqualToString:@"opacity"] ||
+        ka.values.count != 65u ||
+        fabs([[ka.values objectAtIndex:0] doubleValue] - 1.0) > 1e-5 ||
+        fabs([[ka.values objectAtIndex:32] doubleValue] - low) > 1e-4 ||
+        fabs([[ka.values objectAtIndex:64] doubleValue] - 1.0) > 1e-5 ||
+        ![ka.calculationMode isEqualToString:kCAAnimationLinear] ||
+        fabs(ka.duration - period) > 1e-5 ||
+        ka.removedOnCompletion ||
+        ![ka.fillMode isEqualToString:kCAFillModeBoth] ||
+        !(isinf((double)ka.repeatCount) || ka.repeatCount > 1e30f) ||
+        !drift_phase_ok(ka.beginTime, ka.timeOffset, period, t0, t1) ||
+        fabs(l.opacity - 1.0) > 1e-6) {
+        return false;
+    }
+    return true;
 }
 
 static uint8_t drift_srgb_u8_from_lin(float c) {
@@ -6457,21 +6499,134 @@ static bool verify_drift_lift(void) {
         return drift_fail("spin-neg", "negative direction");
     }
 
-    // Valid Breathe entries are accepted by the boundary check but stay on the Metal fallback path.
+    // Breathe lifts arcs with cosine opacity keyframes and pauses the display link when all lifted.
     StrokeInst br_s = drift_arc(140.0f, 80.0f, 18.0f, 0.0f, 2.0f, UI_NO_CLIP, 0u, 0u);
     DriftLift br = drift_lift(br_s, 43u, 0u, UI_DRIFT_LIFT_BREATHE, 2000000000ULL, 0.0f, 0.25f);
     ui_metal_reset_drift_state(m);
-    if (!ui_metal_set_drift_lifts(m, &br, 1u, 1u, UI_DRIFT_LIFT_ALLOW_DRIVE)) {
-        ui_metal_destroy(m);
-        return drift_fail("breathe-fallback", "valid breathe entry refused");
-    }
-    if (!drift_lift_fallback(m, layer, "breathe-fallback", &br, 1u, 1u, UI_DRIFT_LIFT_ALLOW_DRIVE, &br_s, 1u)) {
+    uint64_t r0 = ui_metal_test_drift_rasters(m);
+    double bt0 = CACurrentMediaTime();
+    if (!drift_lift_all(m, layer, "breathe", &br, 1u, 1u, UI_DRIFT_LIFT_ALLOW_DRIVE, &br_s, 1u,
+                        (uint32_t)(r0 + 1u))) {
         ui_metal_destroy(m);
         return false;
     }
-    if (!drift_drive_on(m)) {
+    double bt1 = CACurrentMediaTime();
+    CALayer *bl = drift_first_lifted(layer);
+    if (!bl || !drift_breathe_anim_ok(bl, 2000000000ULL, 0.25, bt0, bt1)) {
         ui_metal_destroy(m);
-        return drift_fail("breathe-fallback", "display link not driven");
+        return drift_fail("breathe", "keyframe params");
+    }
+    if (!drift_compare_bitmaps(layer, m, bl)) {
+        ui_metal_destroy(m);
+        return drift_fail("breathe", "raster parity");
+    }
+    if (!drift_drive_off(m)) {
+        ui_metal_destroy(m);
+        return drift_fail("breathe", "display link not paused");
+    }
+    // Identical steady frame: no new raster, same layer/contents/animation, no CATransaction, async present.
+    id bre_cont = bl.contents;
+    CAAnimation *bre_anim = [bl animationForKey:@"blood.drift"];
+    uint64_t btx0 = ui_metal_test_drift_transactions(m);
+    uint64_t r1 = ui_metal_test_drift_rasters(m);
+    if (!drift_lift_all(m, layer, "breathe-steady", &br, 1u, 1u, UI_DRIFT_LIFT_ALLOW_DRIVE, &br_s, 1u,
+                        (uint32_t)r1)) {
+        ui_metal_destroy(m);
+        return false;
+    }
+    if (drift_first_lifted(layer) != bl || bl.contents != bre_cont ||
+        [bl animationForKey:@"blood.drift"] != bre_anim ||
+        ui_metal_test_drift_transactions(m) != btx0 || layer.presentsWithTransaction) {
+        ui_metal_destroy(m);
+        return drift_fail("breathe-steady", "recreated, committed transaction, or stayed sync");
+    }
+    // Non-drift live and drive-disabled flags keep any_active behavior without recreating layers.
+    if (!drift_lift_all(m, layer, "breathe-non-drift", &br, 1u, 1u,
+                        UI_DRIFT_LIFT_ALLOW_DRIVE | UI_DRIFT_LIFT_NON_DRIFT_LIVE, &br_s, 1u,
+                        (uint32_t)r1)) {
+        ui_metal_destroy(m);
+        return false;
+    }
+    if (!ui_metal_drift_effective_active(m, true) || ui_metal_drift_effective_active(m, false)) {
+        ui_metal_destroy(m);
+        return drift_fail("breathe-non-drift", "effective active");
+    }
+    if (!drift_lift_all(m, layer, "breathe-no-drive", &br, 1u, 1u, 0u, &br_s, 1u, (uint32_t)r1)) {
+        ui_metal_destroy(m);
+        return false;
+    }
+    if (!ui_metal_drift_effective_active(m, true) || ui_metal_drift_effective_active(m, false)) {
+        ui_metal_destroy(m);
+        return drift_fail("breathe-no-drive", "effective active");
+    }
+
+    // Breathe lifts a 130pt line at 2x with midpoint anchoring, then reuses its raster under fractional scroll.
+    ui_metal_reset_drift_state(m);
+    StrokeInst line130_s = drift_line(60.0f, 100.0f, 190.0f, 100.0f, 6.0f);
+    DriftLift line130_l = drift_lift(line130_s, 47u, 0u, UI_DRIFT_LIFT_BREATHE, 1500000000ULL, 0.0f, 0.2f);
+    uint64_t lr0 = ui_metal_test_drift_rasters(m);
+    double lt0 = CACurrentMediaTime();
+    if (!drift_lift_all(m, layer, "breathe-line", &line130_l, 1u, 1u, UI_DRIFT_LIFT_ALLOW_DRIVE, &line130_s, 1u,
+                        (uint32_t)(lr0 + 1u))) {
+        ui_metal_destroy(m);
+        return false;
+    }
+    double lt1 = CACurrentMediaTime();
+    CALayer *ll = drift_first_lifted(layer);
+    if (!ll || fabs(ll.bounds.size.width - 147.0) > 0.01 || fabs(ll.bounds.size.height - 17.0) > 0.01 ||
+        fabs(ll.position.x - 125.0) > 0.01 || fabs(ll.position.y - 100.0) > 0.01) {
+        ui_metal_destroy(m);
+        return drift_fail("breathe-line", "midpoint geometry");
+    }
+    if (!drift_breathe_anim_ok(ll, 1500000000ULL, 0.2, lt0, lt1)) {
+        ui_metal_destroy(m);
+        return drift_fail("breathe-line", "keyframe params");
+    }
+    if (!drift_compare_bitmaps(layer, m, ll)) {
+        ui_metal_destroy(m);
+        return drift_fail("breathe-line", "raster parity");
+    }
+    uint64_t lr1 = ui_metal_test_drift_rasters(m);
+    id ll_cont = ll.contents;
+    CAAnimation *ll_anim = [ll animationForKey:@"blood.drift"];
+    for (uint32_t f = 1u; f <= 12u; f++) {
+        float dx = (float)f * 0.1f;
+        float dy = (float)f * 0.03f;
+        StrokeInst moved = drift_line(60.0f + dx, 100.0f + dy, 190.0f + dx, 100.0f + dy, 6.0f);
+        DriftLift ml = drift_lift(moved, 47u, 0u, UI_DRIFT_LIFT_BREATHE, 1500000000ULL, 0.0f, 0.2f);
+        if (!drift_lift_all(m, layer, "breathe-line-scroll", &ml, 1u, 1u, UI_DRIFT_LIFT_ALLOW_DRIVE,
+                            &moved, 1u, (uint32_t)lr1)) {
+            ui_metal_destroy(m);
+            return false;
+        }
+        if (drift_first_lifted(layer) != ll || ll.contents != ll_cont ||
+            [ll animationForKey:@"blood.drift"] != ll_anim ||
+            fabs(ll.position.x - (125.0 + (double)dx)) > 0.01 ||
+            fabs(ll.position.y - (100.0 + (double)dy)) > 0.01) {
+            ui_metal_destroy(m);
+            return drift_fail("breathe-line-scroll", "raster or layer changed");
+        }
+    }
+    // Breathe lifts quadratic Bezier curves as well.
+    ui_metal_reset_drift_state(m);
+    StrokeInst bez_lift_s = drift_bezier(100.0f, 80.0f, 130.0f, 40.0f, 160.0f, 80.0f, 4.0f);
+    DriftLift bez_lift_l = drift_lift(bez_lift_s, 48u, 0u, UI_DRIFT_LIFT_BREATHE, 1200000000ULL, 0.0f, 0.3f);
+    uint64_t bz0 = ui_metal_test_drift_rasters(m);
+    double bz_t0 = CACurrentMediaTime();
+    if (!drift_lift_all(m, layer, "breathe-bezier", &bez_lift_l, 1u, 1u, UI_DRIFT_LIFT_ALLOW_DRIVE, &bez_lift_s, 1u,
+                        (uint32_t)(bz0 + 1u))) {
+        ui_metal_destroy(m);
+        return false;
+    }
+    double bz_t1 = CACurrentMediaTime();
+    CALayer *bzl = drift_first_lifted(layer);
+    if (!bzl || !drift_breathe_anim_ok(bzl, 1200000000ULL, 0.3, bz_t0, bz_t1)) {
+        ui_metal_destroy(m);
+        return drift_fail("breathe-bezier", "keyframe params");
+    }
+    if (!drift_compare_bitmaps(layer, m, bzl)) {
+        ui_metal_destroy(m);
+        return drift_fail("breathe-bezier", "raster parity");
     }
 
     // Boundary validation refuses every per-kind invalid entry.
