@@ -32,6 +32,7 @@ The active WAL and `LOCK` must each have exactly one hard link. Mutable opens fa
 | `get`/`get_at`/`contains` | lookup |
 | `put`/`delete`/`write_batch`/`write_batch_with`/`write_group` | writes |
 | `begin`/`write_tx`/`with_tx`/`snapshot`/`release_snapshot` | transactions |
+| `sync_through` | Stable-syncs every acknowledged write and returns the greatest durable sequence (`0` when empty) |
 | `flush`/`compact`/`blob_gc` | maintenance |
 | `scan`/`scan_at`/`scan_prefix`/`scan_each`/`scan_prefix_each`/`scan_each_while`/`scan_prefix_each_while` | scans |
 | `repair_current`/`is_poisoned` | repair/state |
