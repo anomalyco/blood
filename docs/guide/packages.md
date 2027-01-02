@@ -42,7 +42,7 @@ Workspace { members: ["app", "pkg/*"] }
 
 `members` is required (`pkg/*` is one level, `pkg/**` all). Optional: `grants`, `toolchain` (below). Commands cover every member unless you name what to check or test. Start: `blood new [PATH]` (`--lib`, `--workspace`), then `blood test` / `blood build app.main -o ./demo`.
 
-Put tests in a sibling `foo_tests.blood` (`*_spec.blood`, `tests.blood` and inline `test` also work). Canonical test files automatically get their own `.Test` batch (skipped by builds); use `unloaded` to exclude files.
+Put tests in a sibling `foo_tests.blood` (`*_test.blood`, `tests.blood`, `tests/` and inline `test` also work). Canonical test files automatically get their own `.Test` batch (skipped by builds); use `unloaded` to exclude files.
 
 ## `blood pkg`
 
