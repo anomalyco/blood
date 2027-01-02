@@ -1,0 +1,481 @@
+/// Root-only `lint: Lint { .. }` and `Package.lint_pack` manifest types, decoders, staging
+/// data-file helpers, and bounded `O_NOFOLLOW` local pack readers.
+///
+/// Kept free of `blood.lint` references so manifest decoding never pulls `compiler/lint/` into
+/// `drive_core` or stage-closure cones (`compiler/emit/stage_cone.blood`).
+namespace blood.drive_core
+
+/// Severity level written on a manifest `Override { level: ... }` entry.
+@derive(Copy, Eq)
+pub enum LintSpec.Level {
+    Allow
+    Advice
+    Warning
+}
+
+/// One `Pack { name, source?, allow_fix? }` entry inside `Lint.packs`.
+pub struct LintSpec.Pack {
+    pub name: str
+    /// Workspace member when omitted; `.Path` selects a declared workspace member by path.
+    pub source: DepSource = DepSource.Workspace
+    /// Explicit `allow_fix` when written; `.None` defers to the source default.
+    pub allow_fix: Option<bool> = .None
+}
+
+/// One `Override { rule, level, include? }` entry inside `Lint.overrides`.
+@derive(Eq)
+pub struct LintSpec.Override {
+    pub rule: str
+    pub level: LintSpec.Level
+    pub include: Vec<str> = []
+}
+
+/// Root-only `lint: Lint { .. }` block declared in `workspace.blood` or a standalone root
+/// `package.blood`.
+pub struct LintSpec {
+    /// Optional confined checkout-relative path to a repo-local pure-data `Pack` file.
+    pub rules: str = ""
+    /// Declared local rule-pack dependencies.
+    pub packs: Vec<LintSpec.Pack> = []
+    /// Project-level severity overrides, validated when `blood lint` loads config.
+    pub overrides: Vec<LintSpec.Override> = []
+    /// Qualified declaration names kept intentionally non-`Copy`.
+    pub non_copy: Vec<str> = []
+}
+
+/// One resolved local lint rule-pack file ready for `blood.lint.Pack.parse`.
+pub struct ResolvedLintPack {
+    /// `.None` for the root `lint.rules` file; `.Some(name)` for a `Lint.packs` entry, which must
+    /// match the parsed `Pack.name`.
+    pub expected_name: Option<str>
+    /// Display path for diagnostics.
+    pub path: str
+    /// UTF-8 contents read without following symlinks and bounded to `max_pack_bytes`.
+    pub text: str
+}
+
+/// Whether `p` is a canonical, confined, non-hidden relative `.blood` pack path (no `..`, `.`,
+/// leading/trailing `/`, `//`, `\`, `:`, `*`, `?`, whitespace/control bytes, reserved `.blood`
+/// directory, Windows reserved device name, or `package.blood`/`workspace.blood` leaf).
+priv fn pkg_lint_pack_path_ok(p: str) -> bool {
+    if !pkg_git_path_confined(p) { return false }
+    let bytes: [u8] = p
+    for i in 0u64..bytes.len() {
+        if std.text.term_hazard_at(bytes, i) is .Some { return false }
+    }
+    if p.contains(":") || p.contains("*") || p.contains("?") { return false }
+    if pkg_rel_has_hidden_or_empty_seg(p) || pkg_member_cache(p) { return false }
+    let parts = p.split("/")
+    for seg in parts {
+        if seg.ends_with(".") || win_reserved_device(seg) is .Some { return false }
+    }
+    let leaf = parts[parts.len() - 1u64]
+    if leaf.len() <= 6u64 || !leaf.ends_with(".blood") { return false }
+    !std.text.eq_ignore_ascii_case(leaf, "package.blood")
+        && !std.text.eq_ignore_ascii_case(leaf, "workspace.blood")
+}
+
+priv fn pkg_lint_pack_field(
+    tree: blood.Surface,
+    fields: Vec<blood.SurfaceExprField>,
+    field: str,
+) -> str fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, field) else { return "" }
+    let v = pkg_text(tree, id, field)?
+    if !pkg_lint_pack_path_ok(v) {
+        fail ManifestError.WrongShape {
+            at: tree.exprs[id.index()].span,
+            field: field.clone(),
+            want: "a normalized, non-hidden relative .blood file path (not package.blood or workspace.blood)",
+        }
+    }
+    v
+}
+
+priv fn pkg_lint_pack_entry(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+) -> LintSpec.Pack fails { ManifestError } {
+    let fields = pkg_fields(tree, id, "Pack", ["name", "source", "allow_fix"], .Some("packs"))?
+    let name = pkg_name_text(tree, pkg_need(tree, id, fields, "Pack", "name")?)?
+    let source = match pkg_field(fields, "source") {
+        .Some(src_id) => {
+            let parsed = pkg_dep_source(tree, src_id)?
+            if parsed is .Blood | .Git { .. } {
+                fail ManifestError.WrongShape {
+                    at: tree.exprs[src_id.index()].span,
+                    field: "source",
+                    want: "a workspace member (omit source) or .Path { path: \"...\" }; external .Blood and .Git lint packs are not yet supported",
+                }
+            }
+            parsed
+        }
+        .None => DepSource.Workspace
+    }
+    let allow_fix: Option<bool> = match pkg_field(fields, "allow_fix") {
+        .Some(_) => .Some(pkg_flag(tree, fields, "allow_fix")?)
+        .None => .None
+    }
+    LintSpec.Pack { name, source, allow_fix }
+}
+
+priv fn pkg_lint_level(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+) -> LintSpec.Level fails { ManifestError } {
+    let e = tree.exprs[id.index()]
+    let .ImplicitVariant { name: word } = e.kind else {
+        fail ManifestError.WrongShape {
+            at: e.span,
+            field: "level",
+            want: "one of .Allow, .Advice, or .Warning",
+        }
+    }
+    match word {
+        "Allow" => .Allow
+        "Advice" => .Advice
+        "Warning" => .Warning
+        _ => fail ManifestError.UnknownWord { at: e.span, field: "level", word: word.clone() }
+    }
+}
+
+priv fn pkg_lint_override(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+) -> LintSpec.Override fails { ManifestError } {
+    let fields = pkg_fields(tree, id, "Override", ["rule", "level", "include"], .Some("overrides"))?
+    let rule_id = pkg_need(tree, id, fields, "Override", "rule")?
+    let rule = pkg_text(tree, rule_id, "rule")?
+    if rule.trim() == "" {
+        fail ManifestError.WrongShape {
+            at: tree.exprs[rule_id.index()].span,
+            field: "rule",
+            want: "a non-empty built-in rule code, <pack>/<id>, or <pack>/*",
+        }
+    }
+    let level = pkg_lint_level(tree, pkg_need(tree, id, fields, "Override", "level")?)?
+    let include = pkg_strs(tree, fields, "include")?
+    LintSpec.Override { rule, level, include }
+}
+
+priv fn pkg_lint_non_copy(
+    tree: blood.Surface,
+    fields: Vec<blood.SurfaceExprField>,
+) -> Vec<str> fails { ManifestError } {
+    let ids = pkg_list(tree, fields, "non_copy", "a list of qualified declaration names")?
+    let seen = Set.new<str>()
+    let out: Vec<str> = Vec.with_capacity(ids.len())
+    for it in ids {
+        let name = pkg_text(tree, it, "non_copy")?
+        let at = tree.exprs[it.index()].span
+        let bytes: [u8] = name
+        let ok = name != "" && (for i in 0u64..bytes.len() {
+            let b = bytes[i]
+            if b <= 32u8 || b == 127u8 || std.text.term_hazard_at(bytes, i) is .Some {
+                break false
+            }
+        } else { true })
+        if !ok {
+            fail ManifestError.WrongShape {
+                at,
+                field: "non_copy",
+                want: "a non-empty qualified declaration name without whitespace or control characters",
+            }
+        }
+        if !seen.insert_str_view(name) {
+            fail ManifestError.DuplicateKey { at, field: "non_copy", key: name }
+        }
+        out.push(move name)
+    }
+    out
+}
+
+priv fn pkg_lint_spec(
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+) -> LintSpec fails { ManifestError } {
+    let fields = pkg_fields(tree, id, "Lint", ["rules", "packs", "overrides", "non_copy"], .Some("lint"))?
+    let rules = pkg_lint_pack_field(tree, fields, "rules")?
+    let pack_ids = pkg_list(tree, fields, "packs", "a list of Pack")?
+    let seen_packs = Set.new<str>()
+    let packs: Vec<LintSpec.Pack> = Vec.with_capacity(pack_ids.len())
+    for it in pack_ids {
+        let entry = pkg_lint_pack_entry(tree, it)?
+        if !seen_packs.insert_str_view(entry.name) {
+            fail ManifestError.DuplicateKey {
+                at: tree.exprs[it.index()].span,
+                field: "packs",
+                key: entry.name,
+            }
+        }
+        packs.push(move entry)
+    }
+    let ov_ids = pkg_list(tree, fields, "overrides", "a list of Override")?
+    let overrides: Vec<LintSpec.Override> = [pkg_lint_override(tree, it)? for it in ov_ids.view_of()]
+    let non_copy = pkg_lint_non_copy(tree, fields)?
+    LintSpec { rules, packs, overrides, non_copy }
+}
+
+/// Decode `lint: Lint { .. }` when authoritative, or verify only the outer `Lint { .. }` tag and
+/// discard its body on fetched (non-authoritative) manifests, matching `pkg_grants_with`.
+priv fn pkg_lint_with(
+    tree: blood.Surface,
+    fields: Vec<blood.SurfaceExprField>,
+    mode: GrantDecode,
+) -> Option<LintSpec> fails { ManifestError } {
+    let .Some(id) = pkg_field(fields, "lint") else { return .None }
+    match mode {
+        GrantDecode.Require => .Some(pkg_lint_spec(tree, id)?)
+        GrantDecode.Ignore => {
+            let (tag, _) = pkg_tag(tree, id, "Lint", .Some("lint"))?
+            if tag != "Lint" {
+                fail ManifestError.ExpectedTag { at: tree.exprs[id.index()].span, want: "Lint" }
+            }
+            .None
+        }
+    }
+}
+
+/// Checkout-relative `lint.rules` path from a workspace's `LintSpec`, or `""` when unset.
+priv fn pkg_ws_lint_rules(lint: Option<LintSpec>) -> str {
+    match lint {
+        .Some(spec) => spec.rules.clone()
+        .None => ""
+    }
+}
+
+/// Declared lint-pack data files excluded from module staging for `f` (its own `lint_pack`, a
+/// standalone root's `lint.rules`, and any enclosing workspace's `lint.rules`).
+priv fn pkg_lint_data_files(f: PkgFound, ws_lint_rules: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.manifest.lint_pack != "" {
+        out.push(pkg_join(f.dir, f.manifest.lint_pack))
+    }
+    if f.manifest.lint is .Some(spec) && spec.rules != "" {
+        let rel = pkg_join(f.dir, spec.rules)
+        if !out.contains(rel) { out.push(move rel) }
+    }
+    if ws_lint_rules != "" && !out.contains(ws_lint_rules) {
+        out.push(ws_lint_rules.clone())
+    }
+    out
+}
+
+priv fn pkg_lint_display_path(clean: str, rel: str) -> str {
+    if clean == "" || clean == "." { rel.clone() } else { join_root_rel(clean, rel) }
+}
+
+priv fn pkg_lint_open_fault(path: str, code: i32, symlink_msg: str) -> WorkspaceFault {
+    if code == std.os.ENOENT { return .Missing { path: path.clone() } }
+    if code == std.os.ELOOP { return .Malformed { path: path.clone(), at: symlink_msg.clone() } }
+    if code == std.os.EISDIR { return .Malformed { path: path.clone(), at: "is not a regular file" } }
+    if code == std.os.ENOTDIR { return .Malformed { path: path.clone(), at: "parent path is not a directory" } }
+    .Unreadable { path: path.clone() }
+}
+
+priv fn pkg_lint_too_big_msg(max_bytes: u64) -> str {
+    if max_bytes == 1_048_576u64 {
+        "is larger than 1 MiB, and a lint pack is at most 1 MiB"
+    } else {
+        "is larger than $max_bytes bytes"
+    }
+}
+
+/// Read one confined checkout-relative lint pack file as UTF-8, walking every directory segment
+/// below `clean` with `open_dir_at_nofollow` and opening the leaf `O_NOFOLLOW | O_NONBLOCK` before
+/// checking `fstat` and `max_bytes` via `pkg_fd_bytes_bounded`.
+priv fn pkg_read_lint_pack_text(
+    mut disk: Disk,
+    clean: str,
+    rel: str,
+    max_bytes: u64,
+) -> str needs { std.os.Libc } fails { WorkspaceFault } {
+    if rel == "" || path_is_abs(rel) || path_is_drive_prefix(rel) || rel.contains("\\")
+        || pkg_has_nul(rel) || !pkg_clean_rel_segments(rel) || pkg_member_cache(rel)
+    {
+        fail .Malformed { path: rel.clone(), at: "lint pack path must stay inside the checkout" }
+    }
+    let full = pkg_lint_display_path(clean, rel)
+    let too_big_msg = pkg_lint_too_big_msg(max_bytes)
+    let bytes: Vec<u8> = if disk.is_system() {
+        let dir_link_msg = "crosses a symbolic link, and a lint pack must stay inside the checkout"
+        let leaf_link_msg = "is a symbolic link, and a lint pack is a regular file inside the checkout"
+        let cur = try {
+            if clean == "" { std.os.DirFd.open_dir(".")? } else { std.os.DirFd.open_dir(clean)? }
+        } catch {
+            std.os.Errno { code } => fail pkg_lint_open_fault(full, code, dir_link_msg)
+        }
+        let segs = rel.split("/")
+        let last = segs.len() - 1u64
+        for i in 0u64..last {
+            let next_res: Result<std.os.DirFd, i32> = try {
+                .Ok(cur.open_dir_at_nofollow(segs[i])?)
+            } catch {
+                std.os.Errno { code } => {
+                    // Linux `O_DIRECTORY | O_NOFOLLOW` reports `ENOTDIR` for a symlink to a
+                    // directory; probe only on failure to pick the diagnostic (still refused).
+                    let mapped = if code == std.os.ENOTDIR {
+                        match (try cur.fstatat(segs[i], std.os.AT_SYMLINK_NOFOLLOW)).ok() {
+                            .Some(st) if std.sys.stat_meta(st).kind is .Symlink => std.os.ELOOP
+                            .Some(_) | .None => code
+                        }
+                    } else { code }
+                    .Err(mapped)
+                }
+            }
+            std.os.DirFd.close_quiet(move cur)
+            cur = match next_res {
+                .Ok(next) => next
+                .Err(code) => fail pkg_lint_open_fault(full, code, dir_link_msg)
+            }
+        }
+        let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+        let leaf_res: Result<std.os.Fd, std.os.Errno> = try {
+            .Ok(cur.open_at_bytes(segs[last], flags, 0u32)?)
+        } catch {
+            std.os.Errno { code } => .Err(std.os.Errno { code })
+        }
+        std.os.DirFd.close_quiet(move cur)
+        let fd = match leaf_res {
+            .Ok(opened) => opened
+            .Err(err) => fail pkg_lint_open_fault(full, err.code, leaf_link_msg)
+        }
+        pkg_fd_bytes_bounded(move fd, full, max_bytes, too_big_msg)?
+    } else {
+        match try { disk_read_bounded(mut disk, full, max_bytes)? } catch {
+            NotFound {} => fail .Missing { path: full.clone() }
+            IoFailed { .. } => fail .Unreadable { path: full.clone() }
+        } {
+            .Ok { bytes: raw } => raw
+            .TooBig { .. } => fail .Malformed { path: full.clone(), at: too_big_msg }
+        }
+    }
+    try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { path: full, at: "the bytes are not valid UTF-8" }
+    }
+}
+
+/// Read only the root manifest's `lint:` block (`workspace.blood` when present, else standalone
+/// `package.blood`) without expanding workspace members or reading pack files. Returns `.None` when
+/// no root manifest exists or the root manifest omits `lint:`.
+pub fn pkg_read_root_lint_spec(
+    mut disk: Disk,
+    root: str,
+) -> Option<(str, LintSpec)> needs { std.os.Libc } fails { WorkspaceFault } {
+    let clean = pkg_clean(root)
+    let ws_path = pkg_lint_display_path(clean, "workspace.blood")
+    if pkg_has_root_manifest(mut disk, ws_path)? {
+        let ws = pkg_read_workspace(mut disk, ws_path)?
+        return match move ws.lint {
+            .Some(spec) => .Some((ws_path, spec))
+            .None => .None
+        }
+    }
+    let pkg_path = pkg_lint_display_path(clean, "package.blood")
+    if pkg_has_root_manifest(mut disk, pkg_path)? {
+        let pkg = pkg_read_package(mut disk, pkg_path)?
+        return match move pkg.lint {
+            .Some(spec) => .Some((pkg_path, spec))
+            .None => .None
+        }
+    }
+    .None
+}
+
+priv fn pkg_resolve_lint_pack_member(
+    found: Vec<PkgFound>,
+    manifest_path: str,
+    entry: LintSpec.Pack,
+) -> u64 fails { WorkspaceFault } {
+    let edge = DepSpec { name: entry.name.clone(), source: entry.source.clone() }
+    let idx = match entry.source {
+        DepSource.Path { path } => match pkg_dep_index(found, ".", edge) {
+            .Some(i) => {
+                if found[i].manifest.name != entry.name {
+                    fail .Malformed {
+                        path: manifest_path.clone(),
+                        at: "lint pack '${entry.name}' at '$path' resolves to package '${found[i].manifest.name}'",
+                    }
+                }
+                i
+            }
+            .None => fail .Malformed {
+                path: manifest_path.clone(),
+                at: "lint pack '${entry.name}' at '$path' does not resolve to a workspace member; declare it in workspace.blood",
+            }
+        }
+        DepSource.Workspace => {
+            let .Some(i) = pkg_dep_index(found, ".", edge) else {
+                fail .Malformed {
+                    path: manifest_path.clone(),
+                    at: "lint pack '${entry.name}' is not a workspace member; add it to workspace.blood or specify source: .Path { path: \"...\" }",
+                }
+            }
+            for j in (i + 1u64)..found.len() {
+                if found[j].manifest.name == entry.name {
+                    fail .Malformed {
+                        path: manifest_path.clone(),
+                        at: "lint pack '${entry.name}' matches multiple workspace members (${pkg_manifest_name(found[i].dir)} and ${pkg_manifest_name(found[j].dir)})",
+                    }
+                }
+            }
+            i
+        }
+        DepSource.Blood | DepSource.Git { .. } => fail .Malformed {
+            path: manifest_path.clone(),
+            at: "lint pack '${entry.name}' uses an external source; .Blood and .Git lint packs are not yet supported",
+        }
+    }
+    let target = found[idx]
+    if pkg_internal_refusal(entry.name, target.dir, .Some(".")) is .Some(why) {
+        fail .Malformed { path: manifest_path.clone(), at: why }
+    }
+    if target.manifest.lint_pack == "" {
+        fail .Malformed {
+            path: manifest_path.clone(),
+            at: "lint pack '${entry.name}' (${pkg_manifest_name(target.dir)}) does not declare 'lint_pack'",
+        }
+    }
+    idx
+}
+
+/// Resolve and read the repo-local `spec.rules` file (first, when set) and every local
+/// `spec.packs` entry (`.Workspace` and `.Path`) under `root`, each bounded to `max_pack_bytes`.
+/// Expands and checks local workspace members only when `spec.packs` is non-empty.
+pub fn pkg_read_lint_packs(
+    mut disk: Disk,
+    root: str,
+    manifest_path: str,
+    spec: LintSpec,
+    max_pack_bytes: u64,
+) -> Vec<ResolvedLintPack> needs { std.os.Libc } fails { WorkspaceFault } {
+    let clean = pkg_clean(root)
+    let out: Vec<ResolvedLintPack> = Vec.with_capacity(
+        spec.packs.len() + (if spec.rules != "" { 1u64 } else { 0u64 }),
+    )
+    if spec.rules != "" {
+        let text = pkg_read_lint_pack_text(mut disk, clean, spec.rules, max_pack_bytes)?
+        out.push(ResolvedLintPack {
+            expected_name: .None,
+            path: pkg_lint_display_path(clean, spec.rules),
+            text,
+        })
+    }
+    if spec.packs.is_empty() { return out }
+    let shape = pkg_shape(mut disk, clean)?
+    let local = pkg_local_packages_checked(mut disk, clean, shape, false, false, [])?
+    let found = move local.found
+    for entry in spec.packs {
+        let idx = pkg_resolve_lint_pack_member(found, manifest_path, entry)?
+        let rel = pkg_join(found[idx].dir, found[idx].manifest.lint_pack)
+        let text = pkg_read_lint_pack_text(mut disk, clean, rel, max_pack_bytes)?
+        out.push(ResolvedLintPack {
+            expected_name: .Some(entry.name.clone()),
+            path: pkg_lint_display_path(clean, rel),
+            text,
+        })
+    }
+    out
+}
