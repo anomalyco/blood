@@ -1,12 +1,17 @@
-/// Meta-block entropy coding for qualities 7..=9: distance parameter selection, 4-mode literal
-/// context modeling, deterministic histogram clustering, and RFC 7932 context-map encoding.
+/// Meta-block entropy coding for qualities 7..=9: distance parameter selection, block-split
+/// headers, per-block-type 4-mode literal context modeling, bounded two-stage histogram
+/// clustering, and RFC 7932 context-map encoding.
 namespace brotli
 
+priv const CHUNK_HIGH: u64 = 4_194_304u64
 priv const LOG2_SHIFT: u64 = 12u64
 priv const LOG2_ONE: u64 = 4096u64
 priv const LIT_CONTEXTS: u64 = 64u64
 priv const DIST_CONTEXTS: u64 = 4u64
+priv const MAX_TREES: u64 = 256u64
+priv const CLUSTER_STAGE_CAP: u64 = 256u64
 priv const MIN_CONTEXT_LITS: u64 = 128u64
+priv const FULL_MODE_LITS: u64 = 2_048u64
 priv const MERGE_BONUS_Q12: i64 = 16_384i64
 
 /// Fixed-point Q12 values of `log2(1 + i / 64)` for `i` in `0..=64`.
@@ -38,14 +43,26 @@ priv struct Clustered {
     priv cost_q12: u64,
 }
 
-/// Prefix codes and context maps for emitting one single-block-type meta-block.
-priv struct MetaCodes {
-    priv mode: u8,
+/// Precomputed block partitions and distance parameters for one compressed meta-block.
+priv struct MetaSplits {
+    priv lit: BlockSplit,
+    priv cmd: BlockSplit,
+    priv dist: BlockSplit,
     priv npostfix: u64,
     priv ndirect: u64,
+}
+
+/// Prefix codes, block splits, and context maps for emitting one compressed meta-block.
+priv struct MetaCodes {
+    priv modes: Vec<u8>,
+    priv npostfix: u64,
+    priv ndirect: u64,
+    priv lit_split_code: BlockSplitCode,
+    priv cmd_split_code: BlockSplitCode,
+    priv dist_split_code: BlockSplitCode,
     priv lit_cmap: Vec<u8>,
     priv lit_trees: Vec<Prefix>,
-    priv cmd_tree: Prefix,
+    priv cmd_trees: Vec<Prefix>,
     priv dist_cmap: Vec<u8>,
     priv dist_trees: Vec<Prefix>,
 }
@@ -167,43 +184,24 @@ priv fn write_ntypes(mut w: Writer, mut out: Vec<u8>, ntypes: u64) {
     put(mut w, mut out, extra, n)
 }
 
-@inline
-@overflow(wrap)
-priv fn normalize_dist_params(npostfix: u64, ndirect: u64) -> (u64, u64) {
-    let np: u64 = std.num.min<u64>(npostfix, 3u64)
-    let mask: u64 = bits_mask(np)
-    let aligned: u64 = ndirect - (ndirect & mask)
-    let nd: u64 = std.num.min<u64>(aligned, 15u64 << np)
-    (np, nd)
-}
-
-/// Encodes a non-short backward distance (`value >= 1`) in O(1) for `(npostfix, ndirect)`.
+/// Encodes a non-short backward or static-dictionary distance (`value >= 1`) in O(1).
+/// Caller guarantees `npostfix <= 3`, `ndirect` is a multiple of `1 << npostfix` with
+/// `ndirect <= 15 << npostfix`, and `value <= MAX_ENCODABLE_DIST`.
 @inline
 @overflow(wrap)
 priv fn encode_raw_distance(value: u64, npostfix: u64, ndirect: u64) -> Distance {
-    let (np, nd) = normalize_dist_params(npostfix, ndirect)
-    if value <= nd {
+    if value <= ndirect {
         return Distance { code: 15u64 + value, extra: 0u64, nbits: 0u64, value }
     }
-    let v: u64 = value - nd - 1u64
-    let lcode: u64 = v & bits_mask(np)
-    let t: u64 = (v >> np) + 4u64
+    let v: u64 = value - ndirect - 1u64
+    let lcode: u64 = v & bits_mask(npostfix)
+    let t: u64 = (v >> npostfix) + 4u64
     let nbits: u64 = (63u64 - t.leading_zeros()) - 1u64
     let hbit: u64 = (t >> nbits) & 1u64
     let hcode: u64 = ((nbits - 1u64) << 1u64) | hbit
     let extra: u64 = t & bits_mask(nbits)
-    let code: u64 = 16u64 + nd + (hcode << np) + lcode
+    let code: u64 = 16u64 + ndirect + (hcode << npostfix) + lcode
     Distance { code, extra, nbits, value }
-}
-
-/// O(1) RFC 7932 section 4 distance encoder; exact inverse of `resolve_distance`.
-@overflow(wrap)
-priv fn distance_code_with(value: u64, ring: [u64; 4], npostfix: u64, ndirect: u64) -> Distance {
-    let sc: u16 = find_short_code(value, ring)
-    if sc < NON_SHORT_DIST {
-        return Distance { code: sc.to_u64(), extra: 0u64, nbits: 0u64, value }
-    }
-    encode_raw_distance(value, npostfix, ndirect)
 }
 
 @inline
@@ -247,7 +245,33 @@ priv fn choose_distance_params(cmds: [Cmd], explicit_dists: u64, quality: u8) ->
     (best_np, best_nd)
 }
 
-/// Deterministic agglomerative histogram clustering. Ties break toward the lowest index pair.
+@inline
+@overflow(wrap)
+priv fn rescan_row_best(
+    delta: [i64],
+    alive: [u8],
+    row_i: u64,
+    m: u64,
+    mut row_best_j: [u64],
+    mut row_best_d: [i64],
+) {
+    let base: u64 = row_i * m
+    let bj: u64 = row_i
+    let bd: i64 = std.i64.MAX
+    for j in row_i + 1u64..m {
+        if alive[j] == 0u8 { continue }
+        let d: i64 = delta[base + j]
+        if d < bd {
+            bd = d
+            bj = j
+        }
+    }
+    row_best_j[row_i] = bj
+    row_best_d[row_i] = bd
+}
+
+/// Deterministic agglomerative histogram clustering with cached row minima (`O(m^2 * stride)`).
+/// Ties break toward the lowest index pair. Caller guarantees `max_clusters` is in `1..=256`.
 @overflow(wrap)
 priv fn cluster_histograms(
     hists: [u32],
@@ -296,8 +320,12 @@ priv fn cluster_histograms(
     }
 
     let delta: Vec<i64> = Vec.filled(m * m, 0i64)
+    let row_best_j: Vec<u64> = Vec.filled(m, 0u64)
+    let row_best_d: Vec<i64> = Vec.filled(m, std.i64.MAX)
     for i in 0u64..m {
         let ioff: u64 = i * stride
+        let bj: u64 = i
+        let bd: i64 = std.i64.MAX
         for j in i + 1u64..m {
             let joff: u64 = j * stride
             let comb: u64 = histogram_pair_cost_q12(
@@ -305,9 +333,16 @@ priv fn cluster_histograms(
                 pool[joff..joff + stride],
                 c_tot[i] + c_tot[j],
             )
-            delta[i * m + j] = comb.to_i64() - c_cost[i].to_i64() - c_cost[j].to_i64()
+            let d: i64 = comb.to_i64() - c_cost[i].to_i64() - c_cost[j].to_i64()
                 - MERGE_BONUS_Q12
+            delta[i * m + j] = d
+            if d < bd {
+                bd = d
+                bj = j
+            }
         }
+        row_best_j[i] = bj
+        row_best_d[i] = bd
     }
 
     let remaining: u64 = m
@@ -317,15 +352,10 @@ priv fn cluster_histograms(
         let best_d: i64 = std.i64.MAX
         for i in 0u64..m {
             if alive[i] == 0u8 { continue }
-            let row: u64 = i * m
-            for j in i + 1u64..m {
-                if alive[j] == 0u8 { continue }
-                let d: i64 = delta[row + j]
-                if d < best_d {
-                    best_d = d
-                    best_i = i
-                    best_j = j
-                }
+            if row_best_d[i] < best_d {
+                best_d = row_best_d[i]
+                best_i = i
+                best_j = row_best_j[i]
             }
         }
         let threshold: i64 = if remaining == 2u64 {
@@ -356,10 +386,22 @@ priv fn cluster_histograms(
             )
             let d: i64 = comb.to_i64() - c_cost[best_i].to_i64() - c_cost[k].to_i64()
                 - MERGE_BONUS_Q12
-            let lo: u64 = std.num.min<u64>(best_i, k)
-            let hi: u64 = std.num.max<u64>(best_i, k)
-            delta[lo * m + hi] = d
+            if k < best_i {
+                delta[k * m + best_i] = d
+                if row_best_j[k] == best_i || row_best_j[k] == best_j {
+                    rescan_row_best(delta, alive, k, m, mut row_best_j, mut row_best_d)
+                } else if d < row_best_d[k] || (d == row_best_d[k] && best_i < row_best_j[k]) {
+                    row_best_d[k] = d
+                    row_best_j[k] = best_i
+                }
+            } else {
+                delta[best_i * m + k] = d
+                if k < best_j && row_best_j[k] == best_j {
+                    rescan_row_best(delta, alive, k, m, mut row_best_j, mut row_best_d)
+                }
+            }
         }
+        rescan_row_best(delta, alive, best_i, m, mut row_best_j, mut row_best_d)
     }
 
     let remap: Vec<u64> = Vec.filled(m, std.u64.MAX)
@@ -387,8 +429,104 @@ priv fn cluster_histograms(
     Clustered { cmap, hists: out_hists, ntrees, cost_q12: total_cost }
 }
 
-/// Collects the 64 literal histograms for one RFC 7932 context mode, seeding `(p1, p2)` from
-/// `data[0..pos]` so context carries cleanly across compressed and uncompressed meta-blocks.
+/// Clusters `hists` in fixed-size slices of at most `chunk_size`, appending surviving non-empty
+/// clusters into fresh buffers and returning `(new_hists, new_totals, step_map)`.
+@overflow(wrap)
+priv fn cluster_in_chunks(
+    hists: [u32],
+    totals: [u64],
+    count: u64,
+    chunk_size: u64,
+    chunk_cap: u64,
+    stride: u64,
+) -> (Vec<u32>, Vec<u64>, Vec<u64>) {
+    let next_hists: Vec<u32> = []
+    let next_totals: Vec<u64> = []
+    let step_map: Vec<u64> = Vec.filled(count, std.u64.MAX)
+    let at: u64 = 0u64
+    while at < count {
+        let len: u64 = std.num.min<u64>(chunk_size, count - at)
+        let any: bool = false
+        for i in 0u64..len {
+            if totals[at + i] > 0u64 { any = true }
+        }
+        if any {
+            let sub = cluster_histograms(
+                hists[at * stride..(at + len) * stride],
+                totals[at..at + len],
+                len,
+                stride,
+                std.num.min<u64>(chunk_cap, len),
+            )
+            let base: u64 = next_totals.len()
+            for i in 0u64..len {
+                if totals[at + i] > 0u64 {
+                    step_map[at + i] = base + sub.cmap[i].to_u64()
+                }
+            }
+            for t in 0u64..sub.ntrees {
+                let off: u64 = t * stride
+                let sum: u64 = 0u64
+                for s in 0u64..stride {
+                    let v: u32 = sub.hists[off + s]
+                    next_hists.push(v)
+                    sum += v.to_u64()
+                }
+                next_totals.push(sum)
+            }
+        }
+        at += len
+    }
+    (next_hists, next_totals, step_map)
+}
+
+/// Bounded two-stage histogram clustering: pre-clusters each `group_size` slice (one block type),
+/// halves any overflow above `CLUSTER_STAGE_CAP` in 64-histogram chunks, then merges globally to
+/// at most `max_clusters` (`<= 256`).
+@overflow(wrap)
+priv fn cluster_histograms_two_stage(
+    hists: [u32],
+    totals: [u64],
+    n_groups: u64,
+    group_size: u64,
+    stride: u64,
+    max_clusters: u64,
+) -> Clustered {
+    let n_ctx: u64 = n_groups * group_size
+    if n_ctx <= LIT_CONTEXTS || n_groups <= 1u64 {
+        return cluster_histograms(hists, totals, n_ctx, stride, max_clusters)
+    }
+    let (cur_hists, cur_totals, owner) = cluster_in_chunks(
+        hists, totals, n_ctx, group_size, group_size, stride,
+    )
+    if cur_totals.len() == 0u64 {
+        return Clustered {
+            cmap: Vec.filled(n_ctx, 0u8),
+            hists: Vec.filled(stride, 0u32),
+            ntrees: 1u64,
+            cost_q12: 0u64,
+        }
+    }
+    while cur_totals.len() > CLUSTER_STAGE_CAP {
+        let (nh, nt, step) = cluster_in_chunks(
+            cur_hists, cur_totals, cur_totals.len(), LIT_CONTEXTS, 32u64, stride,
+        )
+        for c in 0u64..n_ctx {
+            if owner[c] != std.u64.MAX { owner[c] = step[owner[c]] }
+        }
+        cur_hists = move nh
+        cur_totals = move nt
+    }
+    let merged = cluster_histograms(cur_hists, cur_totals, cur_totals.len(), stride, max_clusters)
+    let cmap: Vec<u8> = Vec.filled(n_ctx, 0u8)
+    for c in 0u64..n_ctx {
+        if owner[c] != std.u64.MAX { cmap[c] = merged.cmap[owner[c]] }
+    }
+    Clustered { cmap, hists: move merged.hists, ntrees: merged.ntrees, cost_q12: merged.cost_q12 }
+}
+
+/// Collects the 64 literal histograms for one RFC 7932 context mode (`NBLTYPESL == 1`), seeding
+/// `(p1, p2)` from `data[0..pos]` so context carries across meta-block boundaries.
 @overflow(wrap)
 priv fn collect_literal_hists(
     data: [u8],
@@ -415,19 +553,91 @@ priv fn collect_literal_hists(
                 pos += 1u64
             }
         }
-        pos += cmd.copy_len.to_u64()
+        pos += cmd_advance(cmd)
     }
 }
 
-/// Picks the best of the four RFC 7932 literal context modes and clusters its 64 histograms.
+/// Collects `nbl * 64` literal histograms across `lit_split`. Block types with `flat_mask[bt] != 0`
+/// fold all literals into context 0 so tiny block types skip 64-way context splitting.
+@overflow(wrap)
+priv fn collect_literal_hists_split(
+    data: [u8],
+    start: u64,
+    cmds: [Cmd],
+    lit_split: BlockSplit,
+    modes: [u8],
+    flat_mask: [u8],
+    mut hists: [u32],
+    mut totals: [u64],
+) {
+    for v in mut hists { v = 0u32 }
+    for v in mut totals { v = 0u64 }
+    let cur = block_cursor_new(lit_split)
+    let pos: u64 = start
+    for cmd in cmds {
+        let left: u64 = cmd.insert_len.to_u64()
+        if left > 0u64 {
+            let (p1, p2) = load_prev2(data, pos, 0u64)
+            while left > 0u64 {
+                if cur.rem == 0u64 { block_cursor_advance(mut cur, lit_split) }
+                let run: u64 = std.num.min<u64>(left, cur.rem)
+                cur.rem -= run
+                left -= run
+                let bt: u64 = cur.cur
+                let base: u64 = bt << 6u64
+                if flat_mask[bt] != 0u8 {
+                    let hoff: u64 = base << 8u64
+                    for _ in 0u64..run {
+                        let byte: u8 = data[pos]
+                        hists[hoff + byte.to_u64()] += 1u32
+                        p2 = p1
+                        p1 = byte
+                        pos += 1u64
+                    }
+                    totals[base] += run
+                } else {
+                    let mode: u8 = modes[bt]
+                    for _ in 0u64..run {
+                        let byte: u8 = data[pos]
+                        let slot: u64 = base + literal_context(mode, p1, p2)
+                        hists[(slot << 8u64) + byte.to_u64()] += 1u32
+                        totals[slot] += 1u64
+                        p2 = p1
+                        p1 = byte
+                        pos += 1u64
+                    }
+                }
+            }
+        }
+        pos += cmd_advance(cmd)
+    }
+}
+
+@overflow(wrap)
+priv fn unclustered_group_cost(hists: [u32], totals: [u64], base_ctx: u64) -> u64 {
+    let sum: u64 = 0u64
+    for c in 0u64..LIT_CONTEXTS {
+        let slot: u64 = base_ctx + c
+        if totals[slot] > 0u64 {
+            let off: u64 = slot << 8u64
+            sum += histogram_cost_q12(hists[off..off + 256u64], totals[slot])
+        }
+    }
+    sum
+}
+
+/// Picks the best RFC 7932 literal context mode per block type and clusters the resulting
+/// `nbl * 64` histograms into at most 256 prefix trees.
 @overflow(wrap)
 priv fn select_literal_model(
     data: [u8],
     start: u64,
     cmds: [Cmd],
     total_lits: u64,
-) -> (u8, Clustered) {
-    if total_lits < MIN_CONTEXT_LITS {
+    lit_split: BlockSplit,
+) -> (Vec<u8>, Clustered) {
+    let nbl: u64 = lit_split.ntypes
+    if nbl == 1u64 && total_lits < MIN_CONTEXT_LITS {
         let flat: Vec<u32> = Vec.filled(256u64, 0u32)
         let pos: u64 = start
         for cmd in cmds {
@@ -436,7 +646,7 @@ priv fn select_literal_model(
                 flat[data[pos].to_u64()] += 1u32
                 pos += 1u64
             }
-            pos += cmd.copy_len.to_u64()
+            pos += cmd_advance(cmd)
         }
         let cost: u64 = histogram_cost_q12(flat, total_lits)
         let single = Clustered {
@@ -445,30 +655,93 @@ priv fn select_literal_model(
             ntrees: 1u64,
             cost_q12: cost,
         }
-        return (0u8, single)
+        return ([0u8], single)
     }
 
-    let hists: Vec<u32> = Vec.filled(LIT_CONTEXTS * 256u64, 0u32)
-    let totals: Vec<u64> = Vec.filled(LIT_CONTEXTS, 0u64)
-    let best_mode: u8 = 0u8
-    let best_score: u64 = std.u64.MAX
-    let best_clustered = Clustered { cmap: [], hists: [], ntrees: 1u64, cost_q12: std.u64.MAX }
-    for mode in 0u8..4u8 {
-        collect_literal_hists(data, start, cmds, mode, mut hists, mut totals)
-        let clustered = cluster_histograms(hists, totals, LIT_CONTEXTS, 256u64, LIT_CONTEXTS)
-        let map_bits: u64 = if clustered.ntrees > 1u64 {
-            (clustered.ntrees * 4u64 + 16u64) << LOG2_SHIFT
-        } else {
-            0u64
+    if nbl == 1u64 {
+        let hists: Vec<u32> = Vec.filled(LIT_CONTEXTS * 256u64, 0u32)
+        let totals: Vec<u64> = Vec.filled(LIT_CONTEXTS, 0u64)
+        let best_mode: u8 = 0u8
+        let best_score: u64 = std.u64.MAX
+        if total_lits < FULL_MODE_LITS {
+            for mode in 0u8..4u8 {
+                collect_literal_hists(data, start, cmds, mode, mut hists, mut totals)
+                let score: u64 = unclustered_group_cost(hists, totals, 0u64)
+                if score < best_score {
+                    best_score = score
+                    best_mode = mode
+                }
+            }
+            collect_literal_hists(data, start, cmds, best_mode, mut hists, mut totals)
+            let clustered = cluster_histograms(hists, totals, LIT_CONTEXTS, 256u64, LIT_CONTEXTS)
+            return ([best_mode], clustered)
         }
-        let score: u64 = clustered.cost_q12 + map_bits
-        if score < best_score {
-            best_score = score
-            best_mode = mode
-            best_clustered = move clustered
+        let best_clustered = Clustered {
+            cmap: [], hists: [], ntrees: 1u64, cost_q12: std.u64.MAX,
+        }
+        for mode in 0u8..4u8 {
+            collect_literal_hists(data, start, cmds, mode, mut hists, mut totals)
+            let clustered = cluster_histograms(hists, totals, LIT_CONTEXTS, 256u64, LIT_CONTEXTS)
+            let map_bits: u64 = if clustered.ntrees > 1u64 {
+                (clustered.ntrees * 4u64 + 16u64) << LOG2_SHIFT
+            } else {
+                0u64
+            }
+            let score: u64 = clustered.cost_q12 + map_bits
+            if score < best_score {
+                best_score = score
+                best_mode = mode
+                best_clustered = move clustered
+            }
+        }
+        return ([best_mode], best_clustered)
+    }
+
+    let bt_totals: Vec<u64> = Vec.filled(nbl, 0u64)
+    for i in 0u64..lit_split.lengths.len() {
+        bt_totals[lit_split.types[i].to_u64()] += lit_split.lengths[i].to_u64()
+    }
+    let flat_mask: Vec<u8> = Vec.filled(nbl, 0u8)
+    let any_ctx: bool = false
+    for bt in 0u64..nbl {
+        if bt_totals[bt] < MIN_CONTEXT_LITS { flat_mask[bt] = 1u8 } else { any_ctx = true }
+    }
+    let n_ctx: u64 = nbl * LIT_CONTEXTS
+    let hists: Vec<u32> = Vec.filled(n_ctx * 256u64, 0u32)
+    let totals: Vec<u64> = Vec.filled(n_ctx, 0u64)
+    let best_modes: Vec<u8> = Vec.filled(nbl, 0u8)
+    if any_ctx {
+        let best_scores: Vec<u64> = Vec.filled(nbl, std.u64.MAX)
+        let probe_modes: Vec<u8> = Vec.filled(nbl, 0u8)
+        for mode in 0u8..4u8 {
+            for m in mut probe_modes { m = mode }
+            collect_literal_hists_split(
+                data, start, cmds, lit_split, probe_modes, flat_mask, mut hists, mut totals,
+            )
+            for bt in 0u64..nbl {
+                if flat_mask[bt] != 0u8 { continue }
+                let score: u64 = unclustered_group_cost(hists, totals, bt << 6u64)
+                if score < best_scores[bt] {
+                    best_scores[bt] = score
+                    best_modes[bt] = mode
+                }
+            }
         }
     }
-    (best_mode, best_clustered)
+    collect_literal_hists_split(
+        data, start, cmds, lit_split, best_modes, flat_mask, mut hists, mut totals,
+    )
+    let clustered = cluster_histograms_two_stage(
+        hists, totals, nbl, LIT_CONTEXTS, 256u64, MAX_TREES,
+    )
+    for bt in 0u64..nbl {
+        if flat_mask[bt] != 0u8 {
+            let base: u64 = bt << 6u64
+            let tid: u8 = clustered.cmap[base]
+            for k in 1u64..LIT_CONTEXTS { clustered.cmap[base + k] = tid }
+        }
+    }
+    (best_modes, clustered)
 }
 
 /// Applies forward move-to-front (exact inverse of `read_context_map_into`'s IMTF loop).
@@ -579,7 +852,7 @@ priv fn measure_context_map(vals: [u8], ntrees: u64, rlemax: u64, mtf_mode: MtfM
 }
 
 /// Writes the shortest RFC 7932 section 7.3 context map across `IMTF` in `{0, 1}` and zero-run
-/// `rlemax` in `0..=16`. Exact inverse of `read_context_map_into`.
+/// `rlemax` candidates `[0, min(r_full, 2), r_full]`. Exact inverse of `read_context_map_into`.
 @overflow(wrap)
 priv fn write_context_map(mut w: Writer, mut out: Vec<u8>, cmap: [u8], ntrees: u64) {
     if ntrees <= 1u64 { return }
@@ -627,10 +900,15 @@ priv fn emit_commands(
     data: [u8],
     start: u64,
     cmds: [Cmd],
+    splits: MetaSplits,
     codes: MetaCodes,
 ) {
     let ntrees_l: u64 = codes.lit_trees.len()
     let ntrees_d: u64 = codes.dist_trees.len()
+    let lit_single: bool = splits.lit.ntypes == 1u64 && ntrees_l == 1u64
+    let lcur = block_cursor_new(splits.lit)
+    let icur = block_cursor_new(splits.cmd)
+    let dcur = block_cursor_new(splits.dist)
     let pos: u64 = start
     for cmd in cmds {
         let ilen: u64 = cmd.insert_len.to_u64()
@@ -642,44 +920,152 @@ priv fn emit_commands(
         let ie: u64 = ilen - ((pack >> 16u64) & 0xffffu64)
         let copy_val: u64 = if clen == 0u64 { 4u64 } else { clen }
         let ce: u64 = copy_val - ((pack >> 32u64) & 0xffffu64)
-        write_symbol(mut w, mut out, codes.cmd_tree, csym)
+        let ibt: u64 = block_cursor_emit(
+            mut w, mut out, mut icur, splits.cmd, codes.cmd_split_code,
+        )
+        write_symbol(mut w, mut out, codes.cmd_trees[ibt], csym)
         put(mut w, mut out, ie, ib)
         put(mut w, mut out, ce, cb)
         if ilen > 0u64 {
-            if ntrees_l == 1u64 {
+            if lit_single {
                 for _ in 0u64..ilen {
                     write_symbol(mut w, mut out, codes.lit_trees[0u64], data[pos].to_u64())
                     pos += 1u64
                 }
             } else {
                 let (p1, p2) = load_prev2(data, pos, 0u64)
-                for _ in 0u64..ilen {
-                    let byte: u8 = data[pos]
-                    let tid: u64 = codes.lit_cmap[literal_context(codes.mode, p1, p2)].to_u64()
-                    write_symbol(mut w, mut out, codes.lit_trees[tid], byte.to_u64())
-                    p2 = p1
-                    p1 = byte
-                    pos += 1u64
+                let left: u64 = ilen
+                while left > 0u64 {
+                    if lcur.rem == 0u64 {
+                        emit_block_switch(
+                            mut w, mut out, mut lcur, splits.lit, codes.lit_split_code,
+                        )
+                    }
+                    let run: u64 = std.num.min<u64>(left, lcur.rem)
+                    lcur.rem -= run
+                    left -= run
+                    if ntrees_l == 1u64 {
+                        for _ in 0u64..run {
+                            write_symbol(
+                                mut w, mut out, codes.lit_trees[0u64], data[pos].to_u64(),
+                            )
+                            pos += 1u64
+                        }
+                    } else {
+                        let bt: u64 = lcur.cur
+                        let mode: u8 = codes.modes[bt]
+                        let row: u64 = bt << 6u64
+                        for _ in 0u64..run {
+                            let byte: u8 = data[pos]
+                            let ctx: u64 = row + literal_context(mode, p1, p2)
+                            let tid: u64 = codes.lit_cmap[ctx].to_u64()
+                            write_symbol(mut w, mut out, codes.lit_trees[tid], byte.to_u64())
+                            p2 = p1
+                            p1 = byte
+                            pos += 1u64
+                        }
+                    }
                 }
             }
         }
         if clen > 0u64 {
             if csym >= 128u64 {
+                let dbt: u64 = block_cursor_emit(
+                    mut w, mut out, mut dcur, splits.dist, codes.dist_split_code,
+                )
                 let d = cmd_distance(cmd, codes.npostfix, codes.ndirect)
                 let dtid: u64 = if ntrees_d == 1u64 {
                     0u64
                 } else {
-                    codes.dist_cmap[distance_context(clen)].to_u64()
+                    codes.dist_cmap[(dbt << 2u64) + distance_context(clen)].to_u64()
                 }
                 write_symbol(mut w, mut out, codes.dist_trees[dtid], d.code)
                 put(mut w, mut out, d.extra, d.nbits)
             }
-            pos += clen
+            pos += cmd_advance(cmd)
         }
     }
 }
 
-/// Encodes one single-block-type compressed meta-block from pre-parsed `cmds`.
+/// Encodes one compressed meta-block using caller-supplied block splits and distance parameters.
+@overflow(wrap)
+priv fn encode_meta_with_splits(
+    mut w: Writer,
+    mut out: Vec<u8>,
+    data: [u8],
+    start: u64,
+    cmds: [Cmd],
+    total_lits: u64,
+    splits: MetaSplits,
+) {
+    let npostfix: u64 = splits.npostfix
+    let ndirect: u64 = splits.ndirect
+    let dist_alpha: u64 = 16u64 + ndirect + (48u64 << npostfix)
+    let nbi: u64 = splits.cmd.ntypes
+    let nbd: u64 = splits.dist.ntypes
+
+    let cmd_hists: Vec<u32> = Vec.filled(nbi * CMD_SYMBOLS, 0u32)
+    let dist_hists: Vec<u32> = Vec.filled(nbd * DIST_CONTEXTS * dist_alpha, 0u32)
+    let dist_totals: Vec<u64> = Vec.filled(nbd * DIST_CONTEXTS, 0u64)
+    let icur = block_cursor_new(splits.cmd)
+    let dcur = block_cursor_new(splits.dist)
+    for cmd in cmds {
+        let ibt: u64 = block_cursor_step(mut icur, splits.cmd)
+        cmd_hists[ibt * CMD_SYMBOLS + cmd.cmd_code.to_u64()] += 1u32
+        if cmd.copy_len > 0u32 && cmd.cmd_code >= 128u16 {
+            let dbt: u64 = block_cursor_step(mut dcur, splits.dist)
+            let slot: u64 = (dbt << 2u64) + distance_context(cmd.copy_len.to_u64())
+            let d = cmd_distance(cmd, npostfix, ndirect)
+            dist_hists[slot * dist_alpha + d.code] += 1u32
+            dist_totals[slot] += 1u64
+        }
+    }
+
+    let (modes, lit_model) = select_literal_model(data, start, cmds, total_lits, splits.lit)
+    let dist_model = cluster_histograms_two_stage(
+        dist_hists, dist_totals, nbd, DIST_CONTEXTS, dist_alpha, MAX_TREES,
+    )
+
+    let lit_split_code = build_block_split_code(splits.lit)
+    let cmd_split_code = build_block_split_code(splits.cmd)
+    let dist_split_code = build_block_split_code(splits.dist)
+    let ntrees_l: u64 = lit_model.ntrees
+    let ntrees_d: u64 = dist_model.ntrees
+    let codes = MetaCodes {
+        modes,
+        npostfix,
+        ndirect,
+        lit_split_code,
+        cmd_split_code,
+        dist_split_code,
+        lit_trees: build_prefix_list(lit_model.hists, ntrees_l, 256u64),
+        lit_cmap: move lit_model.cmap,
+        cmd_trees: build_prefix_list(cmd_hists, nbi, CMD_SYMBOLS),
+        dist_trees: build_prefix_list(dist_model.hists, ntrees_d, dist_alpha),
+        dist_cmap: move dist_model.cmap,
+    }
+
+    write_mlen(mut w, mut out, data.len() - start, .Compressed)
+    write_block_split_header(mut w, mut out, splits.lit, codes.lit_split_code)
+    write_block_split_header(mut w, mut out, splits.cmd, codes.cmd_split_code)
+    write_block_split_header(mut w, mut out, splits.dist, codes.dist_split_code)
+    put(mut w, mut out, npostfix, 2u64)
+    put(mut w, mut out, ndirect >> npostfix, 4u64)
+    for mode in codes.modes { put(mut w, mut out, mode.to_u64(), 2u64) }
+    write_ntypes(mut w, mut out, ntrees_l)
+    write_context_map(mut w, mut out, codes.lit_cmap, ntrees_l)
+    write_ntypes(mut w, mut out, ntrees_d)
+    write_context_map(mut w, mut out, codes.dist_cmap, ntrees_d)
+    for t in 0u64..ntrees_l { write_prefix_compact(mut w, mut out, codes.lit_trees[t], 256u64) }
+    for t in 0u64..nbi { write_prefix_compact(mut w, mut out, codes.cmd_trees[t], CMD_SYMBOLS) }
+    for t in 0u64..ntrees_d {
+        write_prefix_compact(mut w, mut out, codes.dist_trees[t], dist_alpha)
+    }
+    emit_commands(mut w, mut out, data, start, cmds, splits, codes)
+}
+
+/// Encodes one compressed meta-block from pre-parsed `cmds` with block splitting for literals,
+/// commands, and explicit distances.
 @overflow(wrap)
 priv fn encode_meta(
     mut w: Writer,
@@ -689,82 +1075,41 @@ priv fn encode_meta(
     cmds: [Cmd],
     quality: u8,
 ) {
-    let cmd_freq = [0u32; 704]
     let total_lits: u64 = 0u64
     let explicit_dists: u64 = 0u64
     for cmd in cmds {
-        cmd_freq[cmd.cmd_code.to_u64()] += 1u32
         total_lits += cmd.insert_len.to_u64()
         if cmd.copy_len > 0u32 && cmd.cmd_code >= 128u16 { explicit_dists += 1u64 }
     }
-
     let (npostfix, ndirect) = choose_distance_params(cmds, explicit_dists, quality)
-    let dist_alpha: u64 = 16u64 + ndirect + (48u64 << npostfix)
-    let (mode, lit_model) = select_literal_model(data, start, cmds, total_lits)
-
-    let dist_hists: Vec<u32> = Vec.filled(DIST_CONTEXTS * dist_alpha, 0u32)
-    let dist_totals: [u64; 4] = [0u64; 4]
-    for cmd in cmds {
-        if cmd.copy_len > 0u32 && cmd.cmd_code >= 128u16 {
-            let dctx: u64 = distance_context(cmd.copy_len.to_u64())
-            let d = cmd_distance(cmd, npostfix, ndirect)
-            dist_hists[dctx * dist_alpha + d.code] += 1u32
-            dist_totals[dctx] += 1u64
-        }
-    }
-    let dist_model = cluster_histograms(
-        dist_hists,
-        dist_totals,
-        DIST_CONTEXTS,
-        dist_alpha,
-        DIST_CONTEXTS,
-    )
-
-    let ntrees_l: u64 = lit_model.ntrees
-    let ntrees_d: u64 = dist_model.ntrees
-    let codes = MetaCodes {
-        mode,
+    let max_types: u64 = max_block_types(quality)
+    let splits = MetaSplits {
+        lit: split_literals(data, start, cmds, total_lits, quality, max_types),
+        cmd: split_commands(cmds, quality, max_types),
+        dist: split_distances(cmds, explicit_dists, npostfix, ndirect, quality, max_types),
         npostfix,
         ndirect,
-        lit_trees: build_prefix_list(lit_model.hists, ntrees_l, 256u64),
-        lit_cmap: move lit_model.cmap,
-        cmd_tree: prefix_from_freqs(cmd_freq, MAX_BITS),
-        dist_trees: build_prefix_list(dist_model.hists, ntrees_d, dist_alpha),
-        dist_cmap: move dist_model.cmap,
     }
-
-    write_mlen(mut w, mut out, data.len() - start, .Compressed)
-    put(mut w, mut out, 0u64, 3u64) // NBLTYPESL = NBLTYPESI = NBLTYPESD = 1
-    put(mut w, mut out, npostfix, 2u64)
-    put(mut w, mut out, ndirect >> npostfix, 4u64)
-    put(mut w, mut out, mode.to_u64(), 2u64)
-    write_ntypes(mut w, mut out, ntrees_l)
-    write_context_map(mut w, mut out, codes.lit_cmap, ntrees_l)
-    write_ntypes(mut w, mut out, ntrees_d)
-    write_context_map(mut w, mut out, codes.dist_cmap, ntrees_d)
-    for t in 0u64..ntrees_l { write_prefix_compact(mut w, mut out, codes.lit_trees[t], 256u64) }
-    write_prefix_compact(mut w, mut out, codes.cmd_tree, CMD_SYMBOLS)
-    for t in 0u64..ntrees_d {
-        write_prefix_compact(mut w, mut out, codes.dist_trees[t], dist_alpha)
-    }
-    emit_commands(mut w, mut out, data, start, cmds, codes)
+    encode_meta_with_splits(mut w, mut out, data, start, cmds, total_lits, splits)
 }
 
-/// Encodes `input` at qualities `7..=9` in 1 MiB meta-blocks with uncompressed fallback and
-/// distance-ring rollback when a compressed candidate does not save bytes.
+/// Encodes `input` at qualities `7..=9` (1 MiB meta-blocks for `7..=8`, 4 MiB for `9`) with
+/// uncompressed fallback and distance-ring rollback when compression does not save bytes.
 @overflow(wrap)
 priv fn encode_high(input: [u8], quality: u8, window_log: u8, mut w: Writer, mut out: Vec<u8>) {
     let table = dual_table(input.len(), window_log, quality)
+    let dict = if input.len() >= 4u64 { build_dict_index() } else { empty_dict_index() }
+    let chunk: u64 = if quality >= 9u8 { CHUNK_HIGH } else { CHUNK }
     let ring: [u64; 4] = [4u64, 11u64, 15u64, 16u64]
     let compressed: Vec<u8> = []
     let start: u64 = 0u64
     while start < input.len() {
-        let len: u64 = std.num.min<u64>(CHUNK, input.len() - start)
+        let len: u64 = std.num.min<u64>(chunk, input.len() - start)
         compressed.clear()
         let cw: Writer = w
         let next_ring: [u64; 4] = ring
         let slice = input[0u64..start + len]
-        let cmds = tokenize_high(slice, start, quality, mut table, mut next_ring)
+        let cmds = tokenize_high(slice, start, quality, dict, mut table, mut next_ring)
         encode_meta(mut cw, mut compressed, slice, start, cmds, quality)
         if compressed.len() < uncompressed_length(w, len) {
             out.reserve_u8(compressed.len())

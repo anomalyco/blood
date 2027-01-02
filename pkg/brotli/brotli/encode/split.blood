@@ -1,0 +1,571 @@
+/// Deterministic, bounded-time histogram block splitting and RFC 7932 section 6 block-switch
+/// encoding for literal, insert-and-copy command, and distance streams.
+namespace brotli
+
+priv const BLOCK_LEN_SYMBOLS: u64 = 26u64
+priv const SPLIT_CLUSTER_CAP: u64 = 64u64
+priv const SPLIT_REFINE_CAP: u64 = 4_096u64
+priv const SPLIT_SWITCH_BITS: u64 = 12u64
+priv const SPLIT_HEADER_BITS: u64 = 32u64
+
+/// Partition of one meta-block symbol stream into typed runs. When `ntypes == 1`, `types` and
+/// `lengths` are empty and the entire category uses a single implicit block of type 0.
+priv struct BlockSplit {
+    priv ntypes: u64,
+    priv types: Vec<u8>,
+    priv lengths: Vec<u32>,
+}
+
+/// Prefix codes for a category's block-type and block-count streams (unused when `ntypes == 1`).
+priv struct BlockSplitCode {
+    priv type_tree: Prefix,
+    priv len_tree: Prefix,
+}
+
+/// Streaming cursor matching `BlockState` initialization (`current = 0`, `previous = 1`).
+@derive(Copy)
+priv struct BlockCursor {
+    priv idx: u64,
+    priv cur: u64,
+    priv prev: u64,
+    priv rem: u64,
+}
+
+/// Bounds and overhead penalties for one category's block splitter.
+@derive(Copy)
+priv struct SplitConfig {
+    priv min_symbols: u64,
+    priv min_block: u64,
+    priv max_blocks: u64,
+    priv max_types: u64,
+    priv type_penalty_bits: u64,
+}
+
+priv struct SplitDraft {
+    priv split: BlockSplit,
+    priv type_hists: Vec<u32>,
+    priv type_totals: Vec<u64>,
+}
+
+priv fn single_block_split() -> BlockSplit {
+    BlockSplit { ntypes: 1u64, types: [], lengths: [] }
+}
+
+priv fn empty_prefix() -> Prefix {
+    Prefix { lens: [], codes: [], symbols: [] }
+}
+
+/// Upper bound on block types per category for a given encoder quality.
+@inline
+priv fn max_block_types(quality: u8) -> u64 {
+    if quality <= 7u8 { 16u64 }
+    else if quality == 8u8 { 24u64 }
+    else { 32u64 }
+}
+
+/// Exact inverse of `block_switch`'s type-symbol decode (RFC 7932 section 6).
+@inline
+@overflow(wrap)
+priv fn block_type_symbol(cur: u64, prev: u64, next: u64, ntypes: u64) -> u64 {
+    if next == prev { return 0u64 }
+    let succ: u64 = if cur + 1u64 == ntypes { 0u64 } else { cur + 1u64 }
+    if next == succ { 1u64 } else { next + 2u64 }
+}
+
+/// Builds the block-type (`ntypes + 2`) and block-count (26) prefix codes for `split`.
+@overflow(wrap)
+priv fn build_block_split_code(split: BlockSplit) -> BlockSplitCode {
+    if split.ntypes <= 1u64 {
+        return BlockSplitCode { type_tree: empty_prefix(), len_tree: empty_prefix() }
+    }
+    let type_freq: Vec<u32> = Vec.filled(split.ntypes + 2u64, 0u32)
+    let len_freq: [u32; 26] = [0u32; 26]
+    let cur: u64 = 0u64
+    let prev: u64 = 1u64
+    for i in 0u64..split.lengths.len() {
+        let (lc, _, _) = length_code(split.lengths[i].to_u64(), BLOCK_OFF, BLOCK_EXTRA)
+        len_freq[lc] += 1u32
+        if i > 0u64 {
+            let next: u64 = split.types[i].to_u64()
+            let sym: u64 = block_type_symbol(cur, prev, next, split.ntypes)
+            type_freq[sym] += 1u32
+            prev = cur
+            cur = next
+        }
+    }
+    BlockSplitCode {
+        type_tree: prefix_from_freqs(type_freq, MAX_BITS),
+        len_tree: prefix_from_freqs(len_freq, MAX_BITS),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn write_block_length(mut w: Writer, mut out: Vec<u8>, len_tree: Prefix, len: u64) {
+    let (code, extra, nbits) = length_code(len, BLOCK_OFF, BLOCK_EXTRA)
+    write_symbol(mut w, mut out, len_tree, code)
+    put(mut w, mut out, extra, nbits)
+}
+
+/// Writes `NBLTYPESx` and, when `ntypes > 1`, the block-type tree, block-count tree, and initial
+/// block count. Exact inverse of `read_block_state`.
+@overflow(wrap)
+priv fn write_block_split_header(
+    mut w: Writer,
+    mut out: Vec<u8>,
+    split: BlockSplit,
+    code: BlockSplitCode,
+) {
+    write_ntypes(mut w, mut out, split.ntypes)
+    if split.ntypes <= 1u64 { return }
+    write_prefix_compact(mut w, mut out, code.type_tree, split.ntypes + 2u64)
+    write_prefix_compact(mut w, mut out, code.len_tree, BLOCK_LEN_SYMBOLS)
+    write_block_length(mut w, mut out, code.len_tree, split.lengths[0u64].to_u64())
+}
+
+@inline
+priv fn block_cursor_new(split: BlockSplit) -> BlockCursor {
+    let rem: u64 = if split.ntypes <= 1u64 { WHOLE_BLOCK } else { split.lengths[0u64].to_u64() }
+    BlockCursor { idx: 0u64, cur: 0u64, prev: 1u64, rem }
+}
+
+@inline
+@overflow(wrap)
+priv fn block_cursor_advance(mut c: BlockCursor, split: BlockSplit) {
+    c.idx += 1u64
+    c.prev = c.cur
+    c.cur = split.types[c.idx].to_u64()
+    c.rem = split.lengths[c.idx].to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn block_cursor_step(mut c: BlockCursor, split: BlockSplit) -> u64 {
+    if c.rem == 0u64 { block_cursor_advance(mut c, split) }
+    c.rem -= 1u64
+    c.cur
+}
+
+/// Emits one RFC 7932 section 6 block-switch command and advances `c` to the next block.
+@inline
+@overflow(wrap)
+priv fn emit_block_switch(
+    mut w: Writer,
+    mut out: Vec<u8>,
+    mut c: BlockCursor,
+    split: BlockSplit,
+    code: BlockSplitCode,
+) {
+    c.idx += 1u64
+    let next: u64 = split.types[c.idx].to_u64()
+    let sym: u64 = block_type_symbol(c.cur, c.prev, next, split.ntypes)
+    write_symbol(mut w, mut out, code.type_tree, sym)
+    let len: u64 = split.lengths[c.idx].to_u64()
+    write_block_length(mut w, mut out, code.len_tree, len)
+    c.prev = c.cur
+    c.cur = next
+    c.rem = len
+}
+
+@inline
+@overflow(wrap)
+priv fn block_cursor_emit(
+    mut w: Writer,
+    mut out: Vec<u8>,
+    mut c: BlockCursor,
+    split: BlockSplit,
+    code: BlockSplitCode,
+) -> u64 {
+    if c.rem == 0u64 { emit_block_switch(mut w, mut out, mut c, split, code) }
+    c.rem -= 1u64
+    c.cur
+}
+
+/// Coalesces adjacent equal-type blocks and relabels block types in order of first appearance so
+/// `types[0] == 0` and all values occupy `0..ntypes`.
+@overflow(wrap)
+priv fn finalize_block_split(raw_types: [u8], raw_lengths: [u32]) -> BlockSplit {
+    let types: Vec<u8> = []
+    let lengths: Vec<u32> = []
+    let remap: [u16; 256] = [0xffffu16; 256]
+    let ntypes: u64 = 0u64
+    for i in 0u64..raw_lengths.len() {
+        let len: u32 = raw_lengths[i]
+        if len == 0u32 { continue }
+        let rt: u64 = raw_types[i].to_u64()
+        if remap[rt] == 0xffffu16 {
+            remap[rt] = ntypes.to_u16()
+            ntypes += 1u64
+        }
+        let t: u8 = remap[rt].to_u8()
+        let n: u64 = types.len()
+        if n > 0u64 && types[n - 1u64] == t {
+            lengths[n - 1u64] += len
+        } else {
+            types.push(t)
+            lengths.push(len)
+        }
+    }
+    if ntypes <= 1u64 { return single_block_split() }
+    BlockSplit { ntypes, types, lengths }
+}
+
+/// Computes initial uniform block step and count (at least 2 blocks when `n >= min_symbols`).
+@inline
+@overflow(wrap)
+priv fn initial_block_lengths(n: u64, cfg: SplitConfig) -> (Vec<u32>, u64) {
+    let by_cap: u64 = (n + cfg.max_blocks - 1u64) / cfg.max_blocks
+    let step: u64 = std.num.max<u64>(cfg.min_block, by_cap)
+    let lengths: Vec<u32> = []
+    let pos: u64 = 0u64
+    while pos < n {
+        let rem: u64 = n - pos
+        let take_len: u64 = if rem <= step + (step >> 1u64) { rem } else { step }
+        lengths.push(take_len.to_u32())
+        pos += take_len
+    }
+    (lengths, step)
+}
+
+/// Collapses adjacent blocks when merging saves bits (including switch overhead), then merges the
+/// cheapest adjacent pairs until at most `max_keep` blocks remain.
+@overflow(wrap)
+priv fn merge_adjacent_blocks(
+    mut hists: Vec<u32>,
+    mut totals: Vec<u64>,
+    mut lengths: Vec<u32>,
+    alpha: u64,
+    max_keep: u64,
+) -> u64 {
+    let count: u64 = lengths.len()
+    if count <= 1u64 { return count }
+    let costs: Vec<u64> = Vec.filled(count, 0u64)
+    let bonus: i64 = (SPLIT_SWITCH_BITS << LOG2_SHIFT).to_i64()
+    let top: u64 = 0u64
+    for i in 0u64..count {
+        let src: u64 = i * alpha
+        let dst: u64 = top * alpha
+        if top != i {
+            for s in 0u64..alpha { hists[dst + s] = hists[src + s] }
+            totals[top] = totals[i]
+            lengths[top] = lengths[i]
+        }
+        costs[top] = histogram_cost_q12(hists[dst..dst + alpha], totals[top])
+        top += 1u64
+        while top >= 2u64 {
+            let a: u64 = top - 2u64
+            let b: u64 = top - 1u64
+            let aoff: u64 = a * alpha
+            let boff: u64 = b * alpha
+            let comb: u64 = histogram_pair_cost_q12(
+                hists[aoff..aoff + alpha],
+                hists[boff..boff + alpha],
+                totals[a] + totals[b],
+            )
+            let delta: i64 = comb.to_i64() - costs[a].to_i64() - costs[b].to_i64()
+            if delta > bonus { break }
+            for s in 0u64..alpha { hists[aoff + s] += hists[boff + s] }
+            totals[a] += totals[b]
+            lengths[a] += lengths[b]
+            costs[a] = comb
+            top -= 1u64
+        }
+    }
+    if top <= max_keep { return top }
+
+    let adj: Vec<i64> = Vec.filled(top - 1u64, 0i64)
+    for i in 0u64..top - 1u64 {
+        let aoff: u64 = i * alpha
+        let boff: u64 = (i + 1u64) * alpha
+        let comb: u64 = histogram_pair_cost_q12(
+            hists[aoff..aoff + alpha], hists[boff..boff + alpha], totals[i] + totals[i + 1u64],
+        )
+        adj[i] = comb.to_i64() - costs[i].to_i64() - costs[i + 1u64].to_i64()
+    }
+    while top > max_keep {
+        let best_i: u64 = 0u64
+        let best_d: i64 = adj[0u64]
+        for i in 1u64..top - 1u64 {
+            if adj[i] < best_d {
+                best_d = adj[i]
+                best_i = i
+            }
+        }
+        let aoff: u64 = best_i * alpha
+        let boff: u64 = (best_i + 1u64) * alpha
+        for s in 0u64..alpha { hists[aoff + s] += hists[boff + s] }
+        totals[best_i] += totals[best_i + 1u64]
+        lengths[best_i] += lengths[best_i + 1u64]
+        costs[best_i] = (costs[best_i].to_i64() + costs[best_i + 1u64].to_i64() + best_d).to_u64()
+        for k in best_i + 1u64..top - 1u64 {
+            let dst: u64 = k * alpha
+            let src: u64 = (k + 1u64) * alpha
+            for s in 0u64..alpha { hists[dst + s] = hists[src + s] }
+            totals[k] = totals[k + 1u64]
+            lengths[k] = lengths[k + 1u64]
+            costs[k] = costs[k + 1u64]
+        }
+        for k in best_i + 1u64..top - 2u64 { adj[k] = adj[k + 1u64] }
+        top -= 1u64
+        if best_i > 0u64 {
+            let loff: u64 = (best_i - 1u64) * alpha
+            let comb: u64 = histogram_pair_cost_q12(
+                hists[loff..loff + alpha],
+                hists[aoff..aoff + alpha],
+                totals[best_i - 1u64] + totals[best_i],
+            )
+            adj[best_i - 1u64] = comb.to_i64() - costs[best_i - 1u64].to_i64()
+                - costs[best_i].to_i64()
+        }
+        if best_i + 1u64 < top {
+            let roff: u64 = (best_i + 1u64) * alpha
+            let comb: u64 = histogram_pair_cost_q12(
+                hists[aoff..aoff + alpha],
+                hists[roff..roff + alpha],
+                totals[best_i] + totals[best_i + 1u64],
+            )
+            adj[best_i] = comb.to_i64() - costs[best_i].to_i64() - costs[best_i + 1u64].to_i64()
+        }
+    }
+    top
+}
+
+/// Clusters adjacent-merged blocks into at most `cfg.max_types` types and rejects the split when
+/// estimated switch and header overhead outweighs the entropy savings over one block type.
+@overflow(wrap)
+priv fn cluster_split_blocks(
+    mut hists: Vec<u32>,
+    mut totals: Vec<u64>,
+    mut lengths: Vec<u32>,
+    total_syms: u64,
+    alpha: u64,
+    cfg: SplitConfig,
+) -> SplitDraft {
+    let empty = SplitDraft { split: single_block_split(), type_hists: [], type_totals: [] }
+    let kept: u64 = merge_adjacent_blocks(
+        mut hists, mut totals, mut lengths, alpha, SPLIT_CLUSTER_CAP,
+    )
+    if kept <= 1u64 { return empty }
+    let cap: u64 = std.num.min<u64>(cfg.max_types, 256u64)
+    let clustered = cluster_histograms(
+        hists[0u64..kept * alpha], totals[0u64..kept], kept, alpha, cap,
+    )
+    if clustered.ntrees <= 1u64 { return empty }
+    let split = finalize_block_split(clustered.cmap, lengths[0u64..kept])
+    if split.ntypes <= 1u64 { return empty }
+
+    let combined: Vec<u32> = Vec.filled(alpha, 0u32)
+    let type_totals: Vec<u64> = Vec.filled(split.ntypes, 0u64)
+    for t in 0u64..split.ntypes {
+        let off: u64 = t * alpha
+        let sum: u64 = 0u64
+        for s in 0u64..alpha {
+            let v: u32 = clustered.hists[off + s]
+            combined[s] += v
+            sum += v.to_u64()
+        }
+        type_totals[t] = sum
+    }
+    let single_cost: u64 = histogram_cost_q12(combined, total_syms)
+    let overhead_bits: u64 = SPLIT_HEADER_BITS
+        + split.lengths.len() * SPLIT_SWITCH_BITS
+        + (split.ntypes - 1u64) * cfg.type_penalty_bits
+    if clustered.cost_q12 + (overhead_bits << LOG2_SHIFT) >= single_cost { return empty }
+    SplitDraft { split, type_hists: move clustered.hists, type_totals }
+}
+
+@derive(Copy)
+priv enum SymbolStream { Bytes([u8]), Words([u16]) }
+
+@inline
+priv fn symbol_at(syms: SymbolStream, idx: u64) -> u64 {
+    match syms {
+        .Bytes(b) => b[idx].to_u64(),
+        .Words(w) => w[idx].to_u64(),
+    }
+}
+
+/// Slides each boundary between adjacent distinct-type blocks within its local half-block window
+/// using Laplace-smoothed type histograms.
+@overflow(wrap)
+priv fn refine_boundaries(
+    syms: SymbolStream,
+    mut draft: SplitDraft,
+    alpha: u64,
+    max_radius: u64,
+) {
+    let nblocks: u64 = draft.split.lengths.len()
+    if nblocks < 2u64 || max_radius == 0u64 { return }
+    let offset: u64 = 0u64
+    for b in 0u64..nblocks - 1u64 {
+        let len0: u64 = draft.split.lengths[b].to_u64()
+        let len1: u64 = draft.split.lengths[b + 1u64].to_u64()
+        let mid: u64 = offset + len0
+        let r_left: u64 = std.num.min<u64>(max_radius, len0 >> 1u64)
+        let r_right: u64 = std.num.min<u64>(max_radius, len1 >> 1u64)
+        let t0: u64 = draft.split.types[b].to_u64()
+        let t1: u64 = draft.split.types[b + 1u64].to_u64()
+        let off0: u64 = t0 * alpha
+        let off1: u64 = t1 * alpha
+        let lt0: i64 = fast_log2_q12(draft.type_totals[t0] + alpha).to_i64()
+        let lt1: i64 = fast_log2_q12(draft.type_totals[t1] + alpha).to_i64()
+        let win_start: u64 = mid - r_left
+        let win_end: u64 = mid + r_right
+        let acc: i64 = 0i64
+        let best_acc: i64 = 0i64
+        let best_cut: u64 = win_start
+        for i in win_start..win_end {
+            let s: u64 = symbol_at(syms, i)
+            let c0: i64 = lt0 - fast_log2_q12(draft.type_hists[off0 + s].to_u64() + 1u64).to_i64()
+            let c1: i64 = lt1 - fast_log2_q12(draft.type_hists[off1 + s].to_u64() + 1u64).to_i64()
+            acc += c0 - c1
+            if acc < best_acc {
+                best_acc = acc
+                best_cut = i + 1u64
+            }
+        }
+        draft.split.lengths[b] = (best_cut - offset).to_u32()
+        draft.split.lengths[b + 1u64] = (mid + len1 - best_cut).to_u32()
+        offset = best_cut
+    }
+}
+
+/// Splits a meta-block's literal stream into at most `max_types` block types.
+@overflow(wrap)
+priv fn split_literals(
+    data: [u8],
+    start: u64,
+    cmds: [Cmd],
+    total_lits: u64,
+    quality: u8,
+    max_types: u64,
+) -> BlockSplit {
+    let min_block: u64 = if quality <= 7u8 { 512u64 }
+        else if quality == 8u8 { 384u64 }
+        else { 256u64 }
+    let max_blocks: u64 = if quality >= 9u8 { 192u64 } else { 128u64 }
+    let cfg = SplitConfig {
+        min_symbols: min_block * 2u64,
+        min_block,
+        max_blocks,
+        max_types,
+        type_penalty_bits: 48u64,
+    }
+    if max_types <= 1u64 || total_lits < cfg.min_symbols { return single_block_split() }
+    let (lengths, step) = initial_block_lengths(total_lits, cfg)
+    let nblocks: u64 = lengths.len()
+    if nblocks < 2u64 { return single_block_split() }
+
+    let lits: Vec<u8> = Vec.filled(total_lits, 0u8)
+    let hists: Vec<u32> = Vec.filled(nblocks * 256u64, 0u32)
+    let totals: Vec<u64> = Vec.filled(nblocks, 0u64)
+    let pos: u64 = start
+    let out_i: u64 = 0u64
+    let bi: u64 = 0u64
+    let brem: u64 = lengths[0u64].to_u64()
+    for cmd in cmds {
+        let ilen: u64 = cmd.insert_len.to_u64()
+        let left: u64 = ilen
+        while left > 0u64 {
+            if brem == 0u64 {
+                bi += 1u64
+                brem = lengths[bi].to_u64()
+            }
+            let run: u64 = std.num.min<u64>(left, brem)
+            let boff: u64 = bi << 8u64
+            for _ in 0u64..run {
+                let byte: u8 = data[pos]
+                lits[out_i] = byte
+                hists[boff + byte.to_u64()] += 1u32
+                pos += 1u64
+                out_i += 1u64
+            }
+            totals[bi] += run
+            brem -= run
+            left -= run
+        }
+        pos += cmd_advance(cmd)
+    }
+    let draft = cluster_split_blocks(mut hists, mut totals, mut lengths, total_lits, 256u64, cfg)
+    if draft.split.ntypes > 1u64 {
+        let radius: u64 = std.num.min<u64>(step, SPLIT_REFINE_CAP)
+        refine_boundaries(.Bytes(lits), mut draft, 256u64, radius)
+    }
+    move draft.split
+}
+
+/// Splits a `u16` symbol stream (commands or explicit distance codes) into typed blocks.
+@overflow(wrap)
+priv fn split_symbols_u16(syms: [u16], alpha: u64, cfg: SplitConfig) -> BlockSplit {
+    let n: u64 = syms.len()
+    if cfg.max_types <= 1u64 || n < cfg.min_symbols { return single_block_split() }
+    let (lengths, step) = initial_block_lengths(n, cfg)
+    let nblocks: u64 = lengths.len()
+    if nblocks < 2u64 { return single_block_split() }
+    let hists: Vec<u32> = Vec.filled(nblocks * alpha, 0u32)
+    let totals: Vec<u64> = Vec.filled(nblocks, 0u64)
+    let at: u64 = 0u64
+    for bi in 0u64..nblocks {
+        let len: u64 = lengths[bi].to_u64()
+        let boff: u64 = bi * alpha
+        for _ in 0u64..len {
+            hists[boff + syms[at].to_u64()] += 1u32
+            at += 1u64
+        }
+        totals[bi] = len
+    }
+    let draft = cluster_split_blocks(mut hists, mut totals, mut lengths, n, alpha, cfg)
+    if draft.split.ntypes > 1u64 {
+        let radius: u64 = std.num.min<u64>(step, SPLIT_REFINE_CAP)
+        refine_boundaries(.Words(syms), mut draft, alpha, radius)
+    }
+    move draft.split
+}
+
+/// Splits a meta-block's insert-and-copy command stream into at most `max_types` block types.
+@overflow(wrap)
+priv fn split_commands(cmds: [Cmd], quality: u8, max_types: u64) -> BlockSplit {
+    let min_block: u64 = if quality >= 9u8 { 256u64 } else { 384u64 }
+    let cfg = SplitConfig {
+        min_symbols: min_block * 2u64,
+        min_block,
+        max_blocks: 128u64,
+        max_types,
+        type_penalty_bits: 32u64,
+    }
+    if max_types <= 1u64 || cmds.len() < cfg.min_symbols { return single_block_split() }
+    let syms: Vec<u16> = Vec.filled(cmds.len(), 0u16)
+    for i in 0u64..cmds.len() { syms[i] = cmds[i].cmd_code }
+    split_symbols_u16(syms, CMD_SYMBOLS, cfg)
+}
+
+/// Splits a meta-block's explicit distance-code stream into at most `max_types` block types.
+@overflow(wrap)
+priv fn split_distances(
+    cmds: [Cmd],
+    explicit_dists: u64,
+    npostfix: u64,
+    ndirect: u64,
+    quality: u8,
+    max_types: u64,
+) -> BlockSplit {
+    let min_block: u64 = if quality >= 9u8 { 256u64 } else { 384u64 }
+    let cfg = SplitConfig {
+        min_symbols: min_block * 2u64,
+        min_block,
+        max_blocks: 128u64,
+        max_types,
+        type_penalty_bits: 24u64,
+    }
+    if max_types <= 1u64 || explicit_dists < cfg.min_symbols { return single_block_split() }
+    let syms: Vec<u16> = Vec.filled(explicit_dists, 0u16)
+    let at: u64 = 0u64
+    for cmd in cmds {
+        if cmd.copy_len > 0u32 && cmd.cmd_code >= 128u16 {
+            syms[at] = cmd_distance(cmd, npostfix, ndirect).code.to_u16()
+            at += 1u64
+        }
+    }
+    let alpha: u64 = 16u64 + ndirect + (48u64 << npostfix)
+    split_symbols_u16(syms, alpha, cfg)
+}
