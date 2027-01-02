@@ -2,7 +2,8 @@
 
 ## CLI and refusals
 - `blood --json check` prints a JSON report (`ok`, `diagnostics`, ...). Outside a `package.blood`/`workspace.blood` tree, `check`/`test`/`build` exit 2 (JSON: `no_project`).
-- `--read-only-store needs an accepted head`: run `blood check` first.
+- `--read-only-store needs an accepted head`: run `blood check` first. Run `blood guide errors` for every live checker code and JSON refusal/lint schema (`workspace_refused`, `no_store`, CLI parse errors, `blood --json lint`).
+- `[lower] unsupported construct: callee_facts` means a callee was refused: fix the root fault first, not its echoes. On `std.sys.Stat`, `st.len` is a `u64` field (no parens).
 
 | Refusal | Fix |
 |---|---|
@@ -16,12 +17,15 @@
 
 ## Runtime traps
 Native `blood test` prints `blood trap: <code>`, exits 1. Built programs exit 101 on traps (`--trap abort` traps at once), 1 on uncaught failures.
-- Checked: `+ - *` and unary `-` (`integer_overflow`), shift counts (`shift_out_of_bounds`), division (`division_by_zero`). `@overflow(wrap)` wraps arithmetic and masks shift counts; `/ 0` and signed `MIN / -1` still trap.
+- Checked: `+ - *` and unary `-` (`integer_overflow`), shift counts (`shift_out_of_bounds`), division (`division_by_zero`). `@overflow(wrap)` wraps arithmetic and masks shift counts; `/ 0`, signed `MIN / -1`, and `MIN % -1` still trap.
 - Int conversions wrap (`(-4i64).to_u64()` is `std.u64.MAX - 3`); clamp first (`std.num.max`/`clamp`). Float-to-int saturates; NaN gives 0.
 - `utf8_boundary`: `s[a..b]` splits a UTF-8 char. `s.push_byte(b)` is ASCII-only (`requires_violation`). For external text, collect into `std.bytes.Bytes`, then `bytes.to_str()?`.
-- `bounds_check` (`v[i]`, `std.buf.get`; `Vec.get` fails `NotFound`); `requires_violation`/`ensures_violation`; `assertion_failed`; `use_after_free`, `double_free`.
+- `bounds_check` (`v[i]`, `std.buf.get`; `Vec.get` fails `NotFound`); `requires_violation` (blames caller) / `ensures_violation` (blames callee; skipped on `fail`); `assertion_failed`; `empty_read`, `use_after_free`, `double_free`, `change_under_view`.
 - `step_budget_exceeded`/`heap_budget_exceeded`/`buffer_copy_budget_exceeded` hit `max_steps`/`max_heap_allocs`/`max_buffer_copies`; put `@budget(max_heap_allocs: 0)` on a test wrapper, not a hot leaf.
-- No guaranteed tail calls; use `loop` + `continue(...)`. Unseeded `Map`/`Set`/`std.OrderedMap`: use `std.SecureMap<K, V>` for untrusted keys.
+- No guaranteed tail calls; use `loop` + `continue(...)`. Unseeded `Map`/`Set`/`std.OrderedMap`: use `std.SecureMap<K, V>` for untrusted keys (`std.SecureMap<T, ()>` for sets).
+- `@c_fn("sym", signal_safe: true)` lowers traps straight to a hardware trap (bypassing trap reporting and unwind); `provide`, task scopes, and `@budget` inside it fail `extern_signature`.
+- Non-blocking `std.sys.Net.send` can send part of `bytes` before failing `IoKind.WouldBlock`; use `send_from(fd, tx, from) -> u64`, advance `from` by the returned count, and retry on readiness.
+- Lint/test gotchas: mark test-only helpers in binary packages `priv fn` (`unwired_export`); prefix cross-file assertion helpers with `assert_`/`expect_`/`check_`/`verify_` (`assertless_test`); `str.clear()` taints `Pure` tests to `HostEffectful` (use `""` or `Bytes.clear()`).
 
 ## Clone and ownership traps
 | Clones | Prefer |
@@ -40,8 +44,8 @@ Native `blood test` prints `blood trap: <code>`, exits 1. Built programs exit 10
 - No imports: only `@prelude` items are bare; use full paths for `std`, `bind`, `cli`, `abi`, `ws`.
 - No `dyn`, associated types or generic trait methods. Use an `enum`, `<T: Trait>`, or a `service` with a `layer` per case (`blood guide effects`).
 - No implicit sharing (`Box<T>` owns one value), arithmetic overloads or `as`: write `x.to_u8()`, `x.to_u64()`.
-- No `Map.iter()` or `Vec.iter()`: use `for_each`, `Vec.map`/`filter`/`fold`.
+- No `Map.iter()`, `Vec.iter()`, `Vec.first()`, or `Vec.last()`: use `for_each`, `Vec.map`/`filter`/`fold`, `v.get_view(0)`, or `v.get(0)?`. No positional rest in variant patterns (`Pt(a, _)`, not `Pt(a, ..)`).
 - Second-class closures cannot name failures. Pass literals directly. Inline `Shared.with_mutex` callbacks may `fail`/`?` via `fails E`.
 - No `String`/`Substring`: use `str` or `std.bytes.Bytes`.
 
-See also: `blood guide effects`, `blood guide language`, `blood guide std`
+See also: `blood guide errors`, `blood guide effects`, `blood guide language`, `blood guide std`

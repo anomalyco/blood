@@ -8,7 +8,7 @@ description: Write, test and ship Blood code or work on the Blood compiler. Use 
 Store-backed `.blood` language (`--db DIR`/`$BLOOD_DB`). Auto-syncs disk edits on default branch unless `--read-only-store`.
 
 - **Before coding:** `blood pkg search <kw>` (offline), `blood map --sig 'std.*<kw>*'`, [Already Exists](#already-exists) before writing any reusable helper (even small). `pkg info <name>` shows locked/workspace/1P catalog + sigs; preview: `blood pkg add <name> --dry-run`.
-- **No upfront dump:** don't `cat`/read whole `references/*.md` or `blood guide <topic>`; grep one section when stuck.
+- **No upfront dump:** don't run `blood guide <topic>` upfront; call one topic only when stuck.
 - **Inner loop:** edit, `blood test` (reached code; may skip untested `main()`).
 - **Finish:** `blood check` + `blood lint`; `blood build` for binaries.
 - **Compiler/repo:** `AGENTS.md`, `docs/{compiler-workflow,style,invariants}.md`.
@@ -43,7 +43,7 @@ The `v0.0.30` snapshot matches the syntax below.
 | `for i in 0..n`, `1..=n`; guard `x if ...` | typed binder/range pat |
 | `xs.filter { x => x.ok }`, `A -> B`, `ensures { r => r > 0 }` | `\|x\|`, `\|A\| -> B` |
 
-Closures (`v0.0.17`+): `retry() { .. }` (0-arg); parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude`: `Vec`, `Box`, `Option`, `Map`, `Ordering`, `NotFound`. `match` on `str` (with `|`). Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `defer`/`errdefer`, `@ptr`, `std.bytes.validate_utf8`, `to_str()` owns, `r"..."`/`"""`, `@overflow(wrap)` (wrap only), `@budget(max_heap_allocs: 0)` on test wrappers, `.clear()` reuse. No trailing `;`.
+Closures (`v0.0.17`+): `retry() { .. }` (0-arg); parens in `if`/`while`/`match`/`for` headers (`blood guide language`). `@prelude`: `Vec`, `Box`, `Option`, `Map`, `Ordering`, `NotFound`. `match` on `str` (with `|`). Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `defer`/`errdefer`, `@ptr`, `std.bytes.validate_utf8`, `to_str()` owns, `r"..."`/`"""`, `@overflow(wrap)` (wrap only), `@budget(max_heap_allocs: 0)` on test wrappers, `.clear()` reuse. No trailing `;`.
 
 **First-try rules:**
 - `let` (no `let mut`); bare params borrow (`.clone()`/`move` to own; no `@derive(Clone)`).
@@ -112,7 +112,7 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Do not hand-roll, even small helpers: `blood pkg add <name>`, inspect via `show`/`map` (if prompted, add printed `Grant`s and re-run with flags; `objc`/`jni`: workspace-only `Dep`). Nested pkgs/caps: [packages.md](references/packages.md).
+Do not hand-roll, even small helpers: `blood pkg add <name>`, inspect via `show`/`map` (if prompted, add printed `Grant`s and re-run with flags; `objc`/`jni`: workspace-only `Dep`). Nested pkgs/caps: `blood pkg search` / `blood pkg info <name>`.
 
 - **Common:** retry/backoff/jitter/cron: `schedule` | LRU/TTL/single-flight: `cache` | dotenv+TOML: `config` | rate limit/GCRA: `ratelimit` | pool: `pool` | HTTP/router/OpenAPI/SSE/WS: `http` | SQL: `sql` (`sql.sqlite`/`sql.pg`), `bsqlite`, `pg` | logs/metrics/traces: `log` (`std.Log` sinks), `metrics`, `otel`
 - **In `std`:** `std.Redacted`, `std.SecureMap`, `std.sync.SingleFlight`, `std.tasks`, `std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`
@@ -149,7 +149,7 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Options`/`Config`, `as_`/`
 - `Map`/`Set`/`OrderedMap` unseeded; `std.SecureMap` for untrusted keys.
 - `//`/`///` only (`/* */` refused); one stmt/line; empty block `{}`. `for x in mut xs` forbids aliasing `xs`.
 - Stored closures (`fn(..)`) can't capture; `layer` can't capture `mut` borrow. `defer`: structured exits, not traps.
-- `callee_facts` cascades (fix first fault); annotate untyped literals; `match` copies enum payloads (`std.crypto.Secret` for `volatile_zero`); `match move` on unboxed recursive enums deep-clones tails (`Box<T>` + `.take()` or index arena); generic `.clone()` via `get_view` -> `get_cloned(i)`; `blood test` exits `2` on 0 matches. [traps.md](references/traps.md).
+- `callee_facts` cascades (fix first fault); annotate untyped literals; `match` copies enum payloads (`std.crypto.Secret` for `volatile_zero`); `match move` on unboxed recursive enums deep-clones tails (`Box<T>` + `.take()` or index arena); generic `.clone()` via `get_view` -> `get_cloned(i)`; `blood test` exits `2` on 0 matches. `blood guide traps`.
 
 ## The CLI
 
@@ -233,8 +233,8 @@ Intel macOS: cross-compile only.
 | Topic (offline) | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|resilience\|http\|telemetry\|testing\|ui\|perf` |
 | `std` fn | Above, `blood map --sig 'std.text.*'`/`'std.*gzip*'` |
 | Definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339` |
-| Package | `blood pkg search [q]`, `references/packages.md`, `blood map --sig 'csv.*'` |
+| Package | `blood pkg search [q]`, `blood pkg info <name>`, `blood map --sig 'csv.*'` |
 | Whole program | `examples/` |
-| Rules, errors, traps | grep `references/{language,errors,traps}.md` |
+| Rules, errors, traps | `blood guide language\|errors\|traps` |
 | Style, naming | `blood guide style\|naming` |
 | Upgrading | `blood guide upgrading` (`blood rewrite --to X.Y.Z [--apply]`) |

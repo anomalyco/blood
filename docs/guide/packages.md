@@ -89,6 +89,10 @@ Blood's own packages lock to `refs/tags/vX.Y.Z`, so run `blood pkg update` after
 
 Keep these set for `check`/`test`/`build` too. Private GitHub repos: `gh auth login` and `gh auth setup-git`.
 
+**Catalog tags and authority:** in `blood pkg search` / `blood pkg info`, `early` packages have had less testing and change more often; `workspace-only` packages cannot be fetched as external `.Blood` deps. `ffi` means the package declares its own `ffi:` block (not transitive `Dep { allow_ffi: true }`); `ffi (via dep)` marks a wrapper forwarding a dependency's `extern service` in its `needs`.
+
+**Already in `std` (no `pkg add`):** `cli` (`cli.Command` CLI parsing), `std.compress` (gzip, deflate, zstd), `std.url`, `std.json`, `std.Redacted`, `std.SecureMap` (untrusted keys), `std.sync.SingleFlight`, `std.tasks`, `std.sys.Clock.{Test,Fixed}`, `std.sys.MemFs`, `std.Log` (service; `log` provides sinks).
+
 See also: `blood guide std`, `blood guide language`, `blood guide ui`, `blood guide tui`. Browse Blood's own packages offline with `blood pkg search`, or read [`pkg/README.md`](../../pkg/README.md).
 
 > **Crypto and TLS:** No default backend. Provide `crypto.awslc` and `tls.awslc` (`allow_ffi: true`, backed by AWS-LC + Argon2) for real apps, `tls.Disabled` for no TLS, or our in-progress pure-Blood `*.Unaudited` for tests (unaudited, along with `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1`).

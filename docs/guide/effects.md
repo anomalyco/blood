@@ -25,6 +25,10 @@ test "clock" {
   `layer`.
 - Single-service layers are bare (`S = L` disambiguates); `layer B = { A, C }` groups layers; `provide { std.sys.Host }` is roots-only, lazy.
 - Layers take `view`/`move` state (`mut`: `layer_captures_borrow`), may declare `fails`, bind `let` steps, and register `defer`/`errdefer` calls (one direct non-generic call, no nested args; `errdefer` cannot fail); ops narrow/omit the op's `fails`.
+- Forwarding layers: `layer S.Wrap: S needs { S } { fn op(...) { ... } .. }` delegates omitted non-`priv` ops to outer `S`. The target must be one nonempty, non-foreign Blood service also in `needs` (multiple or `extern service` targets fail `layer_service_mismatch`).
+- Stateful linear cleanup: `provide` auto-defers release for untaken linear `std.sync.{Shared, Mutex}` `let` fields and `move` params (including `Shared<Atomic<T>>`). `Channel`, `Sink`, and other linear state still need an explicit `defer` by `move`; `Shared<Mutex<T>>` with linear `T` needs `Shared.release_mutex_with` (or `Shared.try_unwrap_mutex`), and `Shared<T>` over linear `T` needs `Shared.release_with`.
+- Default-layer auto-wiring on `needs` applies only to a non-`priv`, non-generic, parameterless top-level `main` in a root package (never `Type.main`, `@export`, or `@c_fn`) for non-zero-op services whose default layer is non-generic, stateless, parameterless, infallible, has no `defer`/`errdefer`, and is never `Unsafe`.
+- Bodiless `trait` and non-foreign `service` ops elide `from { .. }` on a borrowing return when 0 non-callable params can lend (none), 1 can (that param), or a `trait` op has a unique non-`move` `Self`; otherwise write `from { <param> }`.
 
 ## Callbacks and traits
 
@@ -35,7 +39,7 @@ test "clock" {
   `shareable` services. A named `fn` with `needs` can also be passed to an inline `T -> R` parameter
   when the caller holds or provides its services.
 - Closure types forward failures only via `fails E`; literals cannot name their own `fails` set.
-  Unforwarded failures are `unhandled_failure` or `undeclared_failure`.
+  Unforwarded failures are `unhandled_failure` or `undeclared_failure`. `Shared.with_mutex` and `try_with_mutex` write back mutations and unlock on ordinary `fail`; `try_with_mutex` returns `.None` on contention and traps if poisoned.
 - Stored `fn(...)` values carry no ambient services or failures. Passing or storing a named `fn`
   with `needs` or `fails` as `fn(...)` is `second_class_closure`; calling an ambient service inside
   a stored `fn(...)` body is `service_wiring`.
@@ -114,4 +118,6 @@ fn write_line(path: str, line: str) -> () needs { std.sys.Fs } fails { std.sys.I
 | `service_wiring` | `provide` capability fn cannot hold, or no provider: add `needs` or provide at root |
 | `missing_provider` | layer needs unprovided service: add to same `provide` or `needs` one level up |
 
-See also: `blood guide language`, `blood guide ownership`, `blood guide traps`.
+Run `blood guide errors` for every live checker diagnostic code and JSON refusal envelope.
+
+See also: `blood guide errors`, `blood guide language`, `blood guide ownership`, `blood guide traps`.

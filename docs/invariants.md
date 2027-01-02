@@ -11,7 +11,7 @@ Edit each rule in its single owner; never duplicate.
 | Topic | Owner |
 |---|---|
 | Workflow, tooling, zero back-compat, gates | [`AGENTS.md`](../AGENTS.md), [`compiler-workflow.md`](compiler-workflow.md) |
-| Syntax, ownership, idioms, stateful layers | [`language.md`](../skills/blood/references/language.md) |
+| Syntax, ownership, idioms, stateful layers | [`guide/language.md`](guide/language.md) |
 | Style, naming, folders, visibility, APIs, DSLs, `@derive`, lint | [`style.md`](style.md) |
 | Runtime and `std` defaults, trust boundaries | [`blood-defaults.md`](blood-defaults.md) |
 | Invariants, canonical owners, PR checklist | This page |
