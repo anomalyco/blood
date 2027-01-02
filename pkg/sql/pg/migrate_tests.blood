@@ -1,0 +1,292 @@
+/// Tests for `Pool.migrate`, `Pool.migrate_with_roots`, and `Pg.migrate` over `MockPgNet`.
+namespace sql.pg
+
+@derive(Copy, Eq)
+priv enum MockCleanupMode {
+    Ok,
+    UnlockFalse,
+    BadResetTag,
+}
+
+priv fn mock_take_sql_err(mut st: MockPgState, idx: u64, sql_text: str, mut reply: Vec<u8>) -> bool {
+    for i in 0u64..st.fail_queries.len() {
+        if st.fail_queries[i].0 == sql_text {
+            let code: str = st.fail_queries[i].1.clone()
+            let _ = st.fail_queries.remove(i) ?? ("", "")
+            if st.conns[idx].tx_status == 'T' {
+                st.conns[idx].tx_status = 'E'
+            }
+            srv_err(code, "injected error", "", "", 0u32, mut reply)
+            return true
+        }
+    }
+    false
+}
+
+priv fn mock_run_migrate_simple(mut st: MockPgState, sql_text: str, mut reply: Vec<u8>) -> bool {
+    if std.text.starts_with(sql_text, "SET lock_timeout = ") || std.text.starts_with(sql_text, "SET statement_timeout = ") {
+        srv_cmd_complete("SET", mut reply)
+        return true
+    }
+    if std.text.starts_with(sql_text, "SELECT pg_catalog.pg_advisory_lock(") {
+        srv_one_col_row("pg_advisory_lock", pg.UNSPECIFIED, .Some(""), "SELECT 1", mut reply)
+        return true
+    }
+    let is_cleanup: bool = std.text.starts_with(sql_text, "RESET statement_timeout") ||
+        std.text.starts_with(sql_text, "RESET lock_timeout") ||
+        std.text.starts_with(sql_text, "SELECT pg_catalog.pg_advisory_unlock(")
+    if !is_cleanup { return false }
+    let mode: MockCleanupMode = std.mem.replace<MockCleanupMode>(mut st.cleanup_mode, .Ok)
+    let bs: [u8] = sql_text
+    let n: u64 = bs.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = pos
+        while end < n && bs[end] != ';' { end += 1u64 }
+        let seg: str = sql_text[pos..end].clone()
+        if seg == "RESET statement_timeout" || seg == "RESET lock_timeout" {
+            let tag: str = if mode is .BadResetTag { "OK" } else { "RESET" }
+            srv_cmd_complete(tag, mut reply)
+        } else if std.text.starts_with(seg, "SELECT pg_catalog.pg_advisory_unlock(") {
+            let val: str = if mode is .UnlockFalse { "f" } else { "t" }
+            srv_one_col_row("pg_advisory_unlock", pg.BOOL, .Some(val), "SELECT 1", mut reply)
+        } else {
+            return false
+        }
+        pos = end
+        if pos < n && bs[pos] == ';' { pos += 1u64 }
+        while pos < n && bs[pos] == ' ' { pos += 1u64 }
+    }
+    true
+}
+
+priv fn push_empty_schema_migrations() needs { MockPg } {
+    MockPg.push_result([], [], "CREATE TABLE")
+    MockPg.push_result(
+        [MockCol { name: "version", oid: pg.INT8 }, MockCol { name: "checksum", oid: pg.TEXT }],
+        [],
+        "SELECT 0",
+    )
+}
+
+priv fn event_pos(evs: [str], want: str) -> Option<u64> {
+    for i in 0u64..evs.len() {
+        if evs[i] == want { return .Some(i) }
+    }
+    .None
+}
+
+test "Pool.migrate pins one lease at max_size 1 with timeouts, advisory lock, and autocommit" {
+    provide { tls.Unaudited } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, crypto.Unaudited, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let p: Pool = Pool.open(test_pool_cfg(port, 1u64, DEFAULT_STMT_CACHE_CAP))?
+            defer p.close()
+
+            // Invalid timeout fails before acquiring a connection (including empty slice).
+            let bad = MigrateOptions { lock_timeout_ms: .Some(2_147_483_648u64) }
+            assert (try p.migrate([], bad)).err() == .Some(.Usage)
+            assert p.migrate([])? == 0u64
+            assert MockPg.connects() == 0u64
+
+            let m1 = sql.Migration { version: 1, name: "init", up: "CREATE TABLE t(id BIGINT)" }
+            let m2 = sql.Migration {
+                version: 2,
+                name: "idx",
+                up: "CREATE INDEX CONCURRENTLY idx_t ON t(id)",
+                tx: .Autocommit,
+            }
+            push_empty_schema_migrations()
+            let opts = MigrateOptions {
+                lock_timeout_ms: .Some(500u64),
+                statement_timeout_ms: .Some(0u64),
+            }
+            let applied: u64 = p.migrate([m1.clone(), m2.clone()], opts)?
+            assert applied == 2u64
+            assert MockPg.connects() == 1u64 && MockPg.closes() == 0u64
+            let st = p.stats()
+            assert st.idle == 1u64 && st.in_use == 0u64 && st.invalidated == 0u64
+
+            let evs = MockPg.events()
+            let ev = evs.view_of()
+            let lock_q = "QUERY:1:SELECT pg_catalog.pg_advisory_lock('7092166037418633575'::pg_catalog.int8)"
+            let cleanup_q = "QUERY:1:RESET statement_timeout; RESET lock_timeout; SELECT pg_catalog.pg_advisory_unlock('7092166037418633575'::pg_catalog.int8)"
+            let i_lt = event_pos(ev, "QUERY:1:SET lock_timeout = '500ms'") ?? 999u64
+            let i_st = event_pos(ev, "QUERY:1:SET statement_timeout = '0ms'") ?? 999u64
+            let i_lk = event_pos(ev, lock_q) ?? 999u64
+            let i_beg = event_pos(ev, "QUERY:1:BEGIN ISOLATION LEVEL READ COMMITTED") ?? 999u64
+            let i_m1 = event_pos(ev, "EXEC:1::CREATE TABLE t(id BIGINT)") ?? 999u64
+            let i_com = event_pos(ev, "QUERY:1:COMMIT") ?? 999u64
+            let i_m2 = event_pos(ev, "EXEC:1::CREATE INDEX CONCURRENTLY idx_t ON t(id)") ?? 999u64
+            let i_cl = event_pos(ev, cleanup_q) ?? 999u64
+            assert i_lt < i_st && i_st < i_lk && i_lk < i_beg && i_beg < i_m1
+            assert i_m1 < i_com && i_com < i_m2 && i_m2 < i_cl && i_cl < evs.len()
+            // No redundant SET LOCAL on pinned connection, and only one BEGIN (m2 is autocommit).
+            let begins: u64 = 0u64
+            for e in evs {
+                assert !e.contains("SET LOCAL")
+                if e == "QUERY:1:BEGIN ISOLATION LEVEL READ COMMITTED" { begins += 1u64 }
+            }
+            assert begins == 1u64
+
+            // i64.MIN lock key is quoted before ::pg_catalog.int8; reuses idle conn 1 via Pg.migrate.
+            MockPg.clear_events()
+            MockPg.push_result([], [], "CREATE TABLE")
+            MockPg.push_result(
+                [MockCol { name: "version", oid: pg.INT8 }, MockCol { name: "checksum", oid: pg.TEXT }],
+                [
+                    [.Some("1"), .Some(sql.Migration.checksum(m1.up))],
+                    [.Some("2"), .Some(sql.Migration.checksum(m2.up))],
+                ],
+                "SELECT 2",
+            )
+            provide { Pooled(p) } {
+                let n = Pg.migrate([m1.clone(), m2.clone()], MigrateOptions { lock: .Key(std.i64.MIN) })?
+                assert n == 0u64
+            }
+            let evs2 = MockPg.events()
+            assert has_event(evs2.view_of(), "QUERY:1:SELECT pg_catalog.pg_advisory_lock('-9223372036854775808'::pg_catalog.int8)")
+            assert has_event(evs2.view_of(), "QUERY:1:SELECT pg_catalog.pg_advisory_unlock('-9223372036854775808'::pg_catalog.int8)")
+            assert MockPg.connects() == 1u64
+
+            // AdvisoryLock.Off with no timeouts emits zero SET/RESET/lock/unlock queries.
+            MockPg.clear_events()
+            push_empty_schema_migrations()
+            assert p.migrate([m1], MigrateOptions { lock: .Off })? == 1u64
+            for e in MockPg.events() {
+                assert !e.contains("pg_advisory_") && !e.contains("RESET ")
+            }
+            assert p.stats().idle == 1u64 && p.stats().invalidated == 0u64
+        }
+    }
+    }
+}
+
+test "Pool.migrate cleanup discards on false unlock, bad RESET, error, and bounded stalls" {
+    provide { tls.Unaudited } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, crypto.Unaudited, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let p: Pool = Pool.open(test_pool_cfg(port, 1u64, DEFAULT_STMT_CACHE_CAP))?
+            defer p.close()
+            let m1 = sql.Migration { version: 1, name: "init", up: "CREATE TABLE t(id BIGINT)" }
+            let unlock_sql = "SELECT pg_catalog.pg_advisory_unlock('42'::pg_catalog.int8)"
+            let opts42 = MigrateOptions { lock: .Key(42i64) }
+
+            // 1. Lock timeout (55P03 -> Busy) after SET resets only the applied GUC and keeps conn.
+            MockPg.push_sql_err("SELECT pg_catalog.pg_advisory_lock('42'::pg_catalog.int8)", "55P03")
+            let r_lk = try p.migrate([m1.clone()], MigrateOptions { lock: .Key(42i64), lock_timeout_ms: .Some(100u64) })
+            assert r_lk.err() == .Some(.Busy)
+            assert has_event(MockPg.events().view_of(), "QUERY:1:RESET lock_timeout")
+            assert !has_event(MockPg.events().view_of(), "QUERY:1:${unlock_sql}")
+            assert p.stats().idle == 1u64 && p.stats().invalidated == 0u64
+
+            // 2. Second SET fails: only lock_timeout is reset, conn stays pooled.
+            MockPg.clear_events()
+            MockPg.push_sql_err("SET statement_timeout = '200ms'", "22023")
+            let r_set = try p.migrate([m1.clone()], MigrateOptions {
+                lock: .Key(42i64),
+                lock_timeout_ms: .Some(100u64),
+                statement_timeout_ms: .Some(200u64),
+            })
+            assert r_set.err() == .Some(.Decode)
+            assert has_event(MockPg.events().view_of(), "QUERY:1:RESET lock_timeout")
+            assert p.stats().idle == 1u64 && p.stats().invalidated == 0u64
+
+            // 3. Failed migration + failed cleanup preserves primary last_server_error and discards.
+            push_empty_schema_migrations()
+            MockPg.push_sql_err("CREATE TABLE t(id BIGINT)", "23505")
+            MockPg.push_sql_err(unlock_sql, "57014")
+            assert (try p.migrate([m1.clone()], opts42)).err() == .Some(.UniqueViolation)
+            assert p.last_server_error() is .Some(srv) && srv.code == "23505"
+            assert p.stats().idle == 0u64 && p.stats().invalidated == 1u64
+
+            // 4. pg_advisory_unlock returning 'f' discards the lease while returning applied count.
+            push_empty_schema_migrations()
+            MockPg.set_cleanup_mode(.UnlockFalse)
+            assert p.migrate([m1.clone()], opts42)? == 1u64
+            assert p.stats().idle == 0u64 && p.stats().invalidated == 2u64
+
+            // 5. Unexpected RESET command tag discards the lease.
+            push_empty_schema_migrations()
+            MockPg.set_cleanup_mode(.BadResetTag)
+            assert p.migrate([m1.clone()], MigrateOptions { lock: .Off, lock_timeout_ms: .Some(50u64) })? == 1u64
+            assert p.stats().idle == 0u64 && p.stats().invalidated == 3u64
+
+            // 6. Stalled cleanup hits the single 5s deadline and discards.
+            push_empty_schema_migrations()
+            MockPg.set_stall_query(unlock_sql)
+            let t0: u64 = std.sys.Clock.now()
+            assert p.migrate([m1.clone()], opts42)? == 1u64
+            let dt0: u64 = std.sys.Clock.now() - t0
+            assert dt0 >= 5_000_000_000u64 && dt0 < 5_500_000_000u64
+            assert p.stats().idle == 0u64 && p.stats().invalidated == 4u64
+
+            // 7. Failed migration + stalled ROLLBACK hits one 5s deadline, skips unlock, preserves
+            //    primary last_server_error, and discards.
+            MockPg.clear_events()
+            push_empty_schema_migrations()
+            MockPg.push_sql_err("CREATE TABLE t(id BIGINT)", "23503")
+            MockPg.set_stall_query("ROLLBACK")
+            let t1: u64 = std.sys.Clock.now()
+            assert (try p.migrate([m1.clone()], opts42)).err() == .Some(.ForeignKeyViolation)
+            let dt1: u64 = std.sys.Clock.now() - t1
+            assert dt1 >= 5_000_000_000u64 && dt1 < 5_500_000_000u64
+            assert p.last_server_error() is .Some(srv2) && srv2.code == "23503"
+            for e in MockPg.events() {
+                assert !e.contains("pg_advisory_unlock")
+            }
+            assert p.stats().idle == 0u64 && p.stats().invalidated == 5u64
+
+            // 8. Failed migration + ROLLBACK server error preserves primary last_server_error and
+            //    discards without attempting unlock.
+            MockPg.clear_events()
+            push_empty_schema_migrations()
+            MockPg.push_sql_err("CREATE TABLE t(id BIGINT)", "23505")
+            MockPg.set_rollback_err_once()
+            assert (try p.migrate([m1], opts42)).err() == .Some(.UniqueViolation)
+            assert p.last_server_error() is .Some(srv3) && srv3.code == "23505"
+            for e in MockPg.events() {
+                assert !e.contains("pg_advisory_unlock")
+            }
+            assert p.stats().idle == 0u64 && p.stats().invalidated == 6u64
+        }
+    }
+    }
+}
+
+test "Pool.migrate_with_roots, OpenWithRoots, and PooledWithRoots omit TlsRoots and reject rootless" {
+    provide { tls.Unaudited } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, crypto.Unaudited } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let cfg = test_pool_cfg(port, 1u64, DEFAULT_STMT_CACHE_CAP)
+            {
+                let rootless: Pool = Pool.open(cfg)?
+                defer rootless.close()
+                assert (try rootless.migrate_with_roots([])).err() == .Some(.Usage)
+                assert MockPg.connects() == 0u64
+            }
+            let m1 = sql.Migration { version: 1, name: "init", up: "CREATE TABLE t(id BIGINT)" }
+            {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                let p: Pool = Pool.open_with_roots(cfg, move roots)?
+                defer p.close()
+                push_empty_schema_migrations()
+                assert p.migrate_with_roots([m1.clone()], MigrateOptions { lock: .Off })? == 1u64
+                provide { PooledWithRoots(p) } {
+                    assert Pg.migrate([], MigrateOptions {})? == 0u64
+                }
+            }
+            {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                provide { OpenWithRoots(cfg, move roots) } {
+                    push_empty_schema_migrations()
+                    assert Pg.migrate([m1], MigrateOptions { lock: .Off })? == 1u64
+                }
+            }
+        }
+    }
+    }
+}

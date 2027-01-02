@@ -1,12 +1,71 @@
 /// Embedded forward-only schema migrations tracked by SHA-256 checksum in `schema_migrations`.
 namespace sql;
 
+/// Transaction mode for one [[Migration]].
+@derive(Copy, Eq, Show)
+pub enum Migration.Tx {
+    /// Run all statements and the `schema_migrations` insert inside one `TxMode.Immediate`
+    /// transaction (or [[Db.begin_with_foreign_keys]] on SQLite with a leading
+    /// `PRAGMA foreign_keys` setter).
+    Transactional,
+    /// Run each statement and then the `schema_migrations` insert via `TxScope.Auto`, outside any
+    /// transaction (for DDL such as PostgreSQL `CREATE INDEX CONCURRENTLY`). Not atomic: if a later
+    /// statement or the `schema_migrations` insert fails, earlier statements remain applied and the
+    /// version is not recorded. Prefer a single idempotent statement per autocommit migration.
+    Autocommit,
+}
+
 /// One forward-only embedded schema migration.
 @derive(Eq, Show)
 pub struct Migration {
     pub version: i64,
     pub name: str,
     pub up: str,
+    /// Transaction mode (defaults to `.Transactional`). Excluded from [[Migration.checksum]],
+    /// which hashes `up` only.
+    pub tx: Migration.Tx = .Transactional,
+}
+
+/// Options controlling [[migrate]].
+///
+/// Timeout fields apply only to `Dialect.Postgres` and accept `0..=2_147_483_647` milliseconds
+/// (PostgreSQL's signed 32-bit `int` GUC limit). `.None` leaves the server or session default
+/// unchanged; `.Some(0)` sets the PostgreSQL GUC to `0ms`, disabling that timeout. Setting either
+/// field on a non-PostgreSQL dialect or above `2_147_483_647` fails with `Error.Usage`.
+@derive(Copy, Eq, Show)
+pub struct MigrateOptions {
+    /// PostgreSQL `lock_timeout` in milliseconds (`.None` = default, `.Some(0)` = disable).
+    pub lock_timeout_ms: Option<u64> = .None,
+    /// PostgreSQL `statement_timeout` in milliseconds (`.None` = default, `.Some(0)` = disable).
+    pub statement_timeout_ms: Option<u64> = .None,
+}
+
+priv const MAX_PG_TIMEOUT_MS: u64 = 2_147_483_647u64
+
+@derive(Copy, Eq)
+priv enum MigratePin {
+    Unpinned,
+    Pinned,
+}
+
+priv fn has_migrate_timeouts(options: MigrateOptions) -> bool {
+    options.lock_timeout_ms is .Some || options.statement_timeout_ms is .Some
+}
+
+priv fn validate_pg_timeout_ms(timeout_ms: Option<u64>) fails { Error } {
+    if timeout_ms is .Some(ms) && ms > MAX_PG_TIMEOUT_MS {
+        fail Error.Usage
+    }
+}
+
+/// Internal helper for `pkg/sql` adapters (no stability promise).
+/// Validates `options` for `dialect`, failing with `Error.Usage` if any timeout is set on a
+/// non-PostgreSQL dialect or exceeds `2_147_483_647` ms.
+pub fn sql.internal.validate_migrate_options(options: MigrateOptions, dialect: Dialect) fails { Error } {
+    if !has_migrate_timeouts(options) { return }
+    if !(dialect is .Postgres) { fail Error.Usage }
+    validate_pg_timeout_ms(options.lock_timeout_ms)?
+    validate_pg_timeout_ms(options.statement_timeout_ms)?
 }
 
 /// Compute the lowercase 64-character SHA-256 hex checksum of a migration script.
@@ -736,27 +795,43 @@ priv fn run_migration_tx(
     }
 }
 
+priv fn apply_local_timeouts(tx_id: u64, options: MigrateOptions) needs { Db } fails { Error } {
+    if options.lock_timeout_ms is .Some(ms) {
+        let _ = db_run_exec(.In(tx_id), "SET LOCAL lock_timeout = '${ms}ms'", [], 0)?
+    }
+    if options.statement_timeout_ms is .Some(ms) {
+        let _ = db_run_exec(.In(tx_id), "SET LOCAL statement_timeout = '${ms}ms'", [], 0)?
+    }
+}
+
 priv fn apply_one_migration(
     dialect: Dialect,
-    version: i64,
-    name: str,
-    checksum: str,
-    stmts: [str],
-    foreign_keys: Option<ForeignKeysMode>,
+    m: Migration,
+    prep: PreparedMigration,
+    local_options: MigrateOptions,
 ) needs { Db } fails { Error } {
     let q: QueryBuf = qb_with_sql(
         dialect,
         "INSERT INTO schema_migrations (version, name, checksum) VALUES (",
     )
-    qb_push_val(mut q, Val.Int(version))?
+    qb_push_val(mut q, Val.Int(m.version))?
     qb_push_sql(mut q, ", ")
-    qb_push_val(mut q, Val.Text(name.clone()))?
+    qb_push_val(mut q, Val.Text(m.name.clone()))?
     qb_push_sql(mut q, ", ")
-    qb_push_val(mut q, Val.Text(checksum.clone()))?
+    qb_push_val(mut q, Val.Text(prep.checksum.clone()))?
     qb_push_sql(mut q, ")")
     let (ins_sql, ins_params) = qb_finish(move q)
-    let .Some(target) = foreign_keys else {
+    let stmts: [str] = prep.stmts.view_of()
+    if m.tx is .Autocommit {
+        for i in 0..stmts.len() {
+            let _ = db_run_exec(.Auto, stmts[i], [], 0)?
+        }
+        let _ = db_run_exec(.Auto, ins_sql, ins_params.view_of(), 0)?
+        return
+    }
+    let .Some(target) = prep.foreign_keys else {
         tx_write({ mut t =>
+            apply_local_timeouts(t.id(), local_options)?
             run_migration_tx(t.id(), stmts, ins_sql, ins_params.view_of(), .Skip)?
         })?
         return
@@ -795,7 +870,8 @@ priv fn apply_one_migration(
 /// version with `Error.Usage`. Already-applied versions omitted from `migrations` (such as an
 /// older binary during a rolling deploy) are ignored. Assumes a single concurrent migrator
 /// (`schema_migrations` creation and reading applied rows run outside `tx_write`). Each pending
-/// migration executes its statements and records its row inside one `TxMode.Immediate` transaction
+/// `.Transactional` migration executes its statements and records its row inside one
+/// `TxMode.Immediate` transaction
 /// (`tx_write`, or [[Db.begin_with_foreign_keys]] for SQLite migrations with a leading
 /// `PRAGMA foreign_keys` setter) so failures roll back atomically.
 ///
@@ -818,17 +894,69 @@ priv fn apply_one_migration(
 /// `main` database), failing `Error.ForeignKeyViolation` and rolling back on any returned row.
 /// Checksums always cover the unmodified `up` text.
 ///
+/// Pending migrations with `tx: .Autocommit` still reject top-level transaction-control statements,
+/// and run each statement followed by the `schema_migrations` insert via `TxScope.Auto` (outside
+/// any transaction). They are not atomic: if a later statement or the `schema_migrations` insert
+/// fails, earlier statements stay applied without recording the version, so prefer a single
+/// idempotent statement per `.Autocommit` migration. After loading `schema_migrations` and
+/// verifying checksums (before applying any pending migration), any pending `.Autocommit` migration
+/// fails with `Error.Transaction` inside [[InTx]] (including through `ReadOnly`, `QueryBudget`, and
+/// `SlowLog`), with `Error.Usage` on SQLite if it contains any `PRAGMA foreign_keys` setter, and
+/// with `Error.Usage` when `options` sets either timeout over an unpinned `sql.Db` (use
+/// `sql.pg.Pool.migrate` or `sql.pg.Pg.migrate` for session-scoped timeouts on `.Autocommit`
+/// migrations). Already-applied `.Autocommit` migrations skip those pending-only checks.
+///
+/// `options` timeouts are validated right after `Db.dialect()` and before lexical preflight or
+/// creating `schema_migrations` (`> 2_147_483_647` or any non-PostgreSQL dialect fails with
+/// `Error.Usage`). When `migrations` is empty and no timeout is set, `migrate` returns `0` without
+/// calling `Db.dialect()`; when `migrations` is empty and a timeout is set, it validates `options`
+/// against `Db.dialect()` and returns `0` without creating `schema_migrations`. On PostgreSQL,
+/// `migrate` emits `SET LOCAL lock_timeout = '<ms>ms'` and/or `SET LOCAL statement_timeout =
+/// '<ms>ms'` inside each `.Transactional` transaction (not on `schema_migrations` creation or
+/// lookup; inside [[InTx]], PostgreSQL scopes `SET LOCAL` to the enclosing transaction unless the
+/// savepoint rolls back).
+///
 /// Rejects `Dialect.Mysql` with `Error.Usage` right after `Db.dialect()` and before lexical
 /// preflight, creating `schema_migrations`, or running any DDL, query, or transaction (when
 /// `migrations` is non-empty), because MySQL DDL causes an implicit commit and cannot guarantee
 /// atomic rollback with the `schema_migrations` record.
-pub fn migrate(migrations: [Migration]) -> u64 needs { Db } fails { Error } {
-    if migrations.len() == 0u64 { return 0u64 }
+pub fn migrate(
+    migrations: [Migration],
+    options: MigrateOptions = MigrateOptions {},
+) -> u64 needs { Db } fails { Error } {
+    migrate_inner(migrations, options, .Unpinned)?
+}
+
+/// Internal runner for `pkg/sql` adapters (no stability promise).
+///
+/// Assumes `Db` is pinned to a single connection with any `options` timeouts already applied at
+/// session scope: still validates `options` against `Db.dialect()`, skips per-transaction
+/// `SET LOCAL`, and permits pending `.Autocommit` migrations while timeouts are set.
+pub fn sql.internal.migrate_pinned(
+    migrations: [Migration],
+    options: MigrateOptions,
+) -> u64 needs { Db } fails { Error } {
+    migrate_inner(migrations, options, .Pinned)?
+}
+
+priv fn migrate_inner(
+    migrations: [Migration],
+    options: MigrateOptions,
+    pin: MigratePin,
+) -> u64 needs { Db } fails { Error } {
+    let has_timeouts: bool = has_migrate_timeouts(options)
+    if migrations.len() == 0u64 {
+        if has_timeouts {
+            sql.internal.validate_migrate_options(options, Db.dialect())?
+        }
+        return 0u64
+    }
     validate_migration_meta(migrations)?
     let dialect: Dialect = Db.dialect()
     // MySQL DDL triggers an implicit commit, so a failing later statement would leave earlier
     // schema changes applied without a schema_migrations row.
     if dialect is Dialect.Mysql { fail Error.Usage }
+    sql.internal.validate_migrate_options(options, dialect)?
     let prepared: Vec<PreparedMigration> = prepare_migrations(migrations, dialect)?
     create_migrations_table(dialect)?
     let applied: AppliedState = load_applied_migrations()?
@@ -841,33 +969,43 @@ pub fn migrate(migrations: [Migration]) -> u64 needs { Db } fails { Error } {
             }
         }
     }
+    let has_pending_autocommit: bool = false
     for i: u64 in 0u64..migrations.len() {
         let ver: i64 = migrations[i].version
         if !applied.checksums.contains(ver) {
             if applied.has_any && ver < applied.max_version {
                 fail Error.Usage
             }
+            if migrations[i].tx is .Autocommit {
+                has_pending_autocommit = true
+            }
             pending.push(i)
+        }
+    }
+    if has_pending_autocommit {
+        if Db.in_tx_signal(InTxSignal.IsActive) is .Some {
+            fail Error.Transaction
+        }
+        if pin is .Unpinned && has_timeouts {
+            fail Error.Usage
         }
     }
     if dialect is .Sqlite {
         let syn = migrate_span_syntax(dialect)
         for i in 0..pending.len() {
             let idx = pending[i]
-            prepared[idx].foreign_keys = extract_sqlite_foreign_keys(mut prepared[idx].stmts, syn)?
+            let fk = extract_sqlite_foreign_keys(mut prepared[idx].stmts, syn)?
+            if migrations[idx].tx is .Autocommit && fk is .Some {
+                fail Error.Usage
+            }
+            prepared[idx].foreign_keys = fk
         }
     }
+    let local_options: MigrateOptions = if pin is .Unpinned { options } else { MigrateOptions {} }
     let count: u64 = 0u64
     for i: u64 in 0u64..pending.len() {
         let idx: u64 = pending[i]
-        apply_one_migration(
-            dialect,
-            migrations[idx].version,
-            migrations[idx].name,
-            prepared[idx].checksum,
-            prepared[idx].stmts.view_of(),
-            prepared[idx].foreign_keys,
-        )?
+        apply_one_migration(dialect, migrations[idx], prepared[idx], local_options)?
         count += 1u64
     }
     count

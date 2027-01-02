@@ -670,60 +670,128 @@ pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     transport_close(move transport, closed)
 }
 
+priv const SIMPLE_QUERY_TIMEOUT_MSG: str = "simple query timed out"
+
+priv struct SimpleQueryAcc {
+    priv results: Vec<QueryResult>,
+    priv cur_fields: Vec<FieldDesc>,
+    priv cur_rows: Vec<Vec<Option<Vec<u8>>>>,
+    priv first_err: Option<ServerError>,
+}
+
+priv fn simple_query_acc_new() -> SimpleQueryAcc {
+    SimpleQueryAcc { results: [], cur_fields: [], cur_rows: [], first_err: .None }
+}
+
+/// Applies one non-async backend message for a simple query; returns `true` on `ReadyForQuery`.
+priv fn simple_query_step(mut c: Conn, mut acc: SimpleQueryAcc, move msg: BackendMsg) -> bool fails { Error } {
+    match move msg {
+        .RowDescription { fields } => {
+            acc.cur_fields = move fields
+            acc.cur_rows = []
+            false
+        }
+        .DataRow { values } => {
+            acc.cur_rows.push(move values)
+            false
+        }
+        .CommandComplete { tag } => {
+            let _ = apply_tag_invalidation(mut c, tag)
+            let affected: i64 = parse_command_tag_rows(tag)
+            acc.results.push(QueryResult {
+                fields: std.mem.replace<Vec<FieldDesc>>(mut acc.cur_fields, []),
+                rows: std.mem.replace<Vec<Vec<Option<Vec<u8>>>>>(mut acc.cur_rows, []),
+                rows_affected: affected,
+                command_tag: move tag,
+            })
+            false
+        }
+        .EmptyQueryResponse => {
+            acc.results.push(QueryResult {
+                fields: std.mem.replace<Vec<FieldDesc>>(mut acc.cur_fields, []),
+                rows: std.mem.replace<Vec<Vec<Option<Vec<u8>>>>>(mut acc.cur_rows, []),
+                rows_affected: 0i64,
+                command_tag: "",
+            })
+            false
+        }
+        .ErrorResponse(srv) => {
+            acc.cur_fields.clear()
+            acc.cur_rows.clear()
+            if acc.first_err is .None {
+                acc.first_err = .Some(move srv)
+            }
+            false
+        }
+        .ReadyForQuery { status } => {
+            c.tx_status = status
+            let saved: Option<ServerError> = std.mem.replace<Option<ServerError>>(mut acc.first_err, .None)
+            if saved is .Some(srv) {
+                fail Error.Server(move srv)
+            }
+            true
+        }
+        _ => fail conn_protocol_err(mut c, "unexpected backend message during simple query"),
+    }
+}
+
 /// Executes one or more SQL statements via the simple query protocol (`'Q'`).
 /// Always drains messages until `ReadyForQuery` so framing remains synchronized after errors.
 pub fn Conn.simple_query(mut c: Conn, sql: str) -> Vec<QueryResult> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     conn_send_simple_query(mut c, sql)?
-    let results: Vec<QueryResult> = []
-    let cur_fields: Vec<FieldDesc> = []
-    let cur_rows: Vec<Vec<Option<Vec<u8>>>> = []
-    let first_err: Option<ServerError> = .None
+    let acc: SimpleQueryAcc = simple_query_acc_new()
     while true {
-        let msg: BackendMsg = read_non_async_preserving_err(mut c, mut first_err)?
-        match move msg {
-            .RowDescription { fields } => {
-                cur_fields = move fields
-                cur_rows = []
-            }
-            .DataRow { values } => {
-                cur_rows.push(move values)
-            }
-            .CommandComplete { tag } => {
-                let _ = apply_tag_invalidation(mut c, tag)
-                let affected: i64 = parse_command_tag_rows(tag)
-                results.push(QueryResult {
-                    fields: std.mem.replace<Vec<FieldDesc>>(mut cur_fields, []),
-                    rows: std.mem.replace<Vec<Vec<Option<Vec<u8>>>>>(mut cur_rows, []),
-                    rows_affected: affected,
-                    command_tag: move tag,
-                })
-            }
-            .EmptyQueryResponse => {
-                results.push(QueryResult {
-                    fields: std.mem.replace<Vec<FieldDesc>>(mut cur_fields, []),
-                    rows: std.mem.replace<Vec<Vec<Option<Vec<u8>>>>>(mut cur_rows, []),
-                    rows_affected: 0i64,
-                    command_tag: "",
-                })
-            }
-            .ErrorResponse(srv) => {
-                cur_fields.clear()
-                cur_rows.clear()
-                if first_err is .None {
-                    first_err = .Some(move srv)
-                }
-            }
-            .ReadyForQuery { status } => {
-                c.tx_status = status
-                if first_err is .Some(srv) {
-                    fail Error.Server(move srv)
-                }
-                return results
-            }
-            _ => fail conn_protocol_err(mut c, "unexpected backend message during simple query")
+        let msg: BackendMsg = read_non_async_preserving_err(mut c, mut acc.first_err)?
+        if simple_query_step(mut c, mut acc, move msg)? {
+            return acc.results
         }
     }
-    results
+    acc.results
+}
+
+/// Executes one or more SQL statements via the simple query protocol (`'Q'`) under a single
+/// monotonic `timeout_ms` deadline covering both the flush and draining through `ReadyForQuery`.
+///
+/// Rejects `timeout_ms == 0` up front with `Error.Config` without closing `c` or sending I/O
+/// (unlike `Config.connect_timeout_ms == 0`, which disables the connect deadline). Unlike
+/// [[Conn.simple_query]], the flush does not interleave reads and uses close-only failure handling:
+/// on send failure it wipes the send buffer and marks `c` closed immediately without attempting an
+/// error-recovery socket drain.
+///
+/// Deadline expiry fails with `Error.Io` and marks `c` closed, as do I/O, EOF, and protocol errors.
+/// `ErrorResponse` is drained to `ReadyForQuery` within the same deadline; if a subsequent read
+/// fails with EOF, timeout, I/O, or frame-decode error, `c` is still marked closed and the first
+/// `Error.Server` is preserved.
+pub fn Conn.simple_query_within(
+    mut c: Conn,
+    sql: str,
+    timeout_ms: u64,
+) -> Vec<QueryResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if timeout_ms == 0u64 {
+        fail Error.Config("simple_query_within timeout_ms must be greater than 0")
+    }
+    conn_encode_simple_query(mut c, sql)?
+    let deadline_ns: u64 = compute_deadline_ns(timeout_ms)
+    conn_flush_deadline_with(mut c, deadline_ns, SIMPLE_QUERY_TIMEOUT_MSG, .CloseOnly)?
+    let acc: SimpleQueryAcc = simple_query_acc_new()
+    while true {
+        let msg: BackendMsg = try {
+            conn_read_non_async_deadline(mut c, deadline_ns, SIMPLE_QUERY_TIMEOUT_MSG)?
+        } catch {
+            err => {
+                c.closed = true
+                let saved: Option<ServerError> = std.mem.replace<Option<ServerError>>(mut acc.first_err, .None)
+                if saved is .Some(srv) {
+                    fail Error.Server(move srv)
+                }
+                fail err
+            }
+        }
+        if simple_query_step(mut c, mut acc, move msg)? {
+            return acc.results
+        }
+    }
+    acc.results
 }
 
 /// Executes a parameterized statement via the extended query protocol and returns `rows_affected`.

@@ -91,3 +91,131 @@ test "migrate keeps PostgreSQL BEGIN ATOMIC routine bodies intact" {
         }
     }
 }
+
+test "migrate supports autocommit mode, MigrateOptions timeouts, and pinned runner" {
+    let m_tx = sql.Migration { version: 1, name: "init", up: "CREATE TABLE t (id BIGINT)" }
+    let m_auto = sql.Migration {
+        version: 2,
+        name: "idx",
+        up: "CREATE INDEX CONCURRENTLY i1 ON t(id); CREATE INDEX CONCURRENTLY i2 ON t(id)",
+        tx: .Autocommit,
+    }
+    // Checksum hashes `up` only, independent of `tx`.
+    let m_same_up = sql.Migration { version: 2, name: "idx", up: m_auto.up.clone(), tx: .Transactional }
+    assert sql.Migration.checksum(m_auto.up) == sql.Migration.checksum(m_same_up.up)
+
+    // Empty slice: 0 Db.dialect() calls with no timeouts; validates dialect/bounds when set.
+    for d in [sql.Dialect.Sqlite, sql.Dialect.Duckdb, sql.Dialect.Mysql] {
+        provide { RecDb(d) } {
+            assert sql.migrate([])? == 0u64
+            assert RecCtl.calls().len() == 0u64
+            let opts = sql.MigrateOptions { lock_timeout_ms: .Some(10u64) }
+            assert (try sql.migrate([], opts)).err() == .Some(.Usage)
+            assert (try sql.migrate([m_tx.clone()], opts)).err() == .Some(.Usage)
+            assert_only_dialect_calls(RecCtl.calls().view_of(), 2u64)
+        }
+    }
+    provide { RecDb(.Postgres) } {
+        assert sql.migrate([], sql.MigrateOptions { lock_timeout_ms: .Some(0u64), statement_timeout_ms: .Some(2_147_483_647u64) })? == 0u64
+        assert (try sql.migrate([], sql.MigrateOptions { lock_timeout_ms: .Some(2_147_483_648u64) })).err() == .Some(.Usage)
+        assert (try sql.migrate([m_tx.clone()], sql.MigrateOptions { statement_timeout_ms: .Some(2_147_483_648u64) })).err() == .Some(.Usage)
+        assert_only_dialect_calls(RecCtl.calls().view_of(), 3u64)
+    }
+
+    // Unpinned Postgres: SET LOCAL inside each .Transactional tx (including .Some(0)).
+    provide { RecDb(.Postgres) } {
+        let opts = sql.MigrateOptions { lock_timeout_ms: .Some(250u64), statement_timeout_ms: .Some(0u64) }
+        assert sql.migrate([m_tx.clone()], opts)? == 1u64
+        let calls = RecCtl.calls()
+        // Dialect, CREATE TABLE, SELECT, Begin, SET LOCAL lock, SET LOCAL stmt, m_tx, INSERT, Commit
+        assert calls.len() == 9u64
+        assert calls[4u64] is RecCall.TxExec { s, .. } && s == "SET LOCAL lock_timeout = '250ms'"
+        assert calls[5u64] is RecCall.TxExec { s, .. } && s == "SET LOCAL statement_timeout = '0ms'"
+        assert calls[6u64] is RecCall.TxExec { s, .. } && s == "CREATE TABLE t (id BIGINT)"
+        assert calls[8u64] is RecCall.Commit
+    }
+
+    // Autocommit runs statements + schema_migrations insert via TxScope.Auto (no Begin/Commit),
+    // and still rejects top-level transaction-control statements.
+    provide { RecDb(.Postgres) } {
+        let bad = sql.Migration { version: 1, name: "bad", up: "BEGIN; SELECT 1", tx: .Autocommit }
+        assert (try sql.migrate([bad])).err() == .Some(.Usage)
+        assert_only_dialect_calls(RecCtl.calls().view_of(), 1u64)
+    }
+    provide { RecDb(.Postgres) } {
+        assert sql.migrate([m_auto.clone()])? == 1u64
+        let calls = RecCtl.calls()
+        // Dialect, CREATE TABLE, SELECT, i1, i2, INSERT (all Auto Exec)
+        assert calls.len() == 6u64
+        assert calls[3u64] is RecCall.Exec { s, .. } && s == "CREATE INDEX CONCURRENTLY i1 ON t(id)"
+        assert calls[4u64] is RecCall.Exec { s, .. } && s == "CREATE INDEX CONCURRENTLY i2 ON t(id)"
+        assert calls[5u64] is RecCall.Exec { s, .. } && std.text.starts_with(s, "INSERT INTO schema_migrations")
+    }
+
+    // Unpinned Postgres with timeouts rejects pending .Autocommit before applying earlier pending
+    // .Transactional migrations, but allows already-applied .Autocommit migrations.
+    provide { RecDb(.Postgres) } {
+        let opts = sql.MigrateOptions { lock_timeout_ms: .Some(100u64) }
+        assert (try sql.migrate([m_tx.clone(), m_auto.clone()], opts)).err() == .Some(.Usage)
+        assert RecCtl.calls().len() == 3u64
+    }
+    provide { RecDb(.Postgres) } {
+        let m3 = sql.Migration { version: 3, name: "v3", up: "CREATE TABLE u (id BIGINT)" }
+        push_applied_rows([(2i64, sql.Migration.checksum(m_auto.up))])
+        let opts = sql.MigrateOptions { statement_timeout_ms: .Some(500u64) }
+        assert sql.migrate([m_auto.clone(), m3], opts)? == 1u64
+    }
+
+    // sql.internal.migrate_pinned skips SET LOCAL and allows pending .Autocommit with timeouts.
+    provide { RecDb(.Postgres) } {
+        let opts = sql.MigrateOptions { lock_timeout_ms: .Some(100u64), statement_timeout_ms: .Some(500u64) }
+        assert sql.internal.migrate_pinned([m_tx.clone(), m_auto.clone()], opts)? == 2u64
+        for c in RecCtl.calls() {
+            if c is RecCall.TxExec { s, .. } {
+                assert !std.text.starts_with(s, "SET LOCAL")
+            }
+        }
+    }
+
+    // Pending .Autocommit inside sql.InTx (including through QueryBudget) fails Error.Transaction
+    // before applying any pending migration; already-applied .Autocommit is allowed.
+    provide { RecDb(.Postgres) } {
+        let res = sql.tx_write({ mut t =>
+            provide { sql.InTx(t.id()), sql.QueryBudget(100u64) } {
+                try sql.migrate([m_tx.clone(), m_auto.clone()])
+            }
+        })?
+        assert res.err() == .Some(.Transaction)
+        for c in RecCtl.calls() {
+            if c is RecCall.TxExec { s, .. } {
+                assert s != "CREATE TABLE t (id BIGINT)"
+            }
+        }
+    }
+    provide { RecDb(.Postgres) } {
+        let m3 = sql.Migration { version: 3, name: "v3", up: "CREATE TABLE u (id BIGINT)" }
+        push_applied_rows([(2i64, sql.Migration.checksum(m_auto.up))])
+        let applied = sql.tx_write({ mut t =>
+            provide { sql.InTx(t.id()) } {
+                sql.migrate([m_auto.clone(), m3])?
+            }
+        })?
+        assert applied == 1u64
+    }
+
+    // SQLite rejects PRAGMA foreign_keys setters on pending .Autocommit, leaving getters allowed.
+    provide { RecDb(.Sqlite) } {
+        let bad_fk = sql.Migration {
+            version: 2,
+            name: "fk",
+            up: "PRAGMA foreign_keys = OFF; CREATE TABLE u (id INT)",
+            tx: .Autocommit,
+        }
+        assert (try sql.migrate([m_tx.clone(), bad_fk])).err() == .Some(.Usage)
+        assert RecCtl.calls().len() == 3u64
+    }
+    provide { RecDb(.Sqlite) } {
+        let ok_get = sql.Migration { version: 1, name: "fk_get", up: "PRAGMA foreign_keys", tx: .Autocommit }
+        assert sql.migrate([ok_get])? == 1u64
+    }
+}
