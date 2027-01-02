@@ -1,0 +1,499 @@
+/// Opt-in first-party package snapshot fetcher and bounded pure-Blood `.tar.gz` unpacker.
+///
+/// Fetches content-addressed `v1/pkgs/sha256/<64hex>.tar.gz` blobs from an explicit `https://`
+/// endpoint (or a local directory / `file://` path when local sources are allowed), verifies the
+/// SHA-256 digest before decoding, streams a single gzip member into `tar.Reader` under strict
+/// entry/byte/depth ceilings (regular files and directories only), hashes and seals the unpacked
+/// tree into `<cache>/<blake3>` via [[pkg_tree_scan_into]] and [[pkg_publish_staged_tree]], and
+/// records a shared `.git-<64hex>` provenance receipt via [[pkg_snapshot_receipt]].
+namespace blood.drive;
+
+priv const SNAPSHOT_BLAKE3_PREFIX: str = "blake3:"
+priv const SNAPSHOT_IO_CHUNK: u64 = 65_536u64
+priv const SNAPSHOT_MAX_PATH_BYTES: u64 = 4_096u64
+
+/// Unpack and download bounds backed by `blood_core`'s canonical snapshot format constants.
+@derive(Copy, Eq)
+priv struct SnapshotLimits {
+    priv max_files: u64,
+    priv max_dirs: u64,
+    priv max_file_bytes: u64,
+    priv max_pkg_bytes: u64,
+    priv max_tar_bytes: u64,
+    priv max_blob_bytes: u64,
+    priv max_depth: u64,
+}
+
+priv fn pkg_snapshot_default_limits() -> SnapshotLimits {
+    SnapshotLimits {
+        max_files: blood_core.PKG_SNAPSHOT_MAX_FILES,
+        max_dirs: PKG_TREE_MAX_ENTRIES - 1u64,
+        max_file_bytes: blood_core.PKG_SNAPSHOT_FILE_MAX_BYTES,
+        max_pkg_bytes: blood_core.PKG_SNAPSHOT_PKG_MAX_BYTES,
+        max_tar_bytes: blood_core.PKG_SNAPSHOT_TAR_MAX_BYTES,
+        max_blob_bytes: blood_core.PKG_SNAPSHOT_BLOB_MAX_BYTES,
+        max_depth: PKG_SEAL_MAX_DEPTH,
+    }
+}
+
+/// Whether a snapshot fetch may contact an `https://` endpoint on a cache miss.
+@derive(Copy, Eq)
+priv enum SnapshotFetchMode {
+    Online,
+    Offline,
+}
+
+/// Caller policy for [[pkg_snapshot_fetch_and_seal]].
+@derive(Copy, Eq)
+priv struct SnapshotFetchPolicy {
+    priv access: blood.host.CacheAccess,
+    priv mode: SnapshotFetchMode,
+    priv local: PkgSnapshotLocal,
+    priv limits: SnapshotLimits,
+}
+
+/// One locked or candidate snapshot package archive to fetch and seal into `v1/pkgs`.
+@derive(Eq)
+priv struct SnapshotRequest {
+    priv base_url: str,
+    priv id: str,
+    priv name: str,
+    priv archive_hash: str,
+    /// Expected `blake3:<64 lower hex>` tree digest, or empty when resolving an unpinned entry.
+    priv tree_hash: str,
+}
+
+/// Verified cache location returned by [[pkg_snapshot_fetch_and_seal]].
+@derive(Eq)
+priv struct SnapshotFetched {
+    priv tree_hash: str,
+    priv cache_dir: str,
+    priv receipt_path: str,
+}
+
+priv fn pkg_snapshot_receipt_dep(req: SnapshotRequest, tree_hash: str) -> blood.drive_core.LockedDep {
+    blood.drive_core.LockedDep {
+        name: req.name.clone(),
+        snapshot: req.id.clone(),
+        archive_hash: req.archive_hash.clone(),
+        hash: tree_hash.clone(),
+    }
+}
+
+/// Extra cross-platform segment checks on top of `tar.Options.extract()`: enforces nesting depth,
+/// rejects Windows-reserved device names and forbidden filename bytes, and rejects nested
+/// `package.blood` entries.
+priv fn pkg_snapshot_validate_rel_path(rel: str, max_depth: u64) fails { PkgFault } {
+    let trimmed = pkg_snapshot_strip_trailing_slashes(rel, 0u64)
+    if trimmed == "" || trimmed.len() > SNAPSHOT_MAX_PATH_BYTES {
+        fail PkgFault { why: "snapshot archive has invalid entry path" }
+    }
+    let depth: u64 = 0u64
+    let last_seg: str = ""
+    for seg in trimmed.split("/") {
+        if seg == "" || seg == "." || seg == ".." {
+            fail PkgFault { why: "snapshot archive has non-canonical entry path '${trimmed}'" }
+        }
+        depth += 1u64
+        if depth > max_depth {
+            fail PkgFault { why: "snapshot archive entry exceeds maximum depth ${max_depth}" }
+        }
+        let tail = seg.byte(seg.len() - 1u64)
+        if tail == '.' || tail == ' ' {
+            fail PkgFault { why: "snapshot archive entry has trailing dot or space: '${trimmed}'" }
+        }
+        for i in 0u64..seg.len() {
+            let b = seg.byte(i)
+            if b < 0x20u8 || b == 0x7fu8 || b == '\\' || b == '<' || b == '>'
+                || b == ':' || b == '"' || b == '|' || b == '?' || b == '*'
+            {
+                fail PkgFault { why: "snapshot archive entry has disallowed byte: '${trimmed}'" }
+            }
+        }
+        if blood.drive_core.win_reserved_device(seg) is .Some(_) {
+            fail PkgFault { why: "snapshot archive entry uses reserved device name: '${trimmed}'" }
+        }
+        last_seg = seg.clone()
+    }
+    if depth > 1u64 && last_seg == "package.blood" {
+        fail PkgFault { why: "snapshot archive contains nested package manifest '${trimmed}'" }
+    }
+}
+
+priv fn pkg_snapshot_ensure_dir(
+    root: str,
+    rel_dir: str,
+    max_dirs: u64,
+    mut seen_dirs: u64,
+) needs { std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    let trimmed = pkg_snapshot_strip_trailing_slashes(rel_dir, 0u64)
+    if trimmed == "" { return }
+    let cur: str = root.clone()
+    for seg in trimmed.split("/") {
+        if seg == "" { continue }
+        cur = std.path.join(cur, seg)
+        if seen_dirs >= max_dirs {
+            if (try std.sys.Fs.stat(cur)) is .Ok(st) && st.kind is .Dir { continue }
+            fail PkgFault { why: "snapshot archive exceeds ${max_dirs} directories" }
+        }
+        let os_cur = std.path.OsPath.from_str(cur)
+        match try std.sys.Fs.create_dir_mode_os(os_cur, 0o700u32) {
+            .Ok(()) => { seen_dirs += 1u64 },
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {
+                let st = std.sys.Fs.stat(cur)?
+                if !(st.kind is .Dir) {
+                    fail PkgFault { why: "snapshot archive path conflicts with non-directory '${trimmed}'" }
+                }
+            },
+            .Err(err) => fail err,
+        }
+    }
+}
+
+priv fn pkg_snapshot_copy_local_blob(
+    src: str,
+    dest: str,
+    max_bytes: u64,
+) needs { std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    let in_fd = std.sys.Fs.open(src, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move in_fd)
+    let st = std.sys.Fs.stat_fd(in_fd)?
+    if !(st.kind is .File) {
+        fail PkgFault { why: "snapshot archive '${src}' is not a regular file" }
+    }
+    if st.len > max_bytes {
+        fail PkgFault { why: "snapshot archive exceeds maximum size (${max_bytes} bytes)" }
+    }
+    let out_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .CreateNew, 0o600u32)?
+    let offset: u64 = 0u64
+    let copied: Result<(), PkgFault> = try {
+        loop {
+            let chunk = std.bytes.Bytes.with_capacity(SNAPSHOT_IO_CHUNK)
+            let got = std.sys.Fs.read_at(in_fd, offset, SNAPSHOT_IO_CHUNK, mut chunk) catch {
+                std.sys.IoError { kind, .. } => fail PkgFault { why: "failed reading snapshot archive '${src}': ${kind}" },
+            }
+            if got == 0u64 { break }
+            if got > max_bytes - offset {
+                fail PkgFault { why: "snapshot archive exceeds maximum size (${max_bytes} bytes)" }
+            }
+            std.sys.Fs.write_all(out_fd, chunk.view_of()) catch {
+                std.sys.IoError { kind, .. } => fail PkgFault { why: "failed staging snapshot archive: ${kind}" },
+            }
+            offset += got
+        }
+        .Ok(())
+    } catch {
+        fault => .Err(fault),
+    }
+    if copied is .Err(fault) {
+        std.sys.Fs.close_quiet(move out_fd)
+        fail fault
+    }
+    std.sys.Fs.close(move out_fd)?
+}
+
+priv fn pkg_snapshot_download_https_blob(
+    url: str,
+    dest: str,
+    max_bytes: u64,
+) needs { std.os.Libc } fails { PkgFault } {
+    blood.drive_core.https_curl_download(url, dest, max_bytes) catch {
+        blood.drive_core.HttpsDownloadError.NotRegularFile =>
+            fail PkgFault { why: "downloaded snapshot archive '${url}' is not a regular file" },
+        blood.drive_core.HttpsDownloadError.TooLarge =>
+            fail PkgFault { why: "snapshot archive '${url}' exceeds maximum size (${max_bytes} bytes)" },
+        blood.drive_core.HttpsDownloadError.Failed =>
+            fail PkgFault { why: "failed to download snapshot archive '${url}' via curl" },
+        blood.drive_core.HttpsDownloadError.Spawn { kind } =>
+            fail PkgFault { why: "failed to run curl for snapshot archive '${url}': ${kind}" },
+    }
+}
+
+priv fn pkg_snapshot_verify_sha256_fd(
+    fd: std.os.Fd,
+    expected_hex: str,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    let hasher = std.crypto.Sha256.new()
+    let offset: u64 = 0u64
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(SNAPSHOT_IO_CHUNK)
+        let got = std.sys.Fs.read_at(fd, offset, SNAPSHOT_IO_CHUNK, mut chunk)?
+        if got == 0u64 { break }
+        if got > max_bytes - offset {
+            fail PkgFault { why: "snapshot archive exceeds maximum size (${max_bytes} bytes)" }
+        }
+        hasher.update(chunk.view_of())
+        offset += got
+    }
+    let actual_hex = std.enc.hex_32(hasher.finish())
+    if actual_hex != expected_hex {
+        fail PkgFault { why: "snapshot archive SHA-256 mismatch (expected ${expected_hex}, got ${actual_hex})" }
+    }
+    offset
+}
+
+priv struct SnapshotUnpackState {
+    priv seen_files: u64,
+    priv seen_dirs: u64,
+    priv total_bytes: u64,
+    priv active_fd: Option<std.os.Fd>,
+}
+
+priv fn pkg_snapshot_close_active(move state: SnapshotUnpackState) needs { std.sys.Fs } {
+    let SnapshotUnpackState { active_fd, .. } = move state
+    match move active_fd {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+priv fn pkg_snapshot_drain_tar(
+    mut reader: tar.Reader,
+    out_dir: str,
+    limits: SnapshotLimits,
+    mut state: SnapshotUnpackState,
+) -> bool needs { std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    loop {
+        let step = reader.next() catch {
+            err => fail PkgFault { why: "malformed snapshot tar archive: ${err}" },
+        }
+        match step {
+            .NeedMore => return false,
+            .End => return true,
+            .Entry { header } => {
+                pkg_snapshot_validate_rel_path(header.path, limits.max_depth)?
+                match header.kind {
+                    .Directory => {
+                        pkg_snapshot_ensure_dir(out_dir, header.path, limits.max_dirs, mut state.seen_dirs)?
+                    },
+                    .Regular => {
+                        if state.seen_files >= limits.max_files {
+                            fail PkgFault { why: "snapshot archive exceeds ${limits.max_files} files" }
+                        }
+                        state.seen_files += 1u64
+                        if header.size > limits.max_file_bytes {
+                            fail PkgFault { why: "snapshot archive file '${header.path}' exceeds ${limits.max_file_bytes} bytes" }
+                        }
+                        if header.size > limits.max_pkg_bytes - state.total_bytes {
+                            fail PkgFault { why: "snapshot archive exceeds ${limits.max_pkg_bytes} uncompressed bytes" }
+                        }
+                        state.total_bytes += header.size
+                        let rel = pkg_snapshot_strip_trailing_slashes(header.path, 0u64)
+                        if (try std.path.parent_in(.Posix, rel)) is .Ok(parent) && parent != "" && parent != "." {
+                            pkg_snapshot_ensure_dir(out_dir, parent, limits.max_dirs, mut state.seen_dirs)?
+                        }
+                        let dst = std.path.join(out_dir, rel)
+                        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dst), .CreateNew, 0o600u32)?
+                        let prev = std.mem.replace(mut state.active_fd, .Some(move fd))
+                        match move prev {
+                            .Some(old_fd) => std.sys.Fs.close_quiet(move old_fd),
+                            .None => (),
+                        }
+                    },
+                    .Symlink | .Hardlink => {
+                        fail PkgFault { why: "snapshot archive entry '${header.path}' is a link; only regular files and directories are allowed" }
+                    },
+                }
+            },
+            .Data { at, len } => {
+                if state.active_fd is .Some(fd) {
+                    let buf: [u8] = reader.buffer()
+                    std.sys.Fs.write_all(fd, buf[at..(at + len)])?
+                }
+            },
+            .EntryEnd => {
+                let prev = std.mem.replace(mut state.active_fd, .None)
+                match move prev {
+                    .Some(fd) => std.sys.Fs.close(move fd)?,
+                    .None => (),
+                }
+            },
+        }
+    }
+}
+
+priv fn pkg_snapshot_gzip_fault(err: std.compress.gzip.Error, max_tar_bytes: u64) -> PkgFault {
+    match err {
+        .OutputTooLarge => PkgFault { why: "snapshot archive exceeds ${max_tar_bytes} uncompressed tar bytes" },
+        _ => PkgFault { why: "malformed snapshot gzip stream: ${err}" },
+    }
+}
+
+/// Verifies `blob_path`'s SHA-256 and streams its single gzip member through `tar.Reader` into
+/// `out_dir` using the same `O_NOFOLLOW` descriptor.
+priv fn pkg_snapshot_verify_and_unpack(
+    blob_path: str,
+    out_dir: str,
+    expected_hex: str,
+    limits: SnapshotLimits,
+) needs { std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    let fd = std.sys.Fs.open(blob_path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) {
+        fail PkgFault { why: "snapshot archive is not a regular file" }
+    }
+    if st.len > limits.max_blob_bytes {
+        fail PkgFault { why: "snapshot archive exceeds maximum size (${limits.max_blob_bytes} bytes)" }
+    }
+    let verified_len = pkg_snapshot_verify_sha256_fd(fd, expected_hex, limits.max_blob_bytes)?
+
+    let dec = std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: limits.max_tar_bytes },
+    )
+    let tar_options = tar.Options {
+        members: tar.Members.Extract,
+        max_entry_bytes: limits.max_file_bytes,
+        max_tracked_paths: limits.max_files.saturating_add(limits.max_dirs),
+        max_path_bytes: SNAPSHOT_MAX_PATH_BYTES,
+        validate_paths: true,
+        allow_backslash: false,
+        fold_ascii_case: true,
+        skip_root_entry: true,
+    }
+    let reader = tar.Reader.with_options(tar_options)
+    let state = SnapshotUnpackState { seen_files: 0u64, seen_dirs: 0u64, total_bytes: 0u64, active_fd: .None }
+    defer pkg_snapshot_close_active(move state)
+
+    let in_off: u64 = 0u64
+    let in_eof: bool = false
+    let tar_ended: bool = false
+    let empty: [u8; 0] = []
+    loop {
+        let decoded: Vec<u8> = []
+        let (_, drained) = dec.push_bounded(empty, SNAPSHOT_IO_CHUNK, mut decoded) catch {
+            err => fail pkg_snapshot_gzip_fault(err, limits.max_tar_bytes),
+        }
+        if drained == 0u64 {
+            if !in_eof && in_off < verified_len {
+                let rem = verified_len - in_off
+                let want = if rem < SNAPSHOT_IO_CHUNK { rem } else { SNAPSHOT_IO_CHUNK }
+                let chunk = std.bytes.Bytes.with_capacity(want)
+                let got = std.sys.Fs.read_at(fd, in_off, want, mut chunk)?
+                if got == 0u64 {
+                    fail PkgFault { why: "snapshot archive changed length while unpacking" }
+                }
+                in_off += got
+                let (_, made) = dec.push_bounded(chunk.view_of(), SNAPSHOT_IO_CHUNK, mut decoded) catch {
+                    err => fail pkg_snapshot_gzip_fault(err, limits.max_tar_bytes),
+                }
+                if made == 0u64 { continue }
+            } else {
+                in_eof = true
+                let fin = dec.finish_bounded(SNAPSHOT_IO_CHUNK, mut decoded) catch {
+                    err => fail pkg_snapshot_gzip_fault(err, limits.max_tar_bytes),
+                }
+                if fin == 0u64 { break }
+            }
+        }
+        if decoded.len() > 0u64 {
+            reader.push(decoded.view_of())
+            if pkg_snapshot_drain_tar(mut reader, out_dir, limits, mut state)? {
+                tar_ended = true
+            }
+        }
+    }
+    if dec.members() != 1u64 {
+        fail PkgFault { why: "snapshot archive must contain exactly one gzip member" }
+    }
+    reader.finish()
+    if !tar_ended {
+        let _ = pkg_snapshot_drain_tar(mut reader, out_dir, limits, mut state)?
+    }
+    reader.expect_end() catch {
+        err => fail PkgFault { why: "malformed snapshot tar archive trailer: ${err}" },
+    }
+}
+
+/// Fetches a snapshot package tarball by SHA-256, verifies and unpacks it, seals the resulting tree
+/// into `<cache>/<blake3>`, and writes its shared `.git-<64hex>` provenance receipt.
+priv fn pkg_snapshot_fetch_and_seal(
+    cache: str,
+    req: SnapshotRequest,
+    policy: SnapshotFetchPolicy,
+) -> SnapshotFetched needs { std.os.Libc } fails { PkgFault } {
+    if !blood_core.pkg_snapshot_id_ok(req.id) {
+        fail PkgFault { why: "invalid snapshot id '${req.id}': expected YYYY.M.N" }
+    }
+    if blood.drive_core.pkg_name_fault(req.name) is .Some(_) {
+        fail PkgFault { why: "invalid snapshot package name '${req.name}'" }
+    }
+    if blood.drive_core.pkg_external_name_refusal(req.name) is .Some(why) {
+        fail PkgFault { why: why.clone() }
+    }
+    let .Some(hex) = blood_core.pkg_snapshot_parse_sha256(req.archive_hash) else {
+        fail PkgFault { why: "invalid snapshot archive hash for '${req.name}': expected sha256:<64 lower hex>" }
+    }
+    if req.tree_hash != "" && !blood.drive_core.pkg_pin_hash_ok(req.tree_hash) {
+        fail PkgFault { why: "invalid snapshot tree hash for '${req.name}': expected blake3:<64 lower hex>" }
+    }
+    let effective_local: PkgSnapshotLocal = if policy.local is .Allow || pkg_allow_local() {
+        .Allow
+    } else {
+        .Deny
+    }
+    let endpoint = pkg_snapshot_parse_endpoint(req.base_url, effective_local)?
+    let endpoint_key = pkg_snapshot_endpoint_key(endpoint)
+
+    provide { std.sys.SystemFs } { try {
+        if req.tree_hash != "" {
+            let (rpath, rval) = pkg_snapshot_receipt(cache, endpoint_key, pkg_snapshot_receipt_dep(req, req.tree_hash))
+            let dest = "$cache/${req.tree_hash[7u64..req.tree_hash.len()]}"
+            if std.sys.Fs.exists(dest)? && pkg_receipt_matches(rpath, rval) {
+                let _ = pkg_cached(cache, req.tree_hash)?
+                return SnapshotFetched {
+                    tree_hash: req.tree_hash.clone(),
+                    cache_dir: dest,
+                    receipt_path: rpath,
+                }
+            }
+        }
+        if policy.access is .ReadOnly {
+            fail pkg_readonly_pass_fault(cache, req.name)
+        }
+        let offline = policy.mode is .Offline
+            || blood.drive_core.native_archive_is_offline(.OnDemand)
+        if endpoint is .Https { .. } && offline {
+            fail PkgFault { why: "snapshot package '${req.name}' is not cached and offline mode forbids network fetch" }
+        }
+        ensure_writable_pkg_cache(cache)?
+        let work = std.os.temp_dir(cache, "snap")?
+        defer { pkg_git_remove_tree(work) }
+        let blob_path = "$work/archive.tar.gz"
+        let tree = "$work/tree"
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(tree), 0o700u32)?
+
+        match endpoint {
+            .Https { base } => {
+                let url = "${base}/v1/pkgs/sha256/${hex}.tar.gz"
+                pkg_snapshot_download_https_blob(url, blob_path, policy.limits.max_blob_bytes)?
+            },
+            .LocalDir { dir } => {
+                let src = std.path.join(dir, "v1/pkgs/sha256/${hex}.tar.gz")
+                pkg_snapshot_copy_local_blob(src, blob_path, policy.limits.max_blob_bytes)?
+            },
+        }
+        pkg_snapshot_verify_and_unpack(blob_path, tree, hex, policy.limits)?
+        let manifest_stat = try std.sys.Fs.stat("$tree/package.blood")
+        if !(manifest_stat is .Ok(mst) && mst.kind is .File) {
+            fail PkgFault { why: "snapshot archive for '${req.name}' has no root package.blood" }
+        }
+
+        let staged = std.os.temp_dir(cache, "stage")?
+        defer { let _ = try std.os.remove_all(staged) }
+        let scans: u64 = 0u64
+        let (tree_pin, _): (blood.Hash, bool) = pkg_tree_scan_into(tree, .Some(staged.clone()), mut scans, false)?
+        let hash = "${SNAPSHOT_BLAKE3_PREFIX}${tree_pin.hex()}"
+        if req.tree_hash != "" && req.tree_hash != hash {
+            fail PkgFault { why: "package hash mismatch before parse: ${req.name}" }
+        }
+        let (rpath, rval) = pkg_snapshot_receipt(cache, endpoint_key, pkg_snapshot_receipt_dep(req, hash))
+        let dest = pkg_publish_staged_tree(cache, staged, hash, (rpath.clone(), rval))?
+        SnapshotFetched { tree_hash: hash, cache_dir: dest, receipt_path: rpath }
+    } catch {
+        PkgFault { why } => fail PkgFault { why },
+        std.sys.IoError { kind, path } => fail PkgFault { why: "package filesystem $path: $kind" },
+        std.os.Errno { code } => fail pkg_dir_errno_fault(.Cache, cache, code),
+    } }
+}
