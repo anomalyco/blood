@@ -102,7 +102,7 @@ test "the button adds one" {
   - `feedback.blood` — `ToastKind`, `SpinnerStyle`, `spinner_glyph`, `toast`
   - `table.blood` — `TableCol`, `TableSort`, `TableState`, width resolution, `table_header`, `table_row`, `table_cell`
 - `engine/` (`priv` internals in `namespace tui`, plus `Runtime` host/settle methods):
-  - `packed.blood`, `slab.blood` - 16-byte packed `TuiStyle`, SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `RichSpan`, `NodeHit`, and slot tables
+  - `packed.blood`, `slab.blood` - 16-byte packed `TuiStyle`, SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `RichSpan`, and slot tables
   - `metrics.blood`, `measure.blood`, `flex.blood`, `place.blood`, `hit.blood` — whole-cell integer layout and overlay-aware hit testing
   - `scratch.blood`, `text.blood`, `widgets.blood`, `raster.blood`, `surface.blood` -
     `terminal.Grid` rasterizer (allocation-free on warm frames with reused `PaintScratch`)
