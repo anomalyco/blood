@@ -412,6 +412,40 @@ rejects values above 127; there is no `b'x'`. With no slot
 (`'a'.to_u64()`, `('?' - ' ').to_u64()`) a literal is `untyped_literal`: bind it first
 (`let gap: u8 = '?' - ' '`).
 
+**Tagged strings (`@interpolator`):** Untagged `"..."` and `"""..."""` always lower to `str`
+(holes via `std.Show`; no target-typed untagged interpolation). An adjacent `tag"..."` or `tag"""..."""`
+(including 0-hole strings; same escapes, `$$`, and block dedent; no raw tagged form) desugars to
+`{ let b = tag.begin(holes, static_bytes); b.lit(c0); b.val(e0); ...; b.lit(cn); b.finish() }`:
+
+- **Protocol:** `tag.begin(holes: u64, static_bytes: u64)` gets hole count `n` and total decoded
+  UTF-8 bytes of all literal chunks. All `n + 1` alternating `lit(mut b, s: str)` calls run,
+  including empty `""` chunks. Each hole calls `val(mut b, x: T)` by read (`std.meta.Convention.Read`,
+  no `mut`/`move` at the call site; `mut` fails `convention_mismatch`, `move` rejects borrows). `finish(move b) -> Out`
+  returns the result.
+- **Tag rules:** `tag.begin` must be a top-level, non-`@intrinsic` `fn` marked `@interpolator`
+  (no args; not an `impl`/`layer` member). `tag` is a namespace, type, or dotted path — never a
+  local binding, with no space before `"` and no explicit type args (`tag<T>"..."`). Generic
+  `begin<T>` infers `T` from the expected type. `r`, `b`, and `c` before `"` are reserved for raw,
+  byte, and C strings (even after `.`); escape a segment with `r#` (e.g. `r#r"..."`).
+- **Failures & `const`:** `?`, prefix `try`, and `??` wrap only `finish()` (latch `lit`/`val`
+  errors until `finish`; write `try { tag"..."? }` in braced `try`; hole `?` escapes `try tag"..."`
+  and `??`). Same-line postfix `tag"..." catch { ... }` wraps `finish()` in `?`, like
+  `f() catch { ... }`; an infallible `finish` fails `type_mismatch` (or applies `?` to
+  `Option`/`Result`), so write `try { tag"${f()?}" } catch { ... }` to catch only a failing hole.
+  Works in `const`; handle a fallible `finish` with `try`, `??`, or `catch`, not bare `?`.
+- **In-tree:** `std.url`, `std.sys.ShBuilder`, and in `pkg/`: `sql`, `html`, `html.strict` — run
+  `blood show --docs std.url.begin std.sys.ShBuilder.begin`.
+
+```blood
+pub struct Bracket { priv out: str }
+@interpolator
+pub fn Bracket.begin(_holes: u64, _static_bytes: u64) -> Bracket { Bracket { out: "" } }
+pub fn Bracket.lit(mut b: Bracket, s: str) { b.out.push(s) }
+pub fn Bracket.val<T: std.Show>(mut b: Bracket, x: T) { b.out.push("[$x]") }
+pub fn Bracket.finish(move b: Bracket) -> str { b.out }
+// let n: u64 = 3; Bracket"hi $n" == "hi [3]"
+```
+
 `b"AB\x00"` is a fixed array `[u8; 3]`. It fills a `[u8; N]` or `Vec<u8>`, and `[T; N]` literals,
 `const`s and locals, `str`, `Vec<T>`, and `std.bytes.Bytes` auto-borrow directly to read
 `[T]`/`[u8]` parameters with no `.view_of()` or `provide { std.mem.Arena }`, `mut [T; N]` coerces to `mut [T]`,
