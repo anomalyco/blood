@@ -1,0 +1,914 @@
+/// Speed-only BIR loop versioning engine for direct shard emission.
+///
+/// Runs per `UnitInput` inside `emit_direct_run_bucket_core` right before
+/// `emit_direct_verify_unit_in`. For small, single-entry, call-free (aside from
+/// tiny single-block pure-scalar leaves spliced into the fast-path clone only)
+/// natural loops, this pass emits a chain of trap-free pre-loop guards
+/// branching to a verbatim clone of the loop (hot) or the untouched original
+/// loop (cold fallback, keeping original calls and exact trap blame).
+///
+/// Zero new `NoWrap` trust lives here: `blood.prove.VerifiedModule.infer_unit`
+/// must prove and replay every promotion (including `Mode.Check` and ownership),
+/// every checked add/sub/mul on the fast path and every potentially trapping op
+/// spliced from a leaf must be discharged, and any failure rolls back cleanly.
+///
+/// The guard list (`Vec<LvGuard>`) and natural-loop cloner (`lv_clone_loop`)
+/// accept arbitrary single-entry natural loops (including multi-level nests) so
+/// future bounds-check versioning can reuse the same rewriting engine.
+namespace blood.emit
+
+/// Whether a bucket allows speed-only BIR loop versioning for checked arithmetic.
+@derive(Copy)
+pub enum LoopVersionMode { Disabled, Enabled }
+
+priv const LV_MAX_FN_BLOCKS: u64 = 256
+priv const LV_MAX_FN_SLOTS: u64 = 512
+priv const LV_MAX_FN_REGS: u64 = 4096
+priv const LV_MAX_INLINED_INSTS: u64 = 64
+priv const LV_MAX_LOOPS_PER_FN: u64 = 4
+priv const LV_FAST_WEIGHT: u32 = 10000
+priv const LV_SLOW_WEIGHT: u32 = 1
+
+/// Lightweight CFG, shared `blood.RpoDom` tree, and single-definition index for one `BirFunction`.
+/// `preds` keeps unreachable predecessors too so `lv_find_natural_loops` rejects loops with any
+/// unreachable outside edge.
+priv struct LvCfg {
+    priv succs: Vec<Vec<u32>>
+    priv preds: Vec<Vec<u32>>
+    priv dom: blood.RpoDom
+    priv def_loc: Vec<Option<(u32, u32)>>
+}
+
+/// One single-entry natural loop with a unique reachable outside predecessor.
+/// `blocks[0]` is always `head`, with remaining blocks sorted ascending by id.
+priv struct LvLoop {
+    priv head: u64
+    priv pre: u64
+    priv blocks: Vec<u64>
+    priv in_loop: Vec<bool>
+    priv inst_count: u64
+    priv has_inner_loop: bool
+}
+
+/// A trap-free, loop-invariant value readable in a pre-loop guard block.
+@derive(Eq)
+priv enum LvVal {
+    Slot { slot: u32, ty: u32, scalar: compiler.BirScalar }
+    SliceLen { place: compiler.BirPlace }
+    BufLen { place: compiler.BirPlace }
+}
+
+/// One conjoined pre-loop predicate emitted ahead of a versioned fast-path loop.
+priv enum LvGuard {
+    UleConst { val: LvVal, limit: u64 }
+}
+
+/// One eligible direct call site inside a loop to splice into the fast-path clone only.
+@derive(Copy)
+priv struct LvInlineSite {
+    priv block: u32
+    priv inst: u32
+    priv leaf_idx: u64
+}
+
+/// Candidate versioning plan for one natural loop.
+priv struct LvPlan {
+    priv loop_idx: u64
+    priv guards: Vec<LvGuard>
+    priv inlines: Vec<LvInlineSite>
+}
+
+/// Metadata returned by `lv_clone_loop` to validate `Mode.Infer` promotions.
+priv struct LvCloneInfo {
+    priv fast_start: u64
+    priv fast_end: u64
+    priv checked_before: u64
+    priv inlined_trap_sites: Vec<(u32, u32)>
+}
+
+/// Accepted replacement body, optional extended type table, and extra runtime decls.
+priv struct LvAccepted {
+    priv function: compiler.BirFunction
+    priv types: Vec<compiler.BirTypeNode>
+    priv extra_rt: Vec<compiler.UnitRtDecl>
+}
+
+priv fn lv_reached(cfg: LvCfg, bi: u64) -> bool {
+    cfg.dom.rank[bi].to_u64() < cfg.succs.len()
+}
+
+priv fn lv_empty_locals() -> compiler.LocalOperands {
+    compiler.LocalOperands { defs: [], reads: [], slots: [], writes: [], places: [] }
+}
+
+priv fn lv_no_rc() -> compiler.RcFlags {
+    compiler.RcFlags { borrowed: false, needs_zero: false }
+}
+
+priv fn lv_lookup_inline(inlines: [LvInlineSite], bi: u32, ii: u32) -> Option<u64> {
+    for s in inlines {
+        if s.block == bi && s.inst == ii { return .Some(s.leaf_idx) }
+    }
+    .None
+}
+
+/// O(insts) zero-allocation gate before building CFG and dominators.
+priv fn lv_fn_has_candidate(f: compiler.BirFunction, lv_callees: [(u32, u64)]) -> bool {
+    let has_op = false
+    let has_back = false
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        if blk.id.to_u64() != bi { return false }
+        if !has_back && compiler.term_branches_back(blk.term, blk.id) { has_back = true }
+        if !has_op {
+            for inst in blk.insts {
+                match inst.op {
+                    .Binary { op: .IntAddChecked | .IntMulChecked, .. } => {
+                        has_op = true
+                        break
+                    }
+                    .Call { callee, .. } => {
+                        if !lv_callees.is_empty() && lv_lookup_callee(lv_callees, callee) is .Some {
+                            has_op = true
+                            break
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    has_op && has_back
+}
+
+priv fn lv_record_def(
+    mut def_loc: Vec<Option<(u32, u32)>>,
+    mut def_dup: Vec<bool>,
+    d: u32,
+    bi: u64,
+    ii: u64,
+) -> bool {
+    let du = d.to_u64()
+    if du >= def_loc.len() { return false }
+    if def_dup[du] || def_loc[du] is .Some {
+        def_dup[du] = true
+        def_loc[du] = .None
+    } else {
+        def_loc[du] = .Some((bi.to_u32(), ii.to_u32()))
+    }
+    true
+}
+
+priv fn lv_build_cfg(f: compiler.BirFunction) -> Option<LvCfg> {
+    let nb = f.blocks.len()
+    let nr = f.reg_types.len()
+    let succs: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    let preds: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for _ in 0..nb {
+        succs.push([])
+        preds.push([])
+    }
+    let succ_off: Vec<u32> = Vec.with_capacity(nb + 1)
+    let succ_to: Vec<u32> = []
+    let raw: Vec<u32> = []
+    for bi in 0..nb {
+        succ_off.push(succ_to.len().to_u32())
+        raw.clear()
+        compiler.term_push_succs(f.blocks[bi].term, mut raw)
+        for s in raw {
+            let su = s.to_u64()
+            if su >= nb { return .None }
+            if !succs[bi].contains(s) {
+                succs[bi].push(s)
+                succ_to.push(s)
+                preds[su].push(bi.to_u32())
+            }
+        }
+    }
+    succ_off.push(succ_to.len().to_u32())
+    let dom = blood.RpoDom.from_csr(nb, 0, succ_off.view_of(), succ_to.view_of())?
+    let def_loc: Vec<Option<(u32, u32)>> = Vec.filled(nr, .None)
+    let def_dup: Vec<bool> = Vec.filled(nr, false)
+    for bi in 0..nb {
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let (d0, d1) = compiler.op_defs(insts[ii].op)
+            if d0 is .Some(d) && !lv_record_def(mut def_loc, mut def_dup, d, bi, ii) {
+                return .None
+            }
+            if d1 is .Some(d) && !lv_record_def(mut def_loc, mut def_dup, d, bi, ii) {
+                return .None
+            }
+        }
+    }
+    .Some(LvCfg { succs, preds, dom, def_loc })
+}
+
+/// Discover all single-entry natural loops with a unique reachable outside predecessor.
+priv fn lv_find_natural_loops(f: compiler.BirFunction, cfg: LvCfg) -> Vec<LvLoop> {
+    let nb = f.blocks.len()
+    let loops: Vec<LvLoop> = []
+    for h in 1..nb {
+        if !lv_reached(cfg, h) { continue }
+        let latches: Vec<u64> = []
+        for p in cfg.preds[h] {
+            let pu = p.to_u64()
+            if lv_reached(cfg, pu) && cfg.dom.dominates(h, pu) { latches.push(pu) }
+        }
+        if latches.is_empty() { continue }
+        let in_loop = Vec.filled(nb, false)
+        in_loop[h] = true
+        let work: Vec<u64> = []
+        for l in latches {
+            if !in_loop[l] {
+                in_loop[l] = true
+                work.push(l)
+            }
+        }
+        loop {
+            let cur = work.pop() ?? break
+            for p in cfg.preds[cur] {
+                let pu = p.to_u64()
+                if lv_reached(cfg, pu) && !in_loop[pu] {
+                    in_loop[pu] = true
+                    work.push(pu)
+                }
+            }
+        }
+        let blocks: Vec<u64> = [h]
+        let inst_count = f.blocks[h].insts.len()
+        let single_entry = true
+        for bi in 0..nb {
+            if !in_loop[bi] || bi == h { continue }
+            for p in cfg.preds[bi] {
+                if !in_loop[p.to_u64()] {
+                    single_entry = false
+                    break
+                }
+            }
+            if !single_entry { break }
+            blocks.push(bi)
+            inst_count += f.blocks[bi].insts.len()
+        }
+        if !single_entry { continue }
+        let pre_opt: Option<u64> = .None
+        let one_pre = for p in cfg.preds[h] {
+            let pu = p.to_u64()
+            if in_loop[pu] { continue }
+            if !lv_reached(cfg, pu) || pre_opt is .Some { break false }
+            pre_opt = .Some(pu)
+        } else { true }
+        let .Some(pre) = pre_opt else { continue }
+        if !one_pre { continue }
+        loops.push(LvLoop { head: h, pre, blocks, in_loop, inst_count, has_inner_loop: false })
+    }
+    let nl = loops.len()
+    for a in 0..nl {
+        for b in 0..nl {
+            if a != b && loops[a].in_loop[loops[b].head] {
+                loops[a].has_inner_loop = true
+                break
+            }
+        }
+    }
+    loops
+}
+
+priv fn lv_block_exit_states(bo: compiler.BlockOwnership) -> Option<Vec<compiler.SlotState>> {
+    let st = bo.entry.clone()
+    for io in bo.insts {
+        for ch in io.changes {
+            let su = ch.slot.to_u64()
+            if su >= st.len() { return .None }
+            st[su] = ch.state
+        }
+    }
+    .Some(st)
+}
+
+priv fn lv_place_fields_only(place: compiler.BirPlace) -> bool {
+    for p in place.projections {
+        if !(p is .Field { .. }) { return false }
+    }
+    true
+}
+
+priv fn lv_val_safe_at_pre(
+    f: compiler.BirFunction,
+    own: compiler.FnOwnership,
+    pre_exit: [compiler.SlotState],
+    val: LvVal,
+) -> bool {
+    match val {
+        .Slot { slot, .. } => {
+            let su = slot.to_u64()
+            su < f.slots.len() && su < pre_exit.len() && pre_exit[su] is .Init
+                && !f.slots[su].guarded && f.slots[su].ownership is .Ordinary
+                && !own.slots[su].borrowed && !own.slots[su].needs_zero
+        }
+        .SliceLen { place } | .BufLen { place } => {
+            let su = place.root.to_u64()
+            su < f.slots.len() && su < pre_exit.len() && pre_exit[su] is .Init
+                && !f.slots[su].guarded && f.slots[su].ownership is .Ordinary
+                && lv_place_fields_only(place)
+        }
+    }
+}
+
+priv fn lv_push_ule_guard(mut guards: Vec<LvGuard>, val: LvVal, limit: u64) {
+    for i in 0..guards.len() {
+        if guards[i] is .UleConst { val: gv, limit: gl } && gv == val {
+            if limit < gl { guards[i] = .UleConst { val: val.clone(), limit } }
+            return
+        }
+    }
+    guards.push(.UleConst { val: val.clone(), limit })
+}
+
+priv fn lv_loop_op_ok(op: compiler.BirOp) -> bool {
+    match op {
+        .Const | .Copy | .Unary | .Cast | .MathUnary | .LoadPlace | .StorePlace
+        | .SliceLen | .BufLen | .StrLen | .StrByte | .LoadLe | .StoreLe
+        | .CheckBounds | .LoadConstDef | .LaneSplat | .LaneGet | .CarryArith => true
+        .Binary { op: bop, .. } | .LaneBinary { op: bop, .. } => !lv_bin_target_helper(bop)
+        .BufGet { take, .. } => !take
+        .BufSet { taken, .. } => !taken
+        _ => false
+    }
+}
+
+priv fn lv_loop_own_ok(own: Option<compiler.OwnershipOp>) -> bool {
+    match own {
+        .None => true
+        .Some(.Read { .. }) | .Some(.Copy { .. }) | .Some(.CopyReg { .. }) | .Some(.Take { .. })
+        | .Some(.Fill { .. }) | .Some(.Replace { .. }) | .Some(.ScopeEnd { .. }) => true
+        _ => false
+    }
+}
+
+priv fn lv_regs_all_in(regs: [u32], mask: [bool]) -> bool {
+    for r in regs {
+        let ru = r.to_u64()
+        if ru >= mask.len() || !mask[ru] { return false }
+    }
+    true
+}
+
+priv fn lv_regs_none_in(regs: [u32], mask: [bool]) -> bool {
+    for r in regs {
+        let ru = r.to_u64()
+        if ru < mask.len() && mask[ru] { return false }
+    }
+    true
+}
+
+/// Verify `lp` can be cloned cleanly without escaping SSA defs, non-local
+/// ownership drops, or uninlined calls. Returns `(written_slots, inlines)`.
+priv fn lv_check_loop_cloneable(
+    uin: compiler.UnitInput,
+    own: compiler.FnOwnership,
+    lp: LvLoop,
+    lv_pool: LvLeafPool,
+    lv_callees: [(u32, u64)],
+) -> Option<(Vec<bool>, Vec<LvInlineSite>)> {
+    let f = uin.function
+    let nb = f.blocks.len()
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    if !own.blocks[lp.head].dead_on_entry.is_empty() { return .None }
+    let def_in = Vec.filled(nr, false)
+    let written = Vec.filled(ns, false)
+    let inlines: Vec<LvInlineSite> = []
+    let inlined_ops: u64 = 0
+    let loc = lv_empty_locals()
+    for bi in lp.blocks {
+        let blk = f.blocks[bi]
+        let bo = own.blocks[bi]
+        if bo.entry.len() != ns || bo.insts.len() != blk.insts.len() || blk.term is .Interrupt {
+            return .None
+        }
+        cbr_clear_locals(mut loc)
+        compiler.BirIds.push_locals(blk.term, mut loc)
+        if !il_ids_under(loc.reads, nr) || !il_ids_under(loc.defs, nr) { return .None }
+        for ii in 0..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let io = bo.insts[ii]
+            if !lv_loop_own_ok(inst.ownership) { return .None }
+            if inst.op is .Call { .. } {
+                let li = lv_match_inline_call(uin, own, lv_pool, lv_callees, inst, io)?
+                inlined_ops += lv_pool.leaves[li].ops.len() + 1
+                if inlined_ops > LV_MAX_INLINED_INSTS { return .None }
+                inlines.push(LvInlineSite { block: bi.to_u32(), inst: ii.to_u32(), leaf_idx: li })
+            } else if !lv_loop_op_ok(inst.op) {
+                return .None
+            }
+            cbr_clear_locals(mut loc)
+            compiler.BirIds.push_locals(inst.op, mut loc)
+            if !il_ids_under(loc.defs, nr) || !il_ids_under(loc.reads, nr)
+                || !il_ids_under(loc.slots, ns) || !il_ids_under(loc.writes, ns)
+            {
+                return .None
+            }
+            for d in loc.defs { def_in[d.to_u64()] = true }
+            for w in loc.writes { written[w.to_u64()] = true }
+            if inst.ownership is .Some(oop) {
+                cbr_clear_locals(mut loc)
+                compiler.BirIds.push_locals(oop, mut loc)
+                if !il_ids_under(loc.defs, nr) || !il_ids_under(loc.reads, nr)
+                    || !il_ids_under(loc.slots, ns) || !il_ids_under(loc.writes, ns)
+                {
+                    return .None
+                }
+                for w in loc.writes { written[w.to_u64()] = true }
+            }
+            for ch in io.changes {
+                if ch.slot.to_u64() >= ns { return .None }
+            }
+        }
+    }
+    for bi in lp.blocks {
+        let bo = own.blocks[bi]
+        if !lv_regs_all_in(bo.dead_on_entry.view_of(), def_in.view_of()) { return .None }
+        for io in bo.insts {
+            if !lv_regs_all_in(io.dead_uses.view_of(), def_in.view_of())
+                || !lv_regs_all_in(io.single_use_dead.view_of(), def_in.view_of())
+            {
+                return .None
+            }
+            if io.unused_def is .Some(r) && (r.to_u64() >= nr || !def_in[r.to_u64()]) {
+                return .None
+            }
+        }
+    }
+    // BIR has no phi nodes, so no register defined in the loop may escape it.
+    for bi in 0..nb {
+        if lp.in_loop[bi] { continue }
+        let blk = f.blocks[bi]
+        let bo = own.blocks[bi]
+        if !lv_regs_none_in(bo.dead_on_entry.view_of(), def_in.view_of()) { return .None }
+        for ii in 0..blk.insts.len() {
+            let inst = blk.insts[ii]
+            cbr_clear_locals(mut loc)
+            compiler.BirIds.push_locals(inst.op, mut loc)
+            if !lv_regs_none_in(loc.reads.view_of(), def_in.view_of())
+                || !lv_regs_none_in(loc.defs.view_of(), def_in.view_of())
+            {
+                return .None
+            }
+            if inst.ownership is .Some(oop) {
+                cbr_clear_locals(mut loc)
+                compiler.BirIds.push_locals(oop, mut loc)
+                if !lv_regs_none_in(loc.reads.view_of(), def_in.view_of()) { return .None }
+            }
+            if ii < bo.insts.len() {
+                let io = bo.insts[ii]
+                if !lv_regs_none_in(io.dead_uses.view_of(), def_in.view_of())
+                    || !lv_regs_none_in(io.single_use_dead.view_of(), def_in.view_of())
+                {
+                    return .None
+                }
+                if io.unused_def is .Some(r) && r.to_u64() < nr && def_in[r.to_u64()] {
+                    return .None
+                }
+            }
+        }
+        cbr_clear_locals(mut loc)
+        compiler.BirIds.push_locals(blk.term, mut loc)
+        if !lv_regs_none_in(loc.reads.view_of(), def_in.view_of()) { return .None }
+    }
+    .Some((written, inlines))
+}
+
+priv fn lv_remap_target(block_map: [Option<u32>], t: u32) -> u32 {
+    let tu = t.to_u64()
+    if tu < block_map.len() && block_map[tu] is .Some(nt) { nt } else { t }
+}
+
+priv fn lv_map_term_targets(
+    term: compiler.BirTerminator,
+    map: |u32| -> u32,
+) -> compiler.BirTerminator {
+    match term {
+        .Jump { target } => .Jump { target: map(target) }
+        .Branch { cond, then_bb, else_bb, weights } => .Branch {
+            cond, then_bb: map(then_bb), else_bb: map(else_bb), weights,
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => .Switch {
+            discr,
+            discr_ty,
+            cases: [compiler.BirSwitchCase { case: c.case, block: map(c.block) } for c in cases],
+            default_bb: map(default_bb),
+        }
+        .Return { value, origin } => .Return { value, origin }
+        .Trap { kind, origin } => .Trap { kind, origin }
+        .Interrupt { origin } => .Interrupt { origin }
+    }
+}
+
+priv fn lv_alloc_reg(
+    mut f: compiler.BirFunction,
+    mut own: compiler.FnOwnership,
+    ty: u32,
+    rc: compiler.RcFlags,
+) -> Option<u32> {
+    if f.reg_types.len() >= std.u32.MAX.to_u64() { return .None }
+    let r = f.reg_types.len().to_u32()
+    f.reg_types.push(ty)
+    own.regs.push(rc)
+    .Some(r)
+}
+
+priv fn lv_synth_inst(
+    move ownership: Option<compiler.OwnershipOp>,
+    move op: compiler.BirOp,
+) -> compiler.BirInst {
+    compiler.BirInst { ownership, origin: .None, op, body_start: 0, body_len: 0 }
+}
+
+priv fn lv_count_checked_arith(f: compiler.BirFunction, start: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    for bi in start..end {
+        for inst in f.blocks[bi].insts {
+            if inst.op is .Binary { op, .. } && lv_bin_checked_arith(op) { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn lv_emit_guard_block(
+    mut f: compiler.BirFunction,
+    mut own: compiler.FnOwnership,
+    types: [compiler.BirTypeNode],
+    guard: LvGuard,
+    bool_ty: u32,
+    bb_id: u32,
+    then_bb: u32,
+    else_bb: u32,
+    pre_exit: [compiler.SlotState],
+) -> bool {
+    let no_rc = lv_no_rc()
+    let .UleConst { val, limit } = guard
+    let (val_ty, val_sc, r_val, load_inst): (
+        u32, compiler.BirScalar, u32, compiler.BirInst,
+    ) = match val {
+        .Slot { slot, ty, scalar } => {
+            let .Some(rv) = lv_alloc_reg(mut f, mut own, ty, no_rc) else { return false }
+            let pl = compiler.BirPlace { root: slot, projections: [] }
+            let li = lv_synth_inst(
+                .Some(.Copy { dst: rv, access: .Root { at: pl.clone() } }),
+                .LoadPlace { dst: rv, place: pl },
+            )
+            (ty, scalar, rv, li)
+        }
+        .SliceLen { place } => {
+            let .Some(u64_ty) = lv_find_type(types, .Scalar(.U64)) else { return false }
+            let .Some(rv) = lv_alloc_reg(mut f, mut own, u64_ty, no_rc) else { return false }
+            let li = lv_synth_inst(.None, .SliceLen { dst: rv, place: place.clone() })
+            (u64_ty, .U64, rv, li)
+        }
+        .BufLen { place } => {
+            let .Some(u64_ty) = lv_find_type(types, .Scalar(.U64)) else { return false }
+            let .Some(rv) = lv_alloc_reg(mut f, mut own, u64_ty, no_rc) else { return false }
+            let li = lv_synth_inst(
+                .None, .BufLen { dst: rv, source: .Place { place: place.clone() } },
+            )
+            (u64_ty, .U64, rv, li)
+        }
+    }
+    let .Some(r_lim) = lv_alloc_reg(mut f, mut own, val_ty, no_rc) else { return false }
+    let .Some(r_cmp) = lv_alloc_reg(mut f, mut own, bool_ty, no_rc) else { return false }
+    let lim_inst = lv_synth_inst(
+        .None, .Const { dst: r_lim, value: .Scalar { scalar: val_sc, bits: limit } },
+    )
+    let cmp_inst = lv_synth_inst(
+        .None, .Binary { dst: r_cmp, operand_ty: val_ty, op: .Le, lhs: r_val, rhs: r_lim },
+    )
+    let weights = compiler.BirBranchWeights { then_ppm: LV_FAST_WEIGHT, else_ppm: LV_SLOW_WEIGHT }
+    f.blocks.push(compiler.BirBlock {
+        id: bb_id,
+        label: "lv_guard",
+        insts: [load_inst, lim_inst, cmp_inst],
+        term: .Branch { cond: r_cmp, then_bb, else_bb, weights: .Some(weights) },
+        loop_origin: .None,
+    })
+    let entry: Vec<compiler.SlotState> = [st for st in pre_exit]
+    own.blocks.push(compiler.BlockOwnership {
+        dead_on_entry: [],
+        entry,
+        insts: [qo_empty_io(), qo_empty_io(), qo_empty_io()],
+    })
+    true
+}
+
+/// Clone any single-entry natural loop (innermost or nest) behind chained `guards`,
+/// splicing `inlines` into the fast-path clone only and leaving the original loop as
+/// the cold fallback with a single outside predecessor. All required scalar/bool
+/// types must already be interned in `types`. Callers pass a scratch clone of `f`
+/// because an early `None` return may leave `f` partially mutated.
+priv fn lv_clone_loop(
+    mut f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    lp: LvLoop,
+    guards: [LvGuard],
+    inlines: [LvInlineSite],
+    lv_pool: LvLeafPool,
+) -> Option<LvCloneInfo> {
+    let ng = guards.len()
+    if ng == 0 { return .None }
+    let .Some(own) = std.mem.replace<Option<compiler.FnOwnership>>(mut f.counted, .None) else {
+        return .None
+    }
+    let old_nb = f.blocks.len()
+    let old_nr = f.reg_types.len()
+    let has_slow_pre = ng > 1
+    let extra_blocks = ng + (if has_slow_pre { 1 } else { 0 }) + lp.blocks.len()
+    if old_nb >= std.u32.MAX.to_u64() - extra_blocks { return .None }
+    let bool_ty = lv_find_type(types, .Bool)?
+    let pre_exit = lv_block_exit_states(own.blocks[lp.pre])?
+    let guard_base = old_nb
+    let slow_entry: u32 = if has_slow_pre { (guard_base + ng).to_u32() } else { lp.head.to_u32() }
+    let fast_base = guard_base + ng + (if has_slow_pre { 1 } else { 0 })
+    let fast_head = fast_base.to_u32()
+    let block_map: Vec<Option<u32>> = Vec.filled(old_nb, .None)
+    for k in 0..lp.blocks.len() {
+        block_map[lp.blocks[k]] = .Some((fast_base + k).to_u32())
+    }
+    let defs_to_clone: Vec<u32> = []
+    let seen_def = Vec.filled(old_nr, false)
+    let loc = lv_empty_locals()
+    for bi in lp.blocks {
+        for inst in f.blocks[bi].insts {
+            cbr_clear_locals(mut loc)
+            compiler.BirIds.push_locals(inst.op, mut loc)
+            for d in loc.defs {
+                let du = d.to_u64()
+                if !seen_def[du] {
+                    seen_def[du] = true
+                    defs_to_clone.push(d)
+                }
+            }
+        }
+    }
+    let reg_map: Vec<u32> = [r.to_u32() for r in 0..old_nr]
+    for d in defs_to_clone {
+        let du = d.to_u64()
+        let rty = f.reg_types[du]
+        let rrc = own.regs[du]
+        reg_map[du] = lv_alloc_reg(mut f, mut own, rty, rrc)?
+    }
+    for gi in 0..ng {
+        let bb_id = (guard_base + gi).to_u32()
+        let then_bb = if gi + 1 < ng { (guard_base + gi + 1).to_u32() } else { fast_head }
+        if !lv_emit_guard_block(
+            mut f, mut own, types, guards[gi], bool_ty, bb_id, then_bb, slow_entry,
+            pre_exit.view_of(),
+        ) {
+            return .None
+        }
+    }
+    if has_slow_pre {
+        f.blocks.push(compiler.BirBlock {
+            id: slow_entry,
+            label: "lv_slow_pre",
+            insts: [],
+            term: .Jump { target: lp.head.to_u32() },
+            loop_origin: .None,
+        })
+        own.blocks.push(compiler.BlockOwnership { dead_on_entry: [], entry: pre_exit, insts: [] })
+    }
+    let id_map = compiler.BirIdMap { regs: reg_map, slots: [], types: [], defs: [] }
+    let trap_sites: Vec<(u32, u32)> = []
+    for k in 0..lp.blocks.len() {
+        let orig_bi = lp.blocks[k]
+        let new_bi = (fast_base + k).to_u32()
+        let orig_blk = f.blocks[orig_bi].clone()
+        let orig_bo = own.blocks[orig_bi].clone()
+        let out = LvSpliceOut {
+            insts: Vec.with_capacity(orig_blk.insts.len()),
+            ios: Vec.with_capacity(orig_blk.insts.len()),
+            trap_sites: [],
+        }
+        for ii in 0..orig_blk.insts.len() {
+            let inst = orig_blk.insts[ii]
+            if lv_lookup_inline(inlines, orig_bi.to_u32(), ii.to_u32()) is .Some(li) {
+                if !lv_splice_leaf(
+                    mut f, mut own, types, lv_pool.leaves[li], inst,
+                    id_map.regs.view_of(), new_bi, mut out,
+                ) {
+                    return .None
+                }
+            } else {
+                out.insts.push(compiler.BirInst {
+                    ownership: compiler.BirIds.map_ids(inst.ownership, id_map),
+                    origin: inst.origin,
+                    op: compiler.BirIds.map_ids(inst.op, id_map),
+                    body_start: inst.body_start,
+                    body_len: inst.body_len,
+                })
+                let oio = orig_bo.insts[ii]
+                let nio = il_remap_callee_io(oio, id_map.regs)
+                nio.changes = oio.changes.clone()
+                out.ios.push(move nio)
+            }
+        }
+        let LvSpliceOut { insts: new_insts, ios: new_ios, trap_sites: blk_traps } = move out
+        for ts in blk_traps { trap_sites.push(ts) }
+        let mapped_term = compiler.BirIds.map_ids(orig_blk.term, id_map)
+        let new_term = lv_map_term_targets(mapped_term, |t| lv_remap_target(block_map.view_of(), t))
+        let new_doe: Vec<u32> = [id_map.regs[r.to_u64()] for r in orig_bo.dead_on_entry]
+        f.blocks.push(compiler.BirBlock {
+            id: new_bi,
+            label: "lv_fast",
+            insts: move new_insts,
+            term: new_term,
+            loop_origin: orig_blk.loop_origin,
+        })
+        own.blocks.push(compiler.BlockOwnership {
+            dead_on_entry: move new_doe,
+            entry: orig_bo.entry,
+            insts: move new_ios,
+        })
+    }
+    let old_pre_term = f.blocks[lp.pre].term.clone()
+    let from_bb = lp.head.to_u32()
+    let to_bb = guard_base.to_u32()
+    f.blocks[lp.pre].term = lv_map_term_targets(
+        old_pre_term, |t| if t == from_bb { to_bb } else { t },
+    )
+    let fast_end = f.blocks.len()
+    let checked_before = lv_count_checked_arith(f, fast_base, fast_end)
+    f.counted = .Some(move own)
+    .Some(LvCloneInfo {
+        fast_start: fast_base, fast_end, checked_before, inlined_trap_sites: trap_sites,
+    })
+}
+
+priv fn lv_preintern_plan_types(
+    mut types: Vec<compiler.BirTypeNode>,
+    plans: [LvPlan],
+    lv_pool: LvLeafPool,
+) -> bool {
+    if lv_intern_type(mut types, .Bool) is .None { return false }
+    for p in plans {
+        for g in p.guards {
+            if g is .UleConst { val: .SliceLen { .. } | .BufLen { .. }, .. } {
+                if lv_intern_type(mut types, .Scalar(.U64)) is .None { return false }
+            }
+        }
+        for s in p.inlines {
+            for li in lv_pool.leaves[s.leaf_idx].ops {
+                if lv_intern_type(mut types, li.dst_ty) is .None { return false }
+                match li.op {
+                    .Unary { ty, .. } =>
+                        if lv_intern_type(mut types, ty) is .None { return false }
+                    .Binary { operand_ty, .. } =>
+                        if lv_intern_type(mut types, operand_ty) is .None { return false }
+                    .Cast { src_ty, dst_ty, .. } => {
+                        if lv_intern_type(mut types, src_ty) is .None { return false }
+                        if lv_intern_type(mut types, dst_ty) is .None { return false }
+                    }
+                    .Const { .. } | .MathUnary { .. } => ()
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Collect any `UnitRtDecl` rows newly required by `cand_f` (for example,
+/// `@__blood_trap_integer_overflow` when splicing a leaf containing `BirOp.Cast`).
+/// Returns `None` if a needed runtime symbol is absent from `rt_table`.
+priv fn lv_missing_rt_decls(
+    cand_f: compiler.BirFunction,
+    cand_types: Vec<compiler.BirTypeNode>,
+    uin: compiler.UnitInput,
+    rt_table: [compiler.UnitRtDecl],
+) -> Option<Vec<compiler.UnitRtDecl>> {
+    let have: Set<str> = Set.with_capacity(uin.rt_decls.len())
+    for d in uin.rt_decls {
+        have.insert(d.sym.clone())
+    }
+    let needed = compiler.needed_unit_rt_syms(
+        cand_f, uin.steps, uin.unchecked_bounds, cand_types, uin.enums,
+    )
+    let work: Vec<str> = []
+    for sym in needed {
+        if !have.contains(sym) { work.push(sym.clone()) }
+    }
+    if work.is_empty() { return .Some([]) }
+    let extra: Vec<compiler.UnitRtDecl> = []
+    let wi: u64 = 0
+    while wi < work.len() {
+        let sym = work[wi].clone()
+        wi += 1
+        if have.contains(sym) { continue }
+        let ri = for i in 0..rt_table.len() {
+            if rt_table[i].sym == sym { break i }
+        } else { return .None }
+        let row = rt_table[ri].clone()
+        for dep in row.type_deps {
+            if !have.contains(dep) { work.push(dep.clone()) }
+        }
+        have.insert(row.sym.clone())
+        extra.push(move row)
+    }
+    .Some(extra)
+}
+
+priv fn lv_try_unit(
+    uin: compiler.UnitInput,
+    lv_pool: LvLeafPool,
+    lv_callees: [(u32, u64)],
+    rt_table: [compiler.UnitRtDecl],
+) -> Option<LvAccepted> {
+    if !(uin.steps is .Off) || uin.sanitizer.is_enabled() { return .None }
+    let f = uin.function
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    if f.cold || f.signal_safe || !(f.budget is .None) || !(f.fork_role is .Ordinary)
+        || !f.wired.is_empty() || !f.call_caps.is_empty()
+        || nb < 2 || nb > LV_MAX_FN_BLOCKS || ns > LV_MAX_FN_SLOTS
+        || f.reg_types.len() > LV_MAX_FN_REGS
+    {
+        return .None
+    }
+    let .Some(own) = f.counted else { return .None }
+    if own.blocks.len() != nb || own.slots.len() != ns || own.regs.len() != f.reg_types.len() {
+        return .None
+    }
+    if !lv_fn_has_candidate(f, lv_callees) { return .None }
+    let cfg = lv_build_cfg(f)?
+    let loops = lv_find_natural_loops(f, cfg)
+    if loops.is_empty() { return .None }
+    let plans: Vec<LvPlan> = []
+    for li in 0..loops.len() {
+        if plans.len() >= LV_MAX_LOOPS_PER_FN { break }
+        if lv_plan_overflow_loop(uin, own, cfg, loops[li], li, lv_pool, lv_callees) is .Some(p) {
+            plans.push(move p)
+        }
+    }
+    if plans.is_empty() { return .None }
+    let work_types = uin.types.clone()
+    if !lv_preintern_plan_types(mut work_types, plans.view_of(), lv_pool) { return .None }
+    let m = compiler.unit_input_own_module(uin, uin.function)
+    m.types = work_types.clone()
+    compiler.populate_unit_const_scalars(mut m, uin.consts)
+    try {
+        blood.prove.populate_direct_stubs(mut m, uin.function, uin.leaves, uin.callees)?
+    } catch { blood.prove.BirFault { .. } => return .None }
+    let vm = cbr_open_vm(m)?
+    let cur_f = uin.function.clone()
+    let accepted_loops: Vec<u64> = []
+    for plan in plans {
+        let lp = loops[plan.loop_idx]
+        let overlaps = for prev_li in accepted_loops {
+            let prev = loops[prev_li]
+            if prev.in_loop[lp.pre] || prev.in_loop[lp.head] || lp.in_loop[prev.head] {
+                break true
+            }
+        } else { false }
+        if overlaps { continue }
+        let cand_f = cur_f.clone()
+        let .Some(info) = lv_clone_loop(
+            mut cand_f, work_types.view_of(), lp,
+            plan.guards.view_of(), plan.inlines.view_of(), lv_pool,
+        ) else { continue }
+        if info.checked_before == 0 { continue }
+        let promoted = try { vm.infer_unit(mut cand_f)? } catch {
+            blood.prove.BirFault { .. } => false
+        }
+        if !promoted { continue }
+        if lv_count_checked_arith(cand_f, info.fast_start, info.fast_end) != 0 { continue }
+        let leaf_clean = for (tbi, tii) in info.inlined_trap_sites {
+            if lv_op_can_trap(cand_f.blocks[tbi.to_u64()].insts[tii.to_u64()].op) { break false }
+        } else { true }
+        if !leaf_clean { continue }
+        cur_f = move cand_f
+        accepted_loops.push(plan.loop_idx)
+    }
+    if accepted_loops.is_empty() { return .None }
+    let extra_rt = lv_missing_rt_decls(cur_f, work_types, uin, rt_table)?
+    .Some(LvAccepted { function: move cur_f, types: move work_types, extra_rt: move extra_rt })
+}
+
+/// Run speed-only checked-overflow loop versioning on `uin` in place.
+/// Leaves `uin` untouched unless at least one versioned loop passes
+/// `VerifiedModule.infer_unit` (including `Mode.Check` and ownership) with zero
+/// remaining checked add/sub/mul ops on its fast path and zero remaining
+/// potentially trapping ops inside any spliced leaf.
+priv fn lv_run_unit(
+    mut uin: compiler.UnitInput,
+    lv_pool: LvLeafPool,
+    lv_callees: [(u32, u64)],
+    rt_table: [compiler.UnitRtDecl],
+) {
+    let .Some(acc) = lv_try_unit(uin, lv_pool, lv_callees, rt_table) else { return }
+    let LvAccepted { function, types, extra_rt } = move acc
+    uin.function = move function
+    if types.len() != uin.types.len() {
+        uin.types = move types
+    }
+    for row in move extra_rt {
+        uin.rt_decls.push(move row)
+    }
+}
