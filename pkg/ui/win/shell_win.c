@@ -3797,6 +3797,7 @@ static void close_shell_discard(void *ptr) { destroy_shell((WinShell *)ptr, fals
 
 // 2. blood_ui_open
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    if ((kind & UI_WINDOW_WAKE_ONLY) != 0uLL) return 0uLL;
     ensure_win_init();
     WinShell *s = calloc(1u, sizeof(WinShell));
     if (!s) return 0uLL;

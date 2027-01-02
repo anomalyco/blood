@@ -3,9 +3,15 @@
 /// — zero `impl ui.App` or `impl ui.MultiApp` boilerplate.
 ///
 /// Note: when zero windows are open (`QuitPolicy.Explicit` or `.Ask`), a non-headless
-/// `Runner.next` waits via `ui.WindowHost.wait(wait_ms)` (bounded by timers, `idle_wait_ms`, and
-/// `DEGRADED_FD_WAIT_MS`) instead of busy-spinning, while `Runner.open_headless` returns without waiting.
+/// `Runner.next` waits on attached `Shell.fd` watches via an internal wake-only host handle (or
+/// via `ui.WindowHost.wait(wait_ms)` when no FD watch is attached, falling back to
+/// `DEGRADED_FD_WAIT_MS` only if the host rejects wake-only watches),
+/// while `Runner.open_headless` returns without waiting.
 namespace ui.app
+
+/// Internal `WindowHost.open` flag (`UI_WINDOW_WAKE_ONLY` in `ui_host_abi.h`) requesting a
+/// lightweight windowless FD-watch host with no GPU or OS window.
+priv const WINDOW_WAKE_ONLY: u64 = 65536
 
 @derive(Copy, Eq)
 priv enum HostVisibility {
@@ -66,6 +72,7 @@ priv struct LiveFd {
     fd: i32
     host_seq: u64 = 0u64
     watch: Option<ui.FdWake> = .None
+    wake_handle: u64 = 0
     fired_last: bool = false
 }
 
@@ -146,6 +153,24 @@ priv fn copy_bytes(src: [u8], mut dst: Vec<u8>) {
 
 priv fn close_watch(move opt: Option<ui.FdWake>) needs { ui.WindowHost } {
     if move opt is .Some(w) { w.close() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn live_fd_attached(lf: LiveFd) -> bool {
+    !(lf.watch is .None) || lf.wake_handle != 0
+}
+
+priv fn close_live_fd(move lf: LiveFd) needs { ui.WindowHost } {
+    close_watch(move lf.watch)
+    if lf.wake_handle != 0 {
+        let _ = ui.WindowHost.unwatch_fd(lf.wake_handle)
+    }
+}
+
+priv fn rearm_live_fd(lf: LiveFd) -> bool needs { ui.WindowHost } {
+    if lf.watch is .Some(w) { return w.rearm() }
+    if lf.wake_handle != 0 { return ui.WindowHost.rearm_fd(lf.wake_handle) == 1 }
+    true
 }
 
 @budget(max_heap_allocs: 0)
@@ -451,6 +476,8 @@ pub struct Runner<WinId, Msg> {
     priv wake_now_flag: bool = false
     priv had_any_window: bool = false
     priv degraded_fd: bool = false
+    priv fd_host: u64 = 0
+    priv fd_host_seq: u64 = 0
     // Turn driver state (reused across turns with zero steady-state allocations).
     priv phase: StepPhase = .Idle
     priv cur_slot: u64 = 0u64
@@ -496,6 +523,74 @@ pub fn Runner.open_headless<WinId, Msg>(scale: ui.BackingScale = ui.BackingScale
     new_runner<WinId, Msg>(true, scale)
 }
 
+priv fn close_fd_host<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if r.fd_host != 0 {
+        let _ = ui.WindowHost.close(r.fd_host)
+        r.fd_host = 0
+        r.fd_host_seq = 0
+    }
+}
+
+priv fn ensure_fd_host<WinId, Msg>(
+    mut r: ui.app.Runner<WinId, Msg>,
+) -> u64 needs { ui.WindowHost } {
+    if r.fd_host != 0 { return r.fd_host }
+    let os = std.os.target_os()
+    if os != OS_LINUX && os != OS_MACOS { return 0 }
+    let h = ui.WindowHost.open(0, 0, "", WINDOW_WAKE_ONLY)
+    if h == 0 { return 0 }
+    r.fd_host = h
+    r.fd_host_seq = r.next_win_seq
+    r.next_win_seq += 1
+    h
+}
+
+priv fn drain_fd_host_to_carried<WinId, Msg>(
+    mut r: ui.app.Runner<WinId, Msg>,
+) needs { ui.WindowHost } {
+    if r.fd_host == 0 { return }
+    let z = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let scratch: [ui.engine.HostEvent; 16] = [z; 16]
+    let seq = r.fd_host_seq
+    let rounds: u64 = 0
+    while rounds < 16 {
+        let ni = ui.WindowHost.poll(r.fd_host, 0, mut scratch)
+        let k: u64 = 0
+        while k < ni {
+            let ev = scratch[k]
+            if ev.kind == ui.app.FD_WAKE_EVENT_KIND {
+                carry_fd_wake(mut r, seq, ev.a)
+            } else if ev.kind == ui.engine.EV_QUIT && (ev.mods & ui.QUIT_APP) != 0 {
+                r.app_quit = .Carried
+            }
+            k += 1
+        }
+        if ni < 16 { break }
+        rounds += 1
+    }
+}
+
+/// Drains pending wakes, quiesces and detaches all watches on `fd_host`, performs a final drain
+/// for any event that raced cancellation on macOS, then closes `fd_host`.
+priv fn retire_fd_host<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if r.fd_host == 0 { return }
+    drain_fd_host_to_carried(mut r)
+    detach_fds_for_seq(mut r, r.fd_host_seq)
+    drain_fd_host_to_carried(mut r)
+    close_fd_host(mut r)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn has_attached_fd_host_watch<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> bool {
+    if r.fd_host == 0 { return false }
+    let i: u64 = 0
+    while i < r.fds.len() {
+        if r.fds[i].wake_handle != 0 && r.fds[i].host_seq == r.fd_host_seq { return true }
+        i += 1
+    }
+    false
+}
+
 /// Closes any `FdWake` attached to `closed_seq` so it cannot stay orphaned on a destroyed host
 /// handle, keeping its `LiveFd` slot (`watch = .None`) for re-attachment on the next turn.
 priv fn detach_fds_for_seq<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, closed_seq: u64) needs { ui.WindowHost } {
@@ -507,8 +602,14 @@ priv fn detach_fds_for_seq<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, closed_
             if move removed is .Some(old) {
                 let fd = old.fd
                 let fired_last = old.fired_last
-                close_watch(move old.watch)
-                r.fds.push(LiveFd { fd, host_seq: 0u64, watch: .None, fired_last })
+                close_live_fd(move old)
+                r.fds.push(LiveFd {
+                    fd
+                    host_seq: 0
+                    watch: .None
+                    wake_handle: 0
+                    fired_last
+                })
             } else {
                 i += 1u64
             }
@@ -566,11 +667,12 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
     while !r.fds.is_empty() {
         let popped = vec_pop_opt(mut r.fds)
         if move popped is .Some(lf) {
-            close_watch(move lf.watch)
+            close_live_fd(move lf)
         } else {
             break
         }
     }
+    close_fd_host(mut r)
     let wi: u64 = 0u64
     while wi < r.live.len() {
         r.live[wi].sh.close()
@@ -710,8 +812,9 @@ priv fn slot_effective_now_ns(win_now: u64, host_clock_ns: u64, is_open: bool) -
 /// Latest monotonic timestamp (ns) observed across all live and previously closed windows.
 /// On live hosts `Runner.now_ns()` advances from `ui.WindowHost.now_ns()` across opens, polls
 /// (including empty timeouts), and `Runner.send`, without ever rewinding. `ui.WindowHost.now_ns()`
-/// returns `0` on stub hosts and while a scripted or frame-counted `--headless-render --frames N` shell is open, while routed
-/// host events (and any earlier host sample) still keep or advance `Runner.now_ns()`
+/// returns `0` on stub hosts with no active wake-only FD host and while a scripted or
+/// frame-counted `--headless-render --frames N` shell is open, while routed host events (and any
+/// earlier host sample) still keep or advance `Runner.now_ns()`
 /// monotonically. It is still `0` before the first non-zero host sample or routed event.
 @budget(max_heap_allocs: 0)
 pub fn Runner.now_ns<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
@@ -987,6 +1090,9 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                 // surface for the first present, so reveal after initial properties.
                 let position_first = std.os.target_os() == OS_LINUX && !r.headless && want_vis && kind_origin(decl_spec.kind) is .Some(_)
                 let start_hidden = !want_vis || defer_reveal || position_first
+                // Free the temporary wake-only host slot before opening a window so all
+                // `ui.MAX_WINDOWS` host slots stay available during a 0 -> N transition.
+                if r.fd_host != 0 { retire_fd_host(mut r) }
                 let mode = if r.headless {
                     decl_spec.kind.headless_mode(r.headless_scale)
                 } else {
@@ -1181,14 +1287,32 @@ fn reconcile_shell_timers<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     if r.sh.quit_msg is .None { r.quit_fired = false }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn has_valid_declared_fd(fds: Vec<ui.app.FdDecl>) -> bool {
+    let i: u64 = 0
+    while i < fds.len() {
+        if fds[i].fd >= 0 { return true }
+        i += 1
+    }
+    false
+}
+
 /// Internal turn-machine step 5: diffs declared `r.sh` FDs against active `ui.FdWake` handles,
 /// re-attaches detached watches after a primary-window close, and rearms fired handles.
 pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if r.live.len() > 0 && r.fd_host != 0 {
+        retire_fd_host(mut r)
+    } else if r.live.len() == 0 && has_valid_declared_fd(r.sh.fds) {
+        // Establish the wake-only host before sampling the clock so relative `Shell.every` timers
+        // on Linux stub builds initialize against monotonic time instead of 0.
+        let _ = ensure_fd_host(mut r)
+    }
     if has_open_host(r) || r.live.len() == 0u64 {
         let _ = sample_host_clock(mut r)
     }
     reconcile_shell_timers(mut r)
     let degraded = false
+    let removed_fd_host_watch = false
     // Close removed or fd-changed watches.
     let fi: u64 = 0u64
     while fi < r.fds.len() {
@@ -1204,7 +1328,8 @@ pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) need
         if !keep {
             let removed = vec_swap_remove_opt(mut r.fds, fi)
             if move removed is .Some(old) {
-                close_watch(move old.watch)
+                if old.wake_handle != 0 { removed_fd_host_watch = true }
+                close_live_fd(move old)
             } else {
                 fi += 1u64
             }
@@ -1212,16 +1337,23 @@ pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) need
             let rearm_failed = false
             if r.fds[fi].fired_last && !is_wake_carried(r, CarriedWake { fd: r.fds[fi].fd }) {
                 r.fds[fi].fired_last = false
-                if r.fds[fi].watch is .Some(w) {
-                    if !w.rearm() { rearm_failed = true }
+                if live_fd_attached(r.fds[fi]) {
+                    if !rearm_live_fd(r.fds[fi]) { rearm_failed = true }
                 }
             }
             if rearm_failed {
                 let removed = vec_swap_remove_opt(mut r.fds, fi)
                 if move removed is .Some(old) {
                     let fd = old.fd
-                    close_watch(move old.watch)
-                    r.fds.push(LiveFd { fd, host_seq: 0u64, watch: .None, fired_last: false })
+                    if old.wake_handle != 0 { removed_fd_host_watch = true }
+                    close_live_fd(move old)
+                    r.fds.push(LiveFd {
+                        fd
+                        host_seq: 0
+                        watch: .None
+                        wake_handle: 0
+                        fired_last: false
+                    })
                 } else {
                     fi += 1u64
                 }
@@ -1230,7 +1362,12 @@ pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) need
             }
         }
     }
-    // Add newly declared FDs (or retry detached/unattached ones when a live window exists).
+    // Purge any already-queued wake-only inbox events for removed fds (while carrying surviving
+    // watches) before registering replacements, so a reused fd number never gets a stale wake.
+    if removed_fd_host_watch && r.fd_host != 0 {
+        drain_fd_host_to_carried(mut r)
+    }
+    // Add newly declared FDs (or retry detached/unattached ones on window 0 or wake-only host).
     let di: u64 = 0u64
     while di < r.sh.fds.len() {
         let decl = r.sh.fds[di]
@@ -1242,7 +1379,7 @@ pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) need
         }
         match found {
             .Some(ix) => {
-                if r.fds[ix].watch is .None {
+                if !live_fd_attached(r.fds[ix]) {
                     // Defer `watch_fd` re-attachment (and do not flag `degraded`) while the wake
                     // is carried: `watch_fd` arms immediately on macOS, so re-attaching before
                     // `queue_carried_wakes` delivers the wake on `.Done` and the caller drains
@@ -1258,7 +1395,18 @@ pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) need
                         }
                         r.fds[ix].watch = move w
                     } else {
-                        degraded = true
+                        let h = if decl.fd >= 0 { ensure_fd_host(mut r) } else { 0 }
+                        let wh = if h != 0 {
+                            ui.WindowHost.watch_fd(h, decl.fd, ui.app.FD_WAKE_EVENT_KIND)
+                        } else {
+                            0
+                        }
+                        if wh != 0 {
+                            r.fds[ix].host_seq = r.fd_host_seq
+                            r.fds[ix].wake_handle = wh
+                        } else {
+                            degraded = true
+                        }
                     }
                 }
             }
@@ -1268,12 +1416,26 @@ pub fn Runner.reconcile_wakes<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) need
                     let hseq = if w is .Some(_) { r.live[0u64].seq } else { degraded = true; 0u64 }
                     r.fds.push(LiveFd { fd: decl.fd, host_seq: hseq, watch: move w })
                 } else {
-                    degraded = true
-                    r.fds.push(LiveFd { fd: decl.fd, host_seq: 0u64, watch: .None })
+                    let h = if decl.fd >= 0 { ensure_fd_host(mut r) } else { 0 }
+                    let wh = if h != 0 {
+                        ui.WindowHost.watch_fd(h, decl.fd, ui.app.FD_WAKE_EVENT_KIND)
+                    } else {
+                        0
+                    }
+                    let hseq = if wh != 0 { r.fd_host_seq } else { degraded = true; 0 }
+                    r.fds.push(LiveFd {
+                        fd: decl.fd
+                        host_seq: hseq
+                        watch: .None
+                        wake_handle: wh
+                    })
                 }
             }
         }
         di += 1u64
+    }
+    if r.live.len() == 0 && !has_attached_fd_host_watch(r) {
+        close_fd_host(mut r)
     }
     r.degraded_fd = degraded
 }
@@ -1539,7 +1701,7 @@ priv fn surface_degraded_wakes<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId
     if !r.degraded_fd { return }
     let fi: u64 = 0u64
     while fi < r.fds.len() {
-        if r.fds[fi].watch is .None && !is_wake_carried(r, CarriedWake { fd: r.fds[fi].fd }) {
+        if !live_fd_attached(r.fds[fi]) && !is_wake_carried(r, CarriedWake { fd: r.fds[fi].fd }) {
             let fd = r.fds[fi].fd
             if !fd_queued_or_inflight(r, fd) {
                 match lookup_fd_msg_idx(r, fd) {
@@ -2279,11 +2441,28 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
                 }
             }
         }
+    } else if r.fd_host != 0 && has_attached_fd_host_watch(r) {
+        ensure_ev_buf(mut r, 1)
+        let poll_wait = if r.headless { 0 } else { wait_ms }
+        let start = r.ev_n
+        let ni = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(
+                mut r.ev_buf,
+                start,
+                start + PER_WINDOW_EVENT_CAP,
+            )
+            ui.WindowHost.poll(r.fd_host, poll_wait, mut into)
+        }
+        if ni == PER_WINDOW_EVENT_CAP { r.wake_now_flag = true }
+        let seq = r.fd_host_seq
+        let k: u64 = 0
+        while k < ni { r.ev_win.push(seq); k += 1 }
+        r.ev_n = start + ni
     } else if !r.headless && wait_ms > 0u64 {
         ui.WindowHost.wait(wait_ms)
     }
-    // On hosts without watch_fd (or before any window opens), surface unattached FD wakes so
-    // shell fd callbacks continue making progress.
+    // On hosts without watch_fd (or when a descriptor cannot attach), surface unattached FD wakes
+    // so shell fd callbacks continue making progress.
     surface_degraded_wakes(mut r)
     if use_host_clock {
         let polled_n = r.ev_n

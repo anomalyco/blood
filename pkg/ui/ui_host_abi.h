@@ -23,6 +23,8 @@
 #define UI_WINDOW_SCALE_1X        0x2000u
 #define UI_WINDOW_LIGHT           0x4000u
 #define UI_WINDOW_TABBED          0x8000u
+// Internal windowless FD-wake host (no GPU, compositor surface, or OS window).
+#define UI_WINDOW_WAKE_ONLY       0x10000u
 
 // Per-process window handle table capacity (matches pkg/ui/ui_host_table.h; handles pack
 // ((gen << 32) | (slot + 1)) for ABA safety; 0 is invalid/full).
@@ -276,7 +278,8 @@ static inline uint64_t ui_clamp_scale_milli(uint64_t scale_milli, bool is_panel)
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
-//   (0 in headless stub builds or while a scripted or frame-counted --headless-render --frames N shell is open).
+//   (0 in headless stub builds with no active UI_WINDOW_WAKE_ONLY host, or while a scripted or
+//   frame-counted --headless-render --frames N shell is open).
 // - blood_ui_close: returns 0 when the host was closed, deferred on a re-entrant same-thread borrow,
 //   or already closed/unknown. Enforced by macOS (closing a windowed surface off the main thread)
 //   and Windows (off its owning UI thread; also sets ERROR_ACCESS_DENIED): both return

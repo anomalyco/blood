@@ -96,6 +96,7 @@ typedef struct MacShell {
     // Finite poll limit from --frames N in silent headless mode (0 = unlimited).
     int                max_frames;
     bool               headless_daemon;
+    bool               wake_only;
 
     uint64_t           handle;
     bool               is_panel;
@@ -265,14 +266,18 @@ static void finish_close_shell_cb(void *ptr) {
     finish_close_shell((MacShell *)ptr);
 }
 
+static void post_wakeup_event(void);
+
 static void wake_shell_for_close(void *ptr) {
     MacShell *s = (MacShell *)ptr;
     if (!s) return;
     // Wake any headless thread blocked inside blood_ui_poll on this shell before draining.
     pthread_mutex_lock(&s->mu);
     (void)ui_shell_core_begin_close(&s->core);
+    bool should_post = s->wake_only && NSApp != nil;
     pthread_cond_broadcast(&s->cv);
     pthread_mutex_unlock(&s->mu);
+    if (should_post) post_wakeup_event();
 }
 
 typedef struct LivePollScope {
@@ -353,8 +358,9 @@ static bool match_headless_inbox_pending(void *ptr, void *ctx) {
     (void)ctx;
     MacShell *cand = (MacShell *)ptr;
     pthread_mutex_lock(&cand->mu);
-    bool pending = cand->headless && cand->custom_headless &&
-                   ((cand->inbox_head != cand->inbox_tail) || cand->wake_pending || cand->fd_overflow || cand->quit_pending);
+    bool pending = cand->headless && cand->custom_headless && !cand->wake_only &&
+                   ((cand->inbox_head != cand->inbox_tail) || cand->wake_pending ||
+                    cand->fd_overflow || cand->quit_pending);
     pthread_mutex_unlock(&cand->mu);
     return pending;
 }
@@ -375,6 +381,17 @@ static bool match_scripted_headless(void *ptr, void *ctx) {
 
 static bool any_scripted_headless(void) {
     return ui_host_table_for_each(&g_shells, match_scripted_headless, NULL);
+}
+
+static bool wake_only_has_pending(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s) return true;
+    pthread_mutex_lock(&s->mu);
+    bool pending = ui_shell_core_is_closing(&s->core) ||
+                   (s->inbox_head != s->inbox_tail) ||
+                   s->wake_pending || s->fd_overflow || s->quit_pending;
+    pthread_mutex_unlock(&s->mu);
+    return pending;
 }
 
 static bool match_shell_nswindow(void *ptr, void *ctx) {
@@ -3099,7 +3116,8 @@ static void print_percentiles(const char *label, uint64_t *arr, uint32_t n) {
 }
 
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
-    bool headless_daemon = (kind & UI_WINDOW_HEADLESS_DAEMON) != 0;
+    bool wake_only = (kind & UI_WINDOW_WAKE_ONLY) != 0uLL;
+    bool headless_daemon = wake_only || (kind & UI_WINDOW_HEADLESS_DAEMON) != 0;
     bool headless = headless_daemon;
     bool custom_headless = headless_daemon;
     const char *png_path = NULL;
@@ -3107,7 +3125,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     int max_frames = 0;
     // Inspect process CLI flags via _NSGetArgc/_NSGetArgv (supports --headless-render on headless
     // macOS without waking displays).
-    int argc = *_NSGetArgc();
+    int argc = wake_only ? 0 : *_NSGetArgc();
     char **argv = *_NSGetArgv();
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--headless-render") == 0 && i + 1 < argc) {
@@ -3162,6 +3180,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->headless = headless;
     s->custom_headless = custom_headless;
     s->headless_daemon = headless_daemon;
+    s->wake_only = wake_only;
     s->png_path = png_path;
     s->tabbed = base_kind == UI_WINDOW_STANDARD && (kind & UI_WINDOW_TABBED) != 0 && !s->headless;
     s->unified_toolbar = unified_toolbar && !s->is_panel;
@@ -3187,6 +3206,10 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     }
 
     if (s->headless) {
+        if (s->wake_only) {
+            ui_shell_core_set_visible(&s->core, false);
+            return handle;
+        }
         @autoreleasepool {
             ui_shell_core_set_visible(&s->core, !start_hidden);
             s->metal = ui_metal_create(NULL, s->w_pt, s->h_pt, s->scale, true);
@@ -3583,8 +3606,9 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
     s->custom_headless = true;
     s->max_frames = 0;
     bool ok = inbox_push_locked(s, ev);
+    bool should_post = ok && (!s->headless || (s->wake_only && NSApp != nil));
     pthread_mutex_unlock(&s->mu);
-    if (ok && !s->headless) post_wakeup_event();
+    if (should_post) post_wakeup_event();
     return ok ? 1u : 0u;
 }
 
@@ -3622,10 +3646,70 @@ static uint64_t poll_headless_shell(
             return 1u;
         }
         if (wait_ms > 0 && !s->wake_pending) {
-            uint64_t cap_ms = wait_ms > 2000u ? 2000u : wait_ms;
-            struct timespec rel = { .tv_sec = (time_t)(cap_ms / 1000u), .tv_nsec = (long)((cap_ms % 1000u) * 1000000u) };
-            (void)pthread_cond_timedwait_relative_np(&s->cv, &s->mu, &rel);
-            waited = true;
+            uint64_t cap_max = s->wake_only ? 86400000uLL : 2000uLL;
+            uint64_t cap_ms = wait_ms > cap_max ? cap_max : wait_ms;
+            if (s->wake_only && [NSThread isMainThread] && NSApp != nil &&
+                !tl_live_poll.in_appkit_send) {
+                pthread_mutex_unlock(&s->mu);
+                end_shell_borrow(s);
+                s = NULL;
+                bool can_pump = !any_live_windowed_shell() && !any_scripted_headless() &&
+                                !any_live_inbox_pending();
+                if (can_pump) {
+                    @autoreleasepool {
+                        double sec = (double)cap_ms / 1000.0;
+                        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:sec];
+                        bool saw_app_event = false;
+                        for (uint32_t i = 0u; i < 64u; i++) {
+                            NSDate *wait_date = (!saw_app_event && !wake_only_has_pending(host))
+                                ? until : [NSDate distantPast];
+                            NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                                            untilDate:wait_date
+                                                               inMode:NSDefaultRunLoopMode
+                                                              dequeue:YES];
+                            if (!e) break;
+                            if (e.type != NSEventTypeApplicationDefined) {
+                                saw_app_event = true;
+                                tl_live_poll.in_appkit_send = true;
+                                [NSApp sendEvent:e];
+                                tl_live_poll.in_appkit_send = false;
+                            }
+                            if (tl_live_poll.in_callback || any_live_windowed_shell() ||
+                                any_live_inbox_pending() || any_scripted_headless() ||
+                                wake_only_has_pending(host)) {
+                                break;
+                            }
+                        }
+                    }
+                    s = borrow_shell(host);
+                    if (!s) return 0u;
+                    pthread_mutex_lock(&s->mu);
+                    waited = true;
+                } else {
+                    bool skip_wait = any_live_inbox_pending() || any_scripted_headless();
+                    s = borrow_shell(host);
+                    if (!s) return 0u;
+                    pthread_mutex_lock(&s->mu);
+                    if (!skip_wait && !ui_shell_core_is_closing(&s->core) &&
+                        s->inbox_head == s->inbox_tail && !s->fd_overflow &&
+                        !s->quit_pending && !s->wake_pending) {
+                        uint64_t fb_ms = cap_ms > 2000uLL ? 2000uLL : cap_ms;
+                        struct timespec rel = {
+                            .tv_sec = (time_t)(fb_ms / 1000u),
+                            .tv_nsec = (long)((fb_ms % 1000u) * 1000000u),
+                        };
+                        (void)pthread_cond_timedwait_relative_np(&s->cv, &s->mu, &rel);
+                        waited = true;
+                    }
+                }
+            } else {
+                struct timespec rel = {
+                    .tv_sec = (time_t)(cap_ms / 1000u),
+                    .tv_nsec = (long)((cap_ms % 1000u) * 1000000u),
+                };
+                (void)pthread_cond_timedwait_relative_np(&s->cv, &s->mu, &rel);
+                waited = true;
+            }
         }
     }
     if (waited && s->fd_overflow) {
@@ -5506,7 +5590,7 @@ static void flush_fd_overflow(uint64_t host, MacShell *s) {
         bool should_post = false;
         pthread_mutex_lock(&s->mu);
         s->fd_overflow = true;
-        should_post = !s->headless;
+        should_post = !s->headless || (s->wake_only && NSApp != nil);
         pthread_cond_signal(&s->cv);
         pthread_mutex_unlock(&s->mu);
         if (should_post) post_wakeup_event();
@@ -5525,7 +5609,7 @@ static void wake_host_from_fd(UiFdWatch *w, uint64_t host, uint32_t event_kind, 
                 HostEvent ev = { .kind = event_kind, .mods = 0u, .a = orig_fd, .b = 0, .t_ns = shell_now_ns(s) };
                 pthread_mutex_lock(&s->mu);
                 pushed = inbox_push_locked(s, ev);
-                should_post = !s->headless;
+                should_post = !s->headless || (s->wake_only && NSApp != nil);
                 pthread_mutex_unlock(&s->mu);
             }
         }
@@ -5548,7 +5632,7 @@ static void wake_host_from_fd(UiFdWatch *w, uint64_t host, uint32_t event_kind, 
             if (s) {
                 pthread_mutex_lock(&s->mu);
                 s->fd_overflow = true;
-                should_post = !s->headless;
+                should_post = !s->headless || (s->wake_only && NSApp != nil);
                 pthread_cond_signal(&s->cv);
                 pthread_mutex_unlock(&s->mu);
             }
@@ -5562,7 +5646,7 @@ static void wake_host_from_fd(UiFdWatch *w, uint64_t host, uint32_t event_kind, 
         if (!s) return;
         pthread_mutex_lock(&s->mu);
         s->wake_pending = true;
-        should_post = !s->headless;
+        should_post = !s->headless || (s->wake_only && NSApp != nil);
         pthread_cond_signal(&s->cv);
         pthread_mutex_unlock(&s->mu);
     }
@@ -6140,10 +6224,12 @@ static void finish_close_shell(MacShell *s) {
 
 uint64_t blood_ui_close(uint64_t host) {
     bool wrong_thread = false;
+    bool should_post = false;
     {
         BORROW_SHELL(s, host);
         if (!s) return 0uLL;
         wrong_thread = (!s->headless && ![NSThread isMainThread]);
+        should_post = (s->wake_only && NSApp != nil);
     }
     if (wrong_thread) {
         // detach_appkit and Carbon hotkey teardown are main-thread-only;
@@ -6151,13 +6237,14 @@ uint64_t blood_ui_close(uint64_t host) {
         return UI_CLOSE_WRONG_THREAD;
     }
     (void)ui_host_table_close(&g_shells, host, wake_shell_for_close, finish_close_shell_cb);
+    if (should_post) post_wakeup_event();
     return 0uLL;
 }
 
 uint64_t blood_ui_adopt(uint64_t host) {
     if (host == 0uLL || tl_live_poll.active || tl_live_poll.in_callback) return 0uLL;
     BORROW_SHELL(s, host);
-    if (!s) return 0uLL;
+    if (!s || s->wake_only) return 0uLL;
     if (ui_shell_core_live_active(&s->core)) return 0uLL;
     if (!s->headless && ![NSThread isMainThread]) return 0uLL;
     if (!s->headless) {

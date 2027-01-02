@@ -44,6 +44,10 @@ static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 #define BORROW_SHELL(var, host) UI_HOST_BORROW(LinuxShell, var, &g_shells, (host))
 
 static bool match_shell_ptr(void *cand, void *ctx) { return cand == ctx; }
+static bool match_live_windowed_shell(void *cand, void *ctx) {
+    (void)ctx;
+    return ((LinuxShell *)cand)->kind != UI_SURFACE_HEADLESS;
+}
 
 // Pins a live, non-closing shell by pointer (caller keeps target unfreed, e.g. under
 // g_wl_clip_mu) and returns its borrow handle, or 0 if already closing or absent.
@@ -1149,13 +1153,16 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
 // Opens the window; with UI_WINDOW_START_HIDDEN it stays unmapped (no buffer reaches a Wayland
 // surface, no map request an X11 one) until blood_linux_set_visible(host, 1).
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    bool wake_only = (kind & UI_WINDOW_WAKE_ONLY) != 0uLL;
 #if !UI_LINUX_HAS_WGPU
-    // Report the missing renderer before a display connection can mask it.
-    fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
-          "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
-          "(see pkg/ui/README.md).\n", stderr);
-    errno = ENOSYS;
-    return 0;
+    if (!wake_only) {
+        // Report the missing renderer before a display connection can mask it.
+        fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
+              "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
+              "(see pkg/ui/README.md).\n", stderr);
+        errno = ENOSYS;
+        return 0;
+    }
 #endif
     LinuxShell *s = calloc(1, sizeof(LinuxShell));
     if (!s) return 0;
@@ -1167,13 +1174,14 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     s->ignores_mouse = (kind & UI_WINDOW_IGNORES_MOUSE) != 0;
     s->activating = (kind & UI_WINDOW_ACTIVATING) != 0 && !s->no_key;
     s->theme_light = (kind & UI_WINDOW_LIGHT) != 0uLL;
-    if ((kind & UI_WINDOW_HEADLESS_DAEMON) != 0) {
+    if (wake_only || (kind & UI_WINDOW_HEADLESS_DAEMON) != 0) {
         s->headless_daemon = true;
         s->custom_headless = true;
+        s->wake_only = wake_only;
     }
     s->wake_fds[0] = -1;
     s->wake_fds[1] = -1;
-    ui_shell_core_init(&s->core, !start_hidden);
+    ui_shell_core_init(&s->core, !start_hidden && !wake_only);
     atomic_init(&s->dead, false);
     if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); return 0; }
     s->mu_init = true;
@@ -1184,6 +1192,19 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
             int fdfl = fcntl(s->wake_fds[i], F_GETFD, 0);
             if (fdfl >= 0) (void)fcntl(s->wake_fds[i], F_SETFD, fdfl | FD_CLOEXEC);
         }
+    }
+    if (wake_only) {
+        if (s->wake_fds[0] < 0) {
+            destroy_shell(s, false);
+            return 0uLL;
+        }
+        s->kind = UI_SURFACE_HEADLESS;
+        s->max_frames = 0;
+        s->scale = 1.0f;
+        s->ui_scale = 1.0f;
+        uint64_t handle = ui_host_table_alloc(&g_shells, s);
+        if (handle == 0uLL) destroy_shell(s, false);
+        return handle;
     }
     s->w_pt = w == 0uLL ? 800u : (w > 16384uLL ? 16384u : (uint32_t)w);
     s->h_pt = h == 0uLL ? 600u : (h > 16384uLL ? 16384u : (uint32_t)h);
@@ -1617,7 +1638,11 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0;
-        int timeout = (empty && !bounded) ? (wait_ms > 2000u ? 2000 : (int)wait_ms) : 0;
+        bool full_wait = s->wake_only &&
+            !ui_host_table_for_each(&g_shells, match_live_windowed_shell, NULL);
+        int max_ms = full_wait ? INT_MAX : 2000;
+        int timeout = (empty && !bounded)
+            ? (wait_ms > (uint64_t)max_ms ? max_ms : (int)wait_ms) : 0;
         (void)ui_linux_poll_fds(s, host, NULL, timeout);
         uint64_t n = drain_events(s, host, ev_buf, ev_cap);
         if (n > 0 || !bounded) return n;
@@ -2408,6 +2433,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     if (linux_host_slot(host) >= UI_MAX_WINDOWS) return 0uLL;
     BORROW_SHELL(s, host);
     if (!s || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0uLL;
+    if (s->wake_only) return 0uLL;
     if (linux_live_is_active(host, s)) return 0uLL;
     if (s->kind == UI_SURFACE_XCB) {
         if (!s->xcb || !s->xwin) return 0uLL;
@@ -2968,11 +2994,137 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
 
 
 #else
+#include "../ui_host_table.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+#define UI_STUB_FD_WATCH_CAP 256u
+
+typedef struct StubWakeHost {
+    uint64_t handle;
+    int      wake_fds[2];
+    uint32_t fd_next;
+    bool     fd_waiting;
+} StubWakeHost;
+
+typedef struct StubFdWatch {
+    uint64_t host, handle;
+    int      fd, original;
+    uint32_t kind;
+    bool     armed;
+    uint64_t pending_ns;
+} StubFdWatch;
+
+static UiHostTable     g_stub_hosts = UI_HOST_TABLE_INIT;
+static atomic_uint     g_stub_host_count = 0u;
+static pthread_mutex_t g_stub_fd_mu = PTHREAD_MUTEX_INITIALIZER;
+static StubFdWatch     g_stub_watches[UI_STUB_FD_WATCH_CAP];
+
+static uint64_t stub_mono_ns(void) {
+    struct timespec ts;
+#if defined(CLOCK_MONOTONIC)
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0uLL;
+#elif defined(TIME_MONOTONIC)
+    if (timespec_get(&ts, TIME_MONOTONIC) != TIME_MONOTONIC) return 0uLL;
+#else
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) return 0uLL;
+#endif
+    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+}
+
+static void stub_signal_wake(StubWakeHost *s) {
+    if (!s || s->wake_fds[1] < 0) return;
+    uint8_t b = 1u;
+    ssize_t wr = write(s->wake_fds[1], &b, 1u);
+    (void)wr;
+}
+
+static void stub_drain_wake(StubWakeHost *s) {
+    if (!s || s->wake_fds[0] < 0) return;
+    uint8_t buf[32];
+    while (read(s->wake_fds[0], buf, sizeof(buf)) > 0) {}
+}
+
+static void stub_wake_for_close(void *ptr) {
+    stub_signal_wake((StubWakeHost *)ptr);
+}
+
+static void stub_reap_watches(uint64_t host) {
+    if (host == 0uLL) return;
+    int fds[UI_STUB_FD_WATCH_CAP];
+    uint32_t count = 0u;
+    pthread_mutex_lock(&g_stub_fd_mu);
+    for (uint32_t i = 0u; i < UI_STUB_FD_WATCH_CAP; i++) {
+        StubFdWatch *w = &g_stub_watches[i];
+        if (w->host != host) continue;
+        fds[count++] = w->fd;
+        w->host = 0uLL;
+    }
+    pthread_mutex_unlock(&g_stub_fd_mu);
+    for (uint32_t i = 0u; i < count; i++) close(fds[i]);
+}
+
+static void stub_destroy_host(void *ptr) {
+    StubWakeHost *s = (StubWakeHost *)ptr;
+    if (!s) return;
+    if (s->handle != 0uLL) {
+        stub_reap_watches(s->handle);
+        atomic_fetch_sub_explicit(&g_stub_host_count, 1u, memory_order_release);
+    }
+    if (s->wake_fds[0] >= 0) close(s->wake_fds[0]);
+    if (s->wake_fds[1] >= 0) close(s->wake_fds[1]);
+    free(s);
+}
+
+static StubFdWatch *stub_fd_watch_locked(uint64_t handle) {
+    uint32_t slot = (uint32_t)(handle & 0xffffu);
+    if (!slot || slot > UI_STUB_FD_WATCH_CAP) return NULL;
+    StubFdWatch *w = &g_stub_watches[slot - 1u];
+    return (w->host && w->handle == handle) ? w : NULL;
+}
+
+static void stub_notify_fd_change(uint64_t host) {
+    UI_HOST_BORROW(StubWakeHost, s, &g_stub_hosts, host);
+    if (!s) return;
+    pthread_mutex_lock(&g_stub_fd_mu);
+    if (s->fd_waiting) stub_signal_wake(s);
+    pthread_mutex_unlock(&g_stub_fd_mu);
+}
 
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
-    (void)w; (void)h; (void)title; (void)title_len; (void)kind;
+    (void)w; (void)h; (void)title; (void)title_len;
+    if ((kind & UI_WINDOW_WAKE_ONLY) != 0uLL) {
+        StubWakeHost *s = calloc(1u, sizeof(StubWakeHost));
+        if (!s) return 0uLL;
+        s->wake_fds[0] = -1;
+        s->wake_fds[1] = -1;
+        if (pipe(s->wake_fds) != 0) {
+            free(s);
+            return 0uLL;
+        }
+        for (int i = 0; i < 2; i++) {
+            int fl = fcntl(s->wake_fds[i], F_GETFL, 0);
+            if (fl >= 0) (void)fcntl(s->wake_fds[i], F_SETFL, fl | O_NONBLOCK);
+            int fdfl = fcntl(s->wake_fds[i], F_GETFD, 0);
+            if (fdfl >= 0) (void)fcntl(s->wake_fds[i], F_SETFD, fdfl | FD_CLOEXEC);
+        }
+        uint64_t handle = ui_host_table_alloc(&g_stub_hosts, s);
+        if (handle == 0uLL) {
+            stub_destroy_host(s);
+            return 0uLL;
+        }
+        s->handle = handle;
+        atomic_fetch_add_explicit(&g_stub_host_count, 1u, memory_order_release);
+        return handle;
+    }
     fprintf(stderr, "ui linux: built without Wayland/XCB/xkbcommon headers; native window host unavailable\n");
     errno = ENOSYS;
     return 0;
@@ -2995,9 +3147,55 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
 }
 
 uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
-    (void)host; (void)wait_ms; (void)ev_buf; (void)ev_cap;
-    errno = ENOSYS;
-    return 0;
+    UI_HOST_BORROW(StubWakeHost, s, &g_stub_hosts, host);
+    if (!s) {
+        errno = ENOSYS;
+        return 0uLL;
+    }
+    if (!ev_buf || ev_cap == 0uLL) return 0uLL;
+    struct pollfd fds[1 + UI_STUB_FD_WATCH_CAP];
+    uint64_t handles[UI_STUB_FD_WATCH_CAP];
+    fds[0] = (struct pollfd){ .fd = -1, .events = POLLIN, .revents = 0 };
+    nfds_t n = 1u;
+    int timeout = wait_ms > (uint64_t)INT_MAX ? INT_MAX : (int)wait_ms;
+    pthread_mutex_lock(&g_stub_fd_mu);
+    for (uint32_t i = 0u; i < UI_STUB_FD_WATCH_CAP; i++) {
+        StubFdWatch *w = &g_stub_watches[i];
+        if (w->host != host) continue;
+        if (w->pending_ns != 0uLL) timeout = 0;
+        if (!w->armed) continue;
+        handles[n - 1u] = w->handle;
+        fds[n++] = (struct pollfd){ .fd = w->fd, .events = POLLIN, .revents = 0 };
+    }
+    if (timeout > 0) fds[0].fd = s->wake_fds[0];
+    s->fd_waiting = timeout > 0;
+    pthread_mutex_unlock(&g_stub_fd_mu);
+
+    int ready = poll(fds, n, timeout);
+    uint64_t now_ns = ready > 0 ? stub_mono_ns() : 0uLL;
+    if (now_ns == 0uLL && ready > 0) now_ns = 1uLL;
+    pthread_mutex_lock(&g_stub_fd_mu);
+    s->fd_waiting = false;
+    for (nfds_t i = 1u; ready > 0 && i < n; i++) {
+        if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
+        StubFdWatch *w = stub_fd_watch_locked(handles[i - 1u]);
+        if (!w || !w->armed) continue;
+        w->armed = false;
+        if (w->kind != 0u) w->pending_ns = now_ns;
+    }
+    uint64_t written = 0uLL;
+    uint32_t start = s->fd_next;
+    for (uint32_t i = 0u; i < UI_STUB_FD_WATCH_CAP && written < ev_cap; i++) {
+        uint32_t idx = (start + i) % UI_STUB_FD_WATCH_CAP;
+        StubFdWatch *w = &g_stub_watches[idx];
+        if (w->host != host || w->pending_ns == 0uLL) continue;
+        ev_buf[written++] = (HostEvent){ .kind = w->kind, .a = w->original, .t_ns = w->pending_ns };
+        w->pending_ns = 0uLL;
+        s->fd_next = idx + 1u;
+    }
+    pthread_mutex_unlock(&g_stub_fd_mu);
+    if (timeout > 0 && ready > 0 && (fds[0].revents & POLLIN)) stub_drain_wake(s);
+    return written;
 }
 
 uint64_t blood_linux_present(
@@ -3071,15 +3269,29 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 }
 
 uint64_t blood_linux_close(uint64_t host) {
-    if (host != 0) errno = ENOSYS;
-    return 0;
+    if (host != 0uLL &&
+        !ui_host_table_close(&g_stub_hosts, host, stub_wake_for_close, stub_destroy_host)) {
+        errno = ENOSYS;
+    }
+    return 0uLL;
 }
 
-void blood_linux_wake_ui(void) {}
+static bool stub_visit_wake(void *ptr, void *ctx) {
+    (void)ctx;
+    stub_signal_wake((StubWakeHost *)ptr);
+    return false;
+}
+
+void blood_linux_wake_ui(void) {
+    (void)ui_host_table_for_each(&g_stub_hosts, stub_visit_wake, NULL);
+}
 
 // Unified WindowHost ABI (blood_ui_*, headless build without Wayland/XCB headers).
 uint64_t blood_ui_capabilities(void) { return 0uLL; }
-uint64_t blood_ui_now_ns(void) { return 0uLL; }
+uint64_t blood_ui_now_ns(void) {
+    return atomic_load_explicit(&g_stub_host_count, memory_order_acquire) > 0u
+        ? stub_mono_ns() : 0uLL;
+}
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
     return blood_linux_open_kind(w, h, title, title_len, kind);
 }
@@ -3242,10 +3454,65 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     return 0u;
 }
 uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
-    (void)host; (void)fd; (void)event_kind; return 0u;
+    UI_HOST_BORROW(StubWakeHost, s, &g_stub_hosts, host);
+    if (!s || fd < 0) return 0uLL;
+#ifdef F_DUPFD_CLOEXEC
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+#else
+    int copy = fcntl(fd, F_DUPFD, 0);
+    if (copy >= 0) {
+        int fdfl = fcntl(copy, F_GETFD, 0);
+        if (fdfl >= 0) (void)fcntl(copy, F_SETFD, fdfl | FD_CLOEXEC);
+    }
+#endif
+    if (copy < 0) return 0uLL;
+    uint64_t handle = 0uLL;
+    pthread_mutex_lock(&g_stub_fd_mu);
+    for (uint32_t i = 0u; i < UI_STUB_FD_WATCH_CAP; i++) {
+        StubFdWatch *w = &g_stub_watches[i];
+        if (w->host) continue;
+        uint32_t gen = (uint32_t)(w->handle >> 16) + 1u;
+        if (!gen) gen = 1u;
+        handle = ((uint64_t)gen << 16) | (uint64_t)(i + 1u);
+        *w = (StubFdWatch){ .host = host, .handle = handle, .fd = copy,
+                            .original = fd, .kind = event_kind, .armed = true, .pending_ns = 0uLL };
+        if (s->fd_waiting) stub_signal_wake(s);
+        break;
+    }
+    pthread_mutex_unlock(&g_stub_fd_mu);
+    if (!handle) close(copy);
+    return handle;
 }
-uint64_t blood_ui_rearm_fd(uint64_t watch) { (void)watch; return 0u; }
-uint64_t blood_ui_unwatch_fd(uint64_t watch) { (void)watch; return 0u; }
+uint64_t blood_ui_rearm_fd(uint64_t watch) {
+    uint64_t changed = 0uLL;
+    uint64_t ok = 0uLL;
+    pthread_mutex_lock(&g_stub_fd_mu);
+    StubFdWatch *w = stub_fd_watch_locked(watch);
+    if (w) {
+        ok = 1uLL;
+        if (!w->armed) {
+            w->armed = true;
+            w->pending_ns = 0uLL;
+            changed = w->host;
+        }
+    }
+    pthread_mutex_unlock(&g_stub_fd_mu);
+    if (changed) stub_notify_fd_change(changed);
+    return ok;
+}
+uint64_t blood_ui_unwatch_fd(uint64_t watch) {
+    pthread_mutex_lock(&g_stub_fd_mu);
+    StubFdWatch *w = stub_fd_watch_locked(watch);
+    uint64_t host = w ? w->host : 0uLL;
+    int fd = w ? w->fd : -1;
+    if (w) w->host = 0uLL;
+    pthread_mutex_unlock(&g_stub_fd_mu);
+    if (host) {
+        stub_notify_fd_change(host);
+        close(fd);
+    }
+    return host != 0uLL ? 1uLL : 0uLL;
+}
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
 }

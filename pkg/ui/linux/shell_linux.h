@@ -117,6 +117,7 @@ typedef struct LinuxShell {
     // Headless: the PNG close writes, and how many events the input script runs before it quits.
     bool          custom_headless;
     bool          headless_daemon;
+    bool          wake_only;
     const char   *png_path;
     char          png_buf[1024];
     int           script_step;

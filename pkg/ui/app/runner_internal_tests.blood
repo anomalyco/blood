@@ -3232,3 +3232,280 @@ test "Runner pending_shell preserves FIFO, split-stack scans, and zero-alloc dra
         assert r.pending_shell.len() == 0u64 && r.pending_shell.capacity() == 0u64
     }
 }
+
+priv fn open_loopback_pair() -> (std.os.Fd, std.os.Fd)
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let peer = std.sys.SocketAddr.localhost(port)
+    let client = std.sys.Net.connect(peer, .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    let server = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move server)
+    std.sys.Net.set_nonblocking(server, true)?
+    (move server, move client)
+}
+
+/// Polls a headless zero-window runner until `want_fd` arrives or a 500 ms deadline expires,
+/// handling asynchronous macOS GCD dispatch delivery without sleeping.
+priv fn poll_until_fd_ready(
+    mut r: ui.app.Runner<TWin, TMsg>,
+    want_fd: i32,
+) -> ui.app.TurnPump<TMsg> needs { ui.WindowHost, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 500_000_000)
+    loop {
+        let p = r.poll_and_begin_route()
+        if p is .On { msg: .Fd { fd }, .. } && fd == want_fd { return p }
+        if !(p is .Done) { return p }
+        if std.sys.Clock.now() >= deadline { return p }
+    }
+}
+
+test "windowless Shell.fd waits without 4ms degradation or spurious wakes and wakes on ready fd" {
+    if std.os.target_os() != OS_LINUX && std.os.target_os() != OS_MACOS { return }
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Clock.Live } {
+        let (s1, c1) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move s1)
+        defer std.sys.Net.close_quiet(move c1)
+        let (s2, c2) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move s2)
+        defer std.sys.Net.close_quiet(move c2)
+        let fd1 = s1.borrow().raw_fd()
+        let fd2 = s2.borrow().raw_fd()
+
+        // 0. Fresh windowless Runner declaring idle fd + repeating Shell.every together does not
+        // fire the repeating timer early on turn 1.
+        let r_ev = ui.app.Runner.open<TWin, TMsg>()
+        defer r_ev.close()
+        r_ev.set_quit_policy(.Explicit)
+        r_ev.set_idle_wait_ms(20)
+        let st_ev = TState {}
+        let alive_ev = r_ev.next(
+            mut st_ev,
+            { _s, mut sh =>
+                sh.fd(fd1, .Fd { fd: fd1 })
+                sh.every("hb", std.time.millis(500), .TickA)
+            },
+            { _w, _s, mut _v => },
+            { mut s, move msg, mut _cmds =>
+                match msg {
+                    .TickA => push_log(mut s, 1)
+                    .Fd { fd } => push_log(mut s, fd.to_i64())
+                    _ => ()
+                }
+            },
+        )
+        assert alive_ev && st_ev.log.is_empty() && !r_ev.degraded_fd
+        r_ev.close()
+
+        // 1. Windowless Runner with idle fds waits full timeout with zero spurious wakes.
+        let r = ui.app.Runner.open<TWin, TMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(500)
+        r.sh.fd(fd1, .Fd { fd: fd1 })
+        r.sh.fd(fd2, .Fd { fd: fd2 })
+        r.reconcile_wakes()
+        assert !r.degraded_fd && r.fd_host != 0 && r.open_count() == 0
+        assert compute_wait_ms(r) == 500
+
+        // Real Shell.at timer fires while idle fds stay attached (zero spurious Fd wakes).
+        r.sample_clock()
+        let at_due = std.u64.saturating_add(r.now_ns(), 25_000_000)
+        let st_tm = TState {}
+        let fired_at = false
+        let tm_turns: u64 = 0
+        while !fired_at && tm_turns < 8 {
+            tm_turns += 1
+            let alive_tm = r.next(
+                mut st_tm,
+                { _s, mut sh =>
+                    sh.fd(fd1, .Fd { fd: fd1 })
+                    sh.fd(fd2, .Fd { fd: fd2 })
+                    sh.at("once", at_due, .TickB)
+                },
+                { _w, _s, mut _v => },
+                { mut s, move msg, mut _cmds =>
+                    match msg {
+                        .TickB => { fired_at = true }
+                        .Fd { fd } => push_log(mut s, fd.to_i64())
+                        _ => ()
+                    }
+                },
+            )
+            assert alive_tm
+        }
+        assert fired_at && st_tm.log.is_empty() && !r.degraded_fd
+
+        // Idle wait completes full timeout with zero spurious wakes.
+        r.set_idle_wait_ms(25)
+        let st = TState {}
+        let t0 = std.sys.Clock.now()
+        let alive_idle = r.next(
+            mut st,
+            { _s, mut sh =>
+                sh.fd(fd1, .Fd { fd: fd1 })
+                sh.fd(fd2, .Fd { fd: fd2 })
+            },
+            { _w, _s, mut _v => },
+            { mut s, move msg, mut _cmds =>
+                if msg is .Fd { fd } { push_log(mut s, fd.to_i64()) }
+            },
+        )
+        let t1 = std.sys.Clock.now()
+        assert alive_idle && st.log.is_empty()
+        assert t1 >= t0 && (t1 - t0) >= 15_000_000
+
+        // 2. Writing 1 byte to fd2 wakes promptly with exact fd2 tag (not fd1).
+        r.set_idle_wait_ms(2000)
+        std.sys.Net.send(c2, [1])?
+        let t2 = std.sys.Clock.now()
+        let alive_ready = r.next(
+            mut st,
+            { _s, mut sh =>
+                sh.fd(fd1, .Fd { fd: fd1 })
+                sh.fd(fd2, .Fd { fd: fd2 })
+            },
+            { _w, _s, mut _v => },
+            { mut s, move msg, mut _cmds =>
+                if msg is .Fd { fd } { push_log(mut s, fd.to_i64()) }
+            },
+        )
+        let t3 = std.sys.Clock.now()
+        assert alive_ready && st.log.len() == 1 && st.log[0] == fd2.to_i64()
+        assert t3 >= t2 && (t3 - t2) < 500_000_000
+
+        // 3. Peer close/HUP on fd1 plus readable fd2 both deliver (handling async macOS delivery).
+        std.sys.Net.shutdown_write(c1)?
+        let st_b = TState {}
+        let turns_both: u64 = 0
+        while st_b.log.len() < 2 && turns_both < 4 {
+            turns_both += 1
+            let alive_b = r.next(
+                mut st_b,
+                { s, mut sh =>
+                    if !s.log.contains(fd1.to_i64()) { sh.fd(fd1, .Fd { fd: fd1 }) }
+                    if !s.log.contains(fd2.to_i64()) { sh.fd(fd2, .Fd { fd: fd2 }) }
+                },
+                { _w, _s, mut _v => },
+                { mut s, move msg, mut _cmds =>
+                    if msg is .Fd { fd } {
+                        let v = fd.to_i64()
+                        if !s.log.contains(v) { push_log(mut s, v) }
+                    }
+                },
+            )
+            assert alive_b
+        }
+        assert st_b.log.contains(fd1.to_i64()) && st_b.log.contains(fd2.to_i64())
+
+        // Removing all attached fds closes fd_host even when an invalid fd remains.
+        r.sh.clear()
+        r.sh.fd(fd1, .Fd { fd: fd1 })
+        r.reconcile_wakes()
+        assert r.fds.len() == 1 && r.fd_host != 0
+        r.sh.clear()
+        r.sh.fd(-1, .Fd { fd: -1 })
+        r.reconcile_wakes()
+        assert r.fd_host == 0 && r.degraded_fd
+        r.sh.clear()
+        r.reconcile_wakes()
+        assert r.fds.is_empty() && r.fd_host == 0 && !r.degraded_fd
+
+        // 4. Headless zero-window Runner with real fd never blocks and delivers ready fd.
+        let rh = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer rh.close()
+        rh.set_quit_policy(.Explicit)
+        rh.set_idle_wait_ms(2000)
+        let (s3, c3) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move s3)
+        defer std.sys.Net.close_quiet(move c3)
+        let fd3 = s3.borrow().raw_fd()
+        rh.sh.fd(fd3, .Fd { fd: fd3 })
+        rh.reconcile_wakes()
+        assert !rh.degraded_fd && compute_wait_ms(rh) == 2000
+        let th0 = std.sys.Clock.now()
+        assert rh.poll_and_begin_route() is .Done
+        let th1 = std.sys.Clock.now()
+        assert th1 >= th0 && (th1 - th0) < 500_000_000
+        std.sys.Net.send(c3, [9])?
+        let ph_ready = poll_until_fd_ready(mut rh, fd3)
+        assert ph_ready is .On { slot: .None, msg: .Fd { fd } } && fd == fd3
+        assert complete_shell_pump(mut rh, ph_ready) is .Done
+
+        // Invalid negative fd degrades only itself while keeping valid fd3 attached.
+        rh.sh.fd(-1, .Fd { fd: -1 })
+        rh.reconcile_wakes()
+        assert rh.degraded_fd && compute_wait_ms(rh) == ui.app.DEGRADED_FD_WAIT_MS
+        rh.close()
+        assert rh.fd_host == 0 && rh.fds.is_empty()
+    }
+}
+
+test "windowless Shell.fd hands off across 0 -> 1 -> 0 windows and carried wakes" {
+    if std.os.target_os() != OS_LINUX && std.os.target_os() != OS_MACOS { return }
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Clock.Live } {
+        let (s1, c1) = open_loopback_pair()?
+        defer std.sys.Net.close_quiet(move s1)
+        defer std.sys.Net.close_quiet(move c1)
+        let fd1 = s1.borrow().raw_fd()
+
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(500)
+
+        // Start windowless (0 windows): attaches via wake-only fd_host.
+        r.sh.fd(fd1, .Fd { fd: fd1 })
+        r.reconcile_wakes()
+        assert r.fd_host != 0 && !r.degraded_fd && r.fds.len() == 1
+        assert r.fds[0].wake_handle != 0 && r.fds[0].host_seq == r.fd_host_seq
+
+        // In-flight ready fd on fd_host is drained into carried_wakes before window open.
+        std.sys.Net.send(c1, [7])?
+        if std.os.target_os() == OS_LINUX {
+            let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+            r.reconcile_wakes()
+            assert r.fd_host == 0 && r.fd_host_seq == 0
+            assert !r.degraded_fd && r.carried_wakes.len() == 1
+            let p1 = r.poll_and_begin_route()
+            assert p1 is .On { slot: .Some(0), msg: .Fd { fd } } && fd == fd1
+            assert complete_shell_pump(mut r, p1) is .Done
+            assert fd_fired(r, fd1) && r.carried_wakes.is_empty()
+
+            // Transition 1 -> 0 windows: closing last window detaches, reconcile re-attaches host.
+            assert close_live_slot(mut r, 0)
+            assert r.open_count() == 0
+            r.reconcile_wakes()
+            assert r.fd_host != 0 && !r.degraded_fd && r.fds[0].wake_handle != 0
+            assert compute_wait_ms(r) == 500
+        }
+
+        // Carried wake from abort_turn mid-drain survives 0 -> 1 handoff (retiring fd_host before
+        // Window.open in reconcile_windows) without losing delivery or degrading.
+        let p2 = poll_until_fd_ready(mut r, fd1)
+        assert p2 is .On { slot: .None, msg: .Fd { fd } } && fd == fd1
+        r.abort_turn()
+        assert r.carried_wakes.len() == 1
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.reconcile_windows()
+        assert r.fd_host == 0 && r.fd_host_seq == 0
+        if r.open_count() == 0 {
+            let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        }
+        r.reconcile_wakes()
+        assert r.fd_host == 0 && !r.degraded_fd && r.carried_wakes.len() == 1
+        let p3 = r.poll_and_begin_route()
+        assert p3 is .On { slot: .Some(0), msg: .Fd { fd } } && fd == fd1
+        assert complete_shell_pump(mut r, p3) is .Done
+        assert fd_fired(r, fd1) && r.carried_wakes.is_empty()
+
+        // Closing the last window transitions 1 -> 0 cleanly and re-attaches fd_host.
+        assert close_live_slot(mut r, 0)
+        assert r.open_count() == 0
+        r.reconcile_wakes()
+        assert r.fd_host != 0 && !r.degraded_fd && r.fds[0].wake_handle != 0
+    }
+}
