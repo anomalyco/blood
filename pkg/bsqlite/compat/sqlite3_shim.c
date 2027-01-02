@@ -5249,36 +5249,28 @@ static int bs_seen_rehash(const bs_seen_param *seen, size_t seen_len,
 }
 
 static const char *bs_scan_named_param_end(const char *p) {
-    char sigil = *p;
     const char *q = p + 1;
-    if (!*q) return NULL;
-    if (bs_is_ident_start((unsigned char)*q)) {
-        q++;
-        while (bs_is_ident((unsigned char)*q)) q++;
-    } else if (bs_is_digit((unsigned char)*q)) {
-        q++;
-        while (bs_is_digit((unsigned char)*q)) q++;
-        if (bs_is_ident((unsigned char)*q) || *q == '.') return NULL;
-    } else {
-        return NULL;
-    }
-    while (q[0] == ':' && q[1] == ':' && bs_is_ident_start((unsigned char)q[2])) {
-        q += 3;
-        while (bs_is_ident((unsigned char)*q)) q++;
-    }
-    if (sigil == '$' && *q == '(') {
-        const char *j = q + 1;
-        int depth = 1;
-        while (*j && depth > 0) {
-            if (bs_is_space((unsigned char)*j) || *j == '\'' || *j == '"' || *j == ';') return NULL;
-            if (*j == '(') depth++;
-            else if (*j == ')') depth--;
-            j++;
+    int has_name = 0;
+    while (*q) {
+        unsigned char c = (unsigned char)*q;
+        if (bs_is_ident(c)) {
+            has_name = 1;
+            q++;
+        } else if (c == '(' && has_name) {
+            q++;
+            while (*q) {
+                unsigned char ch = (unsigned char)*q;
+                if (bs_is_space(ch) || ch == '\v' || ch == ')') break;
+                q++;
+            }
+            return (*q == ')') ? (q + 1) : NULL;
+        } else if (c == ':' && q[1] == ':') {
+            q += 2;
+        } else {
+            break;
         }
-        if (depth != 0) return NULL;
-        q = j;
     }
-    return q;
+    return has_name ? q : NULL;
 }
 
 BS_EXPORT char *sqlite3_expanded_sql(sqlite3_stmt *pStmt) {

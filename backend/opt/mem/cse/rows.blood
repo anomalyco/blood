@@ -538,20 +538,149 @@ priv fn cse_row_apply_mask(mut arena: CseMemArena, mut rid: u32, keep_mask: u64,
     arena.rows[dst_ri].scan_hits = 0
 }
 
-priv fn cse_row_clear_entry_tbaa(mut arena: CseMemArena, mut rid: u32, pos: u64) {
+@derive(Copy, Eq)
+priv enum CseSrcTbaa {
+    Cleared,
+    Lost,
+}
+
+priv fn cse_row_clear_entry_tbaa(
+    mut arena: CseMemArena,
+    mut rid: u32,
+    pos: u64,
+    src: CseSrcTbaa,
+) {
     if rid == backend.ir.NONE { return }
     let ri = rid.to_u64()
     if pos >= arena.rows[ri].entries.len() { return }
     let cur = arena.rows[ri].entries[pos]
-    if cur.loc.tbaa == 0 && !cur.src_tbaa_lost { return }
+    let fl = cur.flags & (CSE_ENT_FILL | CSE_ENT_FROM_LOAD | CSE_ENT_TBAA_FILTERED)
+    let lost = src == .Lost && fl == CSE_ENT_FROM_LOAD
+    if cur.loc.tbaa == 0 && cur.src_tbaa_lost == lost &&
+        (cur.flags & CSE_ENT_TBAA_CONST) == 0 {
+        return
+    }
     if arena.rows[ri].refs > 1 {
         rid = cse_row_clone_detach(mut arena, rid)
     }
     let nri = rid.to_u64()
     let all: u8 = 0xFF
     arena.rows[nri].entries[pos].loc.tbaa = 0
-    arena.rows[nri].entries[pos].src_tbaa_lost = false
-    arena.rows[nri].entries[pos].flags = arena.rows[nri].entries[pos].flags & (all ^ CSE_ENT_TBAA_CONST)
+    arena.rows[nri].entries[pos].src_tbaa_lost = lost
+    arena.rows[nri].entries[pos].flags =
+        arena.rows[nri].entries[pos].flags & (all ^ CSE_ENT_TBAA_CONST)
+}
+
+// Clears TBAA and `CSE_ENT_TBAA_CONST` on every non-fill `FROM_LOAD` entry in
+// `rid` whose resolved value equals `vid` (across all locations, since `memcpy`
+// forwarding relocates tagged `FROM_LOAD` entries to disjoint destinations).
+// When `src` is `.Lost`, unfiltered entries set `src_tbaa_lost = true` because
+// another source load may still be tagged; filtered entries keep
+// `src_tbaa_lost = false` and `CSE_ENT_TBAA_FILTERED` with `tbaa = 0`.
+// Plain-store entries keep their own per-access tag. Cold path only.
+priv fn cse_row_clear_val_tbaa(
+    f: backend.ir.Func,
+    mut arena: CseMemArena,
+    mut rid: u32,
+    vid: u32,
+    src: CseSrcTbaa,
+) {
+    if rid == backend.ir.NONE || vid == backend.ir.NONE { return }
+    let n = arena.rows[rid.to_u64()].entries.len()
+    for pos in 0..n {
+        let o = arena.rows[rid.to_u64()].entries[pos]
+        if (o.flags & (CSE_ENT_FILL | CSE_ENT_FROM_LOAD)) != CSE_ENT_FROM_LOAD { continue }
+        if cse_res_id(f, o.val.id) == vid {
+            cse_row_clear_entry_tbaa(mut arena, mut rid, pos, src)
+        }
+    }
+}
+
+// Checks whether a tagged non-fill `FROM_LOAD` entry's TBAA is stale against
+// its current definition in `f`. Shared and saved rows are not rewritten in
+// place when a later hit clears TBAA (or PRE redirects a load), so direct
+// loads are checked against `f.tbaa_of` and indirect values fail closed with
+// `.Lost` once `tbaa_cleared` is set or `ent.val` was redirected.
+@inline
+priv fn cse_entry_stale_tbaa(
+    f: backend.ir.Func,
+    ent: CseMemEntry,
+    res_id: u32,
+    tbaa_cleared: bool,
+) -> Option<CseSrcTbaa> {
+    if (ent.flags & (CSE_ENT_FILL | CSE_ENT_FROM_LOAD)) != CSE_ENT_FROM_LOAD { return .None }
+    if ent.loc.tbaa == 0 && (ent.flags & CSE_ENT_TBAA_CONST) == 0 { return .None }
+    if !tbaa_cleared && res_id == ent.val.id { return .None }
+    match cse_direct_load_id(f, res_id) {
+        .Some(di) => {
+            let cur = f.tbaa_of(di)
+            if cur != 0 && cur == ent.loc.tbaa { return .None }
+            if cur == 0 { .Some(.Cleared) } else { .Some(.Lost) }
+        }
+        .None => .Some(.Lost),
+    }
+}
+
+// Returns `ent`'s effective `(tbaa, src_tbaa_lost)` against the current `f`.
+@inline
+priv fn cse_entry_effective_tbaa(
+    f: backend.ir.Func,
+    ent: CseMemEntry,
+    res_id: u32,
+    tbaa_cleared: bool,
+) -> (u32, bool) {
+    match cse_entry_stale_tbaa(f, ent, res_id, tbaa_cleared) {
+        .None => (ent.loc.tbaa, ent.src_tbaa_lost),
+        .Some(src) => (0, src == .Lost && (ent.flags & CSE_ENT_TBAA_FILTERED) == 0),
+    }
+}
+
+// Re-validates every tagged non-fill `FROM_LOAD` entry in `rid` against `f`,
+// detaching only when an entry is stale. Filtered entries keep
+// `CSE_ENT_TBAA_FILTERED` with `tbaa = 0`; unfiltered `.Lost` entries set
+// `src_tbaa_lost = true`.
+priv fn cse_row_sync_tbaa(
+    f: backend.ir.Func,
+    mut arena: CseMemArena,
+    mut rid: u32,
+    tbaa_cleared: bool,
+) {
+    if !tbaa_cleared || rid == backend.ir.NONE { return }
+    let n = arena.rows[rid.to_u64()].entries.len()
+    for pos in 0..n {
+        let o = arena.rows[rid.to_u64()].entries[pos]
+        if (o.flags & (CSE_ENT_FILL | CSE_ENT_FROM_LOAD)) != CSE_ENT_FROM_LOAD { continue }
+        if o.loc.tbaa == 0 && (o.flags & CSE_ENT_TBAA_CONST) == 0 { continue }
+        if cse_entry_stale_tbaa(f, o, cse_res_id(f, o.val.id), true) is .Some(src) {
+            cse_row_clear_entry_tbaa(mut arena, mut rid, pos, src)
+        }
+    }
+}
+
+// Clears TBAA and `CSE_ENT_TBAA_CONST` on every non-fill entry in `rid`
+// matching `(c.loc, c.ty, val_id)` after a join-load hit clears source-load
+// tags. Filtered entries retain `CSE_ENT_TBAA_FILTERED` with `tbaa = 0`, which
+// both `cse_forward_load_match` and `cse_tbaa_meet` reject.
+priv fn cse_row_clear_join_tbaa(
+    f: backend.ir.Func,
+    mut arena: CseMemArena,
+    mut rid: u32,
+    c: CseJoinCand,
+    val_id: u32,
+) {
+    if rid == backend.ir.NONE || val_id == backend.ir.NONE { return }
+    let ri = rid.to_u64()
+    let n = arena.rows[ri].entries.len()
+    if n == 0 || !cse_row_bloom_may_have(arena, ri, c.hash) { return }
+    let vid = cse_res_id(f, val_id)
+    if vid == backend.ir.NONE { return }
+    for pos in 0..n {
+        let o = arena.rows[rid.to_u64()].entries[pos]
+        if o.hash == c.hash && (o.flags & CSE_ENT_FILL) == 0 && o.ty == c.ty &&
+            cse_must_alias(o.loc, c.loc) && cse_res_id(f, o.val.id) == vid {
+            cse_row_clear_entry_tbaa(mut arena, mut rid, pos, .Cleared)
+        }
+    }
 }
 
 @inline(always)
@@ -587,6 +716,25 @@ priv fn cse_clear_join_load_tbaa(mut f: backend.ir.Func, vals: Vec<backend.ir.Va
         nd += 1
     }
     for i in 0..nd { f.set_tbaa(backend.ir.InstId { id: direct[i] }, 0) }
+    true
+}
+
+@inline(always)
+priv fn cse_can_clear_load_droppable(f: backend.ir.Func, val_id: u32) -> bool {
+    cse_direct_load_id(f, cse_res_id(f, val_id)) is .Some(_)
+}
+
+// Returns true when every `CSE_ENT_FROM_LOAD` arm selected by `fl_mask` (other
+// than `skip_id` when non-NONE) resolves to a direct `.Load` whose
+// `MEM_DROPPABLE` flag can be cleared.
+priv fn cse_join_can_clear_droppable(f: backend.ir.Func, vals: Vec<backend.ir.Val>, vs: u64, nup: u64, fl_mask: u8, skip_id: u32) -> bool {
+    let one: u64 = 1
+    for pi in 0..nup {
+        if (fl_mask & (one << pi).to_u8()) == 0 { continue }
+        let vid = cse_res_id(f, vals[vs + pi].id)
+        if vid == skip_id && skip_id != backend.ir.NONE { continue }
+        if cse_direct_load_id(f, vid).is_none() { return false }
+    }
     true
 }
 
@@ -633,37 +781,50 @@ priv fn cse_tbaa_meet(mut cur: CseTbaaMeet, tbaa: u32, filtered: bool) -> bool {
 
 // Caller guarantees `o.hash == ent.hash`.
 @inline(always)
-priv fn cse_entry_matches_join(f: backend.ir.Func, o: CseMemEntry, ent: CseMemEntry, b_id: u32, is_fill: bool) -> CseRowMatch {
+priv fn cse_entry_matches_join(
+    f: backend.ir.Func,
+    o: CseMemEntry,
+    ent: CseMemEntry,
+    b_id: u32,
+    tbaa_cleared: bool,
+) -> CseRowMatch {
     if !cse_must_alias(o.loc, ent.loc) { return .Miss }
-    if is_fill {
+    if (ent.flags & CSE_ENT_FILL) != 0 {
         if (o.flags & CSE_ENT_FILL) != 0 && o.fill_byte == ent.fill_byte {
             return .Hit { tbaa: 0, tbaa_filtered: false, from_load: false, src_tbaa_lost: false }
         }
         return .Miss
     }
     if (o.flags & CSE_ENT_FILL) == 0 && o.ty == ent.ty && cse_res_id(f, o.val.id) == b_id {
+        let (tbaa, lost) = cse_entry_effective_tbaa(f, o, b_id, tbaa_cleared)
         return .Hit {
-            tbaa: o.loc.tbaa,
+            tbaa,
             tbaa_filtered: (o.flags & CSE_ENT_TBAA_FILTERED) != 0,
             from_load: (o.flags & CSE_ENT_FROM_LOAD) != 0,
-            src_tbaa_lost: o.src_tbaa_lost,
+            src_tbaa_lost: lost,
         }
     }
     .Miss
 }
 
-priv fn cse_row_match_join(f: backend.ir.Func, arena: CseMemArena, rid: u32, ent: CseMemEntry, b_id: u32) -> CseRowMatch {
+priv fn cse_row_match_join(
+    f: backend.ir.Func,
+    arena: CseMemArena,
+    rid: u32,
+    ent: CseMemEntry,
+    b_id: u32,
+    tbaa_cleared: bool = false,
+) -> CseRowMatch {
     if rid == backend.ir.NONE { return .Miss }
     let ri = rid.to_u64()
     let n = arena.rows[ri].entries.len()
     if n == 0 || !cse_row_bloom_may_have(arena, ri, ent.hash) { return .Miss }
-    let is_fill = (ent.flags & CSE_ENT_FILL) != 0
     let it = cse_row_cursor(arena, ri, n, ent.hash)
     let ents = arena.rows[ri].entries.view_of()
     loop {
         let pos = cse_row_next(mut it, ents, ent.hash)
         if pos >= ents.len() { break }
-        let rm = cse_entry_matches_join(f, ents[pos], ent, b_id, is_fill)
+        let rm = cse_entry_matches_join(f, ents[pos], ent, b_id, tbaa_cleared)
         if rm != .Miss { return rm }
     }
     .Miss

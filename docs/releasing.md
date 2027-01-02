@@ -114,7 +114,7 @@ it.
 
 On Linux, glibc 2.28 or earlier lacks `posix_spawn_file_actions_addchdir_np`: `std.sys.Command`
 starts a child in another directory via `fork`, `chdir`, and `execve`; direct `std.sys.actions_dir`
-callers (`bbench`, `bconform`, `scheduler-eval`) get `ENOSYS`. The archive doesn't run on musl
+callers (`bbench`, `bconform`) get `ENOSYS`. The archive doesn't run on musl
 systems such as Alpine. Programs you build link against your own machine's C library.
 
 ## Security

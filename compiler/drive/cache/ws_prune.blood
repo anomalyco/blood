@@ -56,6 +56,12 @@ priv enum WsLockOutcome {
 }
 
 @derive(Copy, std.Eq)
+priv enum WsTier2Outcome {
+    Done
+    DeferredBusy
+}
+
+@derive(Copy, std.Eq)
 priv enum WsOldFormatPhase {
     UnderCap
     OverCap
@@ -103,6 +109,9 @@ priv struct WsPruneInput {
     /// Set when a dropped host root could not prove its identity or ancestor chain (for example,
     /// `.Incomplete` while `project_busy`), so `ws_collect_scan_opts` protects every `v1/ws` slot.
     priv protect_all: bool = false
+    /// Caller's active `v1/ws/<key>/f<N>` store when handed off from `hc_prune_with_project`.
+    /// Stays counted in `total_before` and eligible for Tier 2, but is skipped by Tier 3.
+    priv keep_tier3_id: Option<std.sys.FileId> = .None
 }
 
 priv struct WsChildRoot {
@@ -127,6 +136,7 @@ priv struct WsFmtInfo {
     priv remaining_bytes: u64
     priv last_ns: i64
     priv state: WsFmtState
+    priv over_cap_reserved: bool = false
     priv children: Vec<WsChildRoot>
     priv trash: Vec<str>
     priv child_trash: Vec<HcTrashItem>
@@ -142,7 +152,7 @@ priv struct WsTier2Item {
 
 priv struct WsTier3Key {
     priv fmt_idx: u64
-    priv newer: u8
+    priv fmt_rank: u8
     priv last_ns: i64
     priv key: str
     priv version: u64
@@ -1166,6 +1176,42 @@ priv fn ws_tier2_before_host(w: WsTier2Item, h: HostCacheItem) -> bool {
     ws_tier2_tie_rank(w.target) < hc_evict_tie_rank(h.kind)
 }
 
+/// Probes active `v1/ws` stores that individually exceed `max_bytes` non-blocking so a leased
+/// over-cap store does not force Tier 2 or Tier 3 to evict unrelated unlocked caches.
+/// Returns the summed `remaining_bytes` of all `.Busy` stores with `remaining_bytes > max_bytes`.
+priv fn ws_reserve_over_cap_busy(
+    mut ws: WsPruneInput,
+    mut scan: WsScan,
+    max_bytes: u64,
+    mut report: HostCachePruneReport,
+) -> u64 needs { std.os.Libc, std.sys.Fs } {
+    if max_bytes == 0u64 { return 0u64 }
+    let held = WsHeldFmt {}
+    defer ws_held_close(mut held)
+    let reserved: u64 = 0u64
+    for fi in 0u64..scan.fmts.len() {
+        let bytes = scan.fmts[fi].remaining_bytes
+        if bytes <= max_bytes { continue }
+        match scan.fmts[fi].state {
+            .Busy => {
+                scan.fmts[fi].over_cap_reserved = true
+                reserved = hc_sat_add_u64(reserved, bytes)
+            }
+            .Active => match ws_hold_fmt(mut ws, scan, fi, mut held) {
+                .Locked => ws_held_close(mut held)
+                .Busy => {
+                    ws_mark_busy(mut scan, fi, mut report)
+                    scan.fmts[fi].over_cap_reserved = true
+                    reserved = hc_sat_add_u64(reserved, bytes)
+                }
+                .Gone => scan.fmts[fi].state = .Removed
+            }
+            .Removed | .Protected => ()
+        }
+    }
+    reserved
+}
+
 priv fn ws_evict_tier2_item(
     mut ws: WsPruneInput,
     mut scan: WsScan,
@@ -1173,15 +1219,22 @@ priv fn ws_evict_tier2_item(
     item: WsTier2Item,
     mode: CacheEvictMode,
     mut report: HostCachePruneReport,
-) needs { std.os.Libc, std.sys.Fs } {
-    if !(scan.fmts[item.fmt_idx].state is .Active) { return }
+) -> WsTier2Outcome needs { std.os.Libc, std.sys.Fs } {
+    match scan.fmts[item.fmt_idx].state {
+        .Active => ()
+        .Busy => return .DeferredBusy
+        .Removed | .Protected => return .Done
+    }
     let removed = match mode {
         .DryRun => true
         .Apply => {
             match ws_hold_fmt(mut ws, scan, item.fmt_idx, mut held) {
                 .Locked => ()
-                .Busy => { ws_mark_busy(mut scan, item.fmt_idx, mut report); return }
-                .Gone => { scan.fmts[item.fmt_idx].state = .Removed; return }
+                .Busy => {
+                    ws_mark_busy(mut scan, item.fmt_idx, mut report)
+                    return .DeferredBusy
+                }
+                .Gone => { scan.fmts[item.fmt_idx].state = .Removed; return .Done }
             }
             let fmt_fd = std.os.DirFd.from_raw(held.fmt_raw)
             defer { let _: i32 = std.os.DirFd.into_raw(move fmt_fd) }
@@ -1190,10 +1243,10 @@ priv fn ws_evict_tier2_item(
                 .ChildEntry { child_idx, kind } => {
                     let child = scan.fmts[item.fmt_idx].children[child_idx]
                     let opened = try hc_open_dir_parts_nofollow(fmt_fd, child.rel)
-                    let cfd = match move opened { .Ok(d) => d, .Err(_) => return }
+                    let cfd = match move opened { .Ok(d) => d, .Err(_) => return .Done }
                     defer std.os.DirFd.close_quiet(move cfd)
                     if (try hc_dir_fd_stat_owned_by(cfd, blood.drive_core.dir_cache_euid())).is_err() {
-                        return
+                        return .Done
                     }
                     let hitem = HostCacheItem {
                         root_idx: child_idx,
@@ -1211,11 +1264,12 @@ priv fn ws_evict_tier2_item(
     if removed {
         ws_record_freed(mut scan, item.fmt_idx, item.size, mut report)
     }
+    .Done
 }
 
 priv fn ws_tier3_order(a: WsTier3Key, b: WsTier3Key) -> Ordering {
-    if a.newer < b.newer { return Ordering.Less }
-    if a.newer > b.newer { return Ordering.Greater }
+    if a.fmt_rank < b.fmt_rank { return Ordering.Less }
+    if a.fmt_rank > b.fmt_rank { return Ordering.Greater }
     if a.last_ns < b.last_ns { return Ordering.Less }
     if a.last_ns > b.last_ns { return Ordering.Greater }
     let kc = std.Ord.cmp(a.key, b.key)
@@ -1239,10 +1293,19 @@ priv fn ws_evict_tier3(
     for fi in 0u64..scan.fmts.len() {
         let f = scan.fmts[fi]
         if !(f.state is .Active) || f.remaining_bytes == 0 { continue }
+        if ws.keep_tier3_id is .Some(keep) && hc_win_file_id_eq(f.id, keep) { continue }
+        if (ws.scope is .Auto) && f.version > cur_fmt { continue }
         if !ws_is_eligible(f.last_ns, grace_ns, cutoff) { continue }
+        let fmt_rank = if f.version < cur_fmt {
+            0u8
+        } else if f.version == cur_fmt {
+            1u8
+        } else {
+            2u8
+        }
         order.push(WsTier3Key {
             fmt_idx: fi,
-            newer: if f.version > cur_fmt { 1u8 } else { 0u8 },
+            fmt_rank,
             last_ns: f.last_ns,
             key: scan.slots[f.slot_idx].key.clone(),
             version: f.version,

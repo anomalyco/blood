@@ -80,6 +80,19 @@ pub fn OrdinalInterner.trim_observations(mut ix: OrdinalInterner, live: Set<u32>
 /// probe table (`slots`) is cleared and rebuilt lazily on the next lookup or intern (`sync_slots`),
 /// matching `trim_observations`.
 pub fn OrdinalInterner.canonicalize(mut ix: OrdinalInterner, workers: u64) -> (u32, Vec<u32>) {
+    intern_canonicalize_with_rows(mut ix, workers, [])
+}
+
+/// Same canonical renumbering as [[OrdinalInterner.canonicalize]], except when `rows` is non-empty
+/// the class-0 task run is ordered by a deterministic breadth-first walk over direct (non-`.Link`,
+/// non-`.Test`) output reads of rows above `ix.prefix`, breaking every tie by packed-key rank.
+/// This keeps a caller's direct dependencies on adjacent leaf pages and answer blocks instead of
+/// scattering sequential `(writer, issued)` `DefId`s by `bind.Pack` ULEB128 low-7-bit-first byte
+/// order (alongside `ContentDigest`-keyed subjects and cross-file reads), while remaining
+/// independent of worker count and settlement order.
+priv fn intern_canonicalize_with_rows(
+    mut ix: OrdinalInterner, workers: u64, rows: [Row],
+) -> (u32, Vec<u32>) {
     let base = if ix.seed_base > ix.prefix { ix.seed_base } else { ix.prefix }
     let skip = (base - ix.prefix).to_u64()
     if skip >= ix.from_ord.len() {
@@ -96,6 +109,12 @@ pub fn OrdinalInterner.canonicalize(mut ix: OrdinalInterner, workers: u64) -> (u
         if class == 0 { tasks.push(i) } else if class == 1 { libraries.push(i) } else { observations.push(i) }
     }
     let next = intern_sort_run(ix.from_ord, tasks.view_of(), skip, workers, mut remap, base)
+    if rows.len() != 0 && tasks.len() > 1 {
+        let span = TaskRankSpan { prefix: ix.prefix, base }
+        intern_cluster_tasks_bfs(
+            ix.from_ord.view_of(), span, tasks.view_of(), rows, workers, mut remap,
+        )
+    }
     next = intern_sort_run(ix.from_ord, libraries.view_of(), skip, workers, mut remap, next)
     // Every task an observation names was kept or belongs to the first run, renumbered already.
     intern_remap_observations(mut ix.from_ord, skip, observations.view_of(), base, remap.view_of(), workers)
@@ -112,6 +131,230 @@ pub fn OrdinalInterner.canonicalize(mut ix: OrdinalInterner, workers: u64) -> (u
     (base, remap)
 }
 
+@derive(Copy)
+priv struct TaskRankSpan { priv prefix: u32, priv base: u32 }
+
+/// Mutable BFS buffers shared across [[intern_cluster_tasks_bfs]] phases.
+priv struct TaskBfsState {
+    priv visited: Vec<bool>
+    priv queue: Vec<u32>
+    priv scratch: Vec<u32>
+    priv head: u64 = 0
+}
+
+/// 1-based packed-key rank of the post-`base` class-0 task named by `subject`, or 0.
+/// Before libraries/observations are sorted, `remap` holds `base + 1..=base + m` solely for tasks.
+@inline
+priv fn intern_subject_task_rank(
+    subject: InternSubject, span: TaskRankSpan, remap: [u32],
+) -> u32 {
+    let .Observation { node: .Output { task, .. }, .. } = subject else { return 0u32 }
+    let v = task >> 4u32
+    if v <= span.base { return 0u32 }
+    let vs = (v - span.base - 1u32).to_u64()
+    if vs >= remap.len() { return 0u32 }
+    let mapped = remap[vs]
+    if mapped <= span.base { 0u32 } else { mapped - span.base }
+}
+
+/// Map each entry of `from_ord` to its 1-based post-`base` task rank (or 0), across at most
+/// `workers` pool chunks once `from_ord` reaches `COLD_RANK_OBS_PAR_MIN` (matching
+/// `cold_rank_obs_memo`).
+priv fn intern_obs_task_ranks(
+    from_ord: [InternSubject], span: TaskRankSpan, remap: [u32], workers: u64,
+) -> Vec<u32> {
+    let total = from_ord.len()
+    let chunk = canonical_chunk(total, COLD_RANK_OBS_PAR_MIN, workers)
+    if chunk == 0u64 {
+        let out: Vec<u32> = Vec.with_capacity<u32>(total)
+        for i in 0..total { out.push(intern_subject_task_rank(from_ord[i], span, remap)) }
+        return out
+    }
+    let out: Vec<u32> = Vec.filled<u32>(total, 0u32)
+    let all: [u32] = out.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+        std.tasks.par_for_chunks_mut<u32>(mut all, chunk, |c: u64, mut part: [u32]| -> () {
+            let lo = c * chunk
+            for j in 0..part.len() {
+                let rk1 = intern_subject_task_rank(from_ord[lo + j], span, remap)
+                if rk1 != 0u32 { part[j] = rk1 }
+            }
+        })
+    }
+    out
+}
+
+@inline
+priv fn intern_bfs_obs_rank(obs_rank: [u32], prefix: u32, r: u32) -> u32 {
+    if r <= prefix { return 0u32 }
+    let rs = (r - prefix - 1u32).to_u64()
+    if rs >= obs_rank.len() { 0u32 } else { obs_rank[rs] }
+}
+
+/// Bitset of 0-based task ranks read (excluding self-loops and `.Link`/`.Test` memos) by
+/// `rows[slice.lo..slice.hi]` above `span.prefix`.
+priv fn intern_bfs_reader_bits_slice(
+    rows: [Row], obs_rank: [u32], span: TaskRankSpan, remap: [u32], words: u64, slice: WorkSlice,
+) -> Vec<u64> {
+    let bits: Vec<u64> = Vec.filled<u64>(words, 0u64)
+    let total = obs_rank.len()
+    let skip = (span.base - span.prefix).to_u64()
+    for ri in slice.lo..slice.hi {
+        let ord = rows[ri].ordinal
+        if ord <= span.prefix || rows[ri].memos.len() == 0 { continue }
+        let slot = (ord - span.prefix - 1u32).to_u64()
+        if slot >= total { continue }
+        let src_rk1 = if slot >= skip {
+            let mv = remap[slot - skip]
+            if mv > span.base { mv - span.base } else { 0u32 }
+        } else { 0u32 }
+        for memo in rows[ri].memos {
+            if memo.probe.product.phase is .Link | .Test { continue }
+            for r in memo.reads {
+                let dst_rk1 = intern_bfs_obs_rank(obs_rank, span.prefix, r)
+                if dst_rk1 != 0u32 && dst_rk1 != src_rk1 {
+                    let d = (dst_rk1 - 1u32).to_u64()
+                    bits[d >> 6u64] = bits[d >> 6u64] | (1u64 << (d & 63u64))
+                }
+            }
+        }
+    }
+    bits
+}
+
+/// `(any_edge, reader_bits)` over `rows`, scanning slices in parallel above `CANON_ROW_PAR_MIN`.
+priv fn intern_bfs_reader_bits(
+    rows: [Row], obs_rank: [u32], span: TaskRankSpan, remap: [u32], m: u64, workers: u64,
+) -> (bool, Vec<u64>) {
+    let words = (m + 63u64) / 64u64
+    let n = rows.len()
+    let chunk = canonical_chunk(n, CANON_ROW_PAR_MIN, workers)
+    let merged: Vec<u64> = if chunk == 0u64 {
+        intern_bfs_reader_bits_slice(rows, obs_rank, span, remap, words, WorkSlice { lo: 0, hi: n })
+    } else {
+        let count = (n + chunk - 1u64) / chunk
+        let slices: Vec<WorkSlice> = [
+            WorkSlice { lo: p * chunk, hi: std.num.min(n, (p + 1u64) * chunk) } for p in 0..count
+        ]
+        let parts: Vec<Vec<u64>> = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+            std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<u64> {
+                intern_bfs_reader_bits_slice(rows, obs_rank, span, remap, words, s)
+            })
+        }
+        let acc: Vec<u64> = Vec.filled<u64>(words, 0u64)
+        for part in parts {
+            for wi in 0..words { acc[wi] = acc[wi] | part[wi] }
+        }
+        acc
+    }
+    let any_word = 0u64
+    for w in merged.view_of() { any_word = any_word | w }
+    (any_word != 0u64, move merged)
+}
+
+/// Enqueue `row`'s unvisited direct post-`base` task dependencies in ascending packed-key rank.
+/// `.Link` and `.Test` memos are skipped because they record whole-program transitive closures
+/// that would flatten the walk back into packed-key order.
+priv fn intern_bfs_push_deps(
+    obs_rank: [u32], prefix: u32, row: Row, mut st: TaskBfsState,
+) {
+    st.scratch.clear()
+    for memo in row.memos {
+        if memo.probe.product.phase is .Link | .Test { continue }
+        for r in memo.reads {
+            let rk1 = intern_bfs_obs_rank(obs_rank, prefix, r)
+            if rk1 == 0u32 { continue }
+            let rk = rk1 - 1u32
+            let idx = rk.to_u64()
+            if st.visited[idx] { continue }
+            st.visited[idx] = true
+            st.scratch.push(rk)
+        }
+    }
+    if st.scratch.len() > 1 { sort_u32_vec(mut st.scratch) }
+    for rk in st.scratch.view_of() { st.queue.push(rk) }
+}
+
+priv fn intern_bfs_drain(
+    obs_rank: [u32], prefix: u32, row_of_rank: [u32], rows: [Row], mut st: TaskBfsState,
+) {
+    while st.head < st.queue.len() {
+        let rk = st.queue[st.head].to_u64()
+        st.head += 1u64
+        let ri1 = row_of_rank[rk]
+        if ri1 == 0u32 { continue }
+        intern_bfs_push_deps(obs_rank, prefix, rows[(ri1 - 1u32).to_u64()], mut st)
+    }
+}
+
+/// Reorder the class-0 task permutation in `remap` (initially packed-key order `base+1..=base+m`)
+/// via deterministic BFS: pinned roots in `(prefix, base]`, then zero-reader roots in packed-key
+/// order (draining each cone before starting the next), then any remaining cycle members. Rows at
+/// or below `prefix` and memo-less rows are ignored so lazily faulted `std.proof` pages never
+/// affect the permutation.
+priv fn intern_cluster_tasks_bfs(
+    from_ord: [InternSubject], span: TaskRankSpan, tasks: [u64], rows: [Row],
+    workers: u64, mut remap: Vec<u32>,
+) {
+    let m = tasks.len()
+    let total = from_ord.len()
+    let skip = (span.base - span.prefix).to_u64()
+    let obs_rank = intern_obs_task_ranks(from_ord, span, remap.view_of(), workers)
+    let ov = obs_rank.view_of()
+    let (any_edge, reader_bits) =
+        intern_bfs_reader_bits(rows, ov, span, remap.view_of(), m, workers)
+    if !any_edge { return }
+    let by_rank: Vec<u32> = Vec.filled(m, 0u32)
+    for i in tasks {
+        let rk = (remap[i - skip] - span.base - 1u32).to_u64()
+        by_rank[rk] = i.to_u32()
+    }
+    let row_of_rank: Vec<u32> = Vec.filled(m, 0u32)
+    let pin_row: Vec<u32> = Vec.filled(skip, 0u32)
+    for ri in 0..rows.len() {
+        let ord = rows[ri].ordinal
+        if ord <= span.prefix || rows[ri].memos.len() == 0 { continue }
+        let slot = (ord - span.prefix - 1u32).to_u64()
+        if slot >= total { continue }
+        let ri1 = (ri + 1u64).to_u32()
+        if slot < skip {
+            pin_row[slot] = ri1
+        } else {
+            let mv = remap[slot - skip]
+            if mv > span.base { row_of_rank[(mv - span.base - 1u32).to_u64()] = ri1 }
+        }
+    }
+    let rv = row_of_rank.view_of()
+    let st = TaskBfsState {
+        visited: Vec.filled(m, false),
+        queue: Vec.with_capacity(m),
+        scratch: [],
+    }
+    for slot in 0..skip {
+        let ri1 = pin_row[slot]
+        if ri1 == 0u32 { continue }
+        intern_bfs_push_deps(ov, span.prefix, rows[(ri1 - 1u32).to_u64()], mut st)
+        intern_bfs_drain(ov, span.prefix, rv, rows, mut st)
+    }
+    for rk in 0..m {
+        let has_reader = (reader_bits[rk >> 6u64] & (1u64 << (rk & 63u64))) != 0u64
+        if has_reader || st.visited[rk] { continue }
+        st.visited[rk] = true
+        st.queue.push(rk.to_u32())
+        intern_bfs_drain(ov, span.prefix, rv, rows, mut st)
+    }
+    for rk in 0..m {
+        if st.visited[rk] { continue }
+        st.visited[rk] = true
+        st.queue.push(rk.to_u32())
+        intern_bfs_drain(ov, span.prefix, rv, rows, mut st)
+    }
+    for pos in 0..st.queue.len() {
+        let i = by_rank[st.queue[pos].to_u64()].to_u64()
+        remap[i - skip] = span.base + (pos + 1u64).to_u32()
+    }
+}
+
 /// Fewest subjects worth forking for in `intern_sort_run` and `intern_hashes`.
 priv const INTERN_PAR_MIN: u64 = 1024
 
@@ -122,10 +365,12 @@ priv const INTERN_SAMPLES: u64 = 64
 /// (zero-padded on the right), and where all `len` of them sit in its chunk's buffer. `k` indexes
 /// `at`, so it names the chunk (`k / chunk`) and the subject, and breaks ties in serial order.
 @derive(Copy)
-priv struct InternKeyRow { p0: u64, p1: u64, off: u64, k: u32, len: u32 }
+priv struct InternKeyRow {
+    priv p0: u64, priv p1: u64, priv off: u64, priv k: u32, priv len: u32
+}
 
 /// One pool chunk's packed keys, back to back in a single buffer, and a row for each.
-priv struct InternKeyPart { buf: Vec<u8>, rows: Vec<InternKeyRow> }
+priv struct InternKeyPart { priv buf: Vec<u8>, priv rows: Vec<InternKeyRow> }
 
 /// Number `subjects[at[k]]` for every `k` from `next + 1` up in the packed order of their bytes
 /// (`std.bytes.cmp`, ties in `at` order) into `remap[at[k] - skip]`, and return the last number
@@ -149,18 +394,18 @@ priv fn intern_sort_run(subjects: Vec<InternSubject>, at: [u64], skip: u64, work
     }
     let parts = (m + chunk - 1u64) / chunk
     let slices: Vec<WorkSlice> = [WorkSlice { lo: p * chunk, hi: std.num.min(m, (p + 1u64) * chunk) } for p in 0..parts]
-    let packs: Vec<InternKeyPart> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let packs: Vec<InternKeyPart> = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> InternKeyPart { intern_pack_part(subjects, at, s.lo, s.hi) })
     }
     let pv = packs.view_of()
     let bounds = intern_bounds(pv, chunk)
     let bv = bounds.view_of()
     let ids: Vec<u64> = [p for p in 0..parts]
-    let cuts: Vec<Vec<Vec<InternKeyRow>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let cuts: Vec<Vec<Vec<InternKeyRow>>> = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_map(ids.view_of(), |p: u64| -> Vec<Vec<InternKeyRow>> { intern_cut_part(pv, chunk, bv, p) })
     }
     let cv = cuts.view_of()
-    let buckets: Vec<Vec<InternKeyRow>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let buckets: Vec<Vec<InternKeyRow>> = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_map(ids.view_of(), |b: u64| -> Vec<InternKeyRow> { intern_bucket(pv, chunk, cv, b) })
     }
     for bucket in buckets {
@@ -281,7 +526,7 @@ priv fn intern_remap_observations(mut subjects: Vec<InternSubject>, skip: u64, o
         for i in observations { all[i] = remap_subject(all[i], base, map) }
         return
     }
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_for_chunks_mut<InternSubject>(mut all, chunk, |c: u64, mut part: [InternSubject]| -> () {
             let lo = c * chunk
             if lo + part.len() > skip {
@@ -303,7 +548,7 @@ priv fn intern_gather(src: [InternSubject], skip: u64, slot_of: [u64], workers: 
     }
     let out: Vec<InternSubject> = Vec.filled(len, src[0])
     let all: [InternSubject] = out.view_of_mut()
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_for_chunks_mut<InternSubject>(mut all, chunk, |c: u64, mut part: [InternSubject]| -> () {
             let lo = c * chunk
             for j in 0..part.len() {
@@ -321,7 +566,7 @@ priv fn intern_hashes(subjects: Vec<InternSubject>, workers: u64) -> Vec<u64> {
     if chunk == 0 { return [std.Hash.hash(s) for s in subjects] }
     let hashes: Vec<u64> = Vec.filled(subjects.len(), 0u64)
     let all: [u64] = hashes.view_of_mut()
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_for_chunks_mut<u64>(mut all, chunk, |c: u64, mut part: [u64]| -> () {
             let lo = c * chunk
             for j in 0..part.len() { part[j] = std.Hash.hash(subjects[lo + j]) }
@@ -450,7 +695,7 @@ priv fn intern_page_slice_into(src: InternPageSrc, lo: u64, slice: WorkSlice, mu
 priv fn intern_page_batch(src: InternPageSrc, lo: u64, hi: u64, mut workers: Vec<InternWorker>) -> u64 {
     let n = hi - lo
     let slices: Vec<WorkSlice> = if n < COMPRESS_PARALLEL_MIN { [WorkSlice { lo: 0, hi: n }] }
-        else { provide { std.tasks.Tasks = std.tasks.PoolTasks } { work_slices(n, std.tasks.Tasks.width()) } }
+        else { provide { std.tasks.Tasks = std.tasks.Tasks.Live } { work_slices(n, std.tasks.Tasks.width()) } }
     let active = slices.len()
     if workers.len() < active { workers.reserve(active - workers.len()) }
     while workers.len() < active { workers.push(InternWorker.new()) }
@@ -460,7 +705,7 @@ priv fn intern_page_batch(src: InternPageSrc, lo: u64, hi: u64, mut workers: Vec
     }
     let cuts: [WorkSlice] = slices.view_of()
     let all: [InternWorker] = workers.view_of_mut()
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_for_chunks_mut<InternWorker>(mut all[0..active], 1, |ci: u64, mut part: [InternWorker]| -> () {
             intern_page_slice_into(src, lo, cuts[ci], mut part[0])
         })
@@ -587,10 +832,10 @@ pub fn OrdinalInterner.staged(
     let hashes: [u64] = ix.hashes.view_of()
     let obs_unindexed = ix.obs_unindexed
     let slices: Vec<WorkSlice> = if count.to_u64() < INTERN_PAR_MIN { [WorkSlice { lo: 0, hi: count.to_u64() }] }
-        else { provide { std.tasks.Tasks = std.tasks.PoolTasks } { work_slices(count.to_u64(), std.tasks.Tasks.width()) } }
+        else { provide { std.tasks.Tasks = std.tasks.Tasks.Live } { work_slices(count.to_u64(), std.tasks.Tasks.width()) } }
     let scans: Vec<InternStageScan> = if slices.len() == 1 { [intern_stage_scan(subjects, hashes, obs_unindexed, flushed, width, slices[0])] }
         else {
-            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                 std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> InternStageScan { intern_stage_scan(subjects, hashes, obs_unindexed, flushed, width, s) })
             }
         }

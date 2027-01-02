@@ -16,9 +16,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Converts a non-premultiplied 8-bit sRGB color into a UIColor.
 UIColor *BloodColorFromRgba8(BloodIosRgba8 color);
 
-/// Applies UIGlassEffect (iOS 26+ SDK and runtime, when Reduce Transparency is
-/// off) or a blur/opaque fallback. Never sets `alpha < 1.0` or `layer.mask` on
-/// `view`.
+/// Applies UIGlassEffect (iOS 26+ SDK and runtime, when Reduce Transparency and
+/// Increase Contrast are off) or a blur/opaque fallback. Never sets
+/// `alpha < 1.0` or `layer.mask` on `view`.
 void BloodApplyGlassEffect(UIVisualEffectView *view,
                            uint8_t style,
                            uint8_t appearance,

@@ -6,14 +6,25 @@ namespace blood.drive;
 priv struct K2StdArchiveSpec {
     purpose: blood.drive_core.EmitPurpose
     opt: blood.drive_core.OptLevel
+    rt_mode: compiler.RtMode = compiler.RtMode.Program
 }
 
-priv const K2_STD_ARCHIVE_SPECS: [K2StdArchiveSpec; 5] = [
+priv struct ResolvedStdArchive {
+    spec: K2StdArchiveSpec
+    cc: blood.emit.CcIdentity
+    opt_spec: blood.emit.BackingObjSpec
+    clang_range: compiler.RangeAttr
+    key: blood.Hash
+}
+
+priv const K2_STD_ARCHIVE_SPECS: [K2StdArchiveSpec; 7] = [
     K2StdArchiveSpec { purpose: blood.drive_core.EmitPurpose.Release, opt: blood.drive_core.OptLevel.O1 },
     K2StdArchiveSpec { purpose: blood.drive_core.EmitPurpose.Release, opt: blood.drive_core.OptLevel.O2 },
     K2StdArchiveSpec { purpose: blood.drive_core.EmitPurpose.Release, opt: blood.drive_core.OptLevel.O3 },
     K2StdArchiveSpec { purpose: blood.drive_core.EmitPurpose.Dev, opt: blood.drive_core.OptLevel.O0 },
     K2StdArchiveSpec { purpose: blood.drive_core.EmitPurpose.Test, opt: blood.drive_core.OptLevel.O0 },
+    K2StdArchiveSpec { purpose: blood.drive_core.EmitPurpose.Release, opt: blood.drive_core.OptLevel.O3, rt_mode: compiler.RtMode.Library },
+    K2StdArchiveSpec { purpose: blood.drive_core.EmitPurpose.Dev, opt: blood.drive_core.OptLevel.O0, rt_mode: compiler.RtMode.Library },
 ]
 
 priv fn k2_std_stage_archive_entry(
@@ -40,8 +51,9 @@ priv fn k2_std_stage_archive_entry(
     std.os.DirFd.sync(target_fd)?
 }
 
-/// Build the sealed `std` static archives (`Release` `-O1`/`-O2`/`-O3` and `Dev`/`Test` `-O0`,
-/// deduplicated by `std_archive_key` when keys match, `lto = Off`, `pgo = Off`) against
+/// Build the sealed `std` static archives (`Program`: `Release` `-O1`/`-O2`/`-O3` and `Dev`/`Test`
+/// `-O0`; `Library`: `Release` `-O3` and `Dev` `-O0`, deduplicated by `std_archive_key` when keys
+/// match, `lto = Off`, `pgo = Off`) against
 /// the pinned genesis in `bundle_fd`, copy each strictly into `bundle_fd/std-archive/<target>/<key>/`
 /// via `O_NOFOLLOW | O_CREAT | O_EXCL`, and verify the staged copy before sealing.
 /// Returns `K2StdCloseReuse.Minimal` on minimal synthetic `std/` fixtures lacking the full
@@ -70,12 +82,10 @@ priv fn k2_std_archive_at_fd(
         blood.drive_core.TargetInvalid.Unrecognized { text } => return .Err(blood.drive_core.unrecognized_target_message(text))
     }
     let cc_path = blood.drive_core.cc_program_for(parsed_target)
-    let .Some((slots_lo, slots_hi, rows_lo, rows_hi)) = std_sources_spans(sources_raw.view_of()) else {
+    let .Some(deferred_sources) = std_sources_from_bytes(move sources_raw) else {
         return .Err("invalid std.sources framing")
     }
-    let src_overlay = StdOverlay {
-        deferred_sources: StdSourcesRaw { raw: move sources_raw, slots_lo, slots_hi, rows_lo, rows_hi },
-    }
+    let src_overlay = StdOverlay { deferred_sources: move deferred_sources }
     let src_memo = Map.new<blood_core.DefName, Option<compiler.UnitSource>>()
     let trap_sources = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(closed.unit_names.len())
     for pair in closed.unit_names {
@@ -97,18 +107,23 @@ priv fn k2_std_archive_at_fd(
 
     let seen_keys = Set.new<blood.Hash>()
     let built_entries: Vec<blood.emit.BuiltStdArchive> = Vec.with_capacity(K2_STD_ARCHIVE_SPECS.len())
-    let release_specs: Vec<K2StdArchiveSpec> = []
-    let dev_test_specs: Vec<K2StdArchiveSpec> = []
+    let prog_rel: Vec<K2StdArchiveSpec> = []
+    let prog_dev: Vec<K2StdArchiveSpec> = []
+    let lib_rel: Vec<K2StdArchiveSpec> = []
+    let lib_dev: Vec<K2StdArchiveSpec> = []
     for entry in K2_STD_ARCHIVE_SPECS {
-        if blood.emit.std_archive_is_release(entry.purpose) {
-            release_specs.push(entry)
+        let is_rel = blood.emit.std_archive_is_release(entry.purpose)
+        if entry.rt_mode is .Library {
+            if is_rel { lib_rel.push(entry) } else { lib_dev.push(entry) }
         } else {
-            dev_test_specs.push(entry)
+            if is_rel { prog_rel.push(entry) } else { prog_dev.push(entry) }
         }
     }
     let groups: Vec<Vec<K2StdArchiveSpec>> = []
-    if !release_specs.is_empty() { groups.push(move release_specs) }
-    if !dev_test_specs.is_empty() { groups.push(move dev_test_specs) }
+    if !prog_rel.is_empty() { groups.push(move prog_rel) }
+    if !prog_dev.is_empty() { groups.push(move prog_dev) }
+    if !lib_rel.is_empty() { groups.push(move lib_rel) }
+    if !lib_dev.is_empty() { groups.push(move lib_dev) }
     let held_bundle: Option<blood.query.ClosedBundle> = .Some(move closed.bundle)
     let group_count = groups.len()
     let group_idx: u64 = 0u64
@@ -116,11 +131,42 @@ priv fn k2_std_archive_at_fd(
     for group in move groups {
         let is_last = group_idx + 1u64 == group_count
         group_idx += 1u64
-        let prep_spec = group[0]
-        let (prep_cc, _) = try {
-            blood.emit.std_archive_resolve_cc(cc_path, triple, prep_spec.purpose, prep_spec.opt)?
-        } catch {
-            e => return .Err("resolve compiler: ${k2_emit_fault_label(e)}")
+        // Resolve and deduplicate by std_archive_key before calling cc_range_attr or cloning
+        // held_bundle, so a skipped duplicate (e.g. Test O0 sharing Dev O0's key) never loads
+        // an unused libLLVM.
+        let group_seen = Set.new<blood.Hash>()
+        let resolved: Vec<ResolvedStdArchive> = []
+        for entry in group {
+            let (entry_cc, opt_spec, entry_clang_range) = try {
+                blood.emit.std_archive_resolve_cc(cc_path, triple, entry.purpose, entry.opt, entry.rt_mode)?
+            } catch {
+                e => return .Err("resolve compiler: ${k2_emit_fault_label(e)}")
+            }
+            if !blood.emit.std_archive_target_ok(opt_spec.target) {
+                return .Err("unsafe host target '${opt_spec.target}'")
+            }
+            let key = blood.emit.std_archive_key(lib.key, emitter, opt_spec, entry.rt_mode)
+            if seen_keys.contains(key) || !group_seen.insert(key) { continue }
+            resolved.push(ResolvedStdArchive {
+                spec: entry,
+                cc: move entry_cc,
+                opt_spec: move opt_spec,
+                clang_range: entry_clang_range,
+                key,
+            })
+        }
+        if resolved.is_empty() { continue }
+        let group_range = compiler.RangeAttr.On
+        for item in resolved {
+            let entry_range = try {
+                blood.emit.cc_range_attr(item.cc, item.clang_range)?
+            } catch {
+                e => return .Err("resolve compiler: ${k2_emit_fault_label(e)}")
+            }
+            if entry_range is .Off {
+                group_range = .Off
+                break
+            }
         }
         let group_prog = if is_last {
             held_bundle.take() ?? return .Err("missing closed std bundle")
@@ -132,21 +178,15 @@ priv fn k2_std_archive_at_fd(
             }
         }
         let prepared = try {
-            blood.emit.prepare_std_archive_ir(move group_prog, prep_spec.purpose, prep_cc, emitter, trap_sources, closed.nominal_labels, workers)?
+            blood.emit.prepare_std_archive_ir(move group_prog, resolved[0].spec.purpose, resolved[0].cc, emitter, trap_sources, closed.nominal_labels, workers, group_range, resolved[0].spec.rt_mode)?
         } catch {
             e => return .Err("prepare IR failed: ${k2_emit_fault_label(e)}")
         }
         if prepared.units.len() == 0u64 || prepared.modules.len() == 0u64 { continue }
-        for entry in group {
-            let (_, opt_spec) = try {
-                blood.emit.std_archive_resolve_cc(cc_path, triple, entry.purpose, entry.opt)?
-            } catch {
-                e => return .Err("resolve compiler: ${k2_emit_fault_label(e)}")
-            }
-            if !blood.emit.std_archive_target_ok(opt_spec.target) {
-                return .Err("unsafe host target '${opt_spec.target}'")
-            }
-            let key = blood.emit.std_archive_key(lib.key, emitter, opt_spec)
+        for item in move resolved {
+            let entry = item.spec
+            let opt_spec = move item.opt_spec
+            let key = item.key
             if !seen_keys.insert(key) { continue }
             let key_hex = key.hex()
             if !k2_std_is_single_leaf(key_hex) {
@@ -158,7 +198,12 @@ priv fn k2_std_archive_at_fd(
             } catch {
                 e => return .Err("build failed: ${k2_emit_fault_label(e)}")
             }
-            if built.index.key != key || built.index.row_key != lib.key || built.index.target != opt_spec.target {
+            let want_rt = blood.emit.std_archive_rt_mode_tag(entry.rt_mode)
+            if built.index.key != key
+                || built.index.row_key != lib.key
+                || built.index.target != opt_spec.target
+                || built.index.rt_mode != want_rt
+            {
                 return .Err("built archive index mismatch for key '$key_hex'")
             }
             let aname = built.index.archive_name
@@ -206,6 +251,7 @@ priv fn k2_std_archive_at_fd(
         if verified.index.key != built.index.key
             || verified.index.row_key != lib.key
             || verified.index.target != built.index.target
+            || verified.index.rt_mode != built.index.rt_mode
             || verified.index.archive_name != built.index.archive_name
             || verified.index.archive_digest != built.index.archive_digest
         {

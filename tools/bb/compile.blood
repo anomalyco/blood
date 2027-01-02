@@ -15,6 +15,11 @@ priv fn to_opt_options(c: Config) -> backend.opt.Options {
     if c.passes_csv.len() > 0 {
         o.pass_list = Option<Vec<str>>.Some(std.text.split(c.passes_csv, ","))
     }
+    if c.target == .Nvptx64 {
+        o.set_pass(.Vectorize, false)
+        o.set_pass(.Slp, false)
+        o.allow_custom_cc = false
+    }
     o.collect_stats = want_stats(c)
     o
 }
@@ -45,6 +50,7 @@ priv fn to_import_options_raw(c: Config) -> backend.ll.ImportOptions {
     imp.trust_nowrap = !c.no_trust_nowrap
     imp.math_no_errno = c.math_no_errno
     imp.use_tbaa = !c.no_tbaa
+    imp.hash_key = c.hash_key
     imp
 }
 
@@ -69,6 +75,12 @@ priv fn to_driver_options(c: Config) -> backend.driver.Options {
         target: c.target,
         spec: build_target(c),
         opt: move o,
+        ptx: backend.ptx.Options {
+            sm: c.gpu_arch.clone(),
+            ptx_version: c.ptx_version.clone(),
+            emit_debug_line: c.debug_line,
+            ftz_f32: false,
+        },
         verify_in: c.verify.input,
         strip_tbaa: c.no_tbaa,
     }
@@ -96,6 +108,12 @@ priv fn detect_input_kind(path: str, raw: [u8]) -> InputKind {
         .Ll
     } else {
         .Text
+    }
+}
+
+priv fn import_hash_key() -> std.crypto.SipKey needs { std.sys.Random } fails { Error } {
+    std.crypto.SipKey.random() catch {
+        std.os.Errno { .. } => fail Error { msg: "cannot read OS randomness for hash key", code: 1 }
     }
 }
 
@@ -435,11 +453,14 @@ priv fn prepare_serial_pgo(mut m: backend.ir.Module, c: Config, mut acc: PhaseAc
     stage
 }
 
-priv fn load_module(path: str, c: Config) -> backend.ir.Module needs { std.sys.Fs } fails { Error } {
+priv fn load_module(path: str, c: Config) -> backend.ir.Module
+    needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let raw = read_bytes(path)?
     let kind = detect_input_kind(path, raw.view_of())
     let dopts = to_driver_options(c)
-    load_module_bytes(path, move raw, kind, dopts, to_import_options_raw(c))?
+    let imp = to_import_options_raw(c)
+    if kind == .Ll && imp.hash_key is .None { imp.hash_key = .Some(import_hash_key()?) }
+    load_module_bytes(path, move raw, kind, dopts, imp)?
 }
 
 priv fn load_prepared_bytes(path: str, move raw: Vec<u8>, kind: InputKind, dopts: backend.driver.Options, imp: backend.ll.ImportOptions) -> backend.ir.Module fails { Error } {
@@ -448,9 +469,12 @@ priv fn load_prepared_bytes(path: str, move raw: Vec<u8>, kind: InputKind, dopts
     m
 }
 
-priv fn load_prepared_file(path: str, dopts: backend.driver.Options, imp: backend.ll.ImportOptions) -> backend.ir.Module needs { std.sys.Fs } fails { Error } {
+priv fn load_prepared_seeded(
+    path: str, dopts: backend.driver.Options, mut imp: backend.ll.ImportOptions,
+) -> backend.ir.Module needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let raw = read_bytes(path)?
     let kind = detect_input_kind(path, raw.view_of())
+    if kind == .Ll && imp.hash_key is .None { imp.hash_key = .Some(import_hash_key()?) }
     load_prepared_bytes(path, move raw, kind, dopts, imp)?
 }
 
@@ -529,57 +553,127 @@ priv fn cache_enabled(c: Config) -> bool {
     c.cache_dir.len() > 0 && !c.verify.each && !c.verify.gates && !pgo_active(c)
 }
 
+priv const CACHE_MAGIC: [u8; 4] = [0x42, 0x42, 0x43, 0x33]
+priv const CACHE_FRAME_VERSION: u32 = 3
+priv const CACHE_DIR_VERSION: str = "v3"
+priv const CACHE_FILE_MODE: u32 = 0o600
+priv const CACHE_FILE_FORBIDDEN_MODE: u16 = 0o077
+priv const MAX_CACHE_ENTRY_BYTES: u64 = 268_435_456 // 256 MiB
+
 @derive(Copy, Eq)
 priv enum CacheKind {
     Object,
     Fragment,
 }
 
+priv struct CacheSlot {
+    bucket: str,
+    path: str,
+}
+
 priv fn cache_entry_paths(cache_dir: str, kind: CacheKind, key: str, ext: str) -> (str, str) {
     let prefix = dup_slice(key, 0, 2)
-    let v2_dir = join_path(cache_dir, "v2")
+    let v3_dir = join_path(cache_dir, CACHE_DIR_VERSION)
     let bucket = match kind {
-        .Object => join_path(v2_dir, prefix),
-        .Fragment => join_path(join_path(v2_dir, "frag"), prefix),
+        .Object => join_path(v3_dir, prefix),
+        .Fragment => join_path(join_path(v3_dir, "frag"), prefix),
     }
     let path = join_path(bucket, "$key.$ext")
     (bucket, path)
 }
 
-priv fn cache_lookup(cache_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
-    try {
-        let data = std.sys.Fs.read(cache_path)?
-        Option<Vec<u8>>.Some(move data)
-    } catch {
-        std.sys.IoError { kind, path: p } => {
-            if kind == .NotFound {
-                Option<Vec<u8>>.None
-            } else {
-                fail Error { msg: "cannot read cache entry $p: ${kind.message()}", code: 1 }
+priv fn cache_slot(cache_dir: str, kind: CacheKind, key: str, ext: str) -> CacheSlot {
+    let (bucket, path) = cache_entry_paths(cache_dir, kind, key, ext)
+    CacheSlot { bucket, path }
+}
+
+priv fn cache_decode_frame(raw: [u8], cache_path: str) -> Vec<u8> fails { Error } {
+    match try backend.ir.FrameReader.open(raw, CACHE_MAGIC, CACHE_FRAME_VERSION, 0, "cache entry") {
+        .Ok(_) => {}
+        .Err(e) => fail Error { msg: "invalid cache entry $cache_path: ${e.msg}", code: 1 },
+    }
+    let payload_len = raw.len() - backend.ir.FRAME_HEADER_LEN
+    let out = Vec.with_capacity<u8>(payload_len)
+    if payload_len > 0 {
+        out.push_bytes(raw[backend.ir.FRAME_HEADER_LEN..raw.len()])
+    }
+    out
+}
+
+priv fn cache_lookup(slot: CacheSlot) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let op = std.path.OsPath.from_str(slot.path)
+    let fd = match try std.sys.Fs.open_os(op, .ReadNonBlockNoFollow) {
+        .Ok(f) => f,
+        .Err(e) => {
+            if e.kind == .NotFound {
+                return Option<Vec<u8>>.None
+            }
+            fail Error { msg: "cannot open cache entry ${slot.path}: ${e.kind.message()}", code: 1 }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s,
+        .Err(e) => fail Error { msg: "cannot stat cache entry ${slot.path}: ${e.kind.message()}", code: 1 },
+    }
+    if st.kind != .File {
+        fail Error { msg: "cache entry ${slot.path} is not a regular file", code: 1 }
+    }
+    if !(std.os.target() is .Windows) && st.mode != 0 && (st.mode & CACHE_FILE_FORBIDDEN_MODE) != 0 {
+        fail Error { msg: "cache entry ${slot.path} has overly permissive mode", code: 1 }
+    }
+    if st.len > MAX_CACHE_ENTRY_BYTES {
+        fail Error { msg: "cache entry ${slot.path} exceeds maximum size ($MAX_CACHE_ENTRY_BYTES bytes)", code: 1 }
+    }
+    let raw = match try std.sys.Fs.read_regular_bounded_fd(fd, MAX_CACHE_ENTRY_BYTES) {
+        .Ok(b) => b,
+        .Err(e) => fail Error { msg: "cannot read cache entry ${slot.path}: ${e.kind.message()}", code: 1 },
+    }
+    let payload = cache_decode_frame(raw.view_of(), slot.path)?
+    Option<Vec<u8>>.Some(move payload)
+}
+
+priv fn cache_write_atomic_private(cache_path: str, framed: [u8]) needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.stat_os(std.path.OsPath.from_str(cache_path)) {
+        .Ok(st) => {
+            if st.kind != .File {
+                fail Error { msg: "cache entry $cache_path is not a regular file", code: 1 }
+            }
+        }
+        .Err(e) => {
+            if e.kind != .NotFound {
+                fail Error { msg: "cannot stat cache entry $cache_path: ${e.kind.message()}", code: 1 }
             }
         }
     }
+    let wr = try std.sys.Fs.write_atomic(cache_path, framed, file_mode: .Some(CACHE_FILE_MODE))
+    if wr is .Err(e) {
+        fail Error { msg: "cannot write cache entry $cache_path: ${e.kind.message()}", code: 1 }
+    }
 }
 
-priv fn cache_store(bucket_dir: str, cache_path: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
+priv fn cache_store(slot: CacheSlot, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    if data.len() > MAX_CACHE_ENTRY_BYTES - backend.ir.FRAME_HEADER_LEN {
+        return
+    }
     try {
-        std.sys.Fs.make_dir_all(bucket_dir)?
+        std.sys.Fs.make_dir_all(slot.bucket)?
     } catch {
         std.sys.IoError { kind, path: p } => {
             // Tolerate concurrent directory creation across parallel workers;
-            // if a non-directory stands at bucket_dir, write_atomic fails loudly.
+            // if a non-directory stands at slot.bucket, the atomic write fails loudly.
             if kind != .Exists {
                 fail Error { msg: "cannot create cache directory $p: ${kind.message()}", code: 1 }
             }
         }
     }
-    try {
-        std.sys.Fs.write_atomic(cache_path, data)?
-    } catch {
-        std.sys.IoError { kind, path: p } => {
-            fail Error { msg: "cannot write cache entry $p: ${kind.message()}", code: 1 }
-        }
+    let w = backend.ir.FrameWriter.begin(CACHE_MAGIC, CACHE_FRAME_VERSION, 0, data.len())
+    w.push_raw(data)
+    let framed = match try w.finish() {
+        .Ok(b) => b,
+        .Err(e) => fail Error { msg: "cannot encode cache entry ${slot.path}: ${e.msg}", code: 1 },
     }
+    cache_write_atomic_private(slot.path, framed.view_of())?
 }
 
 priv fn print_opt_stats(os: backend.opt.Stats) needs { std.sys.Stdio } {
@@ -762,32 +856,6 @@ priv fn phase_times_add(mut acc: PhaseAcc, pt: PhaseTimes) {
     acc.legalize_ns += pt.legalize_ns
     acc.codegen_ns += pt.codegen_ns
     acc.write_ns += pt.write_ns
-}
-
-priv fn add_pass_stat(mut passes: Vec<backend.opt.PassStat>, sp: backend.opt.PassStat) {
-    for j in 0..passes.len() {
-        if passes[j].pass == sp.pass {
-            let dp = passes[j]
-            dp.runs += sp.runs
-            dp.changed += sp.changed
-            dp.skipped += sp.skipped
-            passes[j] = dp
-            return
-        }
-    }
-    passes.push(sp)
-}
-
-priv fn merge_opt_stats(mut dst: backend.opt.Stats, src: backend.opt.Stats) {
-    dst.insts_before += src.insts_before
-    dst.insts_after += src.insts_after
-    for i in 0..src.passes.len() { add_pass_stat(mut dst.passes, src.passes[i]) }
-}
-
-// Merge a sequential stage on the same module: keep initial insts_before, advance insts_after.
-priv fn merge_opt_stage(mut dst: backend.opt.Stats, src: backend.opt.Stats) {
-    dst.insts_after = src.insts_after
-    for i in 0..src.passes.len() { add_pass_stat(mut dst.passes, src.passes[i]) }
 }
 
 priv fn merge_compile_stats(mut dst: backend.codegen.CompileStats, src: backend.codegen.CompileStats) {
@@ -1209,60 +1277,49 @@ priv fn dir_is_case_insensitive(flavor: std.path.PathFlavor, parent: str, parent
     false
 }
 
-/// Canonicalize `path` by following leaf symlinks, resolving the longest
-/// existing ancestor directory, and re-joining remaining normalized components.
+priv fn resolve_path_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Canonicalize `path` by resolving symlinks before collapsing `.` or `..`,
+/// keeping missing, non-symlink, or unreadable segments literal and folding
+/// remaining `.` and `..` components lexically.
 priv fn canonical_output_path(cwd: str, path: str) -> str needs { std.sys.Fs } {
     let flavor = std.path.host_flavor()
-    let cur = path_key_in(flavor, cwd, path)
-    let hops: u64 = 0
-    while hops < 40 {
+    let cur = std.path.anchor_in(flavor, cwd, std.path.trim_dir_in(flavor, path))
+    if cur.len() == 0 { cur = "." }
+    if resolve_path_opt(cur) is .Some(r) {
+        return path_key_in(flavor, cwd, r)
+    }
+    let base = if std.sys.resolve_needs_cwd_in(flavor, cur) {
+        if resolve_path_opt(".") is .Some(rcwd) { rcwd } else { "" }
+    } else {
+        ""
+    }
+    let w = std.path.resolve_start_in(flavor, base, cur)
+    let follow = true
+    loop {
+        let .Some(cand) = std.path.resolve_next(mut w) else { break }
+        if !follow { continue }
         let link: Option<str> = try {
-            .Some(std.sys.Fs.read_link(cur)?)
+            .Some(std.sys.Fs.read_link(cand)?)
         } catch {
             std.sys.IoError { .. } => .None
         }
-        let .Some(target) = link else { break }
-        cur = if std.path.is_abs_in(flavor, target) {
-            path_key_in(flavor, "", target)
-        } else if parent_of(cur) is .Some(dir) {
-            path_key_in(flavor, "", std.path.join_in(flavor, dir, target))
-        } else {
-            path_key_in(flavor, cwd, target)
-        }
-        hops += 1
-    }
-    let fallback = cur.clone()
-    let tail: Vec<str> = Vec.new()
-    while cur.len() > 0 {
-        if stat_follow_opt(cur) is .Some(_) {
-            let resolved: Option<str> = try {
-                .Some(std.sys.Fs.resolve(cur)?)
-            } catch {
-                std.sys.IoError { .. } => .None
-            }
-            if resolved is .Some(r) {
-                let out = path_key_in(flavor, cwd, r)
-                let k = tail.len()
-                while k > 0 {
-                    k -= 1
-                    out = std.path.join_in(flavor, out, tail[k].clone())
-                }
-                return path_key_in(flavor, cwd, out)
-            }
-            break
-        }
-        if cur == "." { break }
-        let leaf = std.path.file_name_in(flavor, cur) ?? ""
-        if leaf.len() == 0 || leaf == "." || leaf == ".." { break }
-        tail.push(leaf)
-        if parent_of(cur) is .Some(p) {
-            if p == cur { break }
-            cur = p
-        } else {
-            cur = "."
+        let .Some(target) = link else { continue }
+        if target.len() == 0 { continue }
+        follow = try {
+            std.path.resolve_link(mut w, target, cur)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
         }
     }
-    fallback
+    path_key_in(flavor, cwd, std.path.resolve_finish(w))
 }
 
 priv fn output_path_in(flavor: std.path.PathFlavor, cwd: str, raw: str) -> OutputPath {
@@ -1702,7 +1759,7 @@ priv fn run_serial_opt_resume(
             let es = move early
             let pst = run_thin_post_early_opt(mut m, mut es, has_dfa, attr_state, o, spec, 1, mut prof)?
             let total = move est
-            merge_opt_stage(mut total, pst)
+            total.merge_stage(pst)
             total
         }
     }
@@ -1765,6 +1822,35 @@ priv fn legalize_and_emit_timed(
     pair
 }
 
+priv fn legalize_and_emit_target_timed(
+    mut m: backend.ir.Module,
+    options: backend.driver.Options,
+    mode: TimingMode,
+    origin_ns: u64,
+    tid: u64,
+    mut pt: PhaseTimes,
+    mut events: Vec<TraceEvent>,
+) -> (Vec<u8>, backend.codegen.CompileStats) needs { std.sys.Clock } fails { Error } {
+    if options.target != .Nvptx64 {
+        return legalize_and_emit_timed(mut m, options.spec, mode, origin_ns, tid, mut pt, mut events)?
+    }
+    let timed = mode != .Off
+    let t_cg0: u64 = if timed { std.sys.Clock.now() } else { 0 }
+    let eres = try backend.driver.legalize_and_emit_target(mut m, options)
+    let pair = match eres {
+        .Ok(p) => p,
+        .Err(e) => fail Error { msg: "codegen failed: ${e.message()}", code: 1 },
+    }
+    if timed {
+        let t_cg1 = std.sys.Clock.now()
+        pt.codegen_ns += phase_elapsed(t_cg0, t_cg1)
+        if mode == .Trace {
+            push_trace_event(mut events, origin_ns, "codegen", "phase", t_cg0, t_cg1, tid)
+        }
+    }
+    pair
+}
+
 @derive(Copy, Eq)
 priv enum SerialOptMode {
     Plain,
@@ -1807,14 +1893,18 @@ priv fn finish_prepared_serial(
     let origin = acc.trace_origin_ns
     let emit_spec = dopts.spec
     emit_spec.precompacted = mode == .Plain && is_pre_early && ostats.precompacted
-    let (ebytes, cstats) = legalize_and_emit_timed(mut m, emit_spec, tmode, origin, 1, mut pt, mut acc.trace_events)?
+    let (ebytes, cstats) = if dopts.target == .Nvptx64 {
+        legalize_and_emit_target_timed(mut m, dopts, tmode, origin, 1, mut pt, mut acc.trace_events)?
+    } else {
+        legalize_and_emit_timed(mut m, emit_spec, tmode, origin, 1, mut pt, mut acc.trace_events)?
+    }
     phase_times_add(mut acc, pt)
     if c.report.stats {
         print_opt_stats(ostats)
         print_compile_stats(cstats)
     }
     if c.report.stats_json.len() > 0 {
-        merge_opt_stats(mut acc.opt_stats, ostats)
+        acc.opt_stats.merge(ostats)
         merge_compile_stats(mut acc.codegen_stats, cstats)
     }
     ebytes
@@ -1832,17 +1922,31 @@ priv fn finish_write_timed(mut acc: PhaseAcc, timed: bool, t0: u64) needs { std.
     record_phase_span(mut acc, "write", t0, t1, 1)
 }
 
-priv fn write_object_timed(out_path: str, data: [u8], cache_bucket: str, cache_path: str, timed: bool, mut acc: PhaseAcc) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+@derive(Copy, Eq)
+priv enum OutWrite {
+    Direct,
+    Atomic,
+}
+
+priv fn write_object_timed(out_path: str, data: [u8], cache: Option<CacheSlot>, timed: bool, mut acc: PhaseAcc, mode: OutWrite = .Atomic) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     ensure_parent(out_path)?
     let t0: u64 = if timed { std.sys.Clock.now() } else { 0 }
-    write_bytes(out_path, data)?
-    if cache_path.len() > 0 {
-        cache_store(cache_bucket, cache_path, data)?
+    if mode == .Atomic {
+        write_bytes_atomic(out_path, data)?
+    } else {
+        write_bytes(out_path, data)?
+    }
+    if cache is .Some(slot) {
+        cache_store(slot, data)?
     }
     finish_write_timed(mut acc, timed, t0)
 }
 
-priv fn compile_one(src_path: str, out_path: str, c: Config, mut acc: PhaseAcc) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { Error } {
+priv fn compile_one(
+    src_path: str, out_path: str, c: Config, mut acc: PhaseAcc, mode: OutWrite = .Atomic,
+) needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads, std.sys.Random,
+} fails { Error } {
     let timed = timing_mode(c) != .Off
     let t_import0: u64 = if timed { std.sys.Clock.now() } else { 0 }
     let raw = read_bytes(src_path)?
@@ -1851,27 +1955,26 @@ priv fn compile_one(src_path: str, out_path: str, c: Config, mut acc: PhaseAcc) 
     let imp = to_object_import_options(c)
     let pgo_on = pgo_active(c)
     let use_cache = cache_enabled(c)
-    let cache_bucket: str = ""
-    let cache_path: str = ""
+    let cache_opt: Option<CacheSlot> = .None
     if use_cache {
         let exe_digest = ensure_exe_digest(mut acc)?
         let key = cache_key_hex(exe_digest, dopts, imp, kind, raw.view_of())
-        let (bucket, path) = cache_entry_paths(c.cache_dir, .Object, key, "o")
-        cache_bucket = move bucket
-        cache_path = move path
-        let hit = cache_lookup(cache_path)?
+        let slot = cache_slot(c.cache_dir, .Object, key, "o")
+        let hit = cache_lookup(slot)?
         if hit is .Some(cached) {
             if timed {
                 let t_imp1 = std.sys.Clock.now()
                 acc.import_ns += phase_elapsed(t_import0, t_imp1)
                 record_phase_span(mut acc, "import", t_import0, t_imp1, 1)
             }
-            write_object_timed(out_path, cached.view_of(), "", "", timed, mut acc)?
+            write_object_timed(out_path, cached.view_of(), .None, timed, mut acc, mode)?
             if c.report.stats { std.sys.Stdio.eprintln("cache=hit") }
             return
         }
+        cache_opt = .Some(move slot)
     }
-    let want_mode1 = can_use_mode1(c, dopts)
+    if kind == .Ll && imp.hash_key is .None { imp.hash_key = .Some(import_hash_key()?) }
+    let want_mode1 = dopts.target != .Nvptx64 && can_use_mode1(c, dopts)
     let m = load_prepared_bytes(src_path, move raw, kind, dopts, imp)?
     let pgo_stage = prepare_serial_pgo(mut m, c, mut acc)?
     if timed {
@@ -1884,7 +1987,7 @@ priv fn compile_one(src_path: str, out_path: str, c: Config, mut acc: PhaseAcc) 
     } else {
         compile_prepared_serial(mut m, c, dopts, pgo_stage, mut acc)?
     }
-    write_object_timed(out_path, bytes.view_of(), cache_bucket, cache_path, timed, mut acc)?
+    write_object_timed(out_path, bytes.view_of(), cache_opt, timed, mut acc, mode)?
     if use_cache && c.report.stats {
         std.sys.Stdio.eprintln("cache=miss")
     }
@@ -1932,10 +2035,11 @@ priv fn print_outcome(o: backend.interp.Outcome) needs { std.sys.Stdio } fails {
     write_stdout_payload(line)?
 }
 
-priv fn cmd_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { Error } {
+priv fn cmd_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env,
+    std.sys.Clock, std.sys.Process, std.sys.Threads, std.sys.Random } fails { Error } {
     let IoArgs { config: cfg, input, output, allow_fail: _ } = parse_io_args(args, .InputOutput)?
     if input.len() == 0 {
-        fail Error { msg: "usage: bb compile <in> (-o <out.o> | --shard-dir <dir>) [flags]", code: 2 }
+        fail Error { msg: "usage: bb compile <in> (-o <out.o|out.ptx> | --shard-dir <dir>) [flags]", code: 2 }
     }
     if cfg.lto && cfg.thinlto {
         fail Error { msg: "cannot combine --lto with --thinlto", code: 2 }
@@ -1958,9 +2062,9 @@ priv fn cmd_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         return 0
     }
     if output.len() == 0 {
-        fail Error { msg: "usage: bb compile <in> -o <out.o> [flags] (missing -o)", code: 2 }
+        fail Error { msg: "usage: bb compile <in> -o <out.o|out.ptx> [flags] (missing -o)", code: 2 }
     }
-    compile_one(input, output, cfg, mut acc)?
+    compile_one(input, output, cfg, mut acc, .Direct)?
     if cfg.report.time_phases { print_phase_times(acc) }
     write_profile_outputs(cfg, acc)?
     if cfg.diff_opt {
@@ -1979,10 +2083,11 @@ priv fn record_opt_reports(c: Config, ostats: backend.opt.Stats, mut ts: Vec<Pas
         print_pass_times(mut ts)
     }
     if c.report.stats { print_opt_stats(ostats) }
-    if c.report.stats_json.len() > 0 { merge_opt_stats(mut acc.opt_stats, ostats) }
+    if c.report.stats_json.len() > 0 { acc.opt_stats.merge(ostats) }
 }
 
-priv fn cmd_opt(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
+priv fn cmd_opt(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Error } {
     let IoArgs { config: cfg, input, output, allow_fail: _ } = parse_io_args(args, .InputOutput)?
     reject_diff_opt(cfg, "opt")?
     if input.len() == 0 {
@@ -2026,7 +2131,8 @@ priv fn cmd_opt(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     0
 }
 
-priv fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+priv fn cmd_verify(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Error } {
     let IoArgs { config: cfg, input, output: _, allow_fail: _ } = parse_io_args(args, .InputOnly)?
     reject_diff_opt(cfg, "verify")?
     if input.len() == 0 {
@@ -2044,7 +2150,8 @@ priv fn cmd_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     0
 }
 
-priv fn cmd_interp(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+priv fn cmd_interp(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Error } {
     let EntryArgs { config: cfg, input, output: _, fn_name, fuel, check_proofs, raw_args } = parse_entry_args(args, .Interp)?
     if input.len() == 0 {
         fail Error { msg: "usage: bb interp <in> [--fn=name] [--fuel=N] [--check-proofs] [arg ...]", code: 2 }
@@ -2060,7 +2167,8 @@ priv fn cmd_interp(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     0
 }
 
-priv fn cmd_emit_ll(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
+priv fn cmd_emit_ll(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Error } {
     let IoArgs { config: cfg, input, output, allow_fail: _ } = parse_io_args(args, .InputOutput)?
     reject_diff_opt(cfg, "emit-ll")?
     if input.len() == 0 {
@@ -2118,7 +2226,7 @@ priv fn cmd_emit_ll(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     0
 }
 
-priv fn cmd_emit_bin(args: Vec<str>) -> u8 needs { std.sys.Fs } fails { Error } {
+priv fn cmd_emit_bin(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let IoArgs { config, input, output, allow_fail: _ } = parse_io_args(args, .InputOutput)?
     reject_diff_opt(config, "emit-bin")?
     if input.len() == 0 {
@@ -2187,9 +2295,11 @@ priv fn parse_import_ll_args(args: Vec<str>) -> ImportLlArgs fails { Error } {
     ImportLlArgs { config, input, output, verify }
 }
 
-priv fn cmd_import_ll(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+priv fn cmd_import_ll(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { Error } {
     let ImportLlArgs { config, input, output, verify } = parse_import_ll_args(args)?
     let src = read_text(input)?
+    config.hash_key = .Some(import_hash_key()?)
     let imp = to_import_options_raw(config)
     let ires = try backend.ll.import_module_options(move src, "m", imp)
     let m = match ires {

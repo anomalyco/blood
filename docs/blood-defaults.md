@@ -8,13 +8,13 @@ What Blood picks, its cost, and how to change it.
 | Area | Default | What it costs | Change it |
 |---|---|---|---|
 | [Maps](#maps) | Fast hash, no random seed | Chosen keys can make lookups slow | `std.SecureMap` |
-| [Memory](#memory) | Each thread keeps some freed memory | The process stays bigger after a burst | `BLOOD_RT_NOCACHE=1`, for debugging |
-| [CPU](#cpu) | AVX2 on x86-64, Apple M1 on a Mac | Won't start on older CPUs | `BLOOD_CPU=generic` |
+| [Memory](#memory) | Per-thread freed-memory cache | Process stays bigger after a burst | `BLOOD_RT_NOCACHE=1` (debug) |
+| [CPU](#cpu) | AVX2 (x86-64), M1 (Mac) | Won't start on older CPUs | `BLOOD_CPU=generic` |
 | [macOS version](#macos-version) | 15.0 or newer | Won't start on older systems | `MACOSX_DEPLOYMENT_TARGET=14.4` |
 | [Budgets](#budgets) | Compile-time: 50M steps, 1M allocs, 64 MiB, 4,096 nested calls | Over-limit run refused | `@budget` (steps/allocs) |
 | [What a package may do](#what-a-package-may-do) | Fetched packages get no access or C calls | Grant access by hand | `Dep { caps, allow_ffi }`, `Grant` |
-| [TLS](#tls) | TLS 1.3 only | No check for revoked certificates | Don't use it in production |
-| [Standard library](#the-prebuilt-standard-library) | Compiled copy ships with `blood` | None (skips rebuilding `std`) | `BLOOD_STD_STORE` |
+| [TLS](#tls) | TLS 1.3, `Strict` | No revocation checks | Not for production |
+| [Standard library](#the-prebuilt-standard-library) | Prebuilt copy in `blood` | None (skips `std` rebuild) | `BLOOD_STD_STORE` |
 
 ## Maps
 
@@ -50,8 +50,9 @@ Three switches find memory bugs (`BLOOD_RT_` prefix):
 | `BLOOD_RT_NOCACHE=1` | System allocator (`leaks`/Instruments; `--asan` implies it on Linux/macOS); 64-bit Linux KDF scratch >=128 KiB may still use `mmap` |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
-Apple apps (incl. simulators, Mac Catalyst) skip these switches; ASan detection stays on,
-and `BLOOD_THREADS` is read only on single-threaded startup.
+Apple apps (incl. simulators, Mac Catalyst) ignore all `BLOOD_RT_*` switches, including
+`BLOOD_RT_LOCKDEP`; ASan detection stays on, and `BLOOD_THREADS` is read only on single-threaded
+startup.
 
 ## CPU
 
@@ -112,7 +113,7 @@ A package you fetch gets nothing until you grant it:
 
 - **Direct dependency:** `Dep { caps: [...] }` is all it gets. Its own manifest can only ask for less.
 - **Transitive dependency:** the root manifest needs a `Grant` naming the chain and source, e.g.
-  `Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }`. Only root grants count. A new chain, source, or
+  `Grant { via: ["http.client", "tls"], source: .Blood, caps: [.Fs] }`. Root grants only. A new chain, source, or
   wider request needs a new grant.
 - **C code:** `allow_ffi: true` on the `Dep` or `Grant`. This runs **trusted native code** with all of
   your program's rights. It isn't a sandbox. `ffi.symbols` lists what the package links, so read it first.
@@ -126,23 +127,23 @@ refuses any entry not matching the lock.
 
 ### Using a dependency's C service
 
-Your root package can `provide` a C service without an `ffi` block when a direct dependency owns the
-service and you gave it `allow_ffi: true`. For example, `provide { ui.WindowHost }` for a desktop app.
+The root package can `provide` a direct dependency's C service without an `ffi` block if granted `allow_ffi: true` (e.g. `provide { ui.WindowHost }`).
 
-The `provide` must be written in the body of the root `main` or a test. It doesn't work in a helper, a
-closure or a forked task. It doesn't cover:
+Write it directly in the root `main` or a test body (not a helper, closure, or forked task). It excludes:
 
 - `std.os.Libc`, `std.Unsafe` or C functions the root declares itself
 - a service marked `@indirect`
-- `test_deps`, dependencies of dependencies, even with a `Grant`, or packages other than the root
+- `test_deps`, transitive dependencies (even with a `Grant`), or non-root packages
 
-Those need an `ffi` block.
+Those need an `ffi` block. In a local package with an `ffi` block, direct `std.ffi.CFn` calls
+require `std.Unsafe` and do not need `"@indirect"` in `ffi.symbols` (fetched packages cannot hold
+`std.Unsafe`). `@indirect` `extern service` declarations still require exact `"@indirect"` in
+`ffi.symbols` (not matched by `*`).
 
 ## TLS
 
-`pkg/tls` and `pkg/tls/io` implement TLS 1.3 and X.509 validation in Blood, with no outside TLS library.
-They have no TLS 1.2 and don't check whether a certificate was revoked. They are unaudited: see
-[`pkg/tls/README.md`](../pkg/tls/README.md) and the [security policy](../.github/SECURITY.md).
+`pkg/tls` and `pkg/tls/io` are unaudited pure-Blood TLS 1.3 and X.509 (no TLS 1.2, no revocation checks); see [`pkg/tls/README.md`](../pkg/tls/README.md) and [security policy](../.github/SECURITY.md).
+Clients default to `tls.VerifyPolicy.Strict` (no env var). Opt-in `DangerAcceptInvalidCerts` bypasses only anchor, name, and validity faults (in `PeerInfo.unverified_fault`), keeping denials, parsing, and handshake checks.
 
 ## The prebuilt standard library
 

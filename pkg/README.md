@@ -47,15 +47,24 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 ## Networking
 
+- `dtls` (early): sans-I/O DTLS 1.2 service and self-signed P-256 identity types
+- `dtls.awslc` (early): AWS-LC `dtls.Dtls`
 - `grpc`: gRPC clients and servers
-- `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
+- `http`: pure HTTP/1.1 and HTTP/2 contract, codecs, routing, OpenAPI, SSE and WebSockets
+- `http.client`: live HTTP/1.1 and HTTP/2 clients, reactor, DNS, cookies, retry and WebSocket client
+- `http.files`: static file serving, conditional requests and byte ranges
 - `http.h3` (early): HTTP/3 over `quic`
-- `http.tls`: HTTPS for `http` clients (needs `tls.Tls`)
+- `http.server`: live HTTP/1.1 server, poll and `io_uring` reactors, listeners and worker lanes
+- `http.tls`: HTTPS for `http.client` (needs `tls.Tls`)
+- `ipc` (early): local IPC framing, auth tokens, discovery and MCP verb bridge
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
+- `jwt.http` (early): cached HTTP JWKS fetcher and key rotation over `http.Client`
 - `mcp`, `mcp.client`, `mcp.events`, `mcp.http`, `mcp.oauth`, `mcp.process`, `mcp.skills`, `mcp.stdio`, `mcp.tasks`, `mcp.testing` (early): MCP server, client and extensions
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
+- `s3` (early): S3-compatible object storage client
 - `s3.sigv4` (early): AWS SigV4 request signing
+- `s3.transfer` (early): concurrent streaming S3 file transfers
 - `tls`, `tls.io`: TLS 1.3 service and certificate checks; only `tls.io` uses sockets
 - `tls.awslc` (early): AWS-LC `tls.Tls`
 
@@ -102,9 +111,10 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 - `ui`: native windows on macOS, Linux and Windows, plus iOS, Android and the web
 - `ui.app`: runs a desktop `ui` app
-- `ui.desktop`: file dialogs, links, dock badges and notifications on macOS; dialogs and links on Windows
+- `ui.desktop`: file dialogs, links, file reveal and clipboard files/PNG on macOS and Windows; dock badges, notifications and Keychain credentials on macOS (stub on Linux)
 - `ui.terminal`: a terminal pane for `ui`
-- `ui.android`, `ui.web`: the Android and browser hosts
+- `ui.android`: the Android host
+- `ui.web`: the browser host
 - `tui`: full-screen and inline terminal apps
 - `terminal`: terminal screens, input decoding and drawing, under `tui`
 - `vt`: a terminal emulator without a window

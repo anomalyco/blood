@@ -7,7 +7,7 @@ namespace compiler;
 /// bitcode self-describing for ThinLTO backends across ELF `ld.lld`, Apple `ld64`, Windows
 /// `lld-link`, and `wasm-ld`. `"native"` is omitted because LLVM rejects `"target-cpu"="native"` in IR.
 @derive(Eq, bind.Pack)
-pub struct TargetCpuAttrs { cpu: str = "", features: str = "" }
+pub struct TargetCpuAttrs { cpu: str = "", features: str = "", pub tune: str = "" }
 
 /// Target SIMD feature tier derived once from `LlvmTarget` and Clang CPU flags.
 /// Prevents SelectionDAG crashes on `-O0`/`BLOOD_CPU=generic` while enabling native `vpshufb`/`tbl1`/`sha256h`.
@@ -139,17 +139,30 @@ priv fn parse_target_feature(tok: str) -> Option<FeatureEntry> {
     }
 }
 
-/// Whether `s` is a single valid LLVM `-target-feature` token (`[+-][A-Za-z0-9][A-Za-z0-9._-]*`).
-pub fn is_valid_target_feature_token(s: str) -> bool {
-    if s.len < 2u64 { return false }
-    let sign = s.byte(0u64)
-    if sign != 43u8 && sign != 45u8 { return false }
-    if !std.text.is_ascii_alnum(s.byte(1u64)) { return false }
-    for i: u64 in 2u64..s.len {
+priv fn is_valid_llvm_ident_from(s: str, start: u64) -> bool {
+    if start >= s.len() || !std.text.is_ascii_alnum(s.byte(start)) { return false }
+    for i: u64 in (start + 1u64)..s.len() {
         let b = s.byte(i)
         if !std.text.is_ascii_alnum(b) && b != 45u8 && b != 95u8 && b != 46u8 { return false }
     }
     true
+}
+
+/// Whether `s` is a valid `--tune-cpu` name (`[A-Za-z0-9][A-Za-z0-9._-]*`, excluding `native`).
+pub fn is_valid_tune_cpu_name(s: str) -> bool {
+    !std.text.eq_ignore_ascii_case(s, "native") && is_valid_llvm_ident_from(s, 0u64)
+}
+
+/// Whether `s` is a single valid LLVM `-target-feature` token (`[+-][A-Za-z0-9][A-Za-z0-9._-]*`).
+pub fn is_valid_target_feature_token(s: str) -> bool {
+    if s.len() < 2u64 { return false }
+    let sign = s.byte(0u64)
+    (sign == 43u8 || sign == 45u8) && is_valid_llvm_ident_from(s, 1u64)
+}
+
+/// Whether `raw` is a non-empty comma-separated list of valid LLVM `-target-feature` tokens.
+pub fn is_valid_target_feature_list(raw: str) -> bool {
+    raw != "" && parse_strict_attr_features(raw) is .Some
 }
 
 /// Splits a comma-separated `-target-feature` payload, skipping empty and invalid segments (per
@@ -944,19 +957,77 @@ priv fn simd_isa_arm(cc_flags: [str], baseline: ArmBaseline) -> SimdIsa {
 // `WasmSimd128` when `cc_flags` enables `-msimd128` (or `+simd128`). Builds that omit the optional
 // CPU flag (`BLOOD_CPU=generic`, `BLOOD_CPU=none`, or a non-SIMD feature like `bulk-memory`) must
 // stay on `Generic` so IR does not emit `@llvm.wasm.*` SIMD intrinsics LLVM cannot select.
-priv fn simd_isa_wasm(cc_flags: [str]) -> SimdIsa {
-    let enabled = false
+/// Effective WebAssembly `simd128` and `relaxed-simd` state after Clang's driver cancellation
+/// and sequential `cc1` `-target-feature` overrides. `None` means no flag touched that feature.
+@derive(Copy, Eq)
+priv struct WasmSimdState {
+    priv simd128: Option<bool> = .None
+    priv relaxed: Option<bool> = .None
+}
+
+priv fn wasm_simd_state(cc_flags: [str]) -> WasmSimdState {
+    // Clang's driver cancels `-mrelaxed-simd -mno-relaxed-simd` before cc1 (leaving simd128 off
+    // unless `-msimd128` is set), while `-mno-simd128` clears both.
+    let st = WasmSimdState {}
     let scanned = scan_cc_flags(cc_flags)
     for flag in scanned.driver {
-        if flag == "-msimd128" { enabled = true }
-        else if flag == "-mno-simd128" { enabled = false }
+        if flag == "-msimd128" { st.simd128 = .Some(true) }
+        else if flag == "-mno-simd128" {
+            st.simd128 = .Some(false)
+            if st.relaxed is .Some(true) { st.relaxed = .Some(false) }
+        } else if flag == "-mrelaxed-simd" { st.relaxed = .Some(true) }
+        else if flag == "-mno-relaxed-simd" { st.relaxed = .Some(false) }
     }
-    for override in mut scanned.overrides {
+    // Surviving driver `+relaxed-simd` enables `simd128` in cc1 before `-target-feature` overrides.
+    if st.relaxed is .Some(true) { st.simd128 = .Some(true) }
+    // cc1 applies overrides in order (matching Clang 18/21/23): `+relaxed-simd` implies `+simd128`,
+    // `-simd128` clears `relaxed-simd`, and `-relaxed-simd` leaves `simd128` intact.
+    for override in scanned.overrides {
+        let on = override.toggle is FeatureToggle.Enable
         if override.feat == "simd128" {
-            enabled = override.toggle is FeatureToggle.Enable
+            st.simd128 = .Some(on)
+            if !on && st.relaxed is .Some(true) { st.relaxed = .Some(false) }
+        } else if override.feat == "relaxed-simd" {
+            st.relaxed = .Some(on)
+            if on { st.simd128 = .Some(true) }
         }
     }
-    if enabled { SimdIsa.WasmSimd128 } else { SimdIsa.Generic }
+    st
+}
+
+/// Replaces any `simd128` or `relaxed-simd` tokens in `features` with the normalized spelling
+/// derived from `cc_flags` via the same state as [[simd_isa_for]], so LLVM's `SubtargetFeatures`
+/// (last toggle per name, `+relaxed-simd` implying `simd128`) and [[simd_isa_for]] cannot disagree
+/// on mixed driver and `cc1` override sequences.
+pub fn wasm_normalize_simd_features(cc_flags: [str], features: str) -> str {
+    let st = wasm_simd_state(cc_flags)
+    let out: str = ""
+    match st.simd128 {
+        .Some(true) => push_comma_feature(mut out, "+simd128")
+        .Some(false) => push_comma_feature(mut out, "-simd128")
+        // Pin `-simd128` when `relaxed-simd` was disabled without `-msimd128` so attribute-only
+        // readers (`eval_wasm_crypto`) agree with `simd_isa_for` (`Generic`).
+        .None => if st.relaxed is .Some(false) { push_comma_feature(mut out, "-simd128") }
+    }
+    match st.relaxed {
+        .Some(true) => push_comma_feature(mut out, "+relaxed-simd")
+        .Some(false) => push_comma_feature(mut out, "-relaxed-simd")
+        .None => ()
+    }
+    if features != "" {
+        for part in features.split(",") {
+            if part == "" { continue }
+            if parse_target_feature(part) is .Some(e) && (e.feat == "simd128" || e.feat == "relaxed-simd") {
+                continue
+            }
+            push_comma_feature(mut out, part)
+        }
+    }
+    out
+}
+
+priv fn simd_isa_wasm(cc_flags: [str]) -> SimdIsa {
+    if wasm_simd_state(cc_flags).simd128 is .Some(true) { SimdIsa.WasmSimd128 } else { SimdIsa.Generic }
 }
 
 /// Derives the safest, highest vector ISA enabled by `target` and Clang `cc_flags`.
@@ -1248,14 +1319,20 @@ priv fn eval_arm_crypto(attrs: TargetCpuAttrs) -> TargetCryptoState {
 }
 
 priv fn eval_wasm_crypto(attrs: TargetCpuAttrs) -> TargetCryptoState {
+    // LLVM's SubtargetFeatures keeps the last toggle per feature name and expands `+relaxed-simd`
+    // to imply `simd128` (so `+relaxed-simd,-simd128` still enables `simd128`, while
+    // `-simd128,+relaxed-simd,-relaxed-simd` disables it).
     let simd128 = true
+    let relaxed = false
     for e in parse_cpu_modifiers(attrs.cpu) {
         if e.feat == "simd128" { simd128 = e.toggle is .Enable }
+        else if e.feat == "relaxed-simd" { relaxed = e.toggle is .Enable }
     }
     for e in parse_attr_features(attrs.features) {
         if e.feat == "simd128" { simd128 = e.toggle is .Enable }
+        else if e.feat == "relaxed-simd" { relaxed = e.toggle is .Enable }
     }
-    TargetCryptoState { wasm_simd128: simd128 }
+    TargetCryptoState { wasm_simd128: simd128 || relaxed }
 }
 
 /// Evaluates `attrs.cpu` modifiers followed by `attrs.features` in order for `target`,
@@ -1364,6 +1441,12 @@ pub fn x86_target_feature_llvm_str(mask: u16) -> str {
 /// 128-, 256-, or 512-bit unsigned `u8`, `u32`, or `u64` lanes.
 pub fn simd_compress_shape_ok(lane: BirScalar, width: u64) -> bool {
     is_int(lane) && !is_signed_int(lane) && blood.intrinsics.simd_compress_shape_ok(bit_width(lane), width)
+}
+
+/// Whether `simd<lane, width>` is a supported `LaneOpKind.Alignr` shape: `u8` with `1..=64` lanes,
+/// or 128-, 256-, or 512-bit unsigned `u32` or `u64` lanes.
+pub fn simd_alignr_shape_ok(lane: BirScalar, width: u64) -> bool {
+    is_int(lane) && !is_signed_int(lane) && blood.intrinsics.simd_alignr_shape_ok(bit_width(lane), width)
 }
 
 /// Whether the x86-64 target has AVX-512F active for a `width_bytes`-byte (`16|32|64`)

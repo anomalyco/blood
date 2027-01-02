@@ -1,0 +1,576 @@
+/// Internal VM representation, opcodes, and keyed SipHash helpers for `pkg/lua`.
+namespace lua
+
+priv const MAX_CONVERT_DEPTH: u64 = 512
+/// Accounted bytes per `Table` slot in `VmState.tables` (covers 104-byte `Table` plus 2x `Vec`
+/// growth slack, matching `ARRAY_SLOT_BYTES`).
+priv const TABLE_BYTES: u64 = 208
+/// Accounted bytes per slot in `Table.entries` (covers 32-byte `TableEntry` plus 16-byte headroom).
+priv const TABLE_ENTRY_BYTES: u64 = 48
+priv const BUCKET_BYTES: u64 = 4
+/// Accounted bytes per slot in `Table.array` (covers 16-byte `Val` plus 2x `Vec` growth slack).
+priv const ARRAY_SLOT_BYTES: u64 = 32
+/// Accounted bytes per `Proto` / `LoadedProto` header (80 bytes on 64-bit).
+priv const PROTO_BYTES: u64 = 80
+/// Accounted bytes per bytecode `Op` (12 bytes).
+priv const OP_BYTES: u64 = 12
+/// Accounted bytes per `Val` slot in `LoadedProto.consts` (16 bytes).
+priv const VAL_BYTES: u64 = 16
+/// Accounted bytes per `ConstVal` slot in `Proto.consts` (24 bytes on 64-bit, 32 bytes on 32-bit
+/// targets where `Vec` capacity-niche packing is disabled).
+priv const CONST_VAL_BYTES: u64 = 32
+/// Accounted bytes per `UpvalDesc` slot (4 bytes).
+priv const UPVAL_DESC_BYTES: u64 = 4
+/// Accounted bytes per lexed `Token` header, excluding `Token.bytes` payload (48 bytes on 64-bit).
+priv const TOKEN_BYTES: u64 = 48
+/// Minimum accounted slots for a non-empty `Table.array` (covers `Vec<Val>`'s 4-slot first growth
+/// and trailing guard/header overhead).
+priv const MIN_ARRAY_SLOTS: u64 = 4
+priv const MAX_BUCKETS: u64 = 1 << 31
+/// Strictly below `MAX_BUCKETS / 2` so every hash table keeps load factor <= 0.25 at the limit
+/// and never fills or overflows a `u32` index.
+priv const MAX_ARENA_LEN: u64 = 1 << 29
+priv const MAX_LEN_PROBE: u64 = 1 << 52
+priv const EMPTY_SLOT: u32 = 0xffff_ffffu32
+priv const GC_SHRINK_CAP: u64 = 4096
+priv const STEP_BYTES_STRIDE: u64 = 64
+
+/// Unified internal failure used across lexing, parsing, and VM execution.
+priv struct LuaErr {
+    pub kind: ErrorKind
+    pub msg: str
+}
+
+/// Shared memory and step budget used by lexing, parsing, and `VmState`.
+@derive(Copy)
+priv struct Budget {
+    pub mem_bytes: u64
+    pub max_mem_bytes: u64
+    pub steps: u64
+    pub max_steps: u64
+}
+
+/// Temporary byte buffer paired with its live reservation against a `Budget`.
+priv struct OutBuf {
+    pub bytes: Vec<u8>
+    pub charged: u64
+}
+
+/// Temporary Lua value list paired with its live reservation against a `Budget`.
+priv struct ChargedVals {
+    pub vals: Vec<Val>
+    pub bytes: u64
+}
+
+/// Whether a rehash meters probe steps against the active `Budget`.
+@derive(Copy, Eq)
+priv enum MeterMode {
+    Charge
+    Unmetered
+}
+
+/// Whether a table rehash drops tombstones and reallocates `entries` to `live_count`.
+@derive(Copy, Eq)
+priv enum CompactMode {
+    Keep
+    Compact
+}
+
+@derive(Copy, Eq)
+priv enum ArithOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+}
+
+priv fn arith_metamethod(op: ArithOp) -> str {
+    match op {
+        .Add => "__add",
+        .Sub => "__sub",
+        .Mul => "__mul",
+        .Div => "__div",
+        .Mod => "__mod",
+        .Pow => "__pow",
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BaseFn {
+    Type
+    ToString
+    ToNumber
+    Next
+    Pairs
+    Ipairs
+    IpairsAux
+    Select
+    Unpack
+    RawGet
+    RawSet
+    RawEqual
+    GetMetatable
+    SetMetatable
+    Assert
+    Error
+    Pcall
+    Xpcall
+    Print
+    CollectGarbage
+    HostCall
+}
+
+@derive(Copy, Eq)
+priv enum TableFn {
+    Insert
+    Remove
+    Concat
+    Sort
+    Maxn
+    Getn
+}
+
+@derive(Copy, Eq)
+priv enum StringFn {
+    Byte
+    Char
+    Len
+    Sub
+    Rep
+    Reverse
+    Lower
+    Upper
+    Format
+    Find
+    Match
+    Gmatch
+    GmatchIter
+    Gsub
+}
+
+@derive(Copy, Eq)
+priv enum MathFn {
+    Abs
+    Ceil
+    Floor
+    Sqrt
+    Pow
+    Exp
+    Log
+    Log10
+    Sin
+    Cos
+    Tan
+    Asin
+    Acos
+    Atan
+    Atan2
+    Min
+    Max
+    Fmod
+    Modf
+    Frexp
+    Ldexp
+    Deg
+    Rad
+    Random
+    RandomSeed
+}
+
+@derive(Copy, Eq)
+priv enum BitFn {
+    ToBit
+    ToHex
+    Bnot
+    Band
+    Bor
+    Bxor
+    Lshift
+    Rshift
+    Arshift
+    Rol
+    Ror
+    Bswap
+}
+
+@derive(Copy, Eq)
+priv enum Native {
+    Base(BaseFn)
+    Table(TableFn)
+    String(StringFn)
+    Math(MathFn)
+    Bit(BitFn)
+}
+
+@derive(Copy, Eq)
+priv enum BuiltinModule {
+    Base
+    Table
+    String
+    Math
+    Bit
+    Internal
+}
+
+/// Single canonical mapping from a `Native` builtin to its Lua module and field name.
+priv fn native_info(n: Native) -> (BuiltinModule, str) {
+    match n {
+        .Base(f) => match f {
+            .Type => (.Base, "type"),
+            .ToString => (.Base, "tostring"),
+            .ToNumber => (.Base, "tonumber"),
+            .Next => (.Base, "next"),
+            .Pairs => (.Base, "pairs"),
+            .Ipairs => (.Base, "ipairs"),
+            .IpairsAux => (.Internal, "ipairs_aux"),
+            .Select => (.Base, "select"),
+            .Unpack => (.Base, "unpack"),
+            .RawGet => (.Base, "rawget"),
+            .RawSet => (.Base, "rawset"),
+            .RawEqual => (.Base, "rawequal"),
+            .GetMetatable => (.Base, "getmetatable"),
+            .SetMetatable => (.Base, "setmetatable"),
+            .Assert => (.Base, "assert"),
+            .Error => (.Base, "error"),
+            .Pcall => (.Base, "pcall"),
+            .Xpcall => (.Base, "xpcall"),
+            .Print => (.Base, "print"),
+            .CollectGarbage => (.Base, "collectgarbage"),
+            .HostCall => (.Internal, "host"),
+        },
+        .Table(f) => (.Table, match f {
+            .Insert => "insert",
+            .Remove => "remove",
+            .Concat => "concat",
+            .Sort => "sort",
+            .Maxn => "maxn",
+            .Getn => "getn",
+        }),
+        .String(f) => match f {
+            .Byte => (.String, "byte"),
+            .Char => (.String, "char"),
+            .Len => (.String, "len"),
+            .Sub => (.String, "sub"),
+            .Rep => (.String, "rep"),
+            .Reverse => (.String, "reverse"),
+            .Lower => (.String, "lower"),
+            .Upper => (.String, "upper"),
+            .Format => (.String, "format"),
+            .Find => (.String, "find"),
+            .Match => (.String, "match"),
+            .Gmatch => (.String, "gmatch"),
+            .GmatchIter => (.Internal, "string.gmatch_iter"),
+            .Gsub => (.String, "gsub"),
+        },
+        .Math(f) => (.Math, match f {
+            .Abs => "abs",
+            .Ceil => "ceil",
+            .Floor => "floor",
+            .Sqrt => "sqrt",
+            .Pow => "pow",
+            .Exp => "exp",
+            .Log => "log",
+            .Log10 => "log10",
+            .Sin => "sin",
+            .Cos => "cos",
+            .Tan => "tan",
+            .Asin => "asin",
+            .Acos => "acos",
+            .Atan => "atan",
+            .Atan2 => "atan2",
+            .Min => "min",
+            .Max => "max",
+            .Fmod => "fmod",
+            .Modf => "modf",
+            .Frexp => "frexp",
+            .Ldexp => "ldexp",
+            .Deg => "deg",
+            .Rad => "rad",
+            .Random => "random",
+            .RandomSeed => "randomseed",
+        }),
+        .Bit(f) => (.Bit, match f {
+            .ToBit => "tobit",
+            .ToHex => "tohex",
+            .Bnot => "bnot",
+            .Band => "band",
+            .Bor => "bor",
+            .Bxor => "bxor",
+            .Lshift => "lshift",
+            .Rshift => "rshift",
+            .Arshift => "arshift",
+            .Rol => "rol",
+            .Ror => "ror",
+            .Bswap => "bswap",
+        }),
+    }
+}
+
+priv fn native_name(n: Native) -> str {
+    let (module, leaf) = native_info(n)
+    match module {
+        .Base | .Internal => leaf.clone(),
+        .Table => "table.${leaf}",
+        .String => "string.${leaf}",
+        .Math => "math.${leaf}",
+        .Bit => "bit.${leaf}",
+    }
+}
+
+/// All globally registered Lua builtins (names come solely from `native_info`).
+priv fn registered_builtins() -> Vec<Native> {
+    [
+        .Base(.Type), .Base(.ToString), .Base(.ToNumber), .Base(.Next), .Base(.Pairs),
+        .Base(.Ipairs), .Base(.Select), .Base(.Unpack), .Base(.RawGet), .Base(.RawSet),
+        .Base(.RawEqual), .Base(.GetMetatable), .Base(.SetMetatable), .Base(.Assert),
+        .Base(.Error), .Base(.Pcall), .Base(.Xpcall), .Base(.Print), .Base(.CollectGarbage),
+        .Table(.Insert), .Table(.Remove), .Table(.Concat), .Table(.Sort), .Table(.Maxn),
+        .Table(.Getn),
+        .String(.Byte), .String(.Char), .String(.Len), .String(.Sub), .String(.Rep),
+        .String(.Reverse), .String(.Lower), .String(.Upper), .String(.Format), .String(.Find),
+        .String(.Match), .String(.Gmatch), .String(.Gsub),
+        .Math(.Abs), .Math(.Ceil), .Math(.Floor), .Math(.Sqrt), .Math(.Pow), .Math(.Exp),
+        .Math(.Log), .Math(.Log10), .Math(.Sin), .Math(.Cos), .Math(.Tan), .Math(.Asin),
+        .Math(.Acos), .Math(.Atan), .Math(.Atan2), .Math(.Min), .Math(.Max), .Math(.Fmod),
+        .Math(.Modf), .Math(.Frexp), .Math(.Ldexp), .Math(.Deg), .Math(.Rad), .Math(.Random),
+        .Math(.RandomSeed),
+        .Bit(.ToBit), .Bit(.ToHex), .Bit(.Bnot), .Bit(.Band), .Bit(.Bor), .Bit(.Bxor),
+        .Bit(.Lshift), .Bit(.Rshift), .Bit(.Arshift), .Bit(.Rol), .Bit(.Ror), .Bit(.Bswap),
+    ]
+}
+
+@derive(Copy)
+priv enum Val {
+    Nil
+    Bool(bool)
+    Num(f64)
+    Str(u32)
+    Table(u32)
+    Closure(u32)
+    Native(Native)
+}
+
+@derive(Copy, Eq)
+priv enum Key {
+    Bool(bool)
+    Num(u64)
+    Str(u32)
+    Table(u32)
+    Closure(u32)
+    Native(Native)
+}
+
+priv fn sip_key_from_words(k0: u64, k1: u64) -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        (k0 & 0xff).to_u8(),
+        ((k0 >> 8) & 0xff).to_u8(),
+        ((k0 >> 16) & 0xff).to_u8(),
+        ((k0 >> 24) & 0xff).to_u8(),
+        ((k0 >> 32) & 0xff).to_u8(),
+        ((k0 >> 40) & 0xff).to_u8(),
+        ((k0 >> 48) & 0xff).to_u8(),
+        ((k0 >> 56) & 0xff).to_u8(),
+        (k1 & 0xff).to_u8(),
+        ((k1 >> 8) & 0xff).to_u8(),
+        ((k1 >> 16) & 0xff).to_u8(),
+        ((k1 >> 24) & 0xff).to_u8(),
+        ((k1 >> 32) & 0xff).to_u8(),
+        ((k1 >> 40) & 0xff).to_u8(),
+        ((k1 >> 48) & 0xff).to_u8(),
+        ((k1 >> 56) & 0xff).to_u8(),
+    ])
+}
+
+/// Deterministic fallback key used when the host does not supply a random `SipKey`.
+priv fn default_hash_key() -> std.crypto.SipKey {
+    sip_key_from_words(0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344u64)
+}
+
+/// Derive the active epoch hash key from the stored root key and `epoch` without discarding root
+/// entropy on GC rekeying.
+priv fn derive_epoch_key(root: std.crypto.SipKey, epoch: u64) -> std.crypto.SipKey {
+    let k0: u64 = hash_tagged_u64(root, 0x10, epoch)
+    let k1: u64 = hash_tagged_u64(root, 0x20, epoch)
+    sip_key_from_words(k0, k1)
+}
+
+priv fn hash_tagged_u64(sip: std.crypto.SipKey, tag: u8, v: u64) -> u64 {
+    let buf: [u8; 9] = [
+        tag,
+        (v & 0xff).to_u8(),
+        ((v >> 8) & 0xff).to_u8(),
+        ((v >> 16) & 0xff).to_u8(),
+        ((v >> 24) & 0xff).to_u8(),
+        ((v >> 32) & 0xff).to_u8(),
+        ((v >> 40) & 0xff).to_u8(),
+        ((v >> 48) & 0xff).to_u8(),
+        ((v >> 56) & 0xff).to_u8(),
+    ]
+    sip.hash13(buf)
+}
+
+priv fn module_tag(m: BuiltinModule) -> u64 {
+    match m {
+        .Base => 1,
+        .Table => 2,
+        .String => 3,
+        .Math => 4,
+        .Bit => 5,
+        .Internal => 6,
+    }
+}
+
+priv fn hash_key(sip: std.crypto.SipKey, k: Key) -> u64 {
+    match k {
+        .Bool(x) => hash_tagged_u64(sip, 1, if x { 1 } else { 0 }),
+        .Num(x) => hash_tagged_u64(sip, 2, x),
+        .Str(x) => hash_tagged_u64(sip, 3, x.to_u64()),
+        .Table(x) => hash_tagged_u64(sip, 4, x.to_u64()),
+        .Closure(x) => hash_tagged_u64(sip, 5, x.to_u64()),
+        .Native(n) => {
+            let (m, leaf) = native_info(n)
+            hash_tagged_u64(sip, 6, sip.hash13(leaf) ^ (module_tag(m) << 56))
+        },
+    }
+}
+
+/// One slot in a Lua table. A deleted (tombstoned) entry retains its `key` for in-flight
+/// `next(t, k)` iteration until the next rehash or `Vm.collect()`, storing `Val.Nil`.
+@derive(Copy)
+priv struct TableEntry {
+    pub key: Key
+    pub val: Val
+}
+
+priv struct Table {
+    /// Contiguous 1-based array prefix (`array[i - 1]` stores key `i`), disjoint from `entries`.
+    /// Deleted slots stay `Val.Nil` so in-flight `next` remains valid; `Vm.collect()` trims
+    /// trailing nils and demotes sparse arrays (`array_live * 2 < len`) to `entries` when doing so
+    /// strictly lowers accounted bytes.
+    priv array: Vec<Val>
+    /// Number of non-nil values currently stored in `array`.
+    priv array_live: u64
+    pub entries: Vec<TableEntry>
+    pub buckets: Vec<u32>
+    pub metatable: Option<u32>
+    /// Number of non-nil entries currently stored in `entries` (excludes `array`).
+    pub live_count: u64
+    /// Cached Lua 5.1 border hint (`0` means unset); always verified before returning.
+    priv len_hint: u64
+}
+
+@derive(Copy)
+priv enum Upval {
+    Open(u64)
+    Closed(Val)
+}
+
+@derive(Copy, Eq)
+priv enum UpvalDesc {
+    Local(u16)
+    Upval(u16)
+}
+
+@derive(Copy, Eq)
+priv enum ClosureKind {
+    Lua(u32)
+    Native(Native)
+}
+
+priv struct Closure {
+    pub kind: ClosureKind
+    pub upvals: Vec<u32>
+}
+
+priv enum ConstVal {
+    Num(f64)
+    Str(Vec<u8>)
+}
+
+@derive(Copy, Eq)
+priv enum Op {
+    PushNil
+    PushTrue
+    PushFalse
+    PushConst(u32)
+    Pop
+    GetLocal(u16)
+    SetLocal(u16)
+    GetUpval(u16)
+    SetUpval(u16)
+    GetGlobal(u32)
+    SetGlobal(u32)
+    GetTable
+    SetTableSlots { tbl: u16, key: u16 }
+    GetField(u32)
+    SelfCall(u32)
+    NewTable
+    SetInit
+    SetInitInt(u32)
+    SetInitOpen(u32)
+    Arith(ArithOp)
+    Concat
+    Unm
+    Not
+    Len
+    Eq
+    Lt
+    Le
+    Gt
+    Ge
+    Jump(i32)
+    JumpIfFalse(i32)
+    JumpIfFalseKeep(i32)
+    JumpIfTrueKeep(i32)
+    Call { argc: u16, retc: u16 }
+    CallOpen { fixed: u16, retc: u16 }
+    TailCall(u16)
+    TailCallOpen(u16)
+    Return(u16)
+    ReturnOpen(u16)
+    Vararg(u16)
+    Closure(u32)
+    CloseUpvals(u16)
+    ForPrep { base: u16, off: i32 }
+    ForLoop { base: u16, off: i32 }
+    TForCall { base: u16, nvars: u16 }
+    TForLoop { base: u16, off: i32 }
+}
+
+priv struct Proto {
+    pub num_params: u16
+    pub num_locals: u16
+    pub is_vararg: bool
+    pub code: Vec<Op>
+    pub consts: Vec<ConstVal>
+    pub upvals: Vec<UpvalDesc>
+}
+
+priv struct LoadedProto {
+    pub num_params: u16
+    pub num_locals: u16
+    pub is_vararg: bool
+    pub code: Vec<Op>
+    pub consts: Vec<Val>
+    pub upvals: Vec<UpvalDesc>
+}
+
+priv struct CallFrame {
+    pub closure: u32
+    pub proto: u32
+    pub pc: u64
+    pub base: u64
+    pub fn_slot: u64
+    pub retc: u16
+    pub varargs: Vec<Val>
+    pub vararg_bytes: u64
+}
+
+@derive(Copy, Eq)
+priv struct NilFieldHint {
+    pub slot: u64
+    pub frame: u64
+    pub field: u32
+}

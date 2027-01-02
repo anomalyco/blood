@@ -1,0 +1,711 @@
+/// Bounded O(1) LRU visual-line cache for `HostText`-measured `Kind.Text` nodes, sharing
+/// `EditorLineEntry`, `fill_retained_line_entry`, and incremental splice/tail-append with
+/// `EditorLineCache` under a separate `EditorLineCaps` budget, plus exact `fit_w` skip gating.
+namespace ui.engine
+
+/// Separate 1 MiB backing-capacity budget for `WrapLineCache` (counted via `Vec.cap()`).
+priv const WRAP_CACHE_MAX_BYTES: u64 = 1_048_576u64
+/// Maximum visual lines retained for a single cached `Kind.Text` entry.
+priv const WRAP_CACHE_MAX_LINES: u64 = 65_536u64
+/// Upper bound on entry count so book-level metadata (`entries`, `ids`, `index`) stays bounded.
+priv const WRAP_CACHE_MAX_ENTRIES: u64 = 4_096u64
+/// Temporary `Laid.line[i]` sentinel (in `Vec<f32>`) marking a `Kind.Text` node whose `fit_w` probe
+/// was skipped; `grow_w` always replaces it with a non-negative width before layout finishes.
+priv const FIT_W_SKIPPED_LINE: f32 = -1.0
+
+/// Selects which retained visual-line caches a layout pass updates.
+@derive(Copy, Eq)
+priv enum RetainLines {
+    Off
+    Editors
+    Wraps
+    Both
+}
+
+@inline(always)
+priv fn retain_editors_on(r: RetainLines) -> bool { r is .Editors | .Both }
+
+@inline(always)
+priv fn retain_wraps_on(r: RetainLines) -> bool { r is .Wraps | .Both }
+
+@inline(always)
+priv fn retain_lines_for_decl(d: Decl, source: EditorLineSource) -> RetainLines {
+    let wraps = !d.bytes.is_empty() && source is .Host { .. }
+    if d.has_scene_editors && wraps { .Both }
+    else if d.has_scene_editors { .Editors }
+    else if wraps { .Wraps }
+    else { .Off }
+}
+
+/// Whether a `WrapLineCache` visit reused cached lines or ran a wrap probe.
+@derive(Copy, Eq)
+priv enum WrapProbeKind {
+    Hit
+    Probed
+}
+
+/// One retained `Kind.Text` slot in `WrapLineCache`. `core.stop_spans` and `core.stops` remain
+/// empty (editor-only); `prev`/`next` link every resident entry into the LRU list (`lru_head` is
+/// oldest, `lru_tail` is newest, with all current-pass active entries grouped at the tail).
+priv struct WrapLineEntry {
+    priv core: EditorLineEntry
+    priv prev: Option<u32> = .None
+    priv next: Option<u32> = .None
+    priv active_gen: u64 = 0u64
+    priv active_pos: u32 = 0u32
+    priv max_logical_w: f32 = 0.0
+    /// Measured ASCII space advance for `(source, font)`, kept across spaceless tail-appends.
+    priv space_w: Option<f32> = .None
+    /// Cached unwrapped `(w, h)` for 1-line, near-fitting 2-line, or contracted-height nodes.
+    priv single_line: Option<(f32, f32)> = .None
+}
+
+/// LRU visual-line cache stored on `Laid` for `HostText`-measured `Kind.Text` nodes.
+priv struct WrapLineCache {
+    priv entries: Vec<WrapLineEntry> = []
+    priv index: IdIndex = IdIndex { slots: [], mask: 0u64 }
+    priv ids: Vec<ui.Id> = []
+    /// Entry indices visited in the current (or latest) pass, in strictly ascending `node` order.
+    priv active: Vec<u32> = []
+    priv scratch_lines: Vec<EditorLine> = []
+    priv lru_head: Option<u32> = .None
+    priv lru_tail: Option<u32> = .None
+    /// Exact saturating sum of `wrap_entry_bytes(e)` across `entries` (using `Vec.cap()`).
+    priv used_bytes: u64 = 0u64
+    priv gen: u64 = 0u64
+    priv caps: EditorLineCaps = EditorLineCaps {
+        max_bytes: WRAP_CACHE_MAX_BYTES,
+        max_lines: WRAP_CACHE_MAX_LINES,
+    }
+    priv source: EditorLineSource = .Pure
+    priv active_pass: bool = false
+    priv applied: bool = false
+    priv had_uncacheable: bool = false
+}
+
+/// Result of visiting one `Kind.Text` node through `WrapLineCache`.
+@derive(Copy)
+priv struct WrapVisitOutcome {
+    priv height: f32 = 0.0
+    priv line_count: u64 = 0u64
+    priv first_w: f32 = 0.0
+    priv second_w: f32 = 0.0
+    priv max_logical_w: f32 = 0.0
+    priv status: ProbeStatus = .Cacheable
+    priv probed: bool = false
+    priv entry_ix: Option<u32> = .None
+}
+
+/// Saturating heap backing bytes retained by `e` using `Vec.cap()`, matching `MemoBook`.
+@inline(always)
+priv fn wrap_entry_bytes(e: WrapLineEntry) -> u64 {
+    let line_bytes = std.u64.saturating_mul(e.core.lines.cap(), std.mem.size_of<EditorLine>())
+    std.u64.saturating_add(e.core.text.cap(), line_bytes)
+}
+
+/// Computes the exact `host_wrap_measure` height for `line_count` lines of natural `line_h`.
+@inline(always)
+priv fn wrap_text_height(font: ui.Font, line_h: f32, line_count: u64) -> f32 {
+    let n = if line_count > 0u64 { line_count } else { 1u64 }
+    let raw = GlyphMetrics { w: 0.0, h: line_h * n.to_f32(), base: 0.0, cap: 0.0 }
+    ui.nonneg_f32(font.set_lines(raw, n).h)
+}
+
+@inline(always)
+priv fn wrap_empty_core() -> EditorLineEntry {
+    EditorLineEntry {
+        key: EditorLineKey {
+            id: ui.Id.none(), source: .Pure, font: ui.Font.body(), wrap_w_bits: 0u32,
+        },
+    }
+}
+
+/// True when `grow_w` routes wrapped `Kind.Text` node `i` through `WrapLineCache` instead of
+/// `probe()` (so `laid.memo.next` is not advanced for it).
+@inline(always)
+priv fn text_uses_wrap_cache(decl: Decl, i: u64, laid: Laid) -> bool {
+    laid.wrap_lines.active_pass && i < decl.id.len() && !decl.id[i].is_none()
+}
+
+@inline(always)
+priv fn wrap_index_find(cache: WrapLineCache, id: ui.Id) -> Option<u64> {
+    if cache.entries.is_empty() || cache.index.slots.is_empty() || cache.index.mask == 0u64 {
+        return .None
+    }
+    cache.index.find(cache.ids, id)
+}
+
+priv fn wrap_lru_unlink(mut cache: WrapLineCache, ix: u64) {
+    let p = cache.entries[ix].prev
+    let n = cache.entries[ix].next
+    match p {
+        .Some(pi) => { cache.entries[pi.to_u64()].next = n }
+        .None => { cache.lru_head = n }
+    }
+    match n {
+        .Some(ni) => { cache.entries[ni.to_u64()].prev = p }
+        .None => { cache.lru_tail = p }
+    }
+    cache.entries[ix].prev = .None
+    cache.entries[ix].next = .None
+}
+
+priv fn wrap_lru_push_back(mut cache: WrapLineCache, ix: u64) {
+    let ix_u32 = ix.to_u32()
+    let tail = cache.lru_tail
+    cache.entries[ix].prev = tail
+    cache.entries[ix].next = .None
+    match tail {
+        .Some(ti) => { cache.entries[ti.to_u64()].next = .Some(ix_u32) }
+        .None => { cache.lru_head = .Some(ix_u32) }
+    }
+    cache.lru_tail = .Some(ix_u32)
+}
+
+priv fn wrap_mark_active(mut cache: WrapLineCache, ix: u64) {
+    let ix_u32 = ix.to_u32()
+    if cache.lru_tail != .Some(ix_u32) {
+        wrap_lru_unlink(mut cache, ix)
+        wrap_lru_push_back(mut cache, ix)
+    }
+    cache.entries[ix].active_gen = cache.gen
+    cache.entries[ix].active_pos = cache.active.len().to_u32()
+    cache.active.push(ix_u32)
+}
+
+/// Removes `cache.entries[ix]` in O(1) expected time via `swap_remove`, keeping `ids`, `index`,
+/// `used_bytes`, intrusive LRU links, and `active` consistent.
+priv fn wrap_swap_remove(mut cache: WrapLineCache, ix: u64) {
+    let len = cache.entries.len()
+    if ix >= len { return }
+    let last = len - 1u64
+    let removed_id = cache.ids[ix]
+    id_index_remove(mut cache.index, cache.ids, removed_id)
+    if ix != last {
+        let moved_id = cache.ids[last]
+        id_index_rebind(mut cache.index, cache.ids, moved_id, ix)
+    }
+    wrap_lru_unlink(mut cache, ix)
+    let removed_bytes = wrap_entry_bytes(cache.entries[ix])
+    if (try cache.entries.swap_remove(ix)) is .Err(_) { return }
+    if (try cache.ids.swap_remove(ix)) is .Err(_) { return }
+    cache.used_bytes = std.u64.saturating_sub(cache.used_bytes, removed_bytes)
+    if ix != last {
+        let ix_u32 = ix.to_u32()
+        let p = cache.entries[ix].prev
+        let n = cache.entries[ix].next
+        match p {
+            .Some(pi) => { cache.entries[pi.to_u64()].next = .Some(ix_u32) }
+            .None => { cache.lru_head = .Some(ix_u32) }
+        }
+        match n {
+            .Some(ni) => { cache.entries[ni.to_u64()].prev = .Some(ix_u32) }
+            .None => { cache.lru_tail = .Some(ix_u32) }
+        }
+        if cache.entries[ix].active_gen == cache.gen {
+            let pos = cache.entries[ix].active_pos.to_u64()
+            cache.active[pos] = ix_u32
+        }
+    }
+}
+
+/// Evicts the least-recently-used inactive entries from `lru_head` in O(1) amortized time per
+/// victim until `need_bytes` and one entry slot fit. Active entries sit strictly at the tail.
+priv fn wrap_evict_for(mut cache: WrapLineCache, need_bytes: u64) -> bool {
+    let max_bytes = cache.caps.max_bytes
+    if need_bytes > max_bytes { return false }
+    while std.u64.saturating_add(cache.used_bytes, need_bytes) > max_bytes
+        || cache.entries.len() >= WRAP_CACHE_MAX_ENTRIES
+    {
+        let .Some(head) = cache.lru_head else { break }
+        let victim = head.to_u64()
+        if cache.entries[victim].active_gen == cache.gen { break }
+        wrap_swap_remove(mut cache, victim)
+    }
+    std.u64.saturating_add(cache.used_bytes, need_bytes) <= max_bytes
+        && cache.entries.len() < WRAP_CACHE_MAX_ENTRIES
+}
+
+priv fn wrap_shrink_entry_exact(mut entry: WrapLineEntry) {
+    let tn = entry.core.text.len()
+    if entry.core.text.cap() > tn { shrink_copy_vec(mut entry.core.text, tn) }
+    let ln = entry.core.lines.len()
+    if entry.core.lines.cap() > ln { shrink_copy_vec(mut entry.core.lines, ln) }
+}
+
+priv fn wrap_bound_scratch(mut cache: WrapLineCache) {
+    let cap = cache.scratch_lines.cap()
+    if cap <= EDITOR_SHRINK_MIN { return }
+    if std.u64.saturating_mul(cap, std.mem.size_of<EditorLine>()) > cache.caps.max_bytes / 4u64 {
+        cache.scratch_lines = []
+    }
+}
+
+/// Widest logical-line width across `lines`, summing consecutive soft-wrapped visual segments and
+/// ASCII space bytes dropped by `WrapCursor` between hard line breaks (`'\n'` / `'\r'`). Floors
+/// soft-wrapped lines at `wrap_w` for `ll_text_span_x`.
+priv fn wrap_max_logical_width(
+    text: [u8], lines: [EditorLine], wrap_w: f32, space_w: f32,
+) -> f32 {
+    let n = lines.len()
+    if n == 0u64 { return 0.0 }
+    let tn = text.len()
+    let sp = if std.f32.is_finite(space_w) && space_w > 0.0 { space_w } else { 0.0 }
+    let best: f32 = 0.0
+    // At `wrap_w == 0.0`, `step_break_one_space` drops leading ASCII spaces before `lines[0].lo`.
+    let cur: f32 = std.num.min<u64>(lines[0u64].lo.to_u64(), tn).to_f32() * sp
+    let soft = false
+    for k in 0u64..n {
+        cur += lines[k].width
+        let eff = if soft && cur < wrap_w { wrap_w } else { cur }
+        if eff > best { best = eff }
+        if k + 1u64 < n {
+            let hi = std.num.min<u64>(lines[k].hi.to_u64(), tn)
+            let next_lo = std.num.min<u64>(lines[k + 1u64].lo.to_u64(), tn)
+            if hi < next_lo {
+                let nl = std.bytes.find_byte2(text, hi, next_lo, '\n', '\r')
+                if nl < next_lo {
+                    let is_crlf = text[nl] == '\r' && nl + 1u64 < next_lo && text[nl + 1u64] == '\n'
+                    let after = nl + (if is_crlf { 2u64 } else { 1u64 })
+                    cur = (next_lo - after).to_f32() * sp
+                    soft = false
+                } else {
+                    cur += (next_lo - hi).to_f32() * sp
+                    soft = true
+                }
+            } else {
+                soft = true
+            }
+        }
+    }
+    ui.nonneg_f32(best)
+}
+
+/// Starts one ascending-`node` `WrapLineCache` pass when `EditorWrapOps.source()` is `.Host`.
+priv fn wrap_pass_begin(mut cache: WrapLineCache) needs { EditorWrapOps } {
+    let src = EditorWrapOps.source()
+    if src is .Pure {
+        clear_wrap_lines_if_inactive(mut cache)
+        return
+    }
+    cache.active.clear()
+    cache.gen = cache.gen.wrapping_add(1u64)
+    if cache.gen == 0u64 {
+        for k in 0u64..cache.entries.len() { cache.entries[k].active_gen = 0u64 }
+        cache.gen = 1u64
+    }
+    cache.source = src
+    cache.had_uncacheable = false
+    cache.active_pass = true
+}
+
+/// Finishes an active `WrapLineCache` pass, keeping unvisited entries warm for LRU reuse.
+priv fn wrap_pass_end(mut cache: WrapLineCache) {
+    if !cache.active_pass { return }
+    cache.active_pass = false
+    cache.applied = true
+}
+
+/// Clears the active-frame list when a layout pass runs without a `.Host` wrap source or text.
+priv fn clear_wrap_lines_if_inactive(mut cache: WrapLineCache) {
+    cache.active.clear()
+    cache.had_uncacheable = false
+    cache.active_pass = false
+    cache.source = .Pure
+    cache.applied = true
+}
+
+/// True when a `Paint`-only frame must promote to `Relayout` because a wrapped `Kind.Text` entry
+/// saw a transient probe fallback or the `EditorLineSource` changed.
+priv fn wrap_lines_need_relayout(laid: Laid, source: EditorLineSource) -> bool {
+    let cache = laid.wrap_lines
+    if cache.had_uncacheable && !(source is .Pure) { return true }
+    if cache.active.is_empty() { return false }
+    if cache.source != source { return true }
+    let np = laid.probe_status.len()
+    let ne = cache.entries.len()
+    for aix in cache.active {
+        let ix = aix.to_u64()
+        if ix >= ne { continue }
+        let e = cache.entries[ix].core
+        let i = e.node.to_u64()
+        let stale = i < np && !(laid.probe_status[i] is .Cacheable)
+        if !e.cacheable || e.key.source != source || stale { return true }
+    }
+    false
+}
+
+@inline(always)
+priv fn wrap_outcome_of(
+    entry: WrapLineEntry, font: ui.Font, status: ProbeStatus, kind: WrapProbeKind,
+    entry_ix: Option<u32>,
+) -> WrapVisitOutcome {
+    let n = entry.core.lines.len()
+    WrapVisitOutcome {
+        height: wrap_text_height(font, entry.core.line_h, n),
+        line_count: n,
+        first_w: if n > 0u64 { entry.core.lines[0u64].width } else { 0.0 },
+        second_w: if n > 1u64 { entry.core.lines[1u64].width } else { 0.0 },
+        max_logical_w: entry.max_logical_w,
+        status,
+        probed: kind is .Probed,
+        entry_ix,
+    }
+}
+
+priv fn wrap_store_entry(mut cache: WrapLineCache, move entry: WrapLineEntry) -> Option<u32> {
+    let cost = wrap_entry_bytes(entry)
+    if cost > cache.caps.max_bytes || !wrap_evict_for(mut cache, cost) {
+        wrap_shrink_entry_exact(mut entry)
+        cost = wrap_entry_bytes(entry)
+        if !wrap_evict_for(mut cache, cost) { return .None }
+    }
+    entry.prev = .None
+    entry.next = .None
+    let id = entry.core.key.id
+    let ix = cache.entries.len()
+    cache.used_bytes = std.u64.saturating_add(cache.used_bytes, cost)
+    cache.ids.push(id)
+    cache.entries.push(move entry)
+    id_index_insert(mut cache.index, cache.ids, ix)
+    wrap_lru_push_back(mut cache, ix)
+    cache.entries[ix].active_gen = cache.gen
+    cache.entries[ix].active_pos = cache.active.len().to_u32()
+    let ix_u32 = ix.to_u32()
+    cache.active.push(ix_u32)
+    .Some(ix_u32)
+}
+
+priv fn wrap_commit_updated(
+    mut cache: WrapLineCache, existing_ix: Option<u64>, move entry: WrapLineEntry,
+) -> Option<u32> {
+    if existing_ix is .Some(ix) && ix < cache.entries.len() {
+        let cost = wrap_entry_bytes(entry)
+        if std.u64.saturating_add(cache.used_bytes, cost) <= cache.caps.max_bytes {
+            cache.used_bytes = std.u64.saturating_add(cache.used_bytes, cost)
+            entry.prev = cache.entries[ix].prev
+            entry.next = cache.entries[ix].next
+            cache.entries[ix] = move entry
+            wrap_mark_active(mut cache, ix)
+            return .Some(ix.to_u32())
+        }
+        wrap_swap_remove(mut cache, ix)
+    }
+    wrap_store_entry(mut cache, move entry)
+}
+
+/// Visits one wrapped `Kind.Text` node `i` during `grow_w`. Returns `.None` when the caller should
+/// fall back to `measure_ink` (inactive pass, `id.is_none()`, duplicate `Id` in the same frame,
+/// oversized text, invalid metrics, or line-count overflow).
+priv fn visit_wrap_text<T: TextSystem>(
+    mut cache: WrapLineCache, decl: Decl, i: u64, wrap_w: f32, text_sys: T,
+) -> Option<WrapVisitOutcome> needs { HostTextOps, EditorWrapOps } {
+    if !cache.active_pass || i >= decl.id.len() { return .None }
+    let id = decl.id[i]
+    if id.is_none() { return .None }
+    let .Some((base, len, font)) = editor_node_span(decl, i) else { return .None }
+    if len == 0u64 { return .None }
+    let size_pt = font.effective_pt()
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return .None }
+    let safe_w = ui.nonneg_f32(wrap_w)
+    let key = EditorLineKey { id, source: cache.source, font, wrap_w_bits: safe_w.to_bits() }
+    let span = decl.bytes.view_of()[base..base + len]
+    let found = wrap_index_find(cache, id)
+    if found is .Some(ix) {
+        if cache.entries[ix].active_gen == cache.gen { return .None }
+        if cache.entries[ix].core.state is .Ready
+            && !cache.entries[ix].core.lines.is_empty()
+            && editor_entry_reusable(cache.entries[ix].core, key, span, cache.caps.max_lines)
+        {
+            cache.entries[ix].core.node = i.to_u32()
+            wrap_mark_active(mut cache, ix)
+            return .Some(wrap_outcome_of(cache.entries[ix], font, .Cacheable, .Hit, .Some(ix.to_u32())))
+        }
+    }
+    if std.u64.saturating_add(len, std.mem.size_of<EditorLine>()) > cache.caps.max_bytes {
+        if found is .Some(ix) { wrap_swap_remove(mut cache, ix) }
+        return .None
+    }
+    let (entry, slot_ix) = if found is .Some(ix) {
+        let old_bytes = wrap_entry_bytes(cache.entries[ix])
+        cache.used_bytes = std.u64.saturating_sub(cache.used_bytes, old_bytes)
+        let prev = cache.entries[ix].prev
+        let next = cache.entries[ix].next
+        let taken = std.mem.replace(
+            mut cache.entries[ix], WrapLineEntry { core: wrap_empty_core(), prev, next },
+        )
+        (move taken, Option<u64>.Some(ix))
+    } else {
+        (WrapLineEntry { core: wrap_empty_core() }, Option<u64>.None)
+    }
+    entry.single_line = .None
+    let keep_space = entry.core.cacheable
+        && entry.core.key.source == key.source
+        && font_bits_eq(entry.core.key.font, key.font)
+    if !keep_space { entry.space_w = .None }
+    let req = RetainedWrapReq {
+        node: i.to_u32(), base, len, max_lines: cache.caps.max_lines, mode: .TextSpans,
+    }
+    let scratch = std.mem.replace(mut cache.scratch_lines, [])
+    let (status, measured_space_w) = fill_retained_line_entry(
+        mut entry.core, mut scratch, text_sys, move key, decl.bytes, req,
+    )
+    cache.scratch_lines = move scratch
+    wrap_bound_scratch(mut cache)
+    if !(entry.core.state is .Ready) {
+        if !entry.core.cacheable { cache.had_uncacheable = true }
+        if slot_ix is .Some(ix) { wrap_swap_remove(mut cache, ix) }
+        return .None
+    }
+    if measured_space_w is .Some(sw) && std.f32.is_finite(sw) && sw >= 0.0
+        && (!(status is .WidthFallback) || entry.space_w is .None)
+    {
+        entry.space_w = .Some(sw)
+    }
+    entry.max_logical_w = wrap_max_logical_width(
+        entry.core.text.view_of(), entry.core.lines.view_of(), safe_w, entry.space_w ?? 0.0,
+    )
+    if !entry.core.cacheable {
+        cache.had_uncacheable = true
+        if slot_ix is .Some(ix) { wrap_swap_remove(mut cache, ix) }
+        return .Some(wrap_outcome_of(entry, font, status, .Probed, .None))
+    }
+    let out = wrap_outcome_of(entry, font, status, .Probed, .None)
+    let stored = wrap_commit_updated(mut cache, slot_ix, move entry)
+    .Some(WrapVisitOutcome { entry_ix: stored, ..out })
+}
+
+/// Refreshes `entry.core.node` and marks cached wrapped `Kind.Text` entries active (0 host probes)
+/// for a `MemoLayout` `.Same`/`.Shifted` span. Returns the count of wrapped `Kind.Text` nodes that
+/// bypassed `WrapLineCache` (`id.is_none()`) so `laid.memo.next` advances by the exact slot count.
+priv fn touch_memo_wrap_span(d: Decl, span: LayoutSpan, mut l: Laid) -> u64 {
+    let host_memo_wraps: u64 = 0u64
+    let has_entries = !l.wrap_lines.entries.is_empty()
+    for j in span.first..span.end {
+        if !(d.kind[j] is .Text) || d.text_len[j] == 0u32 { continue }
+        if !text_probes_wrap(d, d.w[j], d.h[j], l, j, l.target[j].w) { continue }
+        let id = d.id[j]
+        if id.is_none() {
+            host_memo_wraps += 1u64
+            continue
+        }
+        if !has_entries { continue }
+        let .Some(ix) = wrap_index_find(l.wrap_lines, id) else { continue }
+        if l.wrap_lines.entries[ix].active_gen == l.wrap_lines.gen { continue }
+        let inner_w = ui.nonneg_f32(l.target[j].w - pad_x(pad_of(d, j)))
+        let key = EditorLineKey {
+            id, source: l.wrap_lines.source, font: layout_font(d, j), wrap_w_bits: inner_w.to_bits(),
+        }
+        let start = d.text_at[j].to_u64()
+        let len = d.text_len[j].to_u64()
+        if start + len > d.bytes.len() { continue }
+        let bytes = d.bytes.view_of()[start..start + len]
+        if l.wrap_lines.entries[ix].core.state is .Ready
+            && editor_entry_reusable(l.wrap_lines.entries[ix].core, key, bytes, l.wrap_lines.caps.max_lines)
+        {
+            l.wrap_lines.entries[ix].core.node = j.to_u32()
+            wrap_mark_active(mut l.wrap_lines, ix)
+        }
+    }
+    host_memo_wraps
+}
+
+/// Purges inactive `WrapLineCache` entries, shrinks sparse retained buffers, and recomputes exact
+/// `Vec.cap()` `used_bytes`.
+priv fn trim_wrap_lines(mut cache: WrapLineCache) {
+    let keep_gen = cache.gen
+    if !cache.applied || cache.active.is_empty() {
+        if cache.entries.cap() > 0u64 { cache.entries = [] }
+        if cache.ids.cap() > 0u64 { cache.ids = [] }
+        if cache.active.cap() > 0u64 { cache.active = [] }
+        if cache.index.slots.cap() > 0u64 { cache.index = IdIndex { slots: [], mask: 0u64 } }
+        cache.lru_head = .None
+        cache.lru_tail = .None
+        cache.used_bytes = 0u64
+    } else {
+        while cache.lru_head is .Some(head) {
+            let h = head.to_u64()
+            if cache.entries[h].active_gen == keep_gen { break }
+            wrap_swap_remove(mut cache, h)
+        }
+        let total: u64 = 0u64
+        for j in 0u64..cache.entries.len() {
+            shrink_copy_if_sparse(mut cache.entries[j].core.text)
+            shrink_copy_if_sparse(mut cache.entries[j].core.lines)
+            total = std.u64.saturating_add(total, wrap_entry_bytes(cache.entries[j]))
+        }
+        cache.used_bytes = total
+        shrink_entries_if_sparse(mut cache.entries)
+        shrink_copy_if_sparse(mut cache.ids)
+        shrink_copy_if_sparse(mut cache.active)
+        let want_slots = table_size(cache.ids.len())
+        if cache.index.slots.cap() > EDITOR_SHRINK_MIN
+            && want_slots < cache.index.slots.cap() / 4u64
+        {
+            cache.index = IdIndex { slots: [], mask: 0u64 }
+            if !cache.ids.is_empty() { cache.index.fill(cache.ids) }
+        }
+    }
+    if cache.scratch_lines.cap() > 0u64 { cache.scratch_lines = [] }
+}
+
+/// Zero-allocation ancestor check proving that `.Fill` node `i`'s `laid.nat[i].w` cannot affect
+/// any node's assigned width (including 1-ULP `unnarrowed` padding/border/margin guards).
+/// Returns `false` for `Kind.Grid` to avoid scanning siblings or mirroring track-sizing rules.
+priv fn fill_width_ignores_nat(decl: Decl, widths: Vec<ui.Sizing>, i: u64) -> bool {
+    let cur = i
+    let has_m = has_margins(decl)
+    loop {
+        if cur == 0u64 { return true }
+        if has_m {
+            let (ms, me) = margin_x_of(decl, cur)
+            if ms != 0.0 || me != 0.0 { return false }
+        }
+        if cur >= decl.parent.len() { return false }
+        let pr = decl.parent[cur]
+        if pr == ui.NO_NODE { return false }
+        let p = pr.to_u64()
+        if p >= cur || p >= widths.len() { return false }
+        let pw = widths[p]
+        let p_fixed = pw is ui.Sizing.Fixed { pt: _ }
+        match decl.kind[p] {
+            Kind.Col { align: _ } | Kind.Stack => {
+                if p_fixed { return true }
+                if !(pw is .Fill) || pad_x(pad_of(decl, p)) != 0.0 { return false }
+                cur = p
+            }
+            Kind.Scroll | Kind.List { at: _ } => {
+                if p_fixed { return true }
+                if !(pw is .Fill) || pad_x(pad_of(decl, p)) != 0.0 || border_w_of(decl, p) != 0.0 {
+                    return false
+                }
+                cur = p
+            }
+            Kind.Row { align: _ } => return p_fixed
+            _ => return false
+        }
+    }
+}
+
+/// Conservative `fit_w` `line_ink` skip gate for `Kind.Text` node `i`.
+/// Restricts to keyed, unclamped `h == .Hug` nodes with `text_len > HOST_MEMO_MAX_BYTES` so
+/// `HostMemo`/`MemoLayout` (`<= 96 B`) and `.ContentOverflow` layout lint stay intact;
+/// `grow_skipped_text_w` re-checks 2-line single-paragraph wraps within `0.5 * effective_pt()`
+/// for negative cross-space kerning.
+priv fn can_skip_text_fit_w(
+    decl: Decl, widths: Vec<ui.Sizing>, heights: Vec<ui.Sizing>, i: u64, laid: Laid,
+) -> bool {
+    if !laid.wrap_lines.active_pass { return false }
+    if !(heights[i] is ui.Sizing.Hug) { return false }
+    if i >= decl.id.len() || decl.id[i].is_none() { return false }
+    let (_, max_h) = effective_bounds_axis(decl, i, false)
+    if max_h > 0.0 { return false }
+    if decl.text_len[i].to_u64() <= HOST_MEMO_MAX_BYTES { return false }
+    if decl.styles[decl.style[i].to_u64()].text_trim == ui.TextTrim.Cap { return false }
+    match widths[i] {
+        ui.Sizing.Fixed { pt: _ } => true
+        ui.Sizing.Fill => pad_x(pad_of(decl, i)) == 0.0 && fill_width_ignores_nat(decl, widths, i)
+        ui.Sizing.Hug => false
+    }
+}
+
+@inline(always)
+priv fn wrap_fits_one_line(
+    decl: Decl, width: ui.Sizing, i: u64, box_w: f32, px: f32, full_w: f32,
+) -> bool {
+    let inner_w = ui.nonneg_f32(box_w - px)
+    if !(inner_w < full_w) { return true }
+    if width is ui.Sizing.Fixed { pt: _ } { return false }
+    let (_, max_w) = effective_bounds_axis(decl, i, true)
+    unnarrowed_w(width, box_w, clamp_w(decl, i, full_w + px), max_w)
+}
+
+/// Returns cached or freshly measured unwrapped `(w, h, width_cacheable)` for node `i`, caching
+/// only fully cacheable replies on `entry_ix` and flagging `had_uncacheable` on any fallback.
+priv fn wrap_probe_unwrapped<T: TextSystem>(
+    decl: Decl, i: u64, t: T, entry_ix: Option<u32>, lim: Option<f32>, mut laid: Laid,
+) -> (f32, f32, bool) needs { HostTextOps } {
+    if entry_ix is .Some(eix)
+        && laid.wrap_lines.entries[eix.to_u64()].single_line is .Some((w, h))
+    {
+        return (w, h, true)
+    }
+    let m = measure_ink(decl, i, layout_font(decl, i), t, mut laid, lim)
+    if !host_measure_cacheable(m) {
+        laid.wrap_lines.had_uncacheable = true
+    } else if entry_ix is .Some(eix) {
+        laid.wrap_lines.entries[eix.to_u64()].single_line = .Some((m.ink.w, m.ink.h))
+    }
+    (m.ink.w, m.ink.h, m.width_cacheable)
+}
+
+/// Wraps a `Kind.Text` node whose `fit_w` probe was skipped, preserving 1-line shaping and kerning
+/// parity and keeping `laid.line[i]` accurate for `lint_layout`.
+priv fn grow_skipped_text_w<T: TextSystem>(
+    decl: Decl, width: ui.Sizing, height: ui.Sizing, i: u64, t: T, mut laid: Laid,
+) needs { HostTextOps, EditorWrapOps } {
+    laid.line[i] = 0.0
+    let r = laid.target[i]
+    let pad = pad_of(decl, i)
+    let px = pad_x(pad)
+    let inner_w = ui.nonneg_f32(r.w - px)
+    let font = layout_font(decl, i)
+    let multi = span_has_newline(decl, i)
+    if visit_wrap_text(mut laid.wrap_lines, decl, i, inner_w, t) is .Some(out) {
+        merge_probe_status(mut laid, i, out.status)
+        if out.probed && laid.probes[i] < 2u8 { laid.probes[i] += 1u8 }
+        if out.line_count == 1u64 {
+            laid.line[i] = wrap_probe_unwrapped(decl, i, t, out.entry_ix, .None, mut laid).0
+            laid.nat[i].h = clamp_h(decl, i, fixed_or(height, out.height + pad_y(pad)))
+            return
+        }
+        if !multi && out.line_count == 2u64
+            && out.first_w + out.second_w <= inner_w + font.effective_pt() * 0.5
+        {
+            let (full_w, one_h, w_ok) = wrap_probe_unwrapped(decl, i, t, out.entry_ix, .None, mut laid)
+            if w_ok {
+                laid.line[i] = full_w
+                if wrap_fits_one_line(decl, width, i, r.w, px, full_w) {
+                    laid.nat[i].h = clamp_h(decl, i, fixed_or(height, one_h + pad_y(pad)))
+                    return
+                }
+            } else {
+                laid.line[i] = out.max_logical_w
+            }
+        } else if out.height <= font.effective_pt() * RUN_WRAP_HEIGHT_RATIO {
+            // Contracted line_height can keep a wrapped box on lint_layout's single-line branch.
+            let lim: Option<f32> = if multi { .Some(1.0e9) } else { .None }
+            laid.line[i] = wrap_probe_unwrapped(decl, i, t, out.entry_ix, lim, mut laid).0
+        } else {
+            laid.line[i] = out.max_logical_w
+        }
+        laid.nat[i].h = clamp_h(decl, i, fixed_or(height, out.height + pad_y(pad)))
+        return
+    }
+    // Cache bypass (duplicate Id, oversized, or overflow): measure unwrapped width like `fit_w`.
+    let lim: Option<f32> = if multi { .Some(1.0e9) } else { .None }
+    let unlim = measure_ink(decl, i, font, t, mut laid, lim)
+    laid.line[i] = unlim.ink.w
+    let h = if wrap_fits_one_line(decl, width, i, r.w, px, unlim.ink.w) {
+        let retry: Option<GlyphMetrics> = if !unlim.width_cacheable {
+            retry_fallback_wrap(decl, i, more(inner_w, unlim.ink.w), t, mut laid)
+        } else { .None }
+        (retry ?? unlim.ink).h
+    } else {
+        measure_ink(decl, i, font, t, mut laid, .Some(inner_w)).ink.h
+    }
+    laid.nat[i].h = clamp_h(decl, i, fixed_or(height, h + pad_y(pad)))
+}
+
+/// Wraps a `Kind.Text` node through `WrapLineCache` (falling back to `measure_ink` without touching
+/// `laid.memo.next` so `MemoLayout` wrap-slot accounting stays exact).
+priv fn grow_cached_text_wrap<T: TextSystem>(
+    decl: Decl, i: u64, inner_w: f32, t: T, mut laid: Laid,
+) -> f32 needs { HostTextOps, EditorWrapOps } {
+    if visit_wrap_text(mut laid.wrap_lines, decl, i, inner_w, t) is .Some(out) {
+        merge_probe_status(mut laid, i, out.status)
+        if out.probed && laid.probes[i] < 2u8 { laid.probes[i] += 1u8 }
+        return out.height
+    }
+    measure_ink(decl, i, layout_font(decl, i), t, mut laid, .Some(inner_w)).ink.h
+}
