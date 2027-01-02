@@ -1,0 +1,557 @@
+/// Pre-loop `BufLen`/`SliceLen` lower-bound guard discovery for `loop_version.blood`.
+///
+/// For single-entry natural loops (including nests, tried outermost-first), runs
+/// a single forward RPO pass tracking lightweight unsigned upper bounds (`LvHi`)
+/// to propose trap-free length guards: constant (`len >= C`), 1D invariant
+/// (`len >= n`), and 2D row-major product (`r <= 2^32 - 1`, `c <= 2^32 - 1`,
+/// `len >= r * c`). Zero bounds-proof trust lives here: `loop_version.blood`
+/// accepts a plan only when `blood.prove.VerifiedModule.infer_unit` discharges
+/// every checked bounds and checked add/sub/mul op on the fast clone while the
+/// original fallback loop still retains at least one checked bounds op.
+namespace blood.emit
+
+priv const LV_MAX_BOUNDS_BLOCKS: u64 = 24
+priv const LV_MAX_BOUNDS_INSTS: u64 = 160
+priv const LV_MAX_BOUNDS_GUARDS: u64 = 6
+priv const LV_MAX_BOUNDS_SYMS: u64 = 16
+/// `2^32 - 1`: guarantees `lhs * rhs < 2^64` so `IntMulWrap` in `UgeMul` cannot wrap.
+priv const LV_MUL_DIM_CAP: u64 = 4294967295
+
+/// Heuristic unsigned upper bound for one register or slot during guard discovery.
+@derive(Copy, Eq)
+priv enum LvHi {
+    Unknown
+    /// Value is `<= c`.
+    Const(u64)
+    /// Value is `<= syms[id]` (a `u64` loop-invariant slot or sequence length).
+    AtMost(u32)
+    /// Value is `< syms[id]`.
+    Below(u32)
+    /// `i * c` with `i < syms[rows]` and `c <= syms[cols]`.
+    Row { rows: u32, cols: u32 }
+    /// Value is `< syms[rows] * syms[cols]`.
+    BelowMul { rows: u32, cols: u32 }
+}
+
+/// Mutable state shared across one `lv_plan_bounds_loop` RPO walk.
+priv struct LvBoundsState {
+    priv syms: Vec<LvVal>
+    priv guards: Vec<LvGuard>
+    priv hdr_written: Vec<bool>
+    priv pre_exit: Vec<compiler.SlotState>
+    priv rhi: Vec<LvHi>
+}
+
+priv fn lv_place_checked_bounds(place: compiler.BirPlace) -> u64 {
+    let n: u64 = 0
+    for p in place.projections {
+        if p is .Index { bounds: .Checked, .. } { n += 1 }
+    }
+    n
+}
+
+/// Fast O(1) gate for `lv_fn_has_candidate` and `lv_plan_bounds_loop`.
+priv fn lv_op_has_guardable_bounds(op: compiler.BirOp) -> bool {
+    match op {
+        .BufGet { source: .Place { .. }, bounds: .Checked, take: false, .. }
+        | .BufSet { bounds: .Checked, taken: false, .. } => true
+        .LoadPlace { place, .. } | .StorePlace { place, .. } => lv_place_checked_bounds(place) > 0
+        _ => false
+    }
+}
+
+/// Count all `Bounds.Checked` (and `CheckBounds`) sites on an op admitted by `lv_loop_op_ok`.
+priv fn lv_op_checked_bounds(op: compiler.BirOp) -> u64 {
+    match op {
+        .BufGet { source, bounds, .. } => {
+            let own_b: u64 = if bounds is .Checked { 1 } else { 0 }
+            let pl_b: u64 = if source is .Place { place } { lv_place_checked_bounds(place) } else { 0 }
+            own_b + pl_b
+        }
+        .BufSet { place, bounds, .. } | .StoreLe { place, bounds, .. } =>
+            (if bounds is .Checked { 1 } else { 0 }) + lv_place_checked_bounds(place)
+        .LoadPlace { place, .. } | .StorePlace { place, .. }
+        | .SliceLen { place, .. } | .BufLen { source: .Place { place }, .. } =>
+            lv_place_checked_bounds(place)
+        .StrByte { bounds, .. } | .LoadLe { bounds, .. } => if bounds is .Checked { 1 } else { 0 }
+        .LaneGet { bounds, .. } => if bounds is .Checked { 1 } else { 0 }
+        .CheckBounds { .. } => 1
+        _ => 0
+    }
+}
+
+priv fn lv_count_checked_bounds(f: compiler.BirFunction, start: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    for bi in start..end {
+        for inst in f.blocks[bi].insts { n += lv_op_checked_bounds(inst.op) }
+    }
+    n
+}
+
+priv fn lv_count_checked_bounds_in(f: compiler.BirFunction, blocks: [u64]) -> u64 {
+    let n: u64 = 0
+    for bi in blocks {
+        for inst in f.blocks[bi].insts { n += lv_op_checked_bounds(inst.op) }
+    }
+    n
+}
+
+/// Return loop indices sorted outermost-first (descending block count, stable tie-break).
+priv fn lv_outer_first_order(loops: [LvLoop]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..loops.len()]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let c = loops[b].blocks.len().cmp(loops[a].blocks.len())
+        if c is .Equal { a.cmp(b) } else { c }
+    })
+    order
+}
+
+priv fn lv_seq_len_val(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    place: compiler.BirPlace,
+) -> Option<LvVal> {
+    if place.root.to_u64() >= f.slots.len() || !lv_place_fields_only(place) { return .None }
+    let pty = compiler.place_ty(f, place).to_u64()
+    if pty >= types.len() { return .None }
+    match types[pty] {
+        .Buf { .. } => .Some(.BufLen { place: place.clone() })
+        .Slice { .. } => .Some(.SliceLen { place: place.clone() })
+        _ => .None
+    }
+}
+
+priv fn lv_extract_bounds_site(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    op: compiler.BirOp,
+) -> Option<(LvVal, u32)> {
+    match op {
+        .BufGet { source: .Place { place }, index, bounds: .Checked, take: false, .. }
+        | .BufSet { place, index, bounds: .Checked, taken: false, .. } => {
+            let lv = lv_seq_len_val(f, types, place)?
+            if lv is .BufLen { .. } { .Some((lv, index)) } else { .None }
+        }
+        .LoadPlace { place, .. } | .StorePlace { place, .. } => {
+            let n = place.projections.len()
+            for pi in 0..n {
+                match place.projections[pi] {
+                    .Field { .. } => ()
+                    .Index { index, bounds: .Checked, .. } => {
+                        for k in (pi + 1)..n {
+                            if place.projections[k] is .Index { bounds: .Checked, .. } {
+                                return .None
+                            }
+                        }
+                        let prefix = compiler.BirPlace {
+                            root: place.root,
+                            projections: [place.projections[k] for k in 0..pi],
+                        }
+                        return .Some((lv_seq_len_val(f, types, prefix)?, index))
+                    }
+                    _ => return .None
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn lv_val_root(val: LvVal) -> u32 {
+    match val {
+        .Slot { slot, .. } => slot
+        .SliceLen { place } | .BufLen { place } => place.root
+    }
+}
+
+priv fn lv_intern_sym(mut syms: Vec<LvVal>, val: LvVal) -> Option<u32> {
+    for i in 0..syms.len() {
+        if syms[i] == val { return .Some(i.to_u32()) }
+    }
+    if syms.len() >= LV_MAX_BOUNDS_SYMS { return .None }
+    let id = syms.len().to_u32()
+    syms.push(val.clone())
+    .Some(id)
+}
+
+priv fn lv_push_bounds_guard(mut guards: Vec<LvGuard>, move g: LvGuard) {
+    for i in 0..guards.len() {
+        match (guards[i], g) {
+            (.UleConst { val: ev, limit: el }, .UleConst { val: nv, limit: nl }) if ev == nv => {
+                if nl < el { guards[i] = .UleConst { val: nv.clone(), limit: nl } }
+                return
+            }
+            (.UgeConst { val: ev, limit: el }, .UgeConst { val: nv, limit: nl }) if ev == nv => {
+                if nl > el { guards[i] = .UgeConst { val: nv.clone(), limit: nl } }
+                return
+            }
+            (.UgeVal { val: ev, rhs: er }, .UgeVal { val: nv, rhs: nr })
+                if ev == nv && er == nr => return
+            (.UgeMul { val: ev, lhs: el, rhs: er }, .UgeMul { val: nv, lhs: nl, rhs: nr })
+                if ev == nv && ((el == nl && er == nr) || (el == nr && er == nl)) => return
+            _ => ()
+        }
+    }
+    guards.push(move g)
+}
+
+priv fn lv_require_len(mut st: LvBoundsState, move len_val: LvVal, idx_hi: LvHi) -> bool {
+    match idx_hi {
+        .Const(hi) => {
+            if hi >= compiler.CAP_LIMIT - 1 { return false }
+            lv_push_bounds_guard(mut st.guards, .UgeConst { val: move len_val, limit: hi + 1 })
+        }
+        .Below(id) => {
+            let rhs = st.syms[id.to_u64()].clone()
+            if len_val != rhs {
+                lv_push_bounds_guard(mut st.guards, .UgeVal { val: move len_val, rhs })
+            }
+        }
+        .BelowMul { rows, cols } => {
+            let lhs = st.syms[rows.to_u64()].clone()
+            let rhs = st.syms[cols.to_u64()].clone()
+            lv_push_bounds_guard(mut st.guards, .UleConst { val: lhs.clone(), limit: LV_MUL_DIM_CAP })
+            lv_push_bounds_guard(mut st.guards, .UleConst { val: rhs.clone(), limit: LV_MUL_DIM_CAP })
+            lv_push_bounds_guard(mut st.guards, .UgeMul { val: move len_val, lhs, rhs })
+        }
+        _ => return false
+    }
+    st.guards.len() <= LV_MAX_BOUNDS_GUARDS
+}
+
+priv fn lv_hi_join(a: LvHi, b: LvHi) -> LvHi {
+    if a == b { return a }
+    match (a, b) {
+        (.Const(x), .Const(y)) => .Const(if x > y { x } else { y })
+        (.Below(x), .AtMost(y)) | (.AtMost(x), .Below(y)) if x == y => .AtMost(x)
+        _ => .Unknown
+    }
+}
+
+priv fn lv_hi_bin(op: compiler.BirBinOp, sc: compiler.BirScalar, l: LvHi, r: LvHi) -> LvHi {
+    let umax = lv_umax(sc)
+    match op {
+        .IntAddChecked | .IntAddNoWrap | .IntAddWrap => match (l, r) {
+            (.Const(a), .Const(b)) => if a <= umax && b <= umax - a { .Const(a + b) } else { .Unknown }
+            (.Row { rows, cols }, .Below(c)) | (.Below(c), .Row { rows, cols })
+                if sc is .U64 && c == cols => .BelowMul { rows, cols }
+            (.Row { .. }, .Const(0)) | (.Below(_), .Const(0)) | (.AtMost(_), .Const(0)) => l
+            (.Const(0), .Row { .. }) | (.Const(0), .Below(_)) | (.Const(0), .AtMost(_)) => r
+            (.Below(x), .Const(1)) | (.Const(1), .Below(x)) => .AtMost(x)
+            _ => .Unknown
+        }
+        .IntMulChecked | .IntMulNoWrap | .IntMulWrap => match (l, r) {
+            (.Const(a), .Const(b)) =>
+                if a == 0 || (a <= umax && b <= umax / a) { .Const(a * b) } else { .Unknown }
+            (.Below(rows), .AtMost(cols)) | (.AtMost(cols), .Below(rows))
+                if sc is .U64 => .Row { rows, cols }
+            _ => .Unknown
+        }
+        .ShlChecked | .ShlInRange | .ShlWrap => match (l, r) {
+            (.Const(a), .Const(s)) => {
+                let bw = compiler.bit_width(sc)
+                if s < bw && a <= (umax >> s) { .Const(a << s) } else { .Unknown }
+            }
+            _ => .Unknown
+        }
+        .BitAnd => match (l, r) {
+            (.Const(a), .Const(b)) => .Const(if a < b { a } else { b })
+            (.Const(m), _) | (_, .Const(m)) => .Const(m)
+            _ => .Unknown
+        }
+        .IntSubChecked | .IntSubNoWrap => match l {
+            .Const(_) | .Below(_) | .AtMost(_) => l
+            _ => .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+priv fn lv_refine_iv(bnd: LvHi, kind: LvCmpKind) -> LvHi {
+    match (bnd, kind) {
+        (.Const(c), .Strict) => if c == 0 { .Unknown } else { .Const(c - 1) }
+        (.Const(c), .Inclusive) => .Const(c)
+        (.AtMost(id), .Strict) | (.Below(id), .Strict | .Inclusive) => .Below(id)
+        (.AtMost(id), .Inclusive) => .AtMost(id)
+        _ => .Unknown
+    }
+}
+
+priv fn lv_reg_hi(f: compiler.BirFunction, cfg: LvCfg, rhi: [LvHi], reg: u32) -> LvHi {
+    let ru = reg.to_u64()
+    if ru >= rhi.len() { return .Unknown }
+    if !(rhi[ru] is .Unknown) { return rhi[ru] }
+    if ru < cfg.def_loc.len() && cfg.def_loc[ru] is .Some((db, di)) {
+        if f.blocks[db.to_u64()].insts[di.to_u64()].op is .Const { value: .Scalar { scalar, bits }, .. }
+            && !compiler.is_float(scalar) && !compiler.is_signed_int(scalar)
+        {
+            return .Const(compiler.mask_scalar(bits, scalar))
+        }
+    }
+    .Unknown
+}
+
+priv fn lv_range_touches_slot(insts: [compiler.BirInst], start: u64, slot: u32) -> bool {
+    let loc = lv_empty_locals()
+    for i in start..insts.len() {
+        let op = insts[i].op
+        if op is .LendPlace { place, .. } && place.root == slot { return true }
+        cbr_clear_locals(mut loc)
+        compiler.BirIds.push_locals(op, mut loc)
+        if loc.writes.contains(slot) { return true }
+    }
+    false
+}
+
+/// Follow bare `slot = load orig` copies inside `pre` (such as `for i in 0..n`
+/// copying `n` into a range-end slot) when `orig` is unchanged after the load.
+priv fn lv_pre_alias_slot(
+    f: compiler.BirFunction,
+    cfg: LvCfg,
+    pre: u64,
+    start_slot: u32,
+    written: [bool],
+) -> u32 {
+    let insts = f.blocks[pre].insts.view_of()
+    let floor = if insts.len() > LV_MAX_PRE_SCAN { insts.len() - LV_MAX_PRE_SCAN } else { 0 }
+    let cur = start_slot
+    let limit = insts.len()
+    let loc = lv_empty_locals()
+    for _ in 0..4 {
+        let k = limit
+        let next: Option<(u32, u64)> = .None
+        while k > floor {
+            k -= 1
+            let op = insts[k].op
+            if op is .StorePlace { place, src } && place.projections.is_empty() && place.root == cur {
+                if lv_bare_load_at(f, cfg, pre, src) is .Some((orig, di)) {
+                    let ou = orig.to_u64()
+                    if di >= floor && di < k && ou < written.len() && !written[ou]
+                        && !lv_range_touches_slot(insts, di + 1, orig)
+                    {
+                        next = .Some((orig, di))
+                    }
+                }
+                break
+            }
+            if op is .LendPlace { place, .. } && place.root == cur { break }
+            cbr_clear_locals(mut loc)
+            compiler.BirIds.push_locals(op, mut loc)
+            if loc.writes.contains(cur) { break }
+        }
+        let .Some((orig, di)) = next else { break }
+        cur = orig
+        limit = di
+    }
+    cur
+}
+
+priv fn lv_clear_sub_written(f: compiler.BirFunction, sub: LvLoop, mut cur: Vec<LvHi>) {
+    let loc = lv_empty_locals()
+    for bi in sub.blocks {
+        for inst in f.blocks[bi].insts {
+            cbr_clear_locals(mut loc)
+            compiler.BirIds.push_locals(inst.op, mut loc)
+            for w in loc.writes { cur[w.to_u64()] = .Unknown }
+            if inst.ownership is .Some(oop) {
+                cbr_clear_locals(mut loc)
+                compiler.BirIds.push_locals(oop, mut loc)
+                for w in loc.writes { cur[w.to_u64()] = .Unknown }
+            }
+        }
+    }
+}
+
+priv fn lv_step_bounds_inst(
+    uin: compiler.UnitInput,
+    own: compiler.FnOwnership,
+    cfg: LvCfg,
+    op: compiler.BirOp,
+    mut cur: Vec<LvHi>,
+    mut st: LvBoundsState,
+) -> bool {
+    let f = uin.function
+    let types = uin.types.view_of()
+    if lv_op_checked_bounds(op) > 0 {
+        let .Some((len_val, idx_reg)) = lv_extract_bounds_site(f, types, op) else { return false }
+        let ru = lv_val_root(len_val).to_u64()
+        if ru >= st.hdr_written.len() || st.hdr_written[ru] { return false }
+        if !lv_val_safe_at_pre(f, own, st.pre_exit.view_of(), len_val) { return false }
+        let idx_hi = lv_reg_hi(f, cfg, st.rhi.view_of(), idx_reg)
+        if !lv_require_len(mut st, move len_val, idx_hi) { return false }
+    }
+    match op {
+        .Const { dst, value: .Scalar { scalar, bits } }
+            if !compiler.is_float(scalar) && !compiler.is_signed_int(scalar) =>
+            st.rhi[dst.to_u64()] = .Const(compiler.mask_scalar(bits, scalar))
+        .Copy { dst, src } =>
+            st.rhi[dst.to_u64()] = lv_reg_hi(f, cfg, st.rhi.view_of(), src)
+        .Cast { dst, dst_ty, kind: .IntExtendUnsigned, src, .. }
+            if lv_unsigned_scalar(types, dst_ty) is .Some =>
+            st.rhi[dst.to_u64()] = lv_reg_hi(f, cfg, st.rhi.view_of(), src)
+        .LoadPlace { dst, place } if place.projections.is_empty() =>
+            st.rhi[dst.to_u64()] = cur[place.root.to_u64()]
+        .TakeSlot { dst, slot } => {
+            st.rhi[dst.to_u64()] = cur[slot.to_u64()]
+            cur[slot.to_u64()] = .Unknown
+        }
+        .StorePlace { place, src } if place.projections.is_empty() =>
+            cur[place.root.to_u64()] = lv_reg_hi(f, cfg, st.rhi.view_of(), src)
+        .Binary { dst, operand_ty, op: bop, lhs, rhs } => {
+            if lv_unsigned_scalar(types, operand_ty) is .Some(sc) {
+                let lh = lv_reg_hi(f, cfg, st.rhi.view_of(), lhs)
+                let rh = lv_reg_hi(f, cfg, st.rhi.view_of(), rhs)
+                st.rhi[dst.to_u64()] = lv_hi_bin(bop, sc, lh, rh)
+            }
+        }
+        .SliceLen { dst, place } | .BufLen { dst, source: .Place { place } } => {
+            if lv_seq_len_val(f, types, place) is .Some(lv) {
+                let ru = place.root.to_u64()
+                if !st.hdr_written[ru] && lv_val_safe_at_pre(f, own, st.pre_exit.view_of(), lv) {
+                    if lv_intern_sym(mut st.syms, lv) is .Some(id) {
+                        st.rhi[dst.to_u64()] = .AtMost(id)
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    true
+}
+
+/// Plan pre-loop length-guard versioning for one natural loop (innermost or nest).
+priv fn lv_plan_bounds_loop(
+    uin: compiler.UnitInput,
+    own: compiler.FnOwnership,
+    cfg: LvCfg,
+    loops: [LvLoop],
+    loop_idx: u64,
+    lv_pool: LvLeafPool,
+    lv_callees: [(u32, u64)],
+) -> Option<LvPlan> {
+    let lp = loops[loop_idx]
+    if lp.blocks.len() > LV_MAX_BOUNDS_BLOCKS || lp.inst_count > LV_MAX_BOUNDS_INSTS
+        || lp.pre >= own.blocks.len()
+    {
+        return .None
+    }
+    let f = uin.function
+    let has_site = for bi in lp.blocks {
+        let hit = for inst in f.blocks[bi].insts {
+            if lv_op_has_guardable_bounds(inst.op) { break true }
+        } else { false }
+        if hit { break true }
+    } else { false }
+    if !has_site { return .None }
+    let (written, inlines) = lv_check_loop_cloneable(uin, own, lp, lv_pool, lv_callees)?
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let hdr_written = Vec.filled(ns, false)
+    let loaded = Vec.filled(ns, false)
+    for bi in lp.blocks {
+        for inst in f.blocks[bi].insts {
+            match inst.op {
+                .LoadPlace { place, .. } if place.projections.is_empty() =>
+                    loaded[place.root.to_u64()] = true
+                .TakeSlot { slot, .. } => {
+                    loaded[slot.to_u64()] = true
+                    hdr_written[slot.to_u64()] = true
+                }
+                .StorePlace { place, .. } => {
+                    let indexed = for p in place.projections {
+                        if p is .Index { .. } { break true }
+                        if p is .Deref { .. } { return .None }
+                    } else { false }
+                    if !indexed { hdr_written[place.root.to_u64()] = true }
+                }
+                _ => ()
+            }
+        }
+    }
+    let head_loop: Vec<Option<u64>> = Vec.filled(nb, .None)
+    for si in 0..loops.len() {
+        if lp.in_loop[loops[si].head] { head_loop[loops[si].head] = .Some(si) }
+    }
+    let (rpo, rpo_pos) = lv_loop_rpo(cfg, lp, head_loop.view_of(), nb)?
+    let types = uin.types.view_of()
+    let pre_exit = cbr_jtm_pred_exit_states(own, lp.pre)
+    let st = LvBoundsState {
+        syms: [], guards: [], hdr_written, pre_exit,
+        rhi: Vec.filled(f.reg_types.len(), LvHi.Unknown),
+    }
+    let init = Vec.filled(ns, LvHi.Unknown)
+    for si in 0..ns {
+        if written[si] || !loaded[si] { continue }
+        let sty = f.slots[si].ty
+        let .Some(sc) = lv_unsigned_scalar(types, sty) else { continue }
+        let slot = si.to_u32()
+        if lv_pre_slot_origin(f, cfg, lp.pre, slot) is .Const(c) {
+            init[si] = .Const(c)
+            continue
+        }
+        if !(sc is .U64) { continue }
+        let alias = lv_pre_alias_slot(f, cfg, lp.pre, slot, written.view_of())
+        let aty = f.slots[alias.to_u64()].ty
+        let aval = LvVal.Slot { slot: alias, ty: aty, scalar: .U64 }
+        let pick = if lv_unsigned_scalar(types, aty) is .Some(.U64)
+            && lv_val_safe_at_pre(f, own, st.pre_exit.view_of(), aval)
+        {
+            aval
+        } else {
+            let sval = LvVal.Slot { slot, ty: sty, scalar: .U64 }
+            if !lv_val_safe_at_pre(f, own, st.pre_exit.view_of(), sval) { continue }
+            sval
+        }
+        if lv_intern_sym(mut st.syms, pick) is .Some(id) { init[si] = .AtMost(id) }
+    }
+    let m = rpo.len()
+    let entry_hi: Vec<Vec<LvHi>> = Vec.with_capacity(m)
+    let seen = Vec.filled(m, false)
+    for _ in 0..m { entry_hi.push([]) }
+    entry_hi[0] = init
+    seen[0] = true
+    for oi in 0..m {
+        if !seen[oi] { continue }
+        let bi = rpo[oi]
+        let cur = entry_hi[oi].clone()
+        if bi != lp.head && head_loop[bi] is .Some(sub_i) {
+            lv_clear_sub_written(f, loops[sub_i], mut cur)
+        }
+        for inst in f.blocks[bi].insts {
+            if !lv_step_bounds_inst(uin, own, cfg, inst.op, mut cur, mut st) { return .None }
+        }
+        let hcmp: Option<LvHeaderCmp> = if head_loop[bi] is .Some(sub_i) {
+            lv_header_cmp(f, types, cfg, loops[sub_i])
+        } else {
+            .None
+        }
+        let iv_ok = hcmp is .Some(hc)
+            && !lv_range_touches_slot(f.blocks[bi].insts.view_of(), 0, hc.iv_slot)
+        for s in cfg.succs[bi] {
+            let su = s.to_u64()
+            if !lp.in_loop[su] || cfg.dom.rank[su] <= cfg.dom.rank[bi] { continue }
+            let .Some(sp) = rpo_pos[su] else { continue }
+            let refine: Option<(u64, LvHi)> = if iv_ok && hcmp is .Some(hc) && su == hc.in_bb {
+                let bh = lv_reg_hi(f, cfg, st.rhi.view_of(), hc.bnd_reg)
+                .Some((hc.iv_slot.to_u64(), lv_refine_iv(bh, hc.kind)))
+            } else {
+                .None
+            }
+            if !seen[sp] {
+                let next = cur.clone()
+                if refine is .Some((iu, ih)) { next[iu] = ih }
+                entry_hi[sp] = next
+                seen[sp] = true
+            } else {
+                for si in 0..ns {
+                    let v = if refine is .Some((iu, ih)) && si == iu { ih } else { cur[si] }
+                    entry_hi[sp][si] = lv_hi_join(entry_hi[sp][si], v)
+                }
+            }
+        }
+    }
+    let LvBoundsState { guards, .. } = move st
+    if guards.is_empty() { return .None }
+    .Some(LvPlan { loop_idx, kind: .Bounds { guards }, inlines })
+}
