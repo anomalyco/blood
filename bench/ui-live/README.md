@@ -64,9 +64,11 @@ Flags (also accepted as `--flag=value`; pass `--help` for full usage):
   combined with `--shot` or `--duration-ms` (exits `2`).
 - `--tabs <2|4>` (default `4`): tab count for `tabs_plain` and `tabs_cached`.
 - `--frames <N>` (`1..=1000000`): timed frame count. `launch` defaults to `1`
-  (live and headless) and accepts at most `1`; live `idle` requires
-  `--duration-ms` when `--frames` is set. Without `--duration-ms`, a live
-  stall cap fails the run (exit `1`) if a non-`idle` scene stops producing
+  (live and headless) and accepts at most `1`; other `--headless` modes default
+  to `60` (enforced as the expected count for non-`idle` modes, including in
+  `abba`). Live `idle` requires `--duration-ms` when `--frames` is set. Without
+  `--duration-ms`, a live stall cap fails the run (exit `1`) if a non-`idle`
+  scene stops producing
   frames (500 ms when quiescent, 3000 ms otherwise).
 - `--duration-ms <MS>` (`1..=3600000`): live timed duration in milliseconds.
   Rejected (exit `2`) with `--headless` and with `--mode launch`.
@@ -106,9 +108,11 @@ Flags (also accepted as `--flag=value`; pass `--help` for full usage):
 
 Notes on mode behavior:
 
-- `launch` measures the first `step_host_with` + `present` after `Window.open`,
-  state setup, and `Scene.open`, excluding counter-sampling overhead so
-  `wall_ns` matches `frame_p50_ns`.
+- Live `launch` measures the first `step_host_with` + `present` after
+  `Window.open`, state setup, and `Scene.open`, excluding counter-sampling
+  overhead so `wall_ns` matches `frame_p50_ns`. Headless `launch` times
+  `step_with` inside the outer `wall_ns` loop, so `wall_ns` can slightly exceed
+  `frame_p50_ns`.
 - Scrolling modes clamp to `[0, max_scroll_y]` and reverse at either bound (or
   stay at `0` when all rows fit inside the viewport, which fails closed with
   0 frames).
@@ -138,6 +142,10 @@ Non-`idle` modes report `frame_p50_ns`, `frame_p95_ns`, `instr_per_frame` (when
 every slot reports hardware instructions), `peak_rss_bytes`, and `warm_allocs`.
 `idle` allows 0 frames and reports `wall_ns`, total `instructions` (when
 present), `peak_rss_bytes`, and `warm_allocs` instead of per-frame metrics.
+`abba` rejects `--frames` for live `idle` (exit `2`) so a candidate that paints
+a frame cannot exit early with a shorter `wall_ns`; `--headless` `idle` still
+accepts `--frames` (default `60`) because headless runs execute a fixed step
+loop.
 Text output prints `PairedReport.to_table()` under a `[name] unit=<unit>` header
 (its columns are always labeled `median_ns` / `p95_ns`, even for `count` and
 `bytes` metrics). Pass `--json` for a single-line JSON report.
@@ -146,9 +154,11 @@ Text output prints `PairedReport.to_table()` under a `[name] unit=<unit>` header
 
 Resource counters (`std.perf.HwCounters`, `std.perf.heap_allocs`, and RSS) are
 sampled only at phase start and end, never per frame. Per-frame CPU durations
-are stored in a pre-allocated `Vec<u64>` capped at 65,536 samples; later frames
-are still counted in `frames` and `fps` but excluded from `frame_p50_ns` and
-`frame_p95_ns` (computed via `std.perf.BenchStats.from_batches`).
+are stored in a pre-allocated `Vec<u64>` capped at 65,536 samples (live
+`--duration-ms` runs without `--frames` reserve
+`min(duration_ms * 480 / 1000 + 128, 65536)`, covering up to 480 Hz); later
+frames are still counted in `frames` and `fps` but excluded from `frame_p50_ns`
+and `frame_p95_ns` (computed via `std.perf.BenchStats.from_batches`).
 
 | Field | Type | Notes |
 | --- | --- | --- |

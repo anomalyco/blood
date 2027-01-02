@@ -1,0 +1,235 @@
+/// Isolated subprocess and incremental step execution helpers for diff-fuzz.
+namespace diff_fuzz
+
+priv fn run_isolated_process(
+    program: str,
+    args: [str],
+    workdir: str,
+    env: Vec<str>,
+    timeout_sec: u64,
+) -> ProcessResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    if workdir.len() > 0 {
+        std.sys.in_dir(mut command, workdir)
+    }
+    for arg in args {
+        std.sys.arg(mut command, arg)
+    }
+    command.env = .Some(env.clone())
+    let clamped = clamp_wall_sec(timeout_sec)
+    std.sys.timeout(mut command, clamped * 1_000_000_000)
+    let output = try {
+        std.sys.Process.run_status(command)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                return ProcessResult { status: .TimedOut, stdout: "", stderr: "timed out after ${clamped}s" }
+            }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if output.timed_out {
+        return ProcessResult { status: .TimedOut, stdout: output.stdout, stderr: output.stderr }
+    }
+    ProcessResult {
+        status: .Exited(exit_label(output.status)),
+        stdout: output.stdout,
+        stderr: output.stderr,
+    }
+}
+
+priv fn file_blake3_hex(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.len() == 0 || !std.sys.Fs.exists(path)? { return "" }
+    let bytes = std.sys.Fs.read(path)?
+    let digest = std.hash.blake3(bytes.view_of())
+    std.enc.hex_str(digest)
+}
+
+priv fn step_path_context(dirs: SlotDirs, step: EditStep) -> PathContext {
+    let workspace = std.path.join(dirs.root, step.workspace)
+    let output_name = step_output_name(step.verb)
+    let header_name = step_header_name(step.verb)
+    let output = if output_name.len() > 0 { std.path.join(dirs.outputs, output_name) } else { "" }
+    let header = if header_name.len() > 0 { std.path.join(dirs.outputs, header_name) } else { "" }
+    PathContext { slot: dirs.root.clone(), workspace, output, header }
+}
+
+priv fn build_blood_args(verb: StepVerb, context: PathContext) -> Vec<str> {
+    match verb {
+        .Build { entry, args, .. } => {
+            let out: Vec<str> = ["build"]
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            if entry.len() > 0 { out.push(entry.clone()) }
+            out.push("-o")
+            out.push(context.output.clone())
+            out
+        }
+        .BuildLib { entry, kind, args, header_name, .. } => {
+            let out: Vec<str> = ["build"]
+            if entry.len() > 0 { out.push(entry.clone()) }
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            out.push("--emit")
+            out.push(lib_kind_name(kind))
+            if header_name.len() > 0 {
+                out.push("--emit-header")
+                out.push(context.header.clone())
+            }
+            out.push("-o")
+            out.push(context.output.clone())
+            out
+        }
+        .Test(args) => {
+            let out: Vec<str> = ["--json", "test"]
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            out
+        }
+        .Run(args) => {
+            let out: Vec<str> = ["run"]
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            out
+        }
+        .Check(args) => {
+            let out: Vec<str> = ["--json", "check"]
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            out
+        }
+        .Lint(args) => {
+            let out: Vec<str> = ["lint", "--json"]
+            for arg in args { out.push(expand_placeholders(arg, context)) }
+            out
+        }
+    }
+}
+
+priv fn minimal_runtime_env(config: IncrementalConfig, dirs: SlotDirs) -> Vec<str> {
+    [
+        "PATH=${config.tools.path_env}",
+        "LANG=C.UTF-8",
+        "LC_ALL=C.UTF-8",
+        "HOME=${dirs.home}",
+        "TMPDIR=${dirs.temp}",
+    ]
+}
+
+priv fn record_failed_build_output(mut observation: Observation, ran: ProcessResult, context: PathContext) {
+    let combined = "${ran.stdout}\n${ran.stderr}"
+    observation.diagnostics = extract_diagnostic_lines(combined, context)
+    observation.command_stdout = normalize_stderr(ran.stdout, context)
+    observation.command_stderr = normalize_stderr(ran.stderr, context)
+}
+
+priv fn execute_step_with_env(
+    config: IncrementalConfig,
+    dirs: SlotDirs,
+    context: PathContext,
+    step: EditStep,
+    env: Vec<str>,
+) -> Observation needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let args = build_blood_args(step.verb, context)
+    let ran = run_isolated_process(config.tools.compiler, args.view_of(), context.workspace, env, config.timeout_sec)?
+    let command_exit = process_exit_label(ran.status)
+    let observation = Observation {
+        verb: step_verb_name(step.verb),
+        command_exit: command_exit.clone(),
+        timeout: if ran.status is .TimedOut { .Some(.Compiler) } else { .None },
+    }
+    if ran.status is .TimedOut {
+        observation.command_stdout = normalize_stderr(ran.stdout, context)
+        observation.command_stderr = normalize_stderr(ran.stderr, context)
+        return observation
+    }
+    let exit_ok = command_exit == "code(0)"
+    let run_timeout = if config.timeout_sec < 30 { config.timeout_sec } else { 30 }
+    match step.verb {
+        .Build => {
+            if exit_ok {
+                observation.command_stdout = normalize_paths(ran.stdout, context)
+                observation.command_stderr = normalize_stderr(ran.stderr, context)
+                observation.artifact_hash = file_blake3_hex(context.output)?
+                if observation.artifact_hash.len() > 0 {
+                    let empty: Vec<str> = []
+                    let child = run_isolated_process(context.output, empty.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
+                    observation.run_exit = process_exit_label(child.status)
+                    if child.status is .TimedOut {
+                        observation.timeout = .Some(.Executable)
+                    }
+                    observation.run_stdout = normalize_paths(child.stdout, context)
+                    observation.run_stderr = normalize_stderr(child.stderr, context)
+                }
+            } else {
+                record_failed_build_output(mut observation, ran, context)
+            }
+        }
+        .BuildLib { kind, header_name, driver_c, .. } => {
+            if exit_ok {
+                observation.command_stdout = normalize_paths(ran.stdout, context)
+                observation.command_stderr = normalize_stderr(ran.stderr, context)
+                observation.artifact_hash = file_blake3_hex(context.output)?
+                if header_name.len() > 0 && std.sys.Fs.exists(context.header)? {
+                    let header_read: Option<str> = try {
+                        .Some(std.sys.Fs.read_text(context.header)?)
+                    } catch {
+                        std.Malformed => .None
+                        std.sys.IoError { kind: error_kind, path } => fail std.sys.IoError { kind: error_kind, path }
+                    }
+                    observation.header_text = match header_read {
+                        .Some(raw_header) => normalize_paths(raw_header, context)
+                        .None => "<non-utf8-header:${file_blake3_hex(context.header)?}>"
+                    }
+                }
+                if observation.artifact_hash.len() > 0 && driver_c.len() > 0 && config.tools.c_compiler.len() > 0 {
+                    let driver_source = std.path.join(dirs.temp, "driver.c")
+                    let driver_binary = std.path.join(dirs.temp, "driver${std.os.EXE_SUFFIX}")
+                    let _ = remove_tree_if_present(dirs.root, driver_binary)?
+                    std.sys.write_text(driver_source, expand_placeholders(driver_c, context))?
+                    let compile_args: Vec<str> = ["-O1", "-I${dirs.outputs}", driver_source, context.output.clone()]
+                    match kind {
+                        .Cdylib => compile_args.push("-Wl,-rpath,${dirs.outputs}")
+                        .Staticlib => {
+                            compile_args.push("-lpthread")
+                            compile_args.push("-ldl")
+                            compile_args.push("-lm")
+                        }
+                    }
+                    compile_args.push("-o")
+                    compile_args.push(driver_binary.clone())
+                    let compiled = run_isolated_process(config.tools.c_compiler, compile_args.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
+                    observation.driver_compile_exit = process_exit_label(compiled.status)
+                    if compiled.status is .TimedOut {
+                        observation.timeout = .Some(.DriverCompile)
+                    } else if observation.driver_compile_exit == "code(0)" {
+                        let empty: Vec<str> = []
+                        let child = run_isolated_process(driver_binary, empty.view_of(), dirs.root, minimal_runtime_env(config, dirs), run_timeout)?
+                        observation.run_exit = process_exit_label(child.status)
+                        if child.status is .TimedOut {
+                            observation.timeout = .Some(.DriverRun)
+                        }
+                        observation.run_stdout = normalize_paths(child.stdout, context)
+                        observation.run_stderr = normalize_stderr(child.stderr, context)
+                    } else {
+                        observation.run_stderr = normalize_stderr("${compiled.stdout}\n${compiled.stderr}", context)
+                    }
+                }
+            } else {
+                record_failed_build_output(mut observation, ran, context)
+            }
+        }
+        .Test => fill_test_observation(mut observation, ran.stdout, ran.stderr, context)
+        .Run => {
+            observation.command_stdout = normalize_paths(ran.stdout, context)
+            observation.command_stderr = normalize_stderr(ran.stderr, context)
+        }
+        .Check => fill_check_observation(mut observation, ran.stdout, ran.stderr, context)
+        .Lint => fill_lint_observation(mut observation, ran.stdout, ran.stderr, context)
+    }
+    observation
+}
+
+priv fn join_with_cleanup(primary: str, cleanup: [str]) -> str {
+    let out = primary.clone()
+    for message in cleanup {
+        if out.len() > 0 { out.push("; ") }
+        out.push(message)
+    }
+    out
+}

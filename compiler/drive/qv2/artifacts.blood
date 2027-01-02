@@ -880,15 +880,6 @@ fn qv2_host_cache_access(frozen: bool) -> blood.emit.HostCacheAccess {
     if frozen { .ReadOnly } else { .ReadWrite }
 }
 
-/// Native LLVM emission and execution stay outside the query producers.
-/// Only an accepted, revalidated Link may supply a program to the host.
-priv fn qv2_std_backing_objs_dir(std_dir: str) -> Option<str> needs { std.sys.Fs } {
-    if std_dir == "" { return .None }
-    let objs = std.path.join_in(std.path.host_flavor(), std_dir, "objs")
-    let st = (try std.sys.Fs.stat(objs)).ok() ?? return .None
-    if st.kind is std.sys.FileKind.Dir { .Some(objs) } else { .None }
-}
-
 /// Validates a shared ThinLTO host-cache root with S6a's lexical and safe-root opener parity:
 /// rejects leading/trailing whitespace exposed after `emit_host_obj_cache_dir_for_host` stripped
 /// trailing separators (e.g. `BLOOD_OBJ_CACHE="/a /"` -> `"/a "`), symlinked ancestors, and roots
@@ -949,20 +940,6 @@ priv fn qv2_plan_thinlto_cache_dir(purpose: blood.drive_core.EmitPurpose, kind: 
     (Option<str>.None, false)
 }
 
-/// Whether a `StaticLib` build may drop `std` shards in favor of a sealed `std-archive`. Gates on
-/// [[blood.drive_core.elf_staticlib_can_gc_prelink]] and empty `c_sources` so builds without
-/// `ld.lld >= 21` GC prelink (macOS, older `ld.lld`, GNU `ld`, linker-less hosts, or native/bundled
-/// C inputs) never fold coarse `std-archive` members into an un-GC'd `prelink.o` or fail to spawn.
-priv fn staticlib_std_archive_ok(
-    target: blood.drive_core.Target,
-    cc_path: str,
-    native: view blood.emit.NativeLinkSpec,
-    export_symbols: view Option<Vec<str>>,
-) -> bool needs { std.os.Libc } {
-    native.c_sources.is_empty()
-        && blood.drive_core.elf_staticlib_can_gc_prelink(target, cc_path, native.inputs, export_symbols)
-}
-
 priv fn qv2_binary_archived(
     mut disk: blood.drive_core.Disk,
     move prog: blood.query.ClosedBundle,
@@ -984,7 +961,7 @@ priv fn qv2_binary_archived(
     mut phase: blood.drive_core.ProfileSpan,
     mut product: BuildProduct,
     move backing_objs: Option<str>,
-    move std_archive: Option<blood.emit.StdArchiveRef>,
+    move std_archive: Result<blood.emit.StdArchiveRef, blood.drive_core.StdArchiveSkip>,
     output_mode: blood.drive_core.LinkOutputMode = .Default,
     move lazy_loader: Option<LazySourceState> = .None,
 ) needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
@@ -1055,15 +1032,21 @@ priv fn qv2_binary_archived(
     {
         blood.emit.emit_program_symbol_order(prog)
     } else { [] }
-    let eff_std_archive: Option<blood.emit.StdArchiveRef> = if kind is blood.drive_core.LinkKind.StaticLib
-        && std_archive is .Some(_)
-        && !staticlib_std_archive_ok(target, cc_path, root.native, export_symbols)
-    {
-        .None
-    } else {
-        move std_archive
+    let (eff_std_archive, driver_sa_skip): (Option<blood.emit.StdArchiveRef>, Option<blood.drive_core.StdArchiveSkip>) = match move std_archive {
+        .Ok(aref) => if kind is blood.drive_core.LinkKind.StaticLib
+            && blood.emit.std_archive_staticlib_skip(target, cc_path, purpose, lto, root.native, export_symbols) is .Some(r)
+        {
+            (.None, .Some(r))
+        } else {
+            (.Some(aref), .None)
+        }
+        .Err(r) => (.None, .Some(r))
     }
+    let had_eff_archive = eff_std_archive is .Some(_)
     let (staged_archive, archive_stage_dir) = k2_std_archive_stage(move eff_std_archive)
+    if had_eff_archive && staged_archive is .None {
+        driver_sa_skip = .Some(.StageFailed)
+    }
     defer {
         if archive_stage_dir is Option.Some { value } { let _ = try std.os.remove_all(value) }
     }
@@ -1151,6 +1134,9 @@ priv fn qv2_binary_archived(
     blood.drive_core.record_reuse(mut prof, .Emit, result.hits, result.misses)
     let breakdown = result.breakdown
     breakdown.source_page_misses = std.u64.saturating_add(breakdown.source_page_misses, source_page_misses)
+    if driver_sa_skip is .Some(r) {
+        breakdown.std_archive = .Some(blood.drive_core.StdArchiveProfile.skipped(r))
+    }
     blood.drive_core.RunProfile.add_emit(mut prof, breakdown)
     blood.drive_core.RunProfile.note_rss_peak(mut prof, .Emit, result.rss_peak_bytes)
     // Objects are a finer unit than shards: charge the native stage what it compiled and what the
@@ -2064,21 +2050,43 @@ fn qv2_artifacts(
             .None => .None
         }
         release_session_for_emit(mut cs, mut link)
-        let backing_objs: Option<str> = if cold_oracle { .None } else { qv2_std_backing_objs_dir(env.lib.dir) }
-        let std_archive: Option<blood.emit.StdArchiveRef> = if !blood.emit.emit_receipt_oracle(cold_oracle)
+        let receipt_oracle = blood.emit.emit_receipt_oracle(cold_oracle)
+        // `std_archive_driver_skip` rejects kind/target/symbols before trap/frame_pointer/sanitizer,
+        // so keep the separate `objs/` gate explicit when probing `.BackingOnly`.
+        let want_backing = !receipt_oracle
             && env.lib.k2
-            && env.cmd is .Build {
-                kind, symbols: .Off, trap: .Blame, sanitizer, rt_prefix, ..
-            }
-            && kind is .Executable | .StaticLib | .CDylib
-            && (!(kind is .StaticLib) || (parsed_target is .Some(pt) && blood.drive_core.link_is_linux_elf(pt)))
-            && env.source_request is .Traps
+            && env.cmd is .Build { trap: .Blame, sanitizer, frame_pointer, .. }
             && !sanitizer.is_enabled()
-            && rt_prefix == ""
-        {
-            k2_std_archive_root(env.lib)
+            && (frame_pointer is .None || frame_pointer is .Some(.NonLeaf))
+        let sa_skip: Option<blood.drive_core.StdArchiveSkip> = match env.cmd {
+            .Build { kind, symbols, trap, frame_pointer, sanitizer, rt_prefix, .. } => {
+                blood.emit.std_archive_driver_skip(blood.emit.StdArchiveDriverReq {
+                    cold_oracle,
+                    has_sealed_std: env.lib.k2,
+                    kind,
+                    target: parsed_target,
+                    symbols,
+                    trap_sources: env.source_request is .Traps,
+                    trap,
+                    frame_pointer: frame_pointer ?? compiler.FramePointer.NonLeaf,
+                    sanitizer,
+                    has_rt_prefix: rt_prefix != "",
+                })
+            }
+            _ => .Some(.NotBuild)
+        }
+        let prebuilt = if want_backing {
+            std_prebuilt_roots(env.lib, if sa_skip is .None { .Both } else { .BackingOnly })
         } else {
-            .None
+            StdPrebuiltRoots {}
+        }
+        let StdPrebuiltRoots { backing_objs, std_archive: raw_std_archive } = move prebuilt
+        let std_archive: Result<blood.emit.StdArchiveRef, blood.drive_core.StdArchiveSkip> = match sa_skip {
+            .Some(r) => .Err(r)
+            .None => match move raw_std_archive {
+                .Some(aref) => .Ok(aref)
+                .None => .Err(.ArchiveRootMissing)
+            }
         }
         qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, final_sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.read_only_store), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive, env.output_mode, move lazy_loader)?
         return .Built { text: "ok: built ${root.name} -> $out\n" }

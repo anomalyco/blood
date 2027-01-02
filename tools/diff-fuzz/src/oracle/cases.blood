@@ -1,0 +1,313 @@
+/// Host-requirement skipping and per-case incremental history execution for diff-fuzz.
+namespace diff_fuzz
+
+priv fn host_skip_reason(tools: HostTools, requirement: HostRequirement) -> Option<str> {
+    match requirement {
+        .Any => .None
+        .Posix => {
+            if incremental_host_supported(std.os.target()) {
+                .None
+            } else {
+                .Some("requires Linux or macOS host")
+            }
+        }
+        .CCompiler => {
+            if std.os.windows() {
+                .Some("requires POSIX host for C driver link flags")
+            } else if tools.c_compiler.len() == 0 {
+                .Some("no C compiler (clang/cc/gcc) found on PATH")
+            } else {
+                .None
+            }
+        }
+        .LinuxX64 => if !(tools.platform is .LinuxX64) { .Some("requires Linux x86_64 host") } else { .None }
+    }
+}
+
+priv fn output_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    if path.len() == 0 { return .None }
+    let stat = std.sys.Fs.stat(path) ?? return .None
+    stat.file_id()
+}
+
+priv fn append_case_error(mut result: CaseResult, message: str) {
+    if result.error.len() == 0 {
+        result.error = message.clone()
+    } else {
+        result.error.push("; ")
+        result.error.push(message)
+    }
+}
+
+/// Case status precedence: `Error` (any non-empty `result.error`, including oracle timeouts,
+/// skipped-step warm timeouts, compiler crashes on either arm, I/O errors, and slot-cleanup
+/// failures) > `Mismatch` > `FixtureWarn` > `OracleDiff` > `Pass`.
+priv fn resolve_case_status(result: CaseResult) -> CaseStatus {
+    if result.error.len() > 0 { return .Error }
+    if result.mismatches.len() > 0 { return .Mismatch }
+    if result.fixture_issues.len() > 0 { return .FixtureWarn }
+    if result.oracle_diffs.len() > 0 { return .OracleDiff }
+    .Pass
+}
+
+priv fn run_history_case_body(
+    mut session: WarmSession,
+    mut result: CaseResult,
+    config: IncrementalConfig,
+    case_scratch: str,
+    history: HistoryCase,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let materialized = materialize_steps(history.steps.view_of())?
+    let reference_observations: Vec<Observation> = Vec.with_capacity(history.steps.len())
+    let warm_steps: Vec<AcceptedWarmStep> = Vec.with_capacity(history.steps.len())
+    let first_fail: Option<(u64, Observation, Vec<FailureFacet>)> = .None
+
+    for index in 0..history.steps.len() {
+        let step = history.steps[index]
+        let tag = "step[$index:${step.label}]"
+        let stepped = run_warm_step(mut session, config, step, .None)?
+        let (warm, routing_issues, control_issues) = match stepped {
+            .Ran { observation, routing_issues, control_issues } => (observation, routing_issues, control_issues)
+            .AblationNoTarget => {
+                append_case_error(mut result, "$tag unexpected missing ablation target")
+                break
+            }
+        }
+        for issue in control_issues {
+            result.fixture_issues.push("$tag $issue")
+        }
+
+        if step.compare is .Skip {
+            match evaluate_warm_prefix_step(index, step, warm, reference_observations.view_of()) {
+                .Abort(message) => {
+                    append_case_error(mut result, message)
+                    break
+                }
+                .PreconditionUnmet(message) => {
+                    result.fixture_issues.push(message)
+                    break
+                }
+                .FixtureIssues(issues) => {
+                    for issue in move issues { result.fixture_issues.push(issue) }
+                    if index == 0 {
+                        // Step 0 runs on an empty store; a failed expectation here means the
+                        // fixture is invalid on this host/compiler, not a cache mismatch.
+                        break
+                    }
+                }
+                .Accepted => ()
+            }
+            let comparison = evaluate_step_mismatch(step, warm, warm, config.byte_check, routing_issues)
+            if comparison.diffs.len() > 0 {
+                if first_fail is .None { first_fail = .Some((index, warm.clone(), comparison.facets)) }
+                result.mismatches.push(StepMismatch {
+                    step_index: index,
+                    step_label: step.label.clone(),
+                    diffs: comparison.diffs,
+                    warm: warm.clone(),
+                    oracle: warm.clone(),
+                })
+            }
+            warm_steps.push(AcceptedWarmStep { observation: warm.clone(), control_issues })
+            reference_observations.push(warm)
+            continue
+        }
+
+        result.compared_steps += 1
+        let snapshot = workspace_snapshot_at(materialized.view_of(), index)
+        let primary_arm: ArmKind = if config.oracle is .Cold { .Cold } else { .Fresh }
+        let primary_slot = std.path.join(case_scratch, "f$index")
+        let oracle = match run_oracle_arm(config, primary_slot, step, snapshot, primary_arm) {
+            .Ok(value) => value
+            .Err(message) => {
+                append_case_error(mut result, "$tag oracle failed: $message")
+                break
+            }
+        }
+        if oracle.timeout is .Some(phase) {
+            let warm_note = match warm.timeout {
+                .Some(warm_phase) => " (warm also timed out in ${timeout_phase_name(warm_phase)})"
+                .None => ""
+            }
+            append_case_error(mut result, "$tag oracle timed out in ${timeout_phase_name(phase)}$warm_note")
+            break
+        }
+        if is_crash_exit(oracle.command_exit) {
+            append_case_error(mut result, "$tag oracle compiler crashed: ${oracle.command_exit}${observation_detail_suffix(oracle)}")
+            break
+        }
+
+        let cold_vs_fresh: Vec<str> = []
+        if config.oracle is .Both {
+            let cold_slot = std.path.join(case_scratch, "c$index")
+            let cold = match run_oracle_arm(config, cold_slot, step, snapshot, .Cold) {
+                .Ok(value) => value
+                .Err(message) => {
+                    append_case_error(mut result, "$tag cold oracle failed: $message")
+                    break
+                }
+            }
+            if cold.timeout is .Some(phase) {
+                append_case_error(mut result, "$tag cold oracle timed out in ${timeout_phase_name(phase)}")
+                break
+            }
+            if is_crash_exit(cold.command_exit) {
+                append_case_error(mut result, "$tag cold oracle compiler crashed: ${cold.command_exit}${observation_detail_suffix(cold)}")
+                break
+            }
+            if hits_precondition_exit(step, cold) {
+                result.fixture_issues.push("$tag fixture precondition unmet on cold oracle (exit ${step_actual_exit(step, cold)})")
+            } else if !hits_precondition_exit(step, oracle) {
+                cold_vs_fresh = compare_observations(step.verb, cold, oracle)
+                if cold_vs_fresh.len() > 0 {
+                    result.oracle_diffs.push("$tag ${cold_vs_fresh[0]}")
+                }
+            }
+        }
+
+        // Compiler crashes on either arm report `ERROR` without shrinking or bisection.
+        if is_crash_exit(warm.command_exit) {
+            append_case_error(mut result, "$tag warm compiler crashed: ${warm.command_exit}${observation_detail_suffix(warm)}")
+            break
+        }
+
+        if hits_precondition_exit(step, oracle) {
+            result.fixture_issues.push("$tag fixture precondition unmet on oracle (exit ${step_actual_exit(step, oracle)})")
+            warm_steps.push(AcceptedWarmStep { observation: warm, control_issues })
+            reference_observations.push(oracle)
+            continue
+        }
+        if hits_precondition_exit(step, warm) {
+            result.fixture_issues.push("$tag fixture precondition unmet on warm (exit ${step_actual_exit(step, warm)})")
+            warm_steps.push(AcceptedWarmStep { observation: warm, control_issues })
+            reference_observations.push(oracle)
+            continue
+        }
+
+        let issues_before = result.fixture_issues.len()
+        check_fixture_expectations(mut result.fixture_issues, index, step, oracle, reference_observations.view_of())
+        if result.fixture_issues.len() > issues_before {
+            warm_steps.push(AcceptedWarmStep { observation: warm, control_issues })
+            reference_observations.push(oracle)
+            continue
+        }
+        if has_artifact_byte_diff(step.verb, warm, oracle) {
+            result.byte_diffs.push("$tag warm=${warm.artifact_hash} oracle=${oracle.artifact_hash}")
+        }
+        let comparison = evaluate_step_mismatch(step, warm, oracle, config.byte_check, routing_issues)
+        warm_steps.push(AcceptedWarmStep { observation: warm.clone(), control_issues })
+        if comparison.diffs.len() > 0 {
+            if first_fail is .None {
+                first_fail = .Some((index, oracle.clone(), comparison.facets))
+            }
+            result.mismatches.push(StepMismatch {
+                step_index: index,
+                step_label: step.label.clone(),
+                diffs: comparison.diffs,
+                cold_vs_fresh,
+                warm,
+                oracle: oracle.clone(),
+            })
+        }
+        reference_observations.push(oracle)
+    }
+
+    if result.error.len() == 0 && first_fail is .Some((fail_index, fail_oracle, signature)) {
+        let kept: Vec<u64> = []
+        if config.shrink is .On && fail_index > 0 {
+            let shrunk = shrink_failing_history(config, case_scratch, materialized.view_of(), warm_steps.view_of(), fail_index, fail_oracle, signature)
+            kept = shrunk.kept
+            result.shrink_probes = shrunk.probes
+            for message in shrunk.errors { append_case_error(mut result, message) }
+        } else {
+            for index in 0..=fail_index { kept.push(index) }
+        }
+        result.shrunk_steps = kept.len()
+        result.kept_step_indices = kept.clone()
+        if result.error.len() == 0 && config.bisect is .On {
+            let bisect_steps = select_steps_by_indices(materialized.view_of(), kept.view_of())
+            let accepted_prefix: Vec<AcceptedWarmStep> = Vec.with_capacity(kept.len())
+            for slot in 0..(kept.len() - 1) {
+                let original = kept[slot]
+                if original < warm_steps.len() {
+                    accepted_prefix.push(warm_steps[original].clone())
+                }
+            }
+            let bisected = bisect_failing_step(config, case_scratch, bisect_steps.view_of(), move accepted_prefix, fail_oracle, signature)
+            result.ablations = bisected.records
+            for message in bisected.errors { append_case_error(mut result, message) }
+        }
+    }
+}
+
+priv fn run_history_case_inner(
+    config: IncrementalConfig,
+    case_scratch: str,
+    history: HistoryCase,
+) -> CaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let result = CaseResult {
+        id: history.id.clone(),
+        family: history.family.clone(),
+        status: .Pass,
+        original_steps: history.steps.len(),
+    }
+    if host_skip_reason(config.tools, history.requirement) is .Some(skip_reason) {
+        result.status = .Skipped
+        result.skip_reason = skip_reason
+        return result
+    }
+    std.sys.Fs.remove_tree(case_scratch)?
+    std.sys.Fs.create_dir_mode(case_scratch, 0o700)?
+    let warm_root = std.path.join(case_scratch, "w")
+    let created: Result<SlotDirs, str> = try {
+        .Ok(create_slot_dirs(warm_root)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err("$path: $kind")
+    }
+    match created {
+        .Ok(dirs) => {
+            let session = WarmSession { dirs }
+            let io_failure: Option<str> = try {
+                run_history_case_body(mut session, mut result, config, case_scratch, history)?
+                .None
+            } catch {
+                std.sys.IoError { kind, path } => .Some("$path: $kind")
+            }
+            if io_failure is .Some(message) {
+                append_case_error(mut result, message)
+            }
+        }
+        .Err(message) => append_case_error(mut result, message)
+    }
+    try {
+        std.sys.Fs.remove_tree(case_scratch)?
+    } catch {
+        std.sys.IoError { kind, path } => append_case_error(mut result, "scratch cleanup failed ($path: $kind)")
+    }
+    result.status = resolve_case_status(result)
+    result
+}
+
+priv fn run_history_case(
+    config: IncrementalConfig,
+    scratch: str,
+    slot_index: u64,
+    history: HistoryCase,
+) -> CaseResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let started = std.sys.Clock.now()
+    let case_scratch = std.path.join(scratch, "s$slot_index")
+    let result = try {
+        run_history_case_inner(config, case_scratch, history)?
+    } catch {
+        std.sys.IoError { kind, path } => CaseResult {
+            id: history.id.clone(),
+            family: history.family.clone(),
+            status: .Error,
+            error: "$path: $kind",
+            original_steps: history.steps.len(),
+        }
+    }
+    let finished = std.sys.Clock.now()
+    result.elapsed_ms = if finished >= started { (finished - started) / 1_000_000 } else { 0 }
+    result
+}
