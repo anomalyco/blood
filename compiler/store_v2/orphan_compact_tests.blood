@@ -204,14 +204,7 @@ test "unbacked prepare_layers stays retryable on crash cut and rejects bad bound
         // Step 1 is discard_backing_synced; step 2 cuts right after streaming
         // objects (past unbacked_addresses) and before HEAD advances.
         let cut = Cuts { stop: 2 }
-        let interrupted = try {
-            s.publish(mut cut)?
-            false
-        } catch {
-            DiskFault.Interrupted => true
-            _ => ?
-        }
-        assert interrupted
+        assert publish_fault(mut s, mut cut, .Interrupted)?
         assert std.sys.Fs.stat("/retry/objects")?.len > 0
         assert disk_anchor("/retry")?.log_gen == 0
         assert s.prefix == prefix_before
@@ -322,38 +315,69 @@ test "compaction fires on frame-9 spike, adding > 1, and defers after reset_stal
         rs.publish(mut cuts)?
         assert rs.reset_stale_backing(key2, 7, "main", mut cuts)? is .Reset
         assert rs.anchor.log_gen == 0 && ct_incarnation(rs) == 1
+        assert lookup_base_of(rs.durable.base) == .Genesis
         let .Some(rst_base) = rs.durable.base else { fail damaged() }
         assert rst_base.log_gen == 0 && rs.durable.frames.len() == 0
         let empty_base_len = base_extent(rst_base)
         assert provisional_base_bytes(rs, 0, empty_base_len) == empty_base_len
 
         let r_init = make_binary_asset_spec("r-init.bin")?
-        let .Ok(_) = rs.prepare(rs.current(), [
+        let r_ops: Vec<blood_core.EditOp> = [
             k2_create(0, "rt", b"r1", [])
-            .PutAsset { spec: r_init, bytes: Vec.filled(131_072, 0x33u8) }
-        ])? else { fail damaged() }
+            .PutAsset { spec: r_init, bytes: Vec.filled(262_144, 0x33u8) }
+        ]
+        for k in 0..20u32 {
+            r_ops.push(k2_create(k + 1u32, "keep_$k", std.bytes.of_str("keep-body-$k"), []))
+        }
+        let .Ok(r_tip1) = rs.prepare(rs.current(), move r_ops)? else { fail damaged() }
         rs.publish(mut cuts)?
-        let r_id = rs.admit_catalog()?[0].id
+        let r_id = blood_core.DefId { hi: 7, lo: 1 }
+        let keep_blobs: Vec<blood_core.ContentDigest> = []
+        for k in 0..20u64 {
+            let kid = blood_core.DefId { hi: 7, lo: k + 2u64 }
+            let entry = rs.store.pages.definition(r_tip1, kid)? ?? fail damaged()
+            keep_blobs.push(entry.content.blob)
+        }
         let r_extent = rs.anchor.extent
-        assert rs.durable.frames.len() == 1 && r_extent > empty_base_len + 131_072
+        assert rs.durable.frames.len() == 1 && r_extent > empty_base_len + 262_144
         assert provisional_base_bytes(rs, 0, empty_base_len) == r_extent
         assert !session_should_compact(rs, 7)
         assert session_should_compact(rs, std.u64.MAX)
 
-        for i in 2..9u64 {
+        // Defer past L0=8 and 16 while keeping cold-open index reads O(1) via
+        // LookupBase.Genesis probing frames[0] right after the empty Base.
+        for i in 2..17u64 {
             let .Ok(_) = rs.prepare(
                 rs.current(), [k2_update(r_id, std.bytes.of_str("r$i"))],
             )? else { fail damaged() }
             assert !session_should_compact(rs, 1)
             rs.publish(mut cuts)?
             assert ct_incarnation(rs) == 1 && ct_tail_frames(rs) == i
-            if i == 2 {
+            if i == 2 || i == 9 || i == 16 {
                 rs = recover_tip("/rst")?
                 assert rs.durable.frames[1].start == r_extent
+                assert lookup_base_of(rs.durable.base) == .Genesis
+                assert rs.reads.index <= 4
             }
         }
-        assert !session_should_compact(rs, COMPACT_TAIL_CAP - 9)
-        assert session_should_compact(rs, COMPACT_TAIL_CAP - 8)
+        // Batched lookup (>= ADMIT_BATCH_MIN) of unchanged frames[0] blobs also
+        // skips scanning the 14 intermediate tail frames.
+        assert keep_blobs.len() >= ADMIT_BATCH_MIN
+        let batch_s = recover_tip("/rst")?
+        let batch_fd = read_part("/rst", batch_s.anchor.format, "objects")?
+        {
+            defer std.sys.close_quiet(move batch_fd)
+            let batch_bfd: Option<std.os.Fd> = .None
+            defer close_backing_fd(move batch_bfd)
+            assert admit_batch_soft(mut batch_s, batch_fd, mut batch_bfd, keep_blobs.view_of())?
+        }
+        for h in keep_blobs.view_of() {
+            assert batch_s.store.pages.has(h)
+        }
+        assert batch_s.reads.index <= 4
+
+        assert !session_should_compact(rs, COMPACT_TAIL_CAP - 17)
+        assert session_should_compact(rs, COMPACT_TAIL_CAP - 16)
         let r_grow = make_binary_asset_spec("r-grow.bin")?
         let .Ok(_) = rs.prepare(rs.current(), [
             .PutAsset { spec: r_grow, bytes: Vec.filled(r_extent / 4 + 1024, 0x44u8) }
@@ -361,6 +385,7 @@ test "compaction fires on frame-9 spike, adding > 1, and defers after reset_stal
         assert session_should_compact(rs, 1)
         rs.publish(mut cuts)?
         assert ct_incarnation(rs) == 2 && ct_tail_frames(rs) == 0
+        assert lookup_base_of(rs.durable.base) == .Compacted
         let rst_back = recover_tip("/rst")?
         rst_back.audit()?
     }
@@ -391,4 +416,34 @@ test "check_children_bounds enforces fanout, exact tail end, and avoids u64 over
     assert (try check_children_bounds(fit_last.view_of(), max_parent)) is .Ok(())
     let wrap_last: Vec<IndexPage> = [make_index_page(1, 2, 0, std.u64.MAX - 5, 10)]
     assert (try check_children_bounds(wrap_last.view_of(), max_parent)) is .Err(.Corrupt)
+}
+
+test "object_lookup_tier probes frames[0] right after Base for LookupBase.Genesis" {
+    assert lookup_base_of(.None) == .Absent
+    let cases: Vec<(u64, Vec<ObjectLookupTier>)> = [
+        (0u64, [.Base]),
+        (1u64, [.Frame { index: 0 }, .Base]),
+        (2u64, [.Frame { index: 1 }, .Base, .Frame { index: 0 }]),
+        (3u64, [.Frame { index: 2 }, .Base, .Frame { index: 0 }, .Frame { index: 1 }]),
+        (5u64, [
+            .Frame { index: 4 }, .Base, .Frame { index: 0 },
+            .Frame { index: 3 }, .Frame { index: 2 }, .Frame { index: 1 },
+        ]),
+    ]
+    for (fc, want) in cases {
+        let got: Vec<ObjectLookupTier> = []
+        let step = 0u64
+        while object_lookup_tier(fc, .Genesis, step) is .Some(tier) {
+            got.push(tier)
+            step += 1
+        }
+        assert got == want
+        assert object_lookup_tier(fc, .Genesis, std.u64.MAX) is .None
+    }
+    assert object_lookup_tier(0, .Compacted, 0) == .Some(.Base)
+    assert object_lookup_tier(0, .Compacted, 1) is .None
+    assert object_lookup_tier(1, .Compacted, 0) == .Some(.Frame { index: 0 })
+    assert object_lookup_tier(1, .Compacted, 1) == .Some(.Base)
+    assert object_lookup_tier(1, .Compacted, 2) is .None
+    assert object_lookup_tier(5, .Compacted, std.u64.MAX) is .None
 }
