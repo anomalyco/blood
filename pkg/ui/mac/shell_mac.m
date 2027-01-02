@@ -4330,7 +4330,18 @@ static _Thread_local uint32_t tl_test_present_seq = 0u;
 #endif
 
 // Every slice is lent for this call only: ui_metal_render_frame copies them, and keeps no pointer.
-uint64_t blood_ui_present_frame(
+#if TARGET_OS_OSX
+static bool shell_opaque_window(const MacShell *s, bool on_main) {
+    return s && s->metal && on_main && !s->in_live_resize &&
+        !s->headless && !s->is_panel && !s->is_overlay &&
+        !s->glass_was_active && !(s->glass.glass_opacity > 0.002f) &&
+        !(s->glass.frost_opacity > 0.002f) && s->side_w <= 0.0f &&
+        !(s->vibrancy && !s->vibrancy.hidden) && s->window != nil &&
+        [s->window isOpaque] && s->metal_view != nil && s->overlay_metal_view == nil;
+}
+#endif
+
+static uint64_t present_frame_shell(
     uint64_t host,
     const QuadInst *quads, uint64_t quad_count,
     const TriInst *tris, uint64_t tri_count,
@@ -4341,10 +4352,19 @@ uint64_t blood_ui_present_frame(
     const ImageInst *images, uint64_t image_count,
     const ClipRect *clips, uint64_t clip_count,
     uint64_t flags,
-    uint64_t sidebar_w_milli
+    uint64_t sidebar_w_milli,
+    bool allow_persistent,
+    const DamagePlan *plan,
+    uint64_t plan_len,
+    DamageResult *result,
+    uint64_t result_len
 ) {
     BORROW_SHELL(s, host);
     if (!s || !s->metal) return 0;
+    if (result && result_len > 0uLL) {
+        result[0].status = 0u;
+        result[0].reserved = 0u;
+    }
 
     bool any_active = (flags & 1uLL) != 0;
     uint64_t kind_bits = (flags & 6uLL);
@@ -4408,27 +4428,67 @@ uint64_t blood_ui_present_frame(
         s->sync_next_present = false;
     }
 
+#if TARGET_OS_OSX
+    bool opaque_window = allow_persistent && !offscreen_only && shell_opaque_window(s, on_main);
+#else
+    bool opaque_window = false;
+#endif
     uint32_t frame_flags = (sync_tx ? UI_METAL_FRAME_SYNC : 0u) |
                            (offscreen_only ? UI_METAL_FRAME_OFFSCREEN : 0u) |
-                           (modal_cb ? UI_METAL_FRAME_NO_GLYPH_BUDGET : 0u);
+                           (modal_cb ? UI_METAL_FRAME_NO_GLYPH_BUDGET : 0u)
+#if TARGET_OS_OSX
+                           | (opaque_window ? UI_METAL_FRAME_OPAQUE : 0u)
+#endif
+                           ;
 #ifdef UI_METAL_TEST
     tl_test_last_present_flags = frame_flags;
     tl_test_last_present_sync_tx = sync_tx;
     tl_test_present_seq++;
 #endif
-    uint64_t mus = ui_metal_render_frame(
-        s->metal,
-        quads, qn,
-        tris, tn,
-        icons, ic_n,
-        runs, rn,
-        text_bytes, text_len,
-        strokes, sn,
-        images, img_n,
-        clips, clip_n,
-        side_w,
-        frame_flags
-    );
+    uint64_t mus;
+#if TARGET_OS_OSX
+    if (opaque_window && plan && plan_len == 1uLL) {
+        DamageResult applied = { 0 };
+        mus = ui_metal_render_frame_plan(
+            s->metal,
+            quads, qn,
+            tris, tn,
+            icons, ic_n,
+            runs, rn,
+            text_bytes, text_len,
+            strokes, sn,
+            images, img_n,
+            clips, clip_n,
+            side_w,
+            frame_flags,
+            plan, plan_len,
+            &applied
+        );
+        if (result && result_len > 0uLL) {
+            result[0].status = applied.status;
+            result[0].reserved = applied.reserved;
+        }
+    } else
+#endif
+    {
+        mus = ui_metal_render_frame(
+            s->metal,
+            quads, qn,
+            tris, tn,
+            icons, ic_n,
+            runs, rn,
+            text_bytes, text_len,
+            strokes, sn,
+            images, img_n,
+            clips, clip_n,
+            side_w,
+            frame_flags
+        );
+        if (result && result_len > 0uLL) {
+            result[0].status = 0u;
+            result[0].reserved = 0u;
+        }
+    }
 
     uint64_t sync_flush_ns = 0uLL;
     bool sync_flushed = false;
@@ -4469,6 +4529,62 @@ uint64_t blood_ui_present_frame(
         if (s->metal_n < BENCH_MAX) s->metal_us[s->metal_n++] = mus;
     }
     return mus;
+}
+
+uint64_t blood_ui_present_frame(
+    uint64_t host,
+    const QuadInst *quads, uint64_t quad_count,
+    const TriInst *tris, uint64_t tri_count,
+    const IconRun *icons, uint64_t icon_count,
+    const TextRun *runs, uint64_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    const StrokeInst *strokes, uint64_t stroke_count,
+    const ImageInst *images, uint64_t image_count,
+    const ClipRect *clips, uint64_t clip_count,
+    uint64_t flags,
+    uint64_t sidebar_w_milli
+) {
+    return present_frame_shell(host, quads, quad_count, tris, tri_count, icons, icon_count, runs, run_count,
+        text_bytes, text_len, strokes, stroke_count, images, image_count, clips, clip_count, flags,
+        sidebar_w_milli, false, NULL, 0uLL, NULL, 0uLL);
+}
+
+uint64_t blood_ui_present_frame_damage(
+    uint64_t host,
+    const QuadInst *quads, uint64_t quad_count,
+    const TriInst *tris, uint64_t tri_count,
+    const IconRun *icons, uint64_t icon_count,
+    const TextRun *runs, uint64_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    const StrokeInst *strokes, uint64_t stroke_count,
+    const ImageInst *images, uint64_t image_count,
+    const ClipRect *clips, uint64_t clip_count,
+    uint64_t flags,
+    uint64_t sidebar_w_milli,
+    const DamagePlan *plan, uint64_t plan_len,
+    DamageResult *result, uint64_t result_len
+) {
+    return present_frame_shell(host, quads, quad_count, tris, tri_count, icons, icon_count, runs, run_count,
+        text_bytes, text_len, strokes, stroke_count, images, image_count, clips, clip_count, flags,
+        sidebar_w_milli, true, plan, plan_len, result, result_len);
+}
+
+uint64_t blood_ui_frame_damage_config(uint64_t host, uint64_t flags, DamageConfig *out, uint64_t out_len) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal || !out || out_len < 1uLL) return 0uLL;
+    if ((flags & UI_PRESENT_OFFSCREEN) != 0uLL) return 0uLL;
+    bool on_main = [NSThread isMainThread];
+#if TARGET_OS_OSX
+    if (!shell_opaque_window(s, on_main)) return 0uLL;
+    uint64_t got = 0uLL;
+    @autoreleasepool {
+        got = ui_metal_frame_damage_config(s->metal, (uint32_t)flags, &out[0]);
+    }
+    return got;
+#else
+    (void)on_main;
+    return 0uLL;
+#endif
 }
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t host) {

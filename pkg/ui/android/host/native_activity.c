@@ -1535,6 +1535,47 @@ done:
     return us;
 }
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame_damage(
+    uint64_t host,
+    const QuadInst *quads_ptr,
+    uint64_t quads_len,
+    const TriInst *tris_ptr,
+    uint64_t tris_len,
+    const IconRun *icons_ptr,
+    uint64_t icons_len,
+    const TextRun *runs_ptr,
+    uint64_t runs_len,
+    const uint8_t *text_bytes_ptr,
+    uint64_t text_bytes_len,
+    const StrokeInst *strokes_ptr,
+    uint64_t strokes_len,
+    const ImageInst *images_ptr,
+    uint64_t images_len,
+    const ClipRect *clips_ptr,
+    uint64_t clips_len,
+    uint64_t flags,
+    uint64_t sidebar_w_milli,
+    const DamagePlan *plan_ptr,
+    uint64_t plan_len,
+    DamageResult *result_ptr,
+    uint64_t result_len) {
+    (void)plan_ptr;
+    (void)plan_len;
+    if (result_ptr != NULL && result_len > 0uLL) { result_ptr[0].status = 0u; result_ptr[0].reserved = 0u; }
+    return blood_ui_present_frame(host, quads_ptr, quads_len, tris_ptr, tris_len, icons_ptr, icons_len,
+        runs_ptr, runs_len, text_bytes_ptr, text_bytes_len, strokes_ptr, strokes_len, images_ptr,
+        images_len, clips_ptr, clips_len, flags, sidebar_w_milli);
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_frame_damage_config(
+    uint64_t host, uint64_t flags, DamageConfig *out_ptr, uint64_t out_len) {
+    (void)host;
+    (void)flags;
+    (void)out_ptr;
+    (void)out_len;
+    return 0uLL;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_update(
     uint64_t host,
     const A11yNode *nodes_ptr,

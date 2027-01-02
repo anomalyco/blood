@@ -215,6 +215,117 @@ enum {
 @implementation UiMetalAsyncState
 @end
 
+// Optional per-instance device-pixel bounds filter for scissored partial redraws. Full frames
+// pass NULL so the existing draw paths stay one parameterized implementation.
+typedef DamageRect UiDrawRect;
+
+typedef struct {
+    uint32_t start;
+    uint32_t count;
+} UiPersistRunSpan;
+
+typedef struct {
+    const UiDrawRect *quads;
+    const UiDrawRect *tris;
+    const UiDrawRect *images;
+    const UiDrawRect *strokes;
+    const UiDrawRect *icons;
+    const UiDrawRect *glyphs;
+} UiDrawBoundsSet;
+
+static inline bool ui_draw_skip(const UiDrawRect *bounds, const UiDrawRect *clip, uint32_t idx) {
+    if (!bounds || !clip) return false;
+    const UiDrawRect *r = &bounds[idx];
+    return !(r->x0 < clip->x1 && clip->x0 < r->x1 && r->y0 < clip->y1 && clip->y0 < r->y1);
+}
+
+// Draws one contiguous instance range, splitting it into runs that intersect the scissor bounds
+// when filtering is active. Full frames pass bounds == NULL and issue a single draw call.
+static void draw_instances_filtered(id<MTLRenderCommandEncoder> enc, uint32_t start, uint32_t count,
+                                    const UiDrawRect *bounds, const UiDrawRect *clip) {
+    if (count == 0u) return;
+    if (!bounds || !clip) {
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0u vertexCount:6u instanceCount:count baseInstance:start];
+        return;
+    }
+    uint32_t i = start, end = start + count;
+    while (i < end) {
+        if (ui_draw_skip(bounds, clip, i)) { i++; continue; }
+        uint32_t j = i + 1u;
+        while (j < end && !ui_draw_skip(bounds, clip, j)) j++;
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0u vertexCount:6u instanceCount:j - i baseInstance:i];
+        i = j;
+    }
+}
+
+#if TARGET_OS_OSX
+#define UI_SURF_RING 3u
+#define UI_PERSIST_HIST_CAP 8u
+enum {
+    UI_SURF_IDLE = 0u,
+    UI_SURF_GPU_BUSY = 1u,
+    UI_SURF_PRESENT_QUEUED = 2u,
+};
+
+typedef struct {
+    IOSurfaceRef   surf;
+    id<MTLTexture> tex;
+} UiSurfSlot;
+
+typedef struct {
+    GlyphInst inst;
+    ClipRect  clip;
+    uint16_t  tex;
+    uint8_t   band;
+    uint8_t   pad;
+} UiPersistGlyph;
+
+typedef struct {
+    bool               valid;
+    bool               replayable;
+    uint64_t           seq;
+    uint32_t           n;
+    uint32_t           pad;
+    UiDrawRect         rects[UI_DAMAGE_MAX_RECTS];
+} UiPersistHistEntry;
+
+typedef struct {
+    bool               valid;
+    uint32_t           pw, ph;
+    uint32_t           width_pt, height_pt;
+    float              scale;
+    uint64_t           glyph_gen, icon_gen, image_gen, shader_gen;
+    UiPersistGlyph    *glyphs;
+    uint32_t           glyph_n, glyph_cap;
+    UiPersistRunSpan  *runs;
+    uint32_t           run_n, run_cap;
+} UiPersistGlyphSnap;
+
+// Presentation state shared with Metal completion handlers and main-queue presentation blocks.
+// Blocks retain this object, never UiMetal *m (a racing destroy may free m). Slot phases are
+// atomic and paired with a per-use token: GPU completion queues presentation, main presentation
+// clears the phase only when its token still matches, and slot selection skips busy/queued slots.
+@interface UiSurfState : NSObject {
+@public
+    _Atomic bool cancelled;
+    _Atomic bool gpu_failed;
+    _Atomic bool layer_shown;
+    _Atomic uint32_t slot_state[UI_SURF_RING];
+    _Atomic uint64_t slot_token[UI_SURF_RING];
+    _Atomic int32_t displayed_slot;
+    _Atomic uint64_t presented_seq;
+    _Atomic uint64_t present_gen;
+    _Atomic bool need_clear_cametal;
+    id<MTLCommandQueue> queue;
+    CAMetalLayer *cametal;
+    CALayer *layer;
+}
+@end
+
+@implementation UiSurfState
+@end
+#endif
+
 typedef struct {
     uint16_t size_milli;
     uint8_t  face;
@@ -468,6 +579,7 @@ struct UiMetal {
     uint64_t                   large_glyph_last_frame[LARGE_GLYPH_CAP];
     uint8_t                    large_glyph_spill_kind[LARGE_GLYPH_CAP];
     uint64_t                   glyph_frame_seq;
+    uint64_t                   glyph_gen, icon_gen;
     uint64_t                   dedicated_alloc_fail_frame;
     uint64_t                   atlas_grow_fail_frame;
     uint64_t                   color_atlas_fail_frame;
@@ -541,6 +653,52 @@ struct UiMetal {
     atomic_bool                offscreen_fresh;
     bool                       capturing_offscreen;
     UiLastFrame                last_frame;
+
+#if TARGET_OS_OSX
+    // Persistent IOSurface damage ring and pure-Blood planner state (macOS live windows).
+    UiSurfState               *surf_state;
+    id<MTLTexture>             persist_zero_tex;
+    UiSurfSlot                 surf[UI_SURF_RING];
+    CALayer                   *persist_layer;
+    uint32_t                   surf_w, surf_h;
+    float                      surf_scale;
+    uint32_t                   surf_rr;
+    int32_t                    surf_last_slot;
+    uint64_t                   surf_last_seq;
+    uint64_t                   persist_seq;
+    bool                       persist_prev_valid;
+    bool                       surf_dirty;
+    _Atomic uint64_t           image_gen;
+    _Atomic uint64_t           shader_gen;
+    uint64_t                   persist_prev_image_gen;
+    uint64_t                   persist_prev_shader_gen;
+    bool                       surf_valid[UI_SURF_RING];
+    UiDrawRect                *q_bounds; uint32_t q_cap;
+    UiDrawRect                *t_bounds; uint32_t t_cap;
+    UiDrawRect                *im_bounds; uint32_t im_cap;
+    UiDrawRect                *s_bounds; uint32_t s_cap;
+    UiDrawRect                *ic_bounds; uint32_t ic_cap;
+    UiDrawRect                *g_bounds; uint32_t g_cap;
+    uint64_t                   persist_skips, persist_full, persist_partial;
+    uint64_t                   persist_scroll, persist_fallbacks;
+    uint32_t                   persist_last_slot;
+    uint32_t                   persist_last_draw_count;
+    float                      persist_last_dirty_ratio;
+    uint64_t                   surf_slot_seq[UI_SURF_RING];
+    UiPersistHistEntry         persist_hist[UI_PERSIST_HIST_CAP];
+    UiPersistGlyphSnap         persist_snap;
+    UiPersistGlyph            *cur_persist_glyphs;
+    uint32_t                   cur_persist_glyph_cap;
+    uint32_t                   cur_persist_glyph_n;
+    uint64_t                   cur_persist_glyph_frame;
+    UiPersistRunSpan          *cur_run_spans;
+    uint32_t                   cur_run_span_cap;
+    uint32_t                   cur_run_span_n;
+#ifdef UI_METAL_TEST
+    bool                       test_persist_enable;
+    bool                       test_persist_force_fallback;
+#endif
+#endif
 
     // One permit per frame in flight: a ring slot's CPU writes wait until the command buffer
     // that last read that slot has completed, so an upload never lands under a running GPU pass.
@@ -1174,6 +1332,7 @@ static void evict_cached_fonts_locked(UiMetal *m, uint8_t face) {
 // Clears shaped frame/width caches and schedules a glyph-atlas/label/cp_glyph reset next frame.
 // Caller must not hold font_mu.
 static void invalidate_face_caches(UiMetal *m) {
+    m->glyph_gen++;
     txb_frame_cache_clear(m);
     os_unfair_lock_lock(&m->width_mu);
     memset(m->width_cache, 0, sizeof(m->width_cache));
@@ -2050,12 +2209,18 @@ uint32_t ui_metal_upload_image(UiMetal *m, uint32_t image, const uint8_t *rgba, 
     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba bytesPerRow:(NSUInteger)w * 4u];
     invalidate_last_frame_for_image(m, slot + 1u);
     m->images[slot] = tex;
+#if TARGET_OS_OSX
+    atomic_fetch_add_explicit(&m->image_gen, 1uLL, memory_order_release);
+#endif
     return slot + 1;
 }
 
 void ui_metal_release_image(UiMetal *m, uint32_t image) {
     if (!m || image == 0 || image > MAX_IMAGES || !m->images[image - 1]) return;
     invalidate_last_frame_for_image(m, image);
+#if TARGET_OS_OSX
+    atomic_fetch_add_explicit(&m->image_gen, 1uLL, memory_order_release);
+#endif
     uint32_t slot = image - 1u;
     m->images[slot] = nil;
     for (uint32_t k = 0u; k < RING_COUNT; k++) {
@@ -2123,6 +2288,9 @@ bool ui_metal_set_external(UiMetal *m, uint32_t slot, uint32_t kind, void *objec
     invalidate_last_frame_for_image(m, UI_IMAGE_EXTERNAL | slot);
     m->externals[slot - 1] = tex;
     m->ext_premul[slot - 1] = (flags & UI_EXT_PREMULTIPLIED) != 0;
+#if TARGET_OS_OSX
+    atomic_fetch_add_explicit(&m->image_gen, 1uLL, memory_order_release);
+#endif
     return true;
 }
 
@@ -2147,6 +2315,9 @@ bool ui_metal_upload_external(UiMetal *m, uint32_t slot, const uint8_t *px, uint
     // A new texture every upload, as for images: a frame still on the GPU keeps the pixels it had.
     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:(NSUInteger)row_bytes];
     invalidate_last_frame_for_image(m, UI_IMAGE_EXTERNAL | slot);
+#if TARGET_OS_OSX
+    atomic_fetch_add_explicit(&m->image_gen, 1uLL, memory_order_release);
+#endif
     m->externals[slot - 1] = tex;
     m->ext_premul[slot - 1] = false;
     return true;
@@ -2156,6 +2327,9 @@ bool ui_metal_clear_external(UiMetal *m, uint32_t slot) {
     if (!m || slot == 0 || slot > UI_MAX_EXTERNAL) return false;
     bool had = m->externals[slot - 1] != nil;
     if (had) invalidate_last_frame_for_image(m, UI_IMAGE_EXTERNAL | slot);
+#if TARGET_OS_OSX
+    if (had) atomic_fetch_add_explicit(&m->image_gen, 1uLL, memory_order_release);
+#endif
     m->externals[slot - 1] = nil;
     m->ext_premul[slot - 1] = false;
     return had;
@@ -2233,7 +2407,9 @@ static void draw_glyphs(
     id<MTLRenderCommandEncoder> enc,
     uint32_t ri,
     uint32_t start,
-    uint32_t count
+    uint32_t count,
+    const UiDrawRect *bounds,
+    const UiDrawRect *clip
 ) {
     const uint16_t *textures = glyph_textures(&m->slots[ri].glyphs);
     uint32_t end = start + count;
@@ -2251,7 +2427,7 @@ static void draw_glyphs(
                 bound_pso = want_pso;
             }
             [enc setFragmentTexture:tex atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:next - start baseInstance:start];
+            draw_instances_filtered(enc, start, next - start, bounds, clip);
         }
         start = next;
     }
@@ -2997,6 +3173,7 @@ static bool grow_glyph_atlas(UiMetal *m, bool is_color, uint32_t min_size) {
         return false;
     }
     atlas_packer_on_grow(is_color ? &m->color_pack : &m->glyph_pack, 1u, 1u, 1u, new_size);
+    m->glyph_gen++;
     return true;
 }
 
@@ -3025,6 +3202,7 @@ static bool ensure_glyph_atlas(UiMetal *m) {
         m->atlas_needs_clear = true;
     }
     m->glyph_fallback_tex = fallback;
+    m->glyph_gen++;
     return true;
 }
 
@@ -3044,6 +3222,7 @@ static bool ensure_color_glyph_atlas(UiMetal *m) {
     } else {
         m->color_atlas_needs_clear = true;
     }
+    m->glyph_gen++;
     return true;
 }
 
@@ -4186,7 +4365,8 @@ static bool shape_runs_to_glyphs(
     bool want_overlay,
     int32_t want_band,
     InstanceBuffer *out_glyphs, uint32_t *out_glyph_count,
-    ClipRect *out_clips, uint32_t *out_clip_count, uint32_t fb_cn
+    ClipRect *out_clips, uint32_t *out_clip_count, uint32_t fb_cn,
+    UiPersistRunSpan *run_spans, uint32_t run_span_cap
 ) {
     uint16_t cur_size = 0u;
     uint8_t cur_face = 0u;
@@ -4203,6 +4383,11 @@ static bool shape_runs_to_glyphs(
         bool is_ov = (tr->align & 0x80u) != 0;
         if (is_ov != want_overlay) continue;
         if (want_band >= 0 && (int32_t)ui_run_band(tr) != want_band) continue;
+        uint32_t span_start = *out_glyph_count;
+        if (run_spans && i < run_span_cap) {
+            run_spans[i].start = span_start;
+            run_spans[i].count = 0u;
+        }
         if (__builtin_expect(m->trace.enabled, 0)) {
             if (want_overlay) m->trace.cur.ov_cand++; else m->trace.cur.base_cand++;
         }
@@ -4611,6 +4796,10 @@ static bool shape_runs_to_glyphs(
             uint32_t final_clip = base_slot | feather_bits | (pol << 30);
             for (uint32_t gi = g_start; gi < g_end; gi++) g_items[gi].clip_ix = final_clip;
         }
+        if (run_spans && i < run_span_cap) {
+            run_spans[i].start = span_start;
+            run_spans[i].count = *out_glyph_count - span_start;
+        }
     }
     if (cur_font) CFRelease(cur_font);
     return true;
@@ -4675,6 +4864,7 @@ static bool grow_icon_atlas(UiMetal *m, uint32_t min_size) {
         return false;
     }
     atlas_packer_on_grow(&m->icon_pack, 2u, 2u, 0u, new_size);
+    m->icon_gen++;
     return true;
 }
 
@@ -4691,6 +4881,7 @@ static bool ensure_icon_atlas(UiMetal *m) {
     }
     m->icon_atlas_tex = tex;
     m->icon_atlas_size = ICON_ATLAS_INIT_SIZE;
+    m->icon_gen++;
     atlas_packer_reset(&m->icon_pack, 2u);
     clear_icon_atlas(m);
     if (!m->headless && !atomic_load(&m->icon_shutdown)) {
@@ -5033,6 +5224,7 @@ uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len) {
             m->inflight_icon_count = 0;
             pthread_mutex_unlock(&m->icon_mu);
         }
+        if (evicted > 0u) m->icon_gen++;
         return evicted;
     }
     if (!key) return 0;
@@ -5064,6 +5256,7 @@ uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len) {
         }
         pthread_mutex_unlock(&m->icon_mu);
     }
+    if (evicted > 0u) m->icon_gen++;
     return evicted;
 }
 
@@ -5724,7 +5917,7 @@ static bool build_ui_pipelines(id<MTLDevice> dev, const char *src, size_t len,
     return true;
 }
 
-static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMetalPipelines *out) {
+static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, bool need_clear, UiMetalPipelines *out) {
     const bool needed[PIPE_COUNT] = {
         [PIPE_TRI] = f->base_t_count || f->ov_t_count,
         [PIPE_GLYPH] = f->has_mono_glyphs,
@@ -5732,7 +5925,7 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
         [PIPE_ICON] = f->base_ic_count || f->ov_ic_count,
         [PIPE_STROKE] = f->base_s_count || f->ov_s_count,
         [PIPE_IMAGE] = f->base_i_count || f->ov_i_count,
-        [PIPE_BLUR] = frost,
+        [PIPE_BLUR] = frost || need_clear,
         [PIPE_FROST] = frost,
     };
     pthread_mutex_lock(&m->pso_mu);
@@ -5779,6 +5972,11 @@ static void apply_compiled_ui_pipelines_locked(
         strlcpy(m->shader_reload_msg, err_msg && err_msg[0] ? err_msg : "shader compile error", sizeof(m->shader_reload_msg));
     }
     m->shader_reload_gen++;
+#if TARGET_OS_OSX
+    if (ok && cand) {
+        atomic_store_explicit(&m->shader_gen, m->shader_reload_gen, memory_order_release);
+    }
+#endif
 }
 
 // Windowed callers must invoke on the main thread (matches AppKit/CoreAnimation layer ownership).
@@ -5932,7 +6130,9 @@ static void draw_quads_range(
     id<MTLRenderPipelineState> default_pso,
     const UiMaterialPipelines *mats,
     uint32_t start,
-    uint32_t count
+    uint32_t count,
+    const UiDrawRect *bounds,
+    const UiDrawRect *clip
 ) {
     if (count == 0u) return;
     [enc setVertexBuffer:quad_buf offset:0 atIndex:0];
@@ -5942,7 +6142,7 @@ static void draw_quads_range(
     [enc setFragmentBuffer:clip_buf offset:0 atIndex:2];
     if (!mats || !mats->any) {
         [enc setRenderPipelineState:default_pso];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:count baseInstance:start];
+        draw_instances_filtered(enc, start, count, bounds, clip);
         return;
     }
     id<MTLRenderPipelineState> bound = nil;
@@ -5962,7 +6162,7 @@ static void draw_quads_range(
             [enc setRenderPipelineState:pso];
             bound = pso;
         }
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:run_end - run_start baseInstance:run_start];
+        draw_instances_filtered(enc, run_start, run_end - run_start, bounds, clip);
         run_start = run_end;
     }
 }
@@ -6151,6 +6351,24 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->async_state = [UiMetalAsyncState new];
     if (!m->async_state) { ui_metal_destroy(m); return NULL; }
     atomic_init(&m->async_state->fail_bits, 0u);
+#if TARGET_OS_OSX
+    m->surf_state = [UiSurfState new];
+    if (!m->surf_state) { ui_metal_destroy(m); return NULL; }
+    atomic_init(&m->surf_state->cancelled, false);
+    atomic_init(&m->surf_state->gpu_failed, false);
+    atomic_init(&m->surf_state->layer_shown, false);
+    atomic_init(&m->surf_state->displayed_slot, -1);
+    atomic_init(&m->surf_state->presented_seq, 0uLL);
+    atomic_init(&m->surf_state->present_gen, 0uLL);
+    atomic_init(&m->surf_state->need_clear_cametal, false);
+    for (uint32_t i = 0; i < UI_SURF_RING; i++) {
+        atomic_init(&m->surf_state->slot_state[i], UI_SURF_IDLE);
+        atomic_init(&m->surf_state->slot_token[i], 0uLL);
+    }
+    atomic_init(&m->image_gen, 0uLL);
+    atomic_init(&m->shader_gen, 0uLL);
+    m->surf_last_slot = -1;
+#endif
     char init_diag[512] = { 0 };
     if (!open_ui_pipelines(m, init_diag, sizeof(init_diag))) {
         fprintf(stderr, "ui metal PSO error: %s\n", init_diag[0] ? init_diag : "unknown");
@@ -6182,6 +6400,12 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
         ui_metal_destroy(m);
         return NULL;
     }
+#if TARGET_OS_OSX
+    if (m->surf_state) {
+        m->surf_state->queue = m->queue;
+        m->surf_state->cametal = m->layer;
+    }
+#endif
     return m;
 }
 
@@ -6200,6 +6424,11 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
     }
     m->width_pt = width_pt;
     m->height_pt = height_pt;
+#if TARGET_OS_OSX
+    // Lazy surface release: only a settled (non-live-resize) persistent frame or teardown
+    // releases/recreates the IOSurface ring at the new size.
+    m->surf_dirty = true;
+#endif
     atomic_store(&m->offscreen_fresh, false);
     m->last_frame.valid = false;
     m->offscreen_tex = nil;
@@ -6234,7 +6463,7 @@ static id<MTLTexture> image_texture(UiMetal *m, uint32_t img, uint32_t *premul) 
 
 // Draws `count` image instances from `first` in `buf`, one draw per run of instances naming the
 // same image; an instance whose image is not uploaded, or whose external slot is unbound, draws nothing.
-static void draw_images(UiMetal *m, id<MTLRenderPipelineState> image_pso, id<MTLRenderCommandEncoder> enc, id<MTLBuffer> buf, const ImageInst *insts, uint32_t first, uint32_t count, id<MTLBuffer> clips_buf, const FrameUniforms *u) {
+static void draw_images(UiMetal *m, id<MTLRenderPipelineState> image_pso, id<MTLRenderCommandEncoder> enc, id<MTLBuffer> buf, const ImageInst *insts, uint32_t first, uint32_t count, id<MTLBuffer> clips_buf, const FrameUniforms *u, const UiDrawRect *bounds, const UiDrawRect *clip) {
     if (count == 0) return;
     [enc setRenderPipelineState:image_pso];
     [enc setVertexBuffer:buf offset:0 atIndex:0];
@@ -6264,13 +6493,13 @@ static void draw_images(UiMetal *m, id<MTLRenderPipelineState> image_pso, id<MTL
             }
             [enc setFragmentTexture:tex atIndex:0];
             [enc setFragmentBytes:&premul length:sizeof(premul) atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:j - i baseInstance:i];
+            draw_instances_filtered(enc, i, j - i, bounds, clip);
         }
         i = j;
     }
 }
 
-static void draw_tris(UiMetal *m, id<MTLRenderPipelineState> tri_pso, id<MTLRenderCommandEncoder> enc, uint32_t ri, uint32_t start, uint32_t count, const FrameUniforms *u) {
+static void draw_tris(UiMetal *m, id<MTLRenderPipelineState> tri_pso, id<MTLRenderCommandEncoder> enc, uint32_t ri, uint32_t start, uint32_t count, const FrameUniforms *u, const UiDrawRect *bounds, const UiDrawRect *clip) {
     if (count == 0) return;
     [enc setRenderPipelineState:tri_pso];
     [enc setVertexBuffer:m->slots[ri].tris.buffer offset:0 atIndex:0];
@@ -6278,10 +6507,10 @@ static void draw_tris(UiMetal *m, id<MTLRenderPipelineState> tri_pso, id<MTLRend
     [enc setFragmentBuffer:m->slots[ri].tris.buffer offset:0 atIndex:0];
     [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
     [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:count baseInstance:start];
+    draw_instances_filtered(enc, start, count, bounds, clip);
 }
 
-static void draw_strokes(UiMetal *m, id<MTLRenderPipelineState> stroke_pso, id<MTLRenderCommandEncoder> enc, uint32_t ri, uint32_t start, uint32_t count, const FrameUniforms *u) {
+static void draw_strokes(UiMetal *m, id<MTLRenderPipelineState> stroke_pso, id<MTLRenderCommandEncoder> enc, uint32_t ri, uint32_t start, uint32_t count, const FrameUniforms *u, const UiDrawRect *bounds, const UiDrawRect *clip) {
     if (count == 0) return;
     [enc setRenderPipelineState:stroke_pso];
     [enc setVertexBuffer:m->slots[ri].strokes.buffer offset:0 atIndex:0];
@@ -6289,7 +6518,7 @@ static void draw_strokes(UiMetal *m, id<MTLRenderPipelineState> stroke_pso, id<M
     [enc setFragmentBuffer:m->slots[ri].strokes.buffer offset:0 atIndex:0];
     [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
     [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:count baseInstance:start];
+    draw_instances_filtered(enc, start, count, bounds, clip);
 }
 
 uint64_t ui_metal_render(
@@ -6316,7 +6545,9 @@ static void draw_icons_range(
     uint32_t ri,
     uint32_t start,
     uint32_t count,
-    const FrameUniforms *u
+    const FrameUniforms *u,
+    const UiDrawRect *bounds,
+    const UiDrawRect *clip
 ) {
     if (count == 0u || !m->icon_atlas_tex) return;
     [enc setRenderPipelineState:icon_pso];
@@ -6325,7 +6556,7 @@ static void draw_icons_range(
     [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
     [enc setFragmentTexture:m->icon_atlas_tex atIndex:0];
     [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:count baseInstance:start];
+    draw_instances_filtered(enc, start, count, bounds, clip);
 }
 
 static void draw_glyphs_range(
@@ -6336,14 +6567,16 @@ static void draw_glyphs_range(
     uint32_t ri,
     uint32_t start,
     uint32_t count,
-    const FrameUniforms *u
+    const FrameUniforms *u,
+    const UiDrawRect *bounds,
+    const UiDrawRect *clip
 ) {
     if (count == 0u || (!m->atlas_tex && !m->color_atlas_tex && m->large_glyph_count == 0u)) return;
     [enc setVertexBuffer:m->slots[ri].glyphs.buffer offset:0 atIndex:0];
     [enc setVertexBytes:u length:sizeof(*u) atIndex:1];
     [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
     [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
-    draw_glyphs(m, glyph_pso, color_glyph_pso, enc, ri, start, count);
+    draw_glyphs(m, glyph_pso, color_glyph_pso, enc, ri, start, count, bounds, clip);
 }
 
 static void draw_layer(
@@ -6361,20 +6594,28 @@ static void draw_layer(
     uint32_t g_start, uint32_t g_count,
     uint32_t max_band,
     const uint32_t band_mask[UI_BAND_MASK_WORDS],
-    const UiLayerBands *bands
+    const UiLayerBands *bands,
+    const UiDrawBoundsSet *fb,
+    const UiDrawRect *clip
 ) {
     const InstanceSlot *slot = &m->slots[ri];
     const QuadInst *qdst = slot->quads.items;
     const TriInst *tdst = slot->tris.items;
     const ImageInst *idst = slot->images.items;
     const StrokeInst *sdst = slot->strokes.items;
+    const UiDrawRect *qb = fb ? fb->quads : NULL;
+    const UiDrawRect *tb = fb ? fb->tris : NULL;
+    const UiDrawRect *ib = fb ? fb->images : NULL;
+    const UiDrawRect *sb = fb ? fb->strokes : NULL;
+    const UiDrawRect *icb = fb ? fb->icons : NULL;
+    const UiDrawRect *gb = fb ? fb->glyphs : NULL;
     if (max_band == 0u) {
-        draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, q_start, q_count);
-        draw_tris(m, psos->state[PIPE_TRI], enc, ri, t_start, t_count, u);
-        draw_images(m, psos->state[PIPE_IMAGE], enc, slot->images.buffer, idst, i_start, i_count, slot->clips.buffer, u);
-        draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, s_start, s_count, u);
-        draw_icons_range(m, psos->state[PIPE_ICON], enc, ri, ic_start, ic_count, u);
-        draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, g_start, g_count, u);
+        draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, q_start, q_count, qb, clip);
+        draw_tris(m, psos->state[PIPE_TRI], enc, ri, t_start, t_count, u, tb, clip);
+        draw_images(m, psos->state[PIPE_IMAGE], enc, slot->images.buffer, idst, i_start, i_count, slot->clips.buffer, u, ib, clip);
+        draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, s_start, s_count, u, sb, clip);
+        draw_icons_range(m, psos->state[PIPE_ICON], enc, ri, ic_start, ic_count, u, icb, clip);
+        draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, g_start, g_count, u, gb, clip);
         return;
     }
     uint32_t qi = q_start, qe = q_start + q_count;
@@ -6385,36 +6626,36 @@ static void draw_layer(
         if (qi < qe) {
             uint32_t q_end = ui_quad_band_end(qdst, qi, qe, b);
             if (q_end > qi) {
-                draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, qi, q_end - qi);
+                draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, qi, q_end - qi, qb, clip);
                 qi = q_end;
             }
         }
         if (ti < te) {
             uint32_t t_end = ui_tri_band_end(tdst, ti, te, b);
             if (t_end > ti) {
-                draw_tris(m, psos->state[PIPE_TRI], enc, ri, ti, t_end - ti, u);
+                draw_tris(m, psos->state[PIPE_TRI], enc, ri, ti, t_end - ti, u, tb, clip);
                 ti = t_end;
             }
         }
         if (ii < ie) {
             uint32_t i_end = ui_image_band_end(idst, ii, ie, b);
             if (i_end > ii) {
-                draw_images(m, psos->state[PIPE_IMAGE], enc, slot->images.buffer, idst, ii, i_end - ii, slot->clips.buffer, u);
+                draw_images(m, psos->state[PIPE_IMAGE], enc, slot->images.buffer, idst, ii, i_end - ii, slot->clips.buffer, u, ib, clip);
                 ii = i_end;
             }
         }
         if (si < se) {
             uint32_t s_end = ui_stroke_band_end(sdst, si, se, b);
             if (s_end > si) {
-                draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, si, s_end - si, u);
+                draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, si, s_end - si, u, sb, clip);
                 si = s_end;
             }
         }
         if (bands->icons.count[b] > 0u) {
-            draw_icons_range(m, psos->state[PIPE_ICON], enc, ri, bands->icons.start[b], bands->icons.count[b], u);
+            draw_icons_range(m, psos->state[PIPE_ICON], enc, ri, bands->icons.start[b], bands->icons.count[b], u, icb, clip);
         }
         if (bands->glyphs.count[b] > 0u) {
-            draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, bands->glyphs.start[b], bands->glyphs.count[b], u);
+            draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, bands->glyphs.start[b], bands->glyphs.count[b], u, gb, clip);
         }
     }
 }
@@ -6450,7 +6691,7 @@ static bool encode_frame_passes(
     bool split_overlay = overlay_tex != nil;
     // Skip cross-view blur when the overlay renders into its own transparent layer above sibling NSViews.
     bool frost = !split_overlay && !skip_overlay && f->frost_n && !target_tex.framebufferOnly;
-    if (!frame_pipelines(m, f, frost, &psos)) return false;
+    if (!frame_pipelines(m, f, frost, false, &psos)) return false;
     if (m->pso_mu_init) {
         pthread_mutex_lock(&m->pso_mu);
         mats = m->materials;
@@ -6476,7 +6717,7 @@ static bool encode_frame_passes(
         0u, f->base_s_count,
         0u, f->base_ic_count,
         0u, f->base_g_count,
-        f->base_max_band, f->base_band_mask, &m->slots[ri].base_bands
+        f->base_max_band, f->base_band_mask, &m->slots[ri].base_bands, NULL, NULL
     );
     if (frost && ensure_blur_textures(m)) {
         // Close the base pass, blur it at half-point resolution (three spacings, both directions),
@@ -6533,7 +6774,7 @@ static bool encode_frame_passes(
             f->ov_s_start, f->ov_s_count,
             f->ov_ic_start, f->ov_ic_count,
             f->ov_g_start, f->ov_g_count,
-            f->ov_max_band, f->ov_band_mask, &m->slots[ri].ov_bands
+            f->ov_max_band, f->ov_band_mask, &m->slots[ri].ov_bands, NULL, NULL
         );
     }
     [enc endEncoding];
@@ -6565,6 +6806,953 @@ static bool encode_frame_passes(
 #endif
     return true;
 }
+
+#if TARGET_OS_OSX
+static inline bool persist_rect_valid(UiDrawRect r) {
+    return r.x0 < r.x1 && r.y0 < r.y1;
+}
+
+static inline UiDrawRect persist_rect_clamp(UiDrawRect r, uint32_t pw, uint32_t ph) {
+    int64_t x0 = r.x0 < 0 ? 0 : (int64_t)r.x0;
+    int64_t y0 = r.y0 < 0 ? 0 : (int64_t)r.y0;
+    int64_t x1 = r.x1 > (int32_t)pw ? (int64_t)pw : (int64_t)r.x1;
+    int64_t y1 = r.y1 > (int32_t)ph ? (int64_t)ph : (int64_t)r.y1;
+    if (x0 >= x1 || y0 >= y1) { UiDrawRect e = { 0, 0, 0, 0 }; return e; }
+    UiDrawRect o = { (int32_t)x0, (int32_t)y0, (int32_t)x1, (int32_t)y1 };
+    return o;
+}
+
+typedef struct {
+    UiDrawRect r[UI_DAMAGE_MAX_RECTS];
+    uint32_t   n;
+} UiPersistRectSet;
+
+static inline uint64_t persist_rect_area(UiDrawRect r) {
+    if (!persist_rect_valid(r)) return 0u;
+    return (uint64_t)(r.x1 - r.x0) * (uint64_t)(r.y1 - r.y0);
+}
+
+static inline bool persist_rect_intersects(UiDrawRect a, UiDrawRect b) {
+    return persist_rect_valid(a) && persist_rect_valid(b) &&
+        a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+}
+
+static inline bool persist_rect_contains(UiDrawRect outer, UiDrawRect inner) {
+    return persist_rect_valid(outer) && persist_rect_valid(inner) &&
+        outer.x0 <= inner.x0 && outer.y0 <= inner.y0 &&
+        outer.x1 >= inner.x1 && outer.y1 >= inner.y1;
+}
+
+static inline UiDrawRect persist_rect_union(UiDrawRect a, UiDrawRect b) {
+    if (!persist_rect_valid(a)) return b;
+    if (!persist_rect_valid(b)) return a;
+    UiDrawRect u = {
+        a.x0 < b.x0 ? a.x0 : b.x0,
+        a.y0 < b.y0 ? a.y0 : b.y0,
+        a.x1 > b.x1 ? a.x1 : b.x1,
+        a.y1 > b.y1 ? a.y1 : b.y1
+    };
+    return u;
+}
+
+static bool persist_area_over_pct(uint64_t area, uint64_t vp_area, uint32_t pct) {
+    if (vp_area == 0u) return true;
+    return (__uint128_t)area * 100u > (__uint128_t)vp_area * (uint64_t)pct;
+}
+
+static uint64_t persist_rect_set_area(const UiPersistRectSet *s) {
+    uint64_t total = 0u;
+    if (!s) return total;
+    for (uint32_t i = 0u; i < s->n; i++) total += persist_rect_area(s->r[i]);
+    return total;
+}
+
+static void persist_rect_set_add(UiPersistRectSet *s, UiDrawRect r) {
+    if (!s || !persist_rect_valid(r)) return;
+    for (;;) {
+        bool contained = false;
+        for (uint32_t i = 0u; i < s->n; i++) {
+            if (persist_rect_contains(s->r[i], r)) { contained = true; break; }
+        }
+        if (contained) return;
+        uint32_t hit = s->n;
+        for (uint32_t i = 0u; i < s->n; i++) {
+            if (persist_rect_intersects(s->r[i], r)) { hit = i; break; }
+        }
+        if (hit < s->n) {
+            r = persist_rect_union(s->r[hit], r);
+            s->r[hit] = s->r[s->n - 1u];
+            s->n--;
+            continue;
+        }
+        if (s->n < UI_DAMAGE_MAX_RECTS) {
+            s->r[s->n++] = r;
+            return;
+        }
+        uint32_t best = 0u;
+        uint64_t best_gain = UINT64_MAX;
+        uint64_t rarea = persist_rect_area(r);
+        for (uint32_t i = 0u; i < s->n; i++) {
+            uint64_t gain = persist_rect_area(persist_rect_union(s->r[i], r)) -
+                persist_rect_area(s->r[i]) - rarea;
+            if (gain < best_gain) { best_gain = gain; best = i; }
+        }
+        r = persist_rect_union(s->r[best], r);
+        s->r[best] = s->r[s->n - 1u];
+        s->n--;
+    }
+}
+
+static bool persist_glyph_box(const GlyphInst *g, uint32_t pw, uint32_t ph, UiDrawRect *out) {
+    if (!g || !out) return false;
+    double px = (double)g->pos[0], py = (double)g->pos[1];
+    double gw = (double)g->size[0], gh = (double)g->size[1];
+    if (!(isfinite(px) && isfinite(py) && isfinite(gw) && isfinite(gh))) return false;
+    if (!(gw >= 0.0 && gh >= 0.0)) return false;
+    double px0 = floor(px), py0 = floor(py);
+    double x0 = px0 - 1.0;
+    double y0 = py0 - 1.0;
+    double x1 = ceil(px + gw + ceil(px - px0)) + 1.0;
+    double y1 = ceil(py + gh + ceil(py - py0)) + 1.0;
+    if (x1 <= 0.0 || y1 <= 0.0 || x0 >= (double)pw || y0 >= (double)ph) {
+        *out = (UiDrawRect){ 0, 0, 0, 0 };
+        return true;
+    }
+    if (x0 < 0.0) x0 = 0.0;
+    if (y0 < 0.0) y0 = 0.0;
+    if (x1 > (double)pw) x1 = (double)pw;
+    if (y1 > (double)ph) y1 = (double)ph;
+    if (!(x0 < x1) || !(y0 < y1)) {
+        *out = (UiDrawRect){ 0, 0, 0, 0 };
+        return true;
+    }
+    *out = (UiDrawRect){ (int32_t)x0, (int32_t)y0, (int32_t)x1, (int32_t)y1 };
+    return true;
+}
+
+static UiPersistGlyph *persist_alloc_glyph_buf(UiPersistGlyph **buf, uint32_t *cap, uint32_t need) {
+    if (need > *cap) {
+        uint32_t nc = *cap ? *cap : 64u;
+        while (nc < need) nc *= 2u;
+        UiPersistGlyph *p = (UiPersistGlyph *)realloc(*buf, (size_t)nc * sizeof(UiPersistGlyph));
+        if (!p) return NULL;
+        *buf = p;
+        *cap = nc;
+    }
+    return *buf;
+}
+
+static UiPersistRunSpan *persist_alloc_span_buf(UiPersistRunSpan **buf, uint32_t *cap, uint32_t need) {
+    if (need > *cap) {
+        uint32_t nc = *cap ? *cap : 32u;
+        while (nc < need) nc *= 2u;
+        UiPersistRunSpan *p = (UiPersistRunSpan *)realloc(*buf, (size_t)nc * sizeof(UiPersistRunSpan));
+        if (!p) return NULL;
+        *buf = p;
+        *cap = nc;
+    }
+    return *buf;
+}
+
+static bool persist_prepare_run_spans(UiMetal *m, uint32_t run_count) {
+    if (!m) return false;
+    m->cur_run_span_n = 0u;
+    if (run_count == 0u) return true;
+    UiPersistRunSpan *p = persist_alloc_span_buf(&m->cur_run_spans, &m->cur_run_span_cap, run_count);
+    if (!p) return false;
+    memset(p, 0, (size_t)run_count * sizeof(UiPersistRunSpan));
+    m->cur_run_span_n = run_count;
+    return true;
+}
+
+static bool persist_normalize_current_glyphs(
+    UiMetal *m, const InstanceSlot *slot, uint32_t base_g_count, uint32_t base_max_band,
+    const uint32_t *base_band_mask, uint32_t clip_count
+) {
+    if (!m) return false;
+    m->cur_persist_glyph_n = 0u;
+    m->cur_persist_glyph_frame = 0u;
+    if (base_g_count > 0u) {
+        if (!slot || !slot->glyphs.items) return false;
+        UiPersistGlyph *buf = persist_alloc_glyph_buf(&m->cur_persist_glyphs, &m->cur_persist_glyph_cap,
+                                                      base_g_count);
+        if (!buf) return false;
+        const GlyphInst *gs = (const GlyphInst *)slot->glyphs.items;
+        const uint16_t *texs = glyph_textures(&slot->glyphs);
+        const ClipRect *clips = clip_count > 0u ? (const ClipRect *)slot->clips.items : NULL;
+        for (uint32_t i = 0u; i < base_g_count; i++) {
+            UiPersistGlyph *p = &buf[i];
+            memset(p, 0, sizeof(*p));
+            p->inst = gs[i];
+            p->tex = texs[i];
+            uint32_t cix = gs[i].clip_ix & 0xFFFFu;
+            if (cix != UI_GLYPH_CLIP_NONE) {
+                if (!clips || cix >= clip_count) return false;
+                p->clip = clips[cix];
+            }
+        }
+        if (base_max_band > 0u && base_band_mask) {
+            for (uint32_t b = ui_band_mask_next(base_band_mask, 0u); b <= UI_MAX_DRAW_BAND;
+                 b = ui_band_mask_next(base_band_mask, b + 1u)) {
+                uint32_t start = slot->base_bands.glyphs.start[b];
+                uint32_t count = slot->base_bands.glyphs.count[b];
+                if (start > base_g_count || count > base_g_count - start) continue;
+                for (uint32_t i = 0u; i < count; i++) buf[start + i].band = (uint8_t)b;
+            }
+        }
+    }
+    m->cur_persist_glyph_n = base_g_count;
+    m->cur_persist_glyph_frame = m->glyph_frame_seq;
+    return true;
+}
+
+static void persist_reset_refine_state(UiMetal *m) {
+    if (!m) return;
+    m->persist_snap.valid = false;
+    m->persist_snap.glyph_n = 0u;
+    m->persist_snap.run_n = 0u;
+    for (uint32_t i = 0u; i < UI_SURF_RING; i++) m->surf_slot_seq[i] = 0uLL;
+    memset(m->persist_hist, 0, sizeof(m->persist_hist));
+    m->persist_last_draw_count = 0u;
+    m->persist_last_dirty_ratio = 0.0f;
+}
+
+static bool persist_text_refine_dirty(
+    UiMetal *m, const InstanceSlot *slot, uint32_t base_g_count, uint32_t base_max_band,
+    const uint32_t *base_band_mask, uint32_t clip_count, uint32_t run_count,
+    const DamagePlan *plan, uint32_t pw, uint32_t ph, UiPersistRectSet *out
+) {
+    if (!m || !plan || !out) return false;
+    UiPersistGlyphSnap *snap = &m->persist_snap;
+    if (!snap->valid || snap->pw != pw || snap->ph != ph ||
+        snap->width_pt != m->width_pt || snap->height_pt != m->height_pt ||
+        snap->scale != m->scale) return false;
+    if (snap->glyph_gen != m->glyph_gen || snap->icon_gen != m->icon_gen) return false;
+    if (snap->image_gen != atomic_load_explicit(&m->image_gen, memory_order_acquire) ||
+        snap->shader_gen != atomic_load_explicit(&m->shader_gen, memory_order_acquire)) return false;
+    if (snap->run_n != run_count || run_count > m->cur_run_span_n) return false;
+    if (m->cur_persist_glyph_frame != m->glyph_frame_seq || m->cur_persist_glyph_n != base_g_count) {
+        if (!persist_normalize_current_glyphs(m, slot, base_g_count, base_max_band, base_band_mask,
+                                               clip_count)) return false;
+    }
+    memset(out, 0, sizeof(*out));
+    for (uint32_t i = 0u; i < plan->draw_count && i < UI_DAMAGE_MAX_RECTS; i++) {
+        persist_rect_set_add(out, plan->draw_rects[i]);
+    }
+    for (uint32_t r = 0u; r < run_count; r++) {
+        UiPersistRunSpan os = snap->runs[r];
+        UiPersistRunSpan ns = m->cur_run_spans[r];
+        if (os.start > snap->glyph_n || os.count > snap->glyph_n - os.start) return false;
+        if (ns.start > base_g_count || ns.count > base_g_count - ns.start) return false;
+        uint32_t minn = os.count < ns.count ? os.count : ns.count;
+        uint32_t pre = 0u;
+        while (pre < minn &&
+               memcmp(&snap->glyphs[os.start + pre], &m->cur_persist_glyphs[ns.start + pre],
+                      sizeof(UiPersistGlyph)) == 0) pre++;
+        uint32_t suf = 0u;
+        while (suf < minn - pre &&
+               memcmp(&snap->glyphs[os.start + os.count - 1u - suf],
+                      &m->cur_persist_glyphs[ns.start + ns.count - 1u - suf],
+                      sizeof(UiPersistGlyph)) == 0) suf++;
+        uint32_t o_begin = os.start + pre, o_end = os.start + os.count - suf;
+        uint32_t n_begin = ns.start + pre, n_end = ns.start + ns.count - suf;
+        for (uint32_t i = o_begin; i < o_end; i++) {
+            UiDrawRect br;
+            if (!persist_glyph_box(&snap->glyphs[i].inst, pw, ph, &br)) return false;
+            persist_rect_set_add(out, br);
+        }
+        for (uint32_t i = n_begin; i < n_end; i++) {
+            UiDrawRect br;
+            if (!persist_glyph_box(&m->cur_persist_glyphs[i].inst, pw, ph, &br)) return false;
+            persist_rect_set_add(out, br);
+        }
+    }
+    return out->n > 0u;
+}
+
+static bool persist_history_accumulate(const UiMetal *m, uint64_t seq, UiPersistRectSet *accum) {
+    if (!m || !accum || seq == 0u) return false;
+    const UiPersistHistEntry *e = &m->persist_hist[seq % UI_PERSIST_HIST_CAP];
+    if (!e->valid || e->seq != seq || !e->replayable) return false;
+    for (uint32_t i = 0u; i < e->n && i < UI_DAMAGE_MAX_RECTS; i++) persist_rect_set_add(accum, e->rects[i]);
+    return true;
+}
+
+static void persist_history_record(UiMetal *m, uint64_t seq, const UiPersistHistEntry *pending) {
+    if (!m || seq == 0u) return;
+    UiPersistHistEntry *e = &m->persist_hist[seq % UI_PERSIST_HIST_CAP];
+    memset(e, 0, sizeof(*e));
+    if (pending) {
+        e->replayable = pending->replayable;
+        e->n = pending->n > UI_DAMAGE_MAX_RECTS ? UI_DAMAGE_MAX_RECTS : pending->n;
+        for (uint32_t i = 0u; i < e->n; i++) e->rects[i] = pending->rects[i];
+    }
+    e->valid = true;
+    e->seq = seq;
+}
+
+static void persist_snapshot_commit(
+    UiMetal *m, const InstanceSlot *slot, uint32_t base_g_count, uint32_t base_max_band,
+    const uint32_t *base_band_mask, uint32_t clip_count, uint32_t run_count
+) {
+    if (!m) return;
+    UiPersistGlyphSnap *snap = &m->persist_snap;
+    snap->valid = false;
+    if (m->cur_persist_glyph_frame != m->glyph_frame_seq || m->cur_persist_glyph_n != base_g_count) {
+        if (!persist_normalize_current_glyphs(m, slot, base_g_count, base_max_band, base_band_mask,
+                                               clip_count)) return;
+    }
+    if (run_count > 0u && m->cur_run_span_n < run_count) return;
+    if (base_g_count > 0u) {
+        if (!persist_alloc_glyph_buf(&snap->glyphs, &snap->glyph_cap, base_g_count)) return;
+        memcpy(snap->glyphs, m->cur_persist_glyphs, (size_t)base_g_count * sizeof(UiPersistGlyph));
+    }
+    if (run_count > 0u) {
+        if (!persist_alloc_span_buf(&snap->runs, &snap->run_cap, run_count)) return;
+        memcpy(snap->runs, m->cur_run_spans, (size_t)run_count * sizeof(UiPersistRunSpan));
+    }
+    snap->glyph_n = base_g_count;
+    snap->run_n = run_count;
+    snap->pw = m->surf_w;
+    snap->ph = m->surf_h;
+    snap->width_pt = m->width_pt;
+    snap->height_pt = m->height_pt;
+    snap->scale = m->scale;
+    snap->glyph_gen = m->glyph_gen;
+    snap->icon_gen = m->icon_gen;
+    snap->image_gen = atomic_load_explicit(&m->image_gen, memory_order_acquire);
+    snap->shader_gen = atomic_load_explicit(&m->shader_gen, memory_order_acquire);
+    snap->valid = true;
+}
+
+static void persist_hide_layer_state_main(UiSurfState *st) {
+    if (!st) return;
+    atomic_store_explicit(&st->layer_shown, false, memory_order_release);
+    CALayer *l = st->layer;
+    if (!l) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    l.hidden = YES;
+    [CATransaction commit];
+}
+
+static void persist_hide_layer(UiMetal *m) {
+    if (!m || !m->surf_state) return;
+    UiSurfState *st = m->surf_state;
+    uint64_t gen = atomic_fetch_add_explicit(&st->present_gen, 1uLL, memory_order_acq_rel) + 1uLL;
+    if ([NSThread isMainThread]) {
+        persist_hide_layer_state_main(st);
+    } else {
+        uint64_t seq = atomic_load_explicit(&st->presented_seq, memory_order_acquire);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (atomic_load_explicit(&st->cancelled, memory_order_acquire)) return;
+            if (atomic_load_explicit(&st->present_gen, memory_order_acquire) != gen ||
+                atomic_load_explicit(&st->presented_seq, memory_order_acquire) != seq) return;
+            persist_hide_layer_state_main(st);
+        });
+    }
+}
+
+static void persist_schedule_fallback_hide(UiSurfState *st, uint64_t gen, uint64_t seq) {
+    if (!st) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load_explicit(&st->cancelled, memory_order_acquire)) return;
+        if (atomic_load_explicit(&st->present_gen, memory_order_acquire) != gen) return;
+        if (atomic_load_explicit(&st->presented_seq, memory_order_acquire) != seq) return;
+        persist_hide_layer_state_main(st);
+    });
+}
+
+static void persist_slot_release(UiSurfState *st, uint32_t slot, uint64_t token) {
+    if (!st || slot >= UI_SURF_RING) return;
+    if (atomic_load_explicit(&st->slot_token[slot], memory_order_acquire) != token) return;
+    for (;;) {
+        uint32_t cur = atomic_load_explicit(&st->slot_state[slot], memory_order_acquire);
+        if (cur == UI_SURF_IDLE) return;
+        if (atomic_compare_exchange_weak_explicit(&st->slot_state[slot], &cur, UI_SURF_IDLE,
+                                                  memory_order_acq_rel, memory_order_acquire)) return;
+    }
+}
+
+static void persist_slot_to_queued(UiSurfState *st, uint32_t slot, uint64_t token) {
+    if (!st || slot >= UI_SURF_RING) return;
+    if (atomic_load_explicit(&st->slot_token[slot], memory_order_acquire) != token) return;
+    uint32_t expected = UI_SURF_GPU_BUSY;
+    atomic_compare_exchange_strong_explicit(&st->slot_state[slot], &expected, UI_SURF_PRESENT_QUEUED,
+                                            memory_order_acq_rel, memory_order_acquire);
+}
+
+static void persist_clear_stale_cametal_state(UiSurfState *st) {
+    if (!st) return;
+    if (!atomic_load_explicit(&st->need_clear_cametal, memory_order_acquire)) return;
+    if (![NSThread isMainThread] || !st->cametal || !st->queue) return;
+    id<CAMetalDrawable> d = [st->cametal nextDrawable];
+    if (!d) return;
+    id<MTLCommandBuffer> cb = [st->queue commandBuffer];
+    if (!cb) return;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = d.texture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!e) return;
+    [e endEncoding];
+    if (st->cametal.presentsWithTransaction) {
+        [cb commit];
+        [cb waitUntilScheduled];
+        [d present];
+    } else {
+        [cb presentDrawable:d];
+        [cb commit];
+    }
+    atomic_store_explicit(&st->need_clear_cametal, false, memory_order_release);
+}
+
+static void persist_present_state(UiSurfState *st, uint32_t slot, uint64_t seq, uint64_t gen,
+                                  id surf_obj, float scale, uint64_t token) {
+    if (!st) return;
+    if (!surf_obj || atomic_load_explicit(&st->cancelled, memory_order_acquire) ||
+        atomic_load_explicit(&st->present_gen, memory_order_acquire) != gen) {
+        persist_slot_release(st, slot, token);
+        return;
+    }
+    CALayer *layer = st->layer;
+    if (layer) {
+        CALayer *sup = layer.superlayer;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (sup) layer.frame = CGRectMake(0.0, 0.0, sup.bounds.size.width, sup.bounds.size.height);
+        layer.contentsScale = (CGFloat)scale;
+        layer.hidden = NO;
+        layer.contents = surf_obj;
+        [CATransaction commit];
+        atomic_store_explicit(&st->layer_shown, true, memory_order_release);
+    }
+    if (seq > atomic_load_explicit(&st->presented_seq, memory_order_acquire)) {
+        atomic_store_explicit(&st->presented_seq, seq, memory_order_release);
+        atomic_store_explicit(&st->displayed_slot, (int32_t)slot, memory_order_release);
+    }
+    persist_clear_stale_cametal_state(st);
+    persist_slot_release(st, slot, token);
+}
+
+static void persist_schedule_present(UiSurfState *st, uint32_t slot, uint64_t seq, uint64_t gen,
+                                     id surf_obj, float scale, uint64_t token) {
+    if (!st) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load_explicit(&st->cancelled, memory_order_acquire) ||
+            atomic_load_explicit(&st->present_gen, memory_order_acquire) != gen ||
+            seq <= atomic_load_explicit(&st->presented_seq, memory_order_acquire)) {
+            persist_slot_release(st, slot, token);
+            return;
+        }
+        persist_present_state(st, slot, seq, gen, surf_obj, scale, token);
+    });
+}
+
+static void persist_release_surfaces(UiMetal *m) {
+    if (!m) return;
+    UiSurfState *st = m->surf_state;
+    if (st) atomic_fetch_add_explicit(&st->present_gen, 1uLL, memory_order_acq_rel);
+    for (uint32_t i = 0; i < UI_SURF_RING; i++) {
+        m->surf[i].tex = nil;
+        if (m->surf[i].surf) {
+            CFRelease(m->surf[i].surf);
+            m->surf[i].surf = NULL;
+        }
+        if (st) {
+            atomic_fetch_add_explicit(&st->slot_token[i], 1uLL, memory_order_acq_rel);
+            atomic_store_explicit(&st->slot_state[i], UI_SURF_IDLE, memory_order_release);
+        }
+    }
+    m->surf_w = 0u;
+    m->surf_h = 0u;
+    m->surf_scale = 0.0f;
+    m->surf_rr = 0u;
+    m->surf_last_slot = -1;
+    m->surf_last_seq = 0uLL;
+    m->persist_seq = 0uLL;
+    m->persist_prev_valid = false;
+    m->surf_dirty = false;
+    for (uint32_t i = 0; i < UI_SURF_RING; i++) m->surf_valid[i] = false;
+    persist_reset_refine_state(m);
+    if (st) {
+        atomic_store_explicit(&st->displayed_slot, -1, memory_order_release);
+        atomic_store_explicit(&st->presented_seq, 0uLL, memory_order_release);
+    }
+}
+
+static void persist_pixel_dims(UiMetal *m, uint32_t *out_w, uint32_t *out_h) {
+    uint32_t pw = 0u, ph = 0u;
+    if (!m->headless && m->layer) {
+        double lw = (double)m->layer.drawableSize.width;
+        double lh = (double)m->layer.drawableSize.height;
+        if (isfinite(lw) && isfinite(lh) && lw >= 1.0 && lh >= 1.0 &&
+            lw <= (double)OFFSCREEN_MAX_TEX_DIM && lh <= (double)OFFSCREEN_MAX_TEX_DIM) {
+            pw = (uint32_t)llround(lw);
+            ph = (uint32_t)llround(lh);
+        }
+    }
+    if (pw == 0u || ph == 0u) offscreen_target_dims(m, &pw, &ph);
+    if (pw == 0u) pw = 1u;
+    if (ph == 0u) ph = 1u;
+    *out_w = pw;
+    *out_h = ph;
+}
+
+static id<MTLTexture> persist_zero_texture(UiMetal *m) {
+    if (m->persist_zero_tex) return m->persist_zero_tex;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:1u height:1u mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = cpu_tex_storage_mode(m->device);
+    id<MTLTexture> tex = [m->device newTextureWithDescriptor:td];
+    if (!tex) return nil;
+    uint8_t zero[4] = { 0u, 0u, 0u, 0u };
+    [tex replaceRegion:MTLRegionMake2D(0u, 0u, 1u, 1u) mipmapLevel:0 withBytes:zero bytesPerRow:4u];
+    m->persist_zero_tex = tex;
+    return tex;
+}
+
+static bool persist_ensure_layer(UiMetal *m) {
+    if (!m || !m->surf_state || m->headless || !m->layer || ![NSThread isMainThread]) return false;
+    CALayer *l = m->persist_layer;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!l) {
+        atomic_store_explicit(&m->surf_state->layer_shown, false, memory_order_release);
+        l = [CALayer layer];
+        l.opaque = NO;
+        l.backgroundColor = NULL;
+        l.contentsGravity = kCAGravityResize;
+        l.masksToBounds = YES;
+        [m->layer insertSublayer:l atIndex:0];
+        m->persist_layer = l;
+        l.hidden = YES;
+        m->surf_state->layer = l;
+    } else if (l.superlayer != m->layer) {
+        [l removeFromSuperlayer];
+        [m->layer insertSublayer:l atIndex:0];
+    }
+    l.frame = CGRectMake(0.0, 0.0, m->layer.bounds.size.width, m->layer.bounds.size.height);
+    l.contentsScale = (CGFloat)m->scale;
+    [CATransaction commit];
+    return true;
+}
+
+static bool persist_ensure_surfaces(UiMetal *m) {
+    uint32_t pw = 0u, ph = 0u;
+    persist_pixel_dims(m, &pw, &ph);
+    if (!m->surf_dirty && m->surf_w == pw && m->surf_h == ph && m->surf_scale == m->scale &&
+        m->surf[0].tex && m->surf[1].tex && m->surf[2].tex) {
+        m->surf_dirty = false;
+        if (!m->headless && !persist_ensure_layer(m)) return false;
+        return true;
+    }
+    if (m->surf_w != 0u || m->surf_h != 0u || m->surf[0].surf || m->surf[1].surf || m->surf[2].surf)
+        persist_release_surfaces(m);
+    if (!m->device) return false;
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CFPropertyListRef cs_pl = srgb ? CGColorSpaceCopyPropertyList(srgb) : NULL;
+    if (srgb) CGColorSpaceRelease(srgb);
+    bool ok = true;
+    for (uint32_t i = 0; i < UI_SURF_RING && ok; i++) {
+        NSMutableDictionary *props = [NSMutableDictionary dictionary];
+        props[(id)kIOSurfaceWidth] = @(pw);
+        props[(id)kIOSurfaceHeight] = @(ph);
+        props[(id)kIOSurfaceBytesPerElement] = @4;
+        props[(id)kIOSurfacePixelFormat] = @((uint32_t)kCVPixelFormatType_32BGRA);
+        if (cs_pl) props[(id)kIOSurfaceColorSpace] = (__bridge id)cs_pl;
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!surf) { ok = false; break; }
+        if (cs_pl) IOSurfaceSetValue(surf, kIOSurfaceColorSpace, cs_pl);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:pw height:ph mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = cpu_tex_storage_mode(m->device);
+        id<MTLTexture> tex = [m->device newTextureWithDescriptor:td iosurface:surf plane:0];
+        if (!tex) {
+            CFRelease(surf);
+            ok = false;
+            break;
+        }
+        m->surf[i].surf = surf;
+        m->surf[i].tex = tex;
+    }
+    if (cs_pl) CFRelease(cs_pl);
+    if (!ok) {
+        persist_release_surfaces(m);
+        return false;
+    }
+    UiSurfState *st = m->surf_state;
+    if (st) {
+        atomic_fetch_add_explicit(&st->present_gen, 1uLL, memory_order_acq_rel);
+        for (uint32_t i = 0; i < UI_SURF_RING; i++) {
+            atomic_fetch_add_explicit(&st->slot_token[i], 1uLL, memory_order_acq_rel);
+            atomic_store_explicit(&st->slot_state[i], UI_SURF_IDLE, memory_order_release);
+        }
+        atomic_store_explicit(&st->displayed_slot, -1, memory_order_release);
+        atomic_store_explicit(&st->presented_seq, 0uLL, memory_order_release);
+    }
+    m->surf_w = pw;
+    m->surf_h = ph;
+    m->surf_scale = m->scale;
+    m->surf_rr = 0u;
+    m->surf_last_slot = -1;
+    m->surf_last_seq = 0uLL;
+    m->persist_seq = 0uLL;
+    m->persist_prev_valid = false;
+    m->surf_dirty = false;
+    for (uint32_t i = 0; i < UI_SURF_RING; i++) m->surf_valid[i] = false;
+    persist_reset_refine_state(m);
+    if (!m->headless && !persist_ensure_layer(m)) {
+        persist_release_surfaces(m);
+        return false;
+    }
+    return true;
+}
+
+static int32_t persist_pick_surface(UiMetal *m, int32_t exclude_slot) {
+    UiSurfState *st = m->surf_state;
+    if (!st) return -1;
+    for (uint32_t k = 0u; k < UI_SURF_RING; k++) {
+        uint32_t idx = (m->surf_rr + k) % UI_SURF_RING;
+        if (!m->surf[idx].tex || !m->surf[idx].surf) continue;
+        if ((int32_t)idx == exclude_slot) continue;
+        if (atomic_load_explicit(&st->slot_state[idx], memory_order_acquire) != UI_SURF_IDLE) continue;
+        if (atomic_load_explicit(&st->displayed_slot, memory_order_acquire) == (int32_t)idx) continue;
+        if (IOSurfaceIsInUse(m->surf[idx].surf)) continue;
+        return (int32_t)idx;
+    }
+    return -1;
+}
+
+static bool persist_sync_pending_present(const UiMetal *m) {
+    UiSurfState *st = m ? m->surf_state : nil;
+    if (!m || !st) return false;
+    return atomic_load_explicit(&st->presented_seq, memory_order_acquire) < m->surf_last_seq;
+}
+
+static bool persist_grow_rects(UiDrawRect **arr, uint32_t *cap, uint32_t need) {
+    if (need <= *cap) return true;
+    uint32_t nc = *cap ? *cap : 32u;
+    while (nc < need) nc *= 2u;
+    UiDrawRect *p = (UiDrawRect *)realloc(*arr, (size_t)nc * sizeof(UiDrawRect));
+    if (!p) return false;
+    *arr = p;
+    *cap = nc;
+    return true;
+}
+
+static UiDrawRect persist_px_box(double x0, double y0, double x1, double y1,
+                                 double sx, double sy, uint32_t pw, uint32_t ph) {
+    UiDrawRect full = { 0, 0, (int32_t)pw, (int32_t)ph };
+    UiDrawRect empty = { 0, 0, 0, 0 };
+    if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && isfinite(sx) && isfinite(sy) &&
+          sx > 0.0 && sy > 0.0)) return full;
+    double ax = x0 * sx, bx = x1 * sx, ay = y0 * sy, by = y1 * sy;
+    if (bx <= 0.0 || ax >= (double)pw || by <= 0.0 || ay >= (double)ph) return empty;
+    double lx0 = floor(ax) - 2.0, lx1 = ceil(bx) + 2.0;
+    double ly0 = floor(ay) - 2.0, ly1 = ceil(by) + 2.0;
+    if (lx0 < 0.0) lx0 = 0.0;
+    if (ly0 < 0.0) ly0 = 0.0;
+    if (lx1 > (double)pw) lx1 = (double)pw;
+    if (ly1 > (double)ph) ly1 = (double)ph;
+    if (!(lx0 < lx1) || !(ly0 < ly1)) return empty;
+    UiDrawRect r = { (int32_t)lx0, (int32_t)ly0, (int32_t)lx1, (int32_t)ly1 };
+    return r;
+}
+
+static void persist_build_bounds(UiMetal *m, const UiLastFrame *lf, const InstanceSlot *slot,
+                                 uint32_t pw, uint32_t ph, UiDrawBoundsSet *out) {
+    memset(out, 0, sizeof(*out));
+    double sx = (m->width_pt > 0u) ? (double)pw / (double)m->width_pt : (double)m->scale;
+    double sy = (m->height_pt > 0u) ? (double)ph / (double)m->height_pt : (double)m->scale;
+    if (!(sx > 0.0) || !isfinite(sx)) sx = 1.0;
+    if (!(sy > 0.0) || !isfinite(sy)) sy = 1.0;
+    UiDrawRect full = { 0, 0, (int32_t)pw, (int32_t)ph };
+    uint32_t qn = lf->base_q_end + lf->ov_q_count;
+    uint32_t tn = lf->base_t_count + lf->ov_t_count;
+    uint32_t imn = lf->base_i_count + lf->ov_i_count;
+    uint32_t sn = lf->base_s_count + lf->ov_s_count;
+    uint32_t icn = lf->ov_ic_start + lf->ov_ic_count;
+    uint32_t gn = lf->ov_g_start + lf->ov_g_count;
+    if (!persist_grow_rects(&m->q_bounds, &m->q_cap, qn) ||
+        !persist_grow_rects(&m->t_bounds, &m->t_cap, tn) ||
+        !persist_grow_rects(&m->im_bounds, &m->im_cap, imn) ||
+        !persist_grow_rects(&m->s_bounds, &m->s_cap, sn) ||
+        !persist_grow_rects(&m->ic_bounds, &m->ic_cap, icn) ||
+        !persist_grow_rects(&m->g_bounds, &m->g_cap, gn)) {
+        return;
+    }
+    out->quads = m->q_bounds;
+    out->tris = m->t_bounds;
+    out->images = m->im_bounds;
+    out->strokes = m->s_bounds;
+    out->icons = m->ic_bounds;
+    out->glyphs = m->g_bounds;
+    const QuadInst *qdst = (const QuadInst *)slot->quads.items;
+    for (uint32_t i = 0; i < qn; i++) {
+        if (!qdst) { m->q_bounds[i] = full; continue; }
+        const QuadInst *q = &qdst[i];
+        float blur = q->kind == 0u ? (float)q->shadow[0] : 0.0f;
+        float sdy = q->kind == 0u ? (float)q->shadow[1] : 0.0f;
+        float salpha = q->kind == 0u ? (float)q->shadow[3] : 0.0f;
+        double pad = (q->kind == 0u && blur > 0.01f && salpha > 0.001f)
+            ? ((double)blur * 2.4 + fabs((double)sdy) + 3.0) : 2.5;
+        m->q_bounds[i] = persist_px_box((double)q->rect[0] - pad, (double)q->rect[1] - pad,
+            (double)q->rect[0] + (double)q->rect[2] + pad,
+            (double)q->rect[1] + (double)q->rect[3] + pad, sx, sy, pw, ph);
+    }
+    const TriInst *tdst = (const TriInst *)slot->tris.items;
+    for (uint32_t i = 0; i < tn; i++) {
+        if (!tdst) { m->t_bounds[i] = full; continue; }
+        const TriInst *t = &tdst[i];
+        double x0 = fmin((double)t->a[0], fmin((double)t->b[0], (double)t->c[0])) - 2.5;
+        double y0 = fmin((double)t->a[1], fmin((double)t->b[1], (double)t->c[1])) - 2.5;
+        double x1 = fmax((double)t->a[0], fmax((double)t->b[0], (double)t->c[0])) + 2.5;
+        double y1 = fmax((double)t->a[1], fmax((double)t->b[1], (double)t->c[1])) + 2.5;
+        m->t_bounds[i] = persist_px_box(x0, y0, x1, y1, sx, sy, pw, ph);
+    }
+    const ImageInst *idst = (const ImageInst *)slot->images.items;
+    for (uint32_t i = 0; i < imn; i++) {
+        if (!idst) { m->im_bounds[i] = full; continue; }
+        const ImageInst *im = &idst[i];
+        m->im_bounds[i] = persist_px_box((double)im->rect[0], (double)im->rect[1],
+            (double)im->rect[0] + (double)im->rect[2],
+            (double)im->rect[1] + (double)im->rect[3], sx, sy, pw, ph);
+    }
+    const StrokeInst *sdst = (const StrokeInst *)slot->strokes.items;
+    for (uint32_t i = 0; i < sn; i++) {
+        if (!sdst) { m->s_bounds[i] = full; continue; }
+        const StrokeInst *s = &sdst[i];
+        double hw = (double)s->end_w[2] + 2.5;
+        double x0, y0, x1, y1;
+        if (s->meta[3] == 2u) {
+            double cx = (double)s->ctrl[0], cy = (double)s->ctrl[1];
+            double r = fabs((double)s->end_w[0]) + hw;
+            x0 = cx - r; x1 = cx + r; y0 = cy - r; y1 = cy + r;
+        } else {
+            x0 = fmin((double)s->ctrl[0], fmin((double)s->ctrl[2], (double)s->end_w[0])) - hw;
+            x1 = fmax((double)s->ctrl[0], fmax((double)s->ctrl[2], (double)s->end_w[0])) + hw;
+            y0 = fmin((double)s->ctrl[1], fmin((double)s->ctrl[3], (double)s->end_w[1])) - hw;
+            y1 = fmax((double)s->ctrl[1], fmax((double)s->ctrl[3], (double)s->end_w[1])) + hw;
+        }
+        m->s_bounds[i] = persist_px_box(x0, y0, x1, y1, sx, sy, pw, ph);
+    }
+    const GlyphInst *icdst = (const GlyphInst *)slot->icons.items;
+    for (uint32_t i = 0; i < icn; i++) {
+        if (!icdst) { m->ic_bounds[i] = full; continue; }
+        const GlyphInst *gi = &icdst[i];
+        double px = (double)gi->pos[0], py = (double)gi->pos[1];
+        double gw = (double)gi->size[0], gh = (double)gi->size[1];
+        if (!(isfinite(px) && isfinite(py) && isfinite(gw) && isfinite(gh))) { m->ic_bounds[i] = full; continue; }
+        m->ic_bounds[i] = persist_px_box(px, py, px + gw + 2.0, py + gh + 2.0, 1.0, 1.0, pw, ph);
+    }
+    const GlyphInst *gdst = (const GlyphInst *)slot->glyphs.items;
+    for (uint32_t i = 0; i < gn; i++) {
+        if (!gdst) { m->g_bounds[i] = full; continue; }
+        const GlyphInst *gi = &gdst[i];
+        double px = (double)gi->pos[0], py = (double)gi->pos[1];
+        double gw = (double)gi->size[0], gh = (double)gi->size[1];
+        if (!(isfinite(px) && isfinite(py) && isfinite(gw) && isfinite(gh))) { m->g_bounds[i] = full; continue; }
+        m->g_bounds[i] = persist_px_box(px, py, px + gw + 2.0, py + gh + 2.0, 1.0, 1.0, pw, ph);
+    }
+}
+
+static void persist_blit_move(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<MTLTexture> dst,
+                              UiDrawRect r, int32_t dx, int32_t dy) {
+    if (!blit || !src || !dst || !persist_rect_valid(r)) return;
+    NSUInteger sx = (NSUInteger)r.x0, sy = (NSUInteger)r.y0;
+    NSUInteger w = (NSUInteger)(r.x1 - r.x0), h = (NSUInteger)(r.y1 - r.y0);
+    NSUInteger ddx = (NSUInteger)(r.x0 + dx), ddy = (NSUInteger)(r.y0 + dy);
+    [blit copyFromTexture:src sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(sx, sy, 0)
+               sourceSize:MTLSizeMake(w, h, 1)
+                toTexture:dst destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(ddx, ddy, 0)];
+}
+
+static void persist_blit_outside(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<MTLTexture> dst,
+                                 UiDrawRect reg, uint32_t pw, uint32_t ph) {
+    UiDrawRect full = { 0, 0, (int32_t)pw, (int32_t)ph };
+    reg = persist_rect_clamp(reg, pw, ph);
+    if (!persist_rect_valid(reg)) {
+        persist_blit_move(blit, src, dst, full, 0, 0);
+        return;
+    }
+    UiDrawRect top = { 0, 0, (int32_t)pw, reg.y0 };
+    UiDrawRect bot = { 0, reg.y1, (int32_t)pw, (int32_t)ph };
+    UiDrawRect left = { 0, reg.y0, reg.x0, reg.y1 };
+    UiDrawRect right = { reg.x1, reg.y0, (int32_t)pw, reg.y1 };
+    persist_blit_move(blit, src, dst, top, 0, 0);
+    persist_blit_move(blit, src, dst, bot, 0, 0);
+    persist_blit_move(blit, src, dst, left, 0, 0);
+    persist_blit_move(blit, src, dst, right, 0, 0);
+}
+
+static bool persist_scroll_blit(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<MTLTexture> dst,
+                                UiDrawRect reg, int32_t dy, uint32_t pw, uint32_t ph) {
+    if (!blit || !src || !dst || src == dst) return false;
+    reg = persist_rect_clamp(reg, pw, ph);
+    if (!persist_rect_valid(reg)) return false;
+    int32_t h = reg.y1 - reg.y0;
+    if (dy == 0 || dy <= -h || dy >= h) return false;
+    persist_blit_outside(blit, src, dst, reg, pw, ph);
+    UiDrawRect keep;
+    if (dy > 0) keep = (UiDrawRect){ reg.x0, reg.y0, reg.x1, reg.y1 - dy };
+    else keep = (UiDrawRect){ reg.x0, reg.y0 - dy, reg.x1, reg.y1 };
+    persist_blit_move(blit, src, dst, keep, 0, dy);
+    return true;
+}
+
+static bool encode_persist_partial(UiMetal *m, id<MTLCommandBuffer> cb, id<MTLTexture> target_tex,
+                                   const UiLastFrame *f, const UiDrawBoundsSet *bounds,
+                                   const UiDrawRect *rects, uint32_t rect_n, uint32_t pw, uint32_t ph) {
+    if (!target_tex || !f || !bounds || !rects || rect_n == 0u) return false;
+    id<MTLTexture> zero_tex = persist_zero_texture(m);
+    if (!zero_tex) return false;
+    UiMetalPipelines psos = { 0 };
+    UiMaterialPipelines mats = { 0 };
+    if (!frame_pipelines(m, f, false, true, &psos)) return false;
+    if (m->pso_mu_init) {
+        pthread_mutex_lock(&m->pso_mu);
+        mats = m->materials;
+        pthread_mutex_unlock(&m->pso_mu);
+    }
+    FrameUniforms u = f->uniforms;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = target_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) return false;
+    bind_target_px(enc, target_tex, &u);
+    uint32_t ri = f->ri;
+    const InstanceSlot *slot = &m->slots[ri];
+    float step[2] = { 0.0f, 0.0f };
+    for (uint32_t k = 0; k < rect_n; k++) {
+        UiDrawRect r = persist_rect_clamp(rects[k], pw, ph);
+        if (!persist_rect_valid(r)) continue;
+        MTLScissorRect sr = { (NSUInteger)r.x0, (NSUInteger)r.y0,
+                              (NSUInteger)(r.x1 - r.x0), (NSUInteger)(r.y1 - r.y0) };
+        [enc setScissorRect:sr];
+        [enc setRenderPipelineState:psos.state[PIPE_BLUR]];
+        [enc setFragmentTexture:zero_tex atIndex:0];
+        [enc setFragmentBytes:step length:sizeof(step) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        draw_layer(m, enc, ri, &u, &psos, &mats,
+            0u, f->base_q_end,
+            0u, f->base_t_count,
+            0u, f->base_i_count,
+            0u, f->base_s_count,
+            0u, f->base_ic_count,
+            0u, f->base_g_count,
+            f->base_max_band, f->base_band_mask, &slot->base_bands, bounds, &r);
+        draw_layer(m, enc, ri, &u, &psos, &mats,
+            f->ov_q_start, f->ov_q_count,
+            f->base_t_count, f->ov_t_count,
+            f->base_i_count, f->ov_i_count,
+            f->ov_s_start, f->ov_s_count,
+            f->ov_ic_start, f->ov_ic_count,
+            f->ov_g_start, f->ov_g_count,
+            f->ov_max_band, f->ov_band_mask, &slot->ov_bands, bounds, &r);
+    }
+    [enc endEncoding];
+    return true;
+}
+
+static uint32_t persist_host_guards(UiMetal *m, bool sync_hint) {
+    uint32_t guards = 0u;
+    if (!m || !m->surf_state) return guards;
+    bool ready_pending = false;
+    if (m->icon_mu_init) {
+        pthread_mutex_lock(&m->icon_mu);
+        ready_pending = m->ready_count > 0u || m->inflight_icon_count > 0u;
+        pthread_mutex_unlock(&m->icon_mu);
+    }
+    if (m->blur_tex_a || m->blur_tex_b) guards |= UI_DAMAGE_GUARD_CONTENT_BLUR;
+    if (ready_pending || m->icon_upload_n > 0u || m->icon_atlas_prev != nil ||
+        m->icon_frame_uploads > 0u)
+        guards |= UI_DAMAGE_GUARD_PENDING_ICON;
+    // Free-slot glyph uploads (direct replaceRegion or staged atlas blits) only add new texels and
+    // never change existing IOSurface pixels; the atlas reset/growth/overflow guards below cover
+    // every case that invalidates cached presentation.
+    if (m->atlas_prev != nil || m->color_atlas_prev != nil || m->icon_atlas_prev != nil ||
+        m->atlas_needs_clear || m->color_atlas_needs_clear || m->atlas_overflowed ||
+        m->frame_atlas_reset || m->frame_overflow_mask != 0u || m->frame_dropped_glyphs > 0u ||
+        m->glyph_budget_short || m->glyph_stage_short || m->icon_stage_short ||
+        atomic_load_explicit(&m->atlas_reset_bits, memory_order_acquire) != 0u ||
+        atomic_load_explicit(&m->icon_atlas_full, memory_order_acquire))
+        guards |= UI_DAMAGE_GUARD_ATLAS | UI_DAMAGE_GUARD_SHAPED_GLYPH;
+    uint64_t cur_image_gen = atomic_load_explicit(&m->image_gen, memory_order_acquire);
+    uint64_t cur_shader_gen = atomic_load_explicit(&m->shader_gen, memory_order_acquire);
+    if (cur_image_gen != m->persist_prev_image_gen || cur_shader_gen != m->persist_prev_shader_gen)
+        guards |= UI_DAMAGE_GUARD_FORCE_FULL;
+    if (!m->persist_prev_valid ||
+        atomic_load_explicit(&m->surf_state->gpu_failed, memory_order_acquire))
+        guards |= UI_DAMAGE_GUARD_PREV_INVALID;
+    if (sync_hint && persist_sync_pending_present(m)) guards |= UI_DAMAGE_GUARD_FORCE_RENDER;
+#ifdef UI_METAL_TEST
+    if (m->test_persist_force_fallback) guards |= UI_DAMAGE_GUARD_HOST_FALLBACK;
+#endif
+    return guards;
+}
+
+uint64_t ui_metal_frame_damage_config(UiMetal *m, uint32_t flags, DamageConfig *out) {
+    if (!m || !out) return 0uLL;
+    if (m->headless || !m->layer || m->overlay_layer != nil || ![NSThread isMainThread]) return 0uLL;
+    UiSurfState *st = m->surf_state;
+    if (!st || atomic_load_explicit(&st->cancelled, memory_order_acquire)) return 0uLL;
+    pthread_mutex_lock(&m->post_pass_mu);
+    bool post = m->post_pass_fn != NULL;
+    pthread_mutex_unlock(&m->post_pass_mu);
+    if (post) return 0uLL;
+    if (!persist_ensure_surfaces(m)) return 0uLL;
+    uint32_t pw = 0u, ph = 0u;
+    persist_pixel_dims(m, &pw, &ph);
+    int32_t tslot = persist_pick_surface(m, m->surf_last_slot);
+    if (tslot < 0) return 0uLL;
+    bool sync_hint = (flags & (uint32_t)UI_PRESENT_SYNC_TX) != 0u;
+    uint32_t guards = persist_host_guards(m, sync_hint);
+    out->target_slot = (uint32_t)tslot;
+    out->target_width_px = pw;
+    out->target_height_px = ph;
+    out->guards = guards;
+    out->viewport_width_pt = (float)m->width_pt;
+    out->viewport_height_pt = (float)m->height_pt;
+    out->scale = m->scale;
+    out->reserved = 0u;
+    return 1uLL;
+}
+
+static void persist_record_commit(UiMetal *m, const DamagePlan *plan, uint32_t slot,
+                                   uint64_t seq, bool promoted_full) {
+    if (!m || !plan) return;
+    m->persist_prev_valid = true;
+    m->surf_last_slot = (int32_t)slot;
+    m->surf_last_seq = seq;
+    m->surf_rr = (slot + 1u) % UI_SURF_RING;
+    if (slot < UI_SURF_RING) {
+        m->surf_valid[slot] = true;
+        m->surf_slot_seq[slot] = seq;
+    }
+    m->persist_prev_image_gen = atomic_load_explicit(&m->image_gen, memory_order_acquire);
+    m->persist_prev_shader_gen = atomic_load_explicit(&m->shader_gen, memory_order_acquire);
+    if (m->surf_state) atomic_store_explicit(&m->surf_state->gpu_failed, false, memory_order_release);
+    m->persist_last_slot = slot;
+    m->persist_last_draw_count = plan->draw_count;
+    m->persist_last_dirty_ratio = plan->dirty_ratio;
+    if (promoted_full || plan->kind == UI_DAMAGE_PLAN_FULL) m->persist_full++;
+    else if (plan->kind == UI_DAMAGE_PLAN_SCROLL) m->persist_scroll++;
+    else m->persist_partial++;
+}
+
+static void persist_abort_plan(UiMetal *m, bool release_surfaces) {
+    if (!m) return;
+    m->persist_prev_valid = false;
+    if (release_surfaces) persist_release_surfaces(m);
+}
+#endif
 
 // Zero selects the latest submission. A reused slot is proof its previous
 // ticket finished: a group is never entered until the prior leave.
@@ -6705,6 +7893,115 @@ bool ui_metal_test_take_inflight(UiMetal *m) {
 void ui_metal_test_release_inflight(UiMetal *m) {
     if (m && m->inflight) dispatch_semaphore_signal(m->inflight);
 }
+#if TARGET_OS_OSX
+static bool persist_read_slot_bytes(UiMetal *m, uint32_t slot, uint8_t *dst, uint64_t cap) {
+    if (!m || !dst || slot >= UI_SURF_RING || !m->surf[slot].tex) return false;
+    id<MTLTexture> tex = m->surf[slot].tex;
+    uint32_t w = (uint32_t)tex.width, h = (uint32_t)tex.height;
+    uint64_t total = (uint64_t)w * 4uLL * (uint64_t)h;
+    if (total == 0uLL || cap < total || total > (uint64_t)SIZE_MAX) return false;
+    id<MTLBuffer> buf = [m->device newBufferWithLength:(NSUInteger)total options:MTLResourceStorageModeShared];
+    if (!buf || !buf.contents) return false;
+    id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+    if (!cb) return false;
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return false;
+    [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(w, h, 1)
+                 toBuffer:buf destinationOffset:0
+        destinationBytesPerRow:(NSUInteger)w * 4u
+         destinationBytesPerImage:(NSUInteger)total];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    memcpy(dst, buf.contents, (size_t)total);
+    return true;
+}
+
+bool ui_metal_test_persist_read_slot(UiMetal *m, uint32_t slot, uint8_t *dst, uint64_t cap) {
+    return persist_read_slot_bytes(m, slot, dst, cap);
+}
+
+void ui_metal_test_persist_enable(UiMetal *m, bool enabled) {
+    if (!m) return;
+    m->test_persist_enable = enabled;
+    if (!enabled) persist_release_surfaces(m);
+}
+
+void ui_metal_test_persist_set_force_fallback(UiMetal *m, bool force) {
+    if (m) m->test_persist_force_fallback = force;
+}
+
+uint64_t ui_metal_test_persist_skips(UiMetal *m) { return m ? m->persist_skips : 0uLL; }
+uint32_t ui_metal_test_persist_last_draw_count(UiMetal *m) { return m ? m->persist_last_draw_count : 0u; }
+float ui_metal_test_persist_last_dirty_ratio(UiMetal *m) { return m ? m->persist_last_dirty_ratio : 0.0f; }
+uint64_t ui_metal_test_persist_full(UiMetal *m) { return m ? m->persist_full : 0uLL; }
+uint64_t ui_metal_test_persist_partial(UiMetal *m) { return m ? m->persist_partial : 0uLL; }
+uint64_t ui_metal_test_persist_scroll(UiMetal *m) { return m ? m->persist_scroll : 0uLL; }
+uint64_t ui_metal_test_persist_fallbacks(UiMetal *m) { return m ? m->persist_fallbacks : 0uLL; }
+uint32_t ui_metal_test_persist_last_slot(UiMetal *m) { return m ? m->persist_last_slot : 0u; }
+uint32_t ui_metal_test_persist_surface_count(UiMetal *m) {
+    if (!m) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0; i < UI_SURF_RING; i++) if (m->surf[i].surf && m->surf[i].tex) n++;
+    return n;
+}
+uint32_t ui_metal_test_persist_slot_state(UiMetal *m, uint32_t slot) {
+    if (!m || !m->surf_state || slot >= UI_SURF_RING) return 99u;
+    return atomic_load_explicit(&m->surf_state->slot_state[slot], memory_order_acquire);
+}
+uint64_t ui_metal_test_persist_slot_token(UiMetal *m, uint32_t slot) {
+    if (!m || !m->surf_state || slot >= UI_SURF_RING) return 0uLL;
+    return atomic_load_explicit(&m->surf_state->slot_token[slot], memory_order_acquire);
+}
+int32_t ui_metal_test_persist_displayed_slot(UiMetal *m) {
+    if (!m || !m->surf_state) return -1;
+    return atomic_load_explicit(&m->surf_state->displayed_slot, memory_order_acquire);
+}
+uint64_t ui_metal_test_persist_presented_seq(UiMetal *m) {
+    if (!m || !m->surf_state) return 0uLL;
+    return atomic_load_explicit(&m->surf_state->presented_seq, memory_order_acquire);
+}
+bool ui_metal_test_persist_layer_hidden(UiMetal *m) {
+    if (!m || !m->surf_state || !m->surf_state->layer) return true;
+    return m->surf_state->layer.hidden;
+}
+bool ui_metal_test_persist_layer_wired(UiMetal *m) {
+    if (!m || !m->surf_state) return false;
+    CALayer *l = m->surf_state->layer;
+    if (!l || !m->layer) return false;
+    if (l.superlayer != m->layer) return false;
+    NSArray<CALayer *> *subs = m->layer.sublayers;
+    if (subs.count < 1u || subs[0] != l) return false;
+    for (uint32_t i = 0; i < UI_SURF_RING; i++) {
+        if (m->surf[i].surf && l.contents != nil && (__bridge void *)l.contents == (void *)m->surf[i].surf) return true;
+    }
+    return false;
+}
+bool ui_metal_test_persist_need_clear(UiMetal *m) {
+    if (!m || !m->surf_state) return false;
+    return atomic_load_explicit(&m->surf_state->need_clear_cametal, memory_order_acquire);
+}
+uint64_t ui_metal_test_persist_present_gen(UiMetal *m) {
+    if (!m || !m->surf_state) return 0uLL;
+    return atomic_load_explicit(&m->surf_state->present_gen, memory_order_acquire);
+}
+bool ui_metal_test_persist_layer_has_contents(UiMetal *m) {
+    if (!m || !m->surf_state || !m->surf_state->layer) return false;
+    return m->surf_state->layer.contents != nil;
+}
+void ui_metal_test_persist_hide_off_main(UiMetal *m) {
+    if (!m) return;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        persist_hide_layer(m);
+        dispatch_semaphore_signal(sem);
+    });
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+}
+#endif
 #endif
 
 // Deliver the icon-ready wake for a windowed atlas reset (glyph or icon) so an idle window repaints.
@@ -6796,6 +8093,7 @@ static bool wait_gpu_idle_with_held(UiMetal *m, uint32_t already_held) {
 
 // Caller must have drained all RING_COUNT in-flight permits before wiping glyph atlases.
 static void reset_glyph_atlas_idle(UiMetal *m, uint32_t atlas_reasons, bool use_offscreen) {
+    m->glyph_gen++;
     m->atlas_overflowed = false;
     if (!m->headless) m->immediate_wake_needed = true;
     if (!m->headless && use_offscreen) m->frame_atlas_reset = true;
@@ -6841,6 +8139,7 @@ static void reset_glyph_atlas_idle(UiMetal *m, uint32_t atlas_reasons, bool use_
 
 // Caller must have drained all RING_COUNT in-flight permits before wiping icon_atlas_tex.
 static void reset_icon_atlas_idle(UiMetal *m) {
+    m->icon_gen++;
     if (!m->headless) m->immediate_wake_needed = true;
     m->icon_atlas_prev = nil;
     memset(m->icon_map, 0, sizeof(m->icon_map));
@@ -6872,7 +8171,7 @@ void ui_metal_test_reset_icon_atlas_idle(UiMetal *m) {
 
 // The host only borrows the input slices. Every submitted instance belongs
 // to this frame's ring slot.
-uint64_t ui_metal_render_frame(
+static uint64_t ui_metal_render_frame_impl(
     UiMetal *m,
     const QuadInst *quads, uint32_t quad_count,
     const TriInst *tris, uint32_t tri_count,
@@ -6883,8 +8182,17 @@ uint64_t ui_metal_render_frame(
     const ImageInst *images, uint32_t image_count,
     const ClipRect *clips, uint32_t clip_count,
     float sidebar_w_pt,
-    uint32_t flags
+    uint32_t flags,
+    const DamagePlan *plan_ptr,
+    uint64_t plan_len,
+    DamageResult *result_ptr
 ) {
+    if (result_ptr) {
+        result_ptr->status = 0u;
+        result_ptr->reserved = 0u;
+    }
+    (void)plan_ptr;
+    (void)plan_len;
     bool sync_transaction = (flags & UI_METAL_FRAME_SYNC) != 0u;
     bool offscreen_only = (flags & UI_METAL_FRAME_OFFSCREEN) != 0u;
     bool no_glyph_budget = (flags & UI_METAL_FRAME_NO_GLYPH_BUDGET) != 0u;
@@ -7241,6 +8549,10 @@ uint64_t ui_metal_render_frame(
             t_tr_p = t;
         }
 
+        UiPersistRunSpan *run_spans = NULL;
+#if TARGET_OS_OSX
+        if (runs && run_count > 0u && persist_prepare_run_spans(m, run_count)) run_spans = m->cur_run_spans;
+#endif
         uint8_t prior_glyph_mask = 0u;
         if (use_offscreen) {
             if (atlas_packer_nonempty(&m->glyph_pack, 1u)) prior_glyph_mask |= GLYPH_OVF_MONO;
@@ -7258,7 +8570,7 @@ uint64_t ui_metal_render_frame(
     shape_glyphs:;
         if (base_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, -1,
-                                                          &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
+                                                          &slot->glyphs, &gn, cdst, &cn, fb_cn, run_spans, run_count)) {
                 if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
                 return drop_frame(m);
             }
@@ -7267,7 +8579,7 @@ uint64_t ui_metal_render_frame(
                 uint32_t s = gn;
                 if (ui_band_mask_has(base_g_mask, b) &&
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, (int32_t)b,
-                                          &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
+                                          &slot->glyphs, &gn, cdst, &cn, fb_cn, run_spans, run_count)) {
                     if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
                     return drop_frame(m);
                 }
@@ -7280,7 +8592,7 @@ uint64_t ui_metal_render_frame(
         base_dropped_glyphs = m->frame_dropped_glyphs;
         if (ov_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, -1,
-                                                          &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
+                                                          &slot->glyphs, &gn, cdst, &cn, fb_cn, NULL, 0u)) {
                 if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
                 return drop_frame(m);
             }
@@ -7289,7 +8601,7 @@ uint64_t ui_metal_render_frame(
                 uint32_t s = gn;
                 if (ui_band_mask_has(ov_g_mask, b) &&
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, (int32_t)b,
-                                          &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
+                                          &slot->glyphs, &gn, cdst, &cn, fb_cn, NULL, 0u)) {
                     if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
                     return drop_frame(m);
                 }
@@ -7349,12 +8661,216 @@ uint64_t ui_metal_render_frame(
             t_tr_up += trace_ns_diff(t_sub0, t_tr_p);
             tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up);
         }
+        bool skip_overlay_on_base = false;
+        bool has_overlay = (ov_q_count | ov_t_count | ov_ic_count | ov_g_count | ov_s_count | ov_i_count) != 0u;
+#if TARGET_OS_OSX
+        bool persist_planned = false;
+        bool persist_promote_full = false;
+        UiPersistHistEntry persist_hist_pending;
+        memset(&persist_hist_pending, 0, sizeof(persist_hist_pending));
+        DamagePlan persist_plan;
+        memset(&persist_plan, 0, sizeof(persist_plan));
+        UiSurfState *persist_state_early = m->surf_state;
+#ifdef UI_METAL_TEST
+        bool persist_requested = (m->headless && m->test_persist_enable) ||
+            (!m->headless && !offscreen_only && (flags & UI_METAL_FRAME_OPAQUE) != 0u && [NSThread isMainThread]);
+#else
+        bool persist_requested = !m->headless && !offscreen_only &&
+            (flags & UI_METAL_FRAME_OPAQUE) != 0u && [NSThread isMainThread];
+#endif
+        UiSurfState *fallback_hide_state = nil;
+        uint64_t fallback_hide_gen = 0uLL;
+        uint64_t fallback_hide_seq = 0uLL;
+        bool persist_skip_now = false;
+        bool persist_fallback = false;
+#ifdef UI_METAL_TEST
+        bool persist_test_force = m->test_persist_force_fallback;
+#else
+        bool persist_test_force = false;
+#endif
+        bool plan_given = persist_requested && !persist_test_force && plan_ptr && plan_len == 1uLL;
+        if (plan_given) {
+            persist_plan = plan_ptr[0];
+            if (persist_plan.draw_count > UI_DAMAGE_MAX_RECTS) plan_given = false;
+            if (plan_given && persist_plan.kind == UI_DAMAGE_PLAN_PARTIAL &&
+                persist_plan.delta_count > 0u && persist_plan.delta_count <= UI_DAMAGE_MAX_RECTS) {
+                persist_hist_pending.replayable = true;
+                persist_hist_pending.n = persist_plan.delta_count;
+                for (uint32_t hi = 0u; hi < persist_plan.delta_count; hi++) {
+                    persist_hist_pending.rects[hi] = persist_plan.delta_rects[hi];
+                }
+            }
+        }
+        if (plan_given && persist_state_early &&
+            !atomic_load_explicit(&persist_state_early->cancelled, memory_order_acquire) &&
+            m->overlay_layer == nil && !post_pass_on && frost_n == 0u && !sidebar &&
+            !(m->blur_tex_a || m->blur_tex_b) &&
+            (m->headless || m->layer != nil) && [NSThread isMainThread] &&
+            persist_ensure_surfaces(m)) {
+            uint32_t post_guards = persist_host_guards(m, sync_transaction);
+            bool post_unsafe = (post_guards & (UI_DAMAGE_GUARD_PENDING_ICON |
+                UI_DAMAGE_GUARD_ATLAS | UI_DAMAGE_GUARD_SHAPED_GLYPH |
+                UI_DAMAGE_GUARD_HOST_FALLBACK | UI_DAMAGE_GUARD_FORCE_FULL)) != 0u;
+            bool prev_ok = m->persist_prev_valid && m->surf_last_slot >= 0 &&
+                m->surf_last_slot < (int32_t)UI_SURF_RING && m->surf[(uint32_t)m->surf_last_slot].tex != nil &&
+                m->surf_valid[(uint32_t)m->surf_last_slot];
+            if (persist_plan.kind == UI_DAMAGE_PLAN_SKIP) {
+                bool sync_pending = sync_transaction && persist_sync_pending_present(m);
+                // Staged glyph blits reach the atlas only through the command buffer, so a skip
+                // that returns before encoding one would leave stale glyph slots.
+                bool glyph_blits_pending = m->glyph_blit_n > 0u;
+                if (!post_unsafe && !sync_pending && !glyph_blits_pending && prev_ok) {
+                    persist_skip_now = true;
+                } else {
+                    int32_t tslot = persist_pick_surface(m, m->surf_last_slot);
+                    if (tslot >= 0 && m->surf[(uint32_t)tslot].tex) {
+                        persist_plan.surface_slot = (uint32_t)tslot;
+                        persist_plan.kind = UI_DAMAGE_PLAN_FULL;
+                        persist_planned = true;
+                        persist_promote_full = true;
+                    }
+                }
+            } else if (persist_plan.kind == UI_DAMAGE_PLAN_FULL ||
+                       persist_plan.kind == UI_DAMAGE_PLAN_PARTIAL ||
+                       persist_plan.kind == UI_DAMAGE_PLAN_SCROLL) {
+                uint32_t tslot = persist_plan.surface_slot;
+                // Target must differ from the previous slot: partial copies and scroll blits
+                // read previous pixels from that slot and must never self-blit src == dst.
+                bool slot_ok = tslot < UI_SURF_RING && m->surf[tslot].tex && m->surf[tslot].surf &&
+                    atomic_load_explicit(&persist_state_early->slot_state[tslot], memory_order_acquire) == UI_SURF_IDLE &&
+                    atomic_load_explicit(&persist_state_early->displayed_slot, memory_order_acquire) != (int32_t)tslot &&
+                    m->surf_last_slot != (int32_t)tslot &&
+                    !IOSurfaceIsInUse(m->surf[tslot].surf);
+                if (slot_ok) {
+                    if (persist_plan.kind == UI_DAMAGE_PLAN_FULL) {
+                        persist_planned = true;
+                        if ((persist_plan.flags & UI_DAMAGE_FLAG_TEXT_ONLY) != 0u && !post_unsafe && prev_ok &&
+                            m->overlay_layer == nil && m->frame_dropped_glyphs == 0u &&
+                            !m->glyph_budget_short) {
+                            UiPersistRectSet cur;
+                            if (persist_text_refine_dirty(m, slot, base_g_count, base_max_band,
+                                                          base_band_mask, cn, run_count, &persist_plan,
+                                                          m->surf_w, m->surf_h, &cur)) {
+                                uint64_t vp_area = (uint64_t)m->surf_w * (uint64_t)m->surf_h;
+                                uint64_t cur_area = persist_rect_set_area(&cur);
+                                if (cur.n > 0u && !persist_area_over_pct(cur_area, vp_area, 65u)) {
+                                    UiPersistRectSet replay;
+                                    memset(&replay, 0, sizeof(replay));
+                                    bool chain = false;
+                                    uint64_t slot_seq = m->surf_slot_seq[tslot];
+                                    if (slot_seq > 0u && slot_seq < m->persist_seq &&
+                                        m->persist_seq - slot_seq <= (uint64_t)UI_PERSIST_HIST_CAP) {
+                                        chain = true;
+                                        for (uint64_t hs = slot_seq + 1u; hs <= m->persist_seq; hs++) {
+                                            if (!persist_history_accumulate(m, hs, &replay)) {
+                                                chain = false;
+                                                break;
+                                            }
+                                        }
+                                        if (chain) {
+                                            for (uint32_t ci = 0u; ci < cur.n; ci++) {
+                                                persist_rect_set_add(&replay, cur.r[ci]);
+                                            }
+                                            if (replay.n == 0u ||
+                                                persist_area_over_pct(persist_rect_set_area(&replay),
+                                                                      vp_area, 65u)) {
+                                                chain = false;
+                                            }
+                                        }
+                                    }
+                                    const UiPersistRectSet *use = chain ? &replay : &cur;
+                                    if (use->n > 0u &&
+                                        !persist_area_over_pct(persist_rect_set_area(use), vp_area, 65u)) {
+                                        persist_plan.kind = UI_DAMAGE_PLAN_PARTIAL;
+                                        persist_plan.flags = chain ? UI_DAMAGE_FLAG_REPLAY : UI_DAMAGE_FLAG_NEED_COPY;
+                                        persist_plan.draw_count = use->n;
+                                        memset(persist_plan.draw_rects, 0, sizeof(persist_plan.draw_rects));
+                                        for (uint32_t ui = 0u; ui < use->n; ui++) {
+                                            persist_plan.draw_rects[ui] = use->r[ui];
+                                        }
+                                        persist_plan.dirty_ratio = vp_area > 0u
+                                            ? (float)((double)cur_area / (double)vp_area) : 1.0f;
+                                        memset(&persist_hist_pending, 0, sizeof(persist_hist_pending));
+                                        persist_hist_pending.replayable = true;
+                                        persist_hist_pending.n = cur.n;
+                                        for (uint32_t hi = 0u; hi < cur.n; hi++) {
+                                            persist_hist_pending.rects[hi] = cur.r[hi];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        bool need_copy = (persist_plan.flags & UI_DAMAGE_FLAG_NEED_COPY) != 0u;
+                        bool replay = (persist_plan.flags & UI_DAMAGE_FLAG_REPLAY) != 0u;
+                        bool can_inc = prev_ok && !post_unsafe;
+                        if (persist_plan.kind == UI_DAMAGE_PLAN_PARTIAL) {
+                            if (!can_inc || (!need_copy && !replay) || (need_copy && replay)) can_inc = false;
+                            if (replay && !m->surf_valid[tslot]) can_inc = false;
+                        } else if (persist_plan.kind == UI_DAMAGE_PLAN_SCROLL) {
+                            if (!can_inc || !prev_ok || !need_copy) can_inc = false;
+                        }
+                        if (can_inc) {
+                            persist_planned = true;
+                        } else {
+                            persist_plan.kind = UI_DAMAGE_PLAN_FULL;
+                            persist_plan.draw_count = 0u;
+                            persist_planned = true;
+                            persist_promote_full = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (persist_skip_now) {
+            m->icon_stage_dst = NULL;
+            m->glyph_stage_dst = NULL;
+            m->encode_pending = false;
+            m->persist_skips++;
+            dispatch_semaphore_signal(m->inflight);
+            if (m->icon_mu_init) {
+                m->drop_retry_shift = 0u;
+                uint64_t rem_ns = m->atlas_overflowed ? atlas_reset_remaining_ns(m) : 0uLL;
+                bool wake_now = m->icon_stage_short || m->urgent_ready_promoted || m->glyph_stage_short ||
+                                m->glyph_budget_short || (m->atlas_overflowed && rem_ns == 0uLL);
+                m->immediate_wake_needed = wake_now;
+                if (!(m->atlas_overflowed && rem_ns > 0uLL)) atlas_wake_cancel(m);
+                if (wake_now) wake_for_icon_atlas_reset(m);
+                if (m->atlas_overflowed && rem_ns > 0uLL) (void)atlas_wake_schedule(m, rem_ns);
+            }
+            if (result_ptr) result_ptr->status = 1u;
+            return 1uLL;
+        }
+        bool layer_active = persist_state_early &&
+            atomic_load_explicit(&persist_state_early->layer_shown, memory_order_acquire);
+        bool persist_had_prev = m->persist_prev_valid || m->surf_last_slot >= 0 || layer_active;
+        persist_fallback = (persist_requested && !persist_planned) || (!persist_requested && persist_had_prev);
+        if (persist_fallback) {
+            if (persist_had_prev) m->persist_fallbacks++;
+            m->persist_prev_valid = false;
+            m->surf_last_slot = -1;
+            m->surf_last_seq = 0uLL;
+            for (uint32_t sv = 0; sv < UI_SURF_RING; sv++) m->surf_valid[sv] = false;
+            persist_reset_refine_state(m);
+            if (!use_offscreen && persist_state_early) {
+                atomic_fetch_add_explicit(&persist_state_early->present_gen, 1uLL, memory_order_acq_rel);
+                if (!sync_transaction) {
+                    fallback_hide_state = persist_state_early;
+                    fallback_hide_gen = atomic_load_explicit(&persist_state_early->present_gen, memory_order_acquire);
+                    fallback_hide_seq = atomic_load_explicit(&persist_state_early->presented_seq, memory_order_acquire);
+                }
+            }
+        }
+#endif
         id<CAMetalDrawable> drawable = nil;
         id<CAMetalDrawable> ov_drawable = nil;
         id<MTLTexture> target_tex = nil;
         id<MTLTexture> overlay_tex = nil;
-        bool skip_overlay_on_base = false;
-        bool has_overlay = (ov_q_count | ov_t_count | ov_ic_count | ov_g_count | ov_s_count | ov_i_count) != 0u;
+#if TARGET_OS_OSX
+        if (persist_planned)
+            target_tex = m->surf[persist_plan.surface_slot].tex;
+        if (!persist_planned) {
+#endif
         if (use_offscreen) {
             if (!ensure_offscreen_texture(m)) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
@@ -7389,6 +8905,9 @@ uint64_t ui_metal_render_frame(
                 }
             }
         }
+#if TARGET_OS_OSX
+        }
+#endif
         if (tracing) {
             t_tr_dr = now_ns(m);
             tf.ph[TRACE_PH_DRAWABLE] = trace_ns_to_us(trace_ns_diff(t_tr_dr, t_sub0));
@@ -7518,6 +9037,61 @@ uint64_t ui_metal_render_frame(
         }
         m->encode_ri = ri;
         m->encode_pending = true;
+#if TARGET_OS_OSX
+        if (persist_planned) {
+            id<MTLTexture> prev_tex = (m->surf_last_slot >= 0 && m->surf_last_slot < (int32_t)UI_SURF_RING)
+                ? m->surf[m->surf_last_slot].tex : nil;
+            bool pblit_ok = true;
+            if (persist_plan.kind == UI_DAMAGE_PLAN_PARTIAL &&
+                (persist_plan.flags & UI_DAMAGE_FLAG_NEED_COPY) != 0u) {
+                if (!prev_tex || prev_tex == target_tex) {
+                    pblit_ok = false;
+                } else {
+                    id<MTLBlitCommandEncoder> pblit = [cb blitCommandEncoder];
+                    if (!pblit) {
+                        pblit_ok = false;
+                    } else {
+                        UiDrawRect full = { 0, 0, (int32_t)m->surf_w, (int32_t)m->surf_h };
+                        persist_blit_move(pblit, prev_tex, target_tex, full, 0, 0);
+                        [pblit endEncoding];
+                    }
+                }
+            } else if (persist_plan.kind == UI_DAMAGE_PLAN_SCROLL) {
+                bool need_copy = (persist_plan.flags & UI_DAMAGE_FLAG_NEED_COPY) != 0u;
+                if (!prev_tex || prev_tex == target_tex || !need_copy) {
+                    pblit_ok = false;
+                } else {
+                    id<MTLBlitCommandEncoder> pblit = [cb blitCommandEncoder];
+                    if (!pblit) {
+                        pblit_ok = false;
+                    } else {
+                        UiDrawRect reg = { persist_plan.scroll_rect.x0, persist_plan.scroll_rect.y0,
+                                           persist_plan.scroll_rect.x1, persist_plan.scroll_rect.y1 };
+                        if (!persist_scroll_blit(pblit, prev_tex, target_tex, reg, persist_plan.dy,
+                                                 m->surf_w, m->surf_h)) pblit_ok = false;
+                        [pblit endEncoding];
+                    }
+                }
+            }
+            if (pblit_ok) {
+                if (persist_plan.kind == UI_DAMAGE_PLAN_FULL) {
+                    pblit_ok = encode_frame_passes(m, cb, target_tex, nil, false, &lf, false);
+                } else {
+                    UiDrawBoundsSet pbound;
+                    persist_build_bounds(m, &lf, slot, m->surf_w, m->surf_h, &pbound);
+                    pblit_ok = encode_persist_partial(m, cb, target_tex, &lf, &pbound,
+                                                      persist_plan.draw_rects, persist_plan.draw_count,
+                                                      m->surf_w, m->surf_h);
+                }
+            }
+            if (!pblit_ok) {
+                m->encode_pending = false;
+                m->persist_prev_valid = false;
+                if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
+                return drop_frame(m);
+            }
+        } else
+#endif
         if (!encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on)) {
             m->encode_pending = false;
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
@@ -7605,6 +9179,29 @@ uint64_t ui_metal_render_frame(
         dispatch_semaphore_t done_sem = use_offscreen ? dispatch_semaphore_create(0) : nil;
         dispatch_group_t slot_done = m->slot_done[ri];
         UiMetalAsyncState *astate = m->async_state;
+#if TARGET_OS_OSX
+        UiSurfState *persist_state = persist_planned ? m->surf_state : nil;
+        uint32_t persist_slot = persist_planned ? persist_plan.surface_slot : 0u;
+        uint64_t persist_frame_seq = 0uLL;
+        uint64_t persist_gen = 0uLL;
+        uint64_t persist_token = 0uLL;
+        float persist_scale = m->scale;
+        id persist_surf_obj = nil;
+        dispatch_semaphore_t persist_sem = nil;
+        bool persist_sync = persist_planned && (sync_transaction || m->headless);
+        bool persist_completed = false;
+        bool persist_present_failed = false;
+        if (persist_planned && persist_state) {
+            persist_frame_seq = ++m->persist_seq;
+            persist_gen = atomic_load_explicit(&persist_state->present_gen, memory_order_acquire);
+            persist_token = atomic_fetch_add_explicit(&persist_state->slot_token[persist_slot], 1uLL, memory_order_acq_rel) + 1uLL;
+            atomic_store_explicit(&persist_state->slot_state[persist_slot], UI_SURF_GPU_BUSY, memory_order_release);
+            if (m->surf[persist_slot].surf) persist_surf_obj = CFBridgingRelease(CFRetain(m->surf[persist_slot].surf));
+            if (persist_sync) persist_sem = dispatch_semaphore_create(0);
+        } else if (persist_planned) {
+            persist_planned = false;
+        }
+#endif
         dispatch_group_enter(slot_done);
         m->encode_pending = false;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull done) {
@@ -7616,12 +9213,55 @@ uint64_t ui_metal_render_frame(
                 fprintf(stderr, "ui metal: command buffer failed (status=%lu): %s\n",
                         (unsigned long)done.status, cerr ? cerr.localizedDescription.UTF8String : "unknown");
             }
+#if TARGET_OS_OSX
+            if (persist_state) {
+                if (done.status == MTLCommandBufferStatusCompleted) {
+                    persist_slot_to_queued(persist_state, persist_slot, persist_token);
+                    if (!persist_sync) {
+                        persist_schedule_present(persist_state, persist_slot, persist_frame_seq,
+                                                 persist_gen, persist_surf_obj, persist_scale, persist_token);
+                    }
+                } else {
+                    atomic_store_explicit(&persist_state->gpu_failed, true, memory_order_release);
+                    persist_slot_release(persist_state, persist_slot, persist_token);
+                }
+                if (persist_sem) dispatch_semaphore_signal(persist_sem);
+            }
+            if (fallback_hide_state) {
+                persist_schedule_fallback_hide(fallback_hide_state, fallback_hide_gen, fallback_hide_seq);
+            }
+#endif
             dispatch_group_leave(slot_done);
             dispatch_group_leave(gpu_done);
             if (done_sem) dispatch_semaphore_signal(done_sem);
             dispatch_semaphore_signal(sem);
         }];
 
+#if TARGET_OS_OSX
+        if (persist_planned) {
+            release_windowed_offscreen(m, false);
+            [cb commit];
+            if (persist_sync) {
+                if (persist_sem) {
+                    if (dispatch_semaphore_wait(persist_sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS)) == 0)
+                        persist_completed = cb.status == MTLCommandBufferStatusCompleted;
+                    else
+                        fprintf(stderr, "ui metal: persistent frame timed out waiting for GPU\n");
+                } else {
+                    [cb waitUntilCompleted];
+                    persist_completed = cb.status == MTLCommandBufferStatusCompleted;
+                }
+                if (persist_completed) {
+                    persist_present_state(persist_state, persist_slot, persist_frame_seq, persist_gen,
+                                          persist_surf_obj, persist_scale, persist_token);
+                } else {
+                    persist_present_failed = true;
+                    persist_abort_plan(m, true);
+                    persist_slot_release(persist_state, persist_slot, persist_token);
+                }
+            }
+        } else
+#endif
         if (!use_offscreen) {
             release_windowed_offscreen(m, false);
             if (sync_transaction) {
@@ -7631,14 +9271,37 @@ uint64_t ui_metal_render_frame(
                 if (tracing) tf.ph[TRACE_PH_SCHED] = trace_ns_to_us(trace_ns_diff(now_ns(m), t_sc0));
                 [drawable present];
                 if (ov_drawable) [ov_drawable present];
+#if TARGET_OS_OSX
+                if (m->surf_state && !atomic_load_explicit(&m->surf_state->cancelled, memory_order_acquire)) {
+                    atomic_store_explicit(&m->surf_state->need_clear_cametal, true, memory_order_release);
+                }
+                if (m->surf_state) persist_hide_layer(m);
+#endif
             } else {
                 [cb presentDrawable:drawable];
                 if (ov_drawable) [cb presentDrawable:ov_drawable];
                 [cb commit];
+#if TARGET_OS_OSX
+                if (m->surf_state && !atomic_load_explicit(&m->surf_state->cancelled, memory_order_acquire)) {
+                    atomic_store_explicit(&m->surf_state->need_clear_cametal, true, memory_order_release);
+                }
+#endif
             }
         } else {
             [cb commit];
         }
+#if TARGET_OS_OSX
+        if (persist_planned) {
+            if (persist_present_failed) {
+                m->dropped_frames++;
+            } else {
+                persist_record_commit(m, &persist_plan, persist_slot, persist_frame_seq, persist_promote_full);
+                persist_history_record(m, persist_frame_seq, &persist_hist_pending);
+                persist_snapshot_commit(m, slot, base_g_count, base_max_band, base_band_mask, cn, run_count);
+                if (result_ptr) result_ptr->status = persist_promote_full ? 2u : 1u;
+            }
+        }
+#endif
         if (ov_drawable) m->overlay_dirty = has_overlay;
         m->ring_ix = (ri + 1) % RING_COUNT;
         uint64_t t_sub1 = now_ns(m);
@@ -7691,10 +9354,53 @@ uint64_t ui_metal_render_frame(
             tf.emitted_glyphs = gn;
             trace_record_frame(m, false, false, sync_transaction, &tf);
         }
+#if TARGET_OS_OSX
+        if (persist_present_failed) return 0uLL;
+#endif
         uint64_t us = (t_sub1 - t_sub0) / 1000uLL;
         return us == 0uLL ? 1uLL : us;
     }
 }
+
+uint64_t ui_metal_render_frame(
+    UiMetal *m,
+    const QuadInst *quads, uint32_t quad_count,
+    const TriInst *tris, uint32_t tri_count,
+    const IconRun *icons, uint32_t icon_count,
+    const TextRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    const StrokeInst *strokes, uint32_t stroke_count,
+    const ImageInst *images, uint32_t image_count,
+    const ClipRect *clips, uint32_t clip_count,
+    float sidebar_w_pt,
+    uint32_t flags
+) {
+    return ui_metal_render_frame_impl(m, quads, quad_count, tris, tri_count, icons, icon_count,
+        runs, run_count, text_bytes, text_len, strokes, stroke_count, images, image_count,
+        clips, clip_count, sidebar_w_pt, flags, NULL, 0uLL, NULL);
+}
+
+#if TARGET_OS_OSX
+uint64_t ui_metal_render_frame_plan(
+    UiMetal *m,
+    const QuadInst *quads, uint32_t quad_count,
+    const TriInst *tris, uint32_t tri_count,
+    const IconRun *icons, uint32_t icon_count,
+    const TextRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    const StrokeInst *strokes, uint32_t stroke_count,
+    const ImageInst *images, uint32_t image_count,
+    const ClipRect *clips, uint32_t clip_count,
+    float sidebar_w_pt,
+    uint32_t flags,
+    const DamagePlan *plan_ptr, uint64_t plan_len,
+    DamageResult *result_ptr
+) {
+    return ui_metal_render_frame_impl(m, quads, quad_count, tris, tri_count, icons, icon_count,
+        runs, run_count, text_bytes, text_len, strokes, stroke_count, images, image_count,
+        clips, clip_count, sidebar_w_pt, flags, plan_ptr, plan_len, result_ptr);
+}
+#endif
 
 uint64_t ui_metal_dropped_frames(UiMetal *m) { return m ? m->dropped_frames : 0; }
 uint64_t ui_metal_dropped_quads(UiMetal *m) { return m ? m->dropped_quads : 0; }
@@ -7897,6 +9603,46 @@ uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap) {
 
 void ui_metal_destroy(UiMetal *m) {
     if (!m) return;
+#if TARGET_OS_OSX
+    UiSurfState *st_destroy = m->surf_state;
+    if (st_destroy) {
+        atomic_store_explicit(&st_destroy->cancelled, true, memory_order_release);
+        atomic_fetch_add_explicit(&st_destroy->present_gen, 1uLL, memory_order_acq_rel);
+    }
+    persist_release_surfaces(m);
+    CALayer *layer_destroy = m->persist_layer;
+    m->persist_layer = nil;
+    if (layer_destroy) {
+        if ([NSThread isMainThread]) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            [layer_destroy removeFromSuperlayer];
+            [CATransaction commit];
+            if (st_destroy && st_destroy->layer == layer_destroy) st_destroy->layer = nil;
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                [layer_destroy removeFromSuperlayer];
+                [CATransaction commit];
+                if (st_destroy && st_destroy->layer == layer_destroy) st_destroy->layer = nil;
+            });
+        }
+    }
+    if (st_destroy) st_destroy->layer = nil;
+    m->surf_state = nil;
+    m->persist_zero_tex = nil;
+    free(m->q_bounds); m->q_bounds = NULL; m->q_cap = 0u;
+    free(m->t_bounds); m->t_bounds = NULL; m->t_cap = 0u;
+    free(m->im_bounds); m->im_bounds = NULL; m->im_cap = 0u;
+    free(m->s_bounds); m->s_bounds = NULL; m->s_cap = 0u;
+    free(m->ic_bounds); m->ic_bounds = NULL; m->ic_cap = 0u;
+    free(m->g_bounds); m->g_bounds = NULL; m->g_cap = 0u;
+    free(m->persist_snap.glyphs); m->persist_snap.glyphs = NULL; m->persist_snap.glyph_cap = 0u;
+    free(m->persist_snap.runs); m->persist_snap.runs = NULL; m->persist_snap.run_cap = 0u;
+    free(m->cur_persist_glyphs); m->cur_persist_glyphs = NULL; m->cur_persist_glyph_cap = 0u;
+    free(m->cur_run_spans); m->cur_run_spans = NULL; m->cur_run_span_cap = 0u;
+#endif
     ui_metal_set_post_pass(m, NULL, NULL);
     atomic_store_explicit(&m->icon_shutdown, true, memory_order_release);
     atomic_store(&m->shader_shutdown, true);

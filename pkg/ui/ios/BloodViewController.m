@@ -553,6 +553,22 @@ uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, cons
     return us;
 }
 
+uint64_t blood_ui_present_frame_damage(uint64_t h, const QuadInst *q, uint64_t nq, const TriInst *tri, uint64_t nt,
+    const IconRun *icons, uint64_t ni, const TextRun *runs, uint64_t nr, const uint8_t *bytes, uint64_t nb,
+    const StrokeInst *lines, uint64_t nl, const ImageInst *images, uint64_t nm, const ClipRect *clips, uint64_t nc,
+    uint64_t flags, uint64_t sidebar,
+    const DamagePlan *plan, uint64_t plan_len, DamageResult *result, uint64_t result_len) {
+    (void)plan; (void)plan_len;
+    if (result && result_len > 0uLL) { result[0].status = 0u; result[0].reserved = 0u; }
+    return blood_ui_present_frame(h, q, nq, tri, nt, icons, ni, runs, nr, bytes, nb, lines, nl, images, nm, clips, nc,
+        flags, sidebar);
+}
+
+uint64_t blood_ui_frame_damage_config(uint64_t h, uint64_t flags, DamageConfig *out, uint64_t out_len) {
+    (void)h; (void)flags; (void)out; (void)out_len;
+    return 0uLL;
+}
+
 static NSString *span(const uint8_t *p, uint64_t n, uint32_t start, uint32_t size) {
     if (!size || start > n || size > n - start) return nil;
     return [[NSString alloc] initWithBytes:p + start length:size encoding:NSUTF8StringEncoding];

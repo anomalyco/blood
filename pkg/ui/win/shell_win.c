@@ -5580,6 +5580,26 @@ uint64_t blood_ui_present_frame(
     return us;
 }
 
+uint64_t blood_ui_present_frame_damage(
+    uint64_t host, const QuadInst *quads, uint64_t quad_count, const TriInst *tris, uint64_t tri_count,
+    const IconRun *icons, uint64_t icon_count, const TextRun *runs, uint64_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len, const StrokeInst *strokes, uint64_t stroke_count,
+    const ImageInst *images, uint64_t image_count, const ClipRect *clips, uint64_t clip_count,
+    uint64_t flags, uint64_t sidebar_w_milli,
+    const DamagePlan *plan, uint64_t plan_len, DamageResult *result, uint64_t result_len
+) {
+    (void)plan; (void)plan_len;
+    if (result && result_len > 0uLL) { result[0].status = 0u; result[0].reserved = 0u; }
+    return blood_ui_present_frame(host, quads, quad_count, tris, tri_count, icons, icon_count, runs, run_count,
+        text_bytes, text_len, strokes, stroke_count, images, image_count, clips, clip_count, flags,
+        sidebar_w_milli);
+}
+
+uint64_t blood_ui_frame_damage_config(uint64_t host, uint64_t flags, DamageConfig *out, uint64_t out_len) {
+    (void)host; (void)flags; (void)out; (void)out_len;
+    return 0uLL;
+}
+
 // 13. blood_ui_font
 uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
     BORROW_SHELL(s, host);
