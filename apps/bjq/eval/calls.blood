@@ -101,20 +101,102 @@ priv fn frame_at_from(ast: Ast, start: u64, levels: u64) -> u64 {
     id
 }
 
-priv fn resolve_env_var_ref(ast: Ast, id: NodeId) -> Option<(u64, u64)> {
+/// Resolves `(fr, slot)` to its owning [[VarLoc]] in O(1), or `.None` when `slot` is unbound.
+@inline
+priv fn frame_var_loc(ast: Ast, fr: u64, slot: u64) -> Option<VarLoc> {
+    if slot >= ast.frames[fr].vars.len() { return .None }
+    if slot < ast.frames[fr].aliases.len() {
+        if ast.frames[fr].aliases[slot] is .Some(loc) { return .Some(loc) }
+    }
+    .Some(VarLoc.Frame { frame: fr, slot })
+}
+
+@inline
+priv fn resolve_frame_var(ast: Ast, fr: u64, slot: u64) -> VarLoc fails { Fault } {
+    let .Some(loc) = frame_var_loc(ast, fr, slot) else {
+        fail runtime("internal: unbound variable")
+    }
+    loc
+}
+
+@inline
+priv fn env_var_loc(ast: Ast, levels: u64, slot: u64) -> VarLoc fails { Fault } {
+    resolve_frame_var(ast, frame_at(ast, levels), slot)?
+}
+
+@inline
+priv fn clone_var_loc(ast: Ast, loc: VarLoc) -> Value {
+    match loc {
+        .Frame { frame, slot } => ast.frames[frame].vars[slot].clone(),
+        .Global { index } => ast.vars[index].value.clone(),
+    }
+}
+
+@inline
+priv fn is_cheap_var_arg(v: Value) -> bool {
+    if v is .Number { value } { return value.text.len() <= 64 }
+    is_cheap_value(v)
+}
+
+@inline
+priv fn is_cheap_var_loc(ast: Ast, loc: VarLoc) -> bool {
+    match loc {
+        .Frame { frame, slot } => is_cheap_var_arg(ast.frames[frame].vars[slot]),
+        .Global { index } => is_cheap_var_arg(ast.vars[index].value),
+    }
+}
+
+@inline
+priv fn format_prefixed_var_loc(ast: Ast, prefix_s: str, loc: VarLoc) -> str {
+    match loc {
+        .Frame { frame, slot } => format_prefixed_value_str(prefix_s, ast.frames[frame].vars[slot]),
+        .Global { index } => format_prefixed_value_str(prefix_s, ast.vars[index].value),
+    }
+}
+
+/// Truncates `frame`'s bound value slots and any matching lazy aliases back to `saved`.
+@inline
+priv fn truncate_frame_vars(mut ast: Ast, frame: u64, saved: u64) {
+    ast.frames[frame].vars.truncate(saved)
+    if ast.frames[frame].aliases.len() > saved {
+        ast.frames[frame].aliases.truncate(saved)
+    }
+}
+
+/// Binds a `.Var` or `.EnvVar` call argument into `frame`, aliasing non-cheap values
+/// transitively to their owning slot instead of cloning. Returns `true` when handled.
+priv fn try_push_var_call_arg(
+    mut ast: Ast, frame: u64, expr: NodeId,
+) -> bool fails { Fault } {
+    let loc: VarLoc = match ast.nodes[expr.raw] {
+        .Var { index } => .Global { index },
+        .EnvVar { levels, slot } => env_var_loc(ast, levels, slot)?,
+        _ => return false,
+    }
+    if is_cheap_var_loc(ast, loc) {
+        let val = clone_var_loc(ast, loc)
+        ast.frames[frame].vars.push(move val)
+        return true
+    }
+    let dst_slot = ast.frames[frame].vars.len()
+    ast.frames[frame].vars.push(.Null)
+    while ast.frames[frame].aliases.len() < dst_slot {
+        ast.frames[frame].aliases.push(.None)
+    }
+    ast.frames[frame].aliases.push(.Some(loc))
+    true
+}
+
+priv fn resolve_env_var_ref(ast: Ast, id: NodeId) -> Option<VarLoc> {
     match ast.nodes[id.raw] {
-        Node.EnvVar { levels, slot } => {
-            let fr = frame_at(ast, levels)
-            if slot < ast.frames[fr].vars.len() { .Some((fr, slot)) } else { .None }
-        },
+        Node.EnvVar { levels, slot } => frame_var_loc(ast, frame_at(ast, levels), slot),
         Node.CallParam { holder, slot, .. } => {
             if ast.depth >= ast.max_depth { return .None }
             let hf = frame_at(ast, holder)
             if slot >= ast.frames[hf].funcs.len() { return .None }
             let closure = ast.frames[hf].funcs[slot]
             if ast.nodes[closure.body.raw] is Node.EnvVar { levels, slot: vslot } {
-                let fr = frame_at_from(ast, closure.env, levels)
-                if vslot < ast.frames[fr].vars.len() { return .Some((fr, vslot)) }
+                return frame_var_loc(ast, frame_at_from(ast, closure.env, levels), vslot)
             }
             .None
         },
@@ -222,6 +304,7 @@ priv fn fill_scalar_call_args(
     for i in 0..n {
         if ast.funcs[func].params[i].kind is .Filter { continue }
         let expr = call_arg_at(ast, call_id, i)
+        if try_push_var_call_arg(mut ast, frame, expr)? { continue }
         let .Some(val) = eval_single_scratch(mut ast, expr, input, mut scratch)? else { return .None }
         ast.frames[frame].vars.push(move val)
     }
@@ -229,9 +312,36 @@ priv fn fill_scalar_call_args(
 }
 
 /// Replaces `dst` with the freshly filled top frame `dst + 1` for a tail call whose callee
-/// captures no closures and whose lexical parent strictly precedes `dst`.
+/// captures no closures and whose lexical parent strictly precedes `dst`. Aliases pointing at a
+/// slot owned by `dst` move that value forward in one linear pass; duplicate aliases to the same
+/// `dst` slot redirect to the first moved slot via the soon-to-be-dropped `dst.aliases` table.
 priv fn replace_tail_frame(mut ast: Ast, dst: u64) {
     let next = ast.frames.items.pop()
+    let n = next.aliases.len()
+    for i in 0..n {
+        let .Some(VarLoc.Frame { frame: src_f, slot: src_s }) = next.aliases[i] else {
+            continue
+        }
+        if src_f != dst { continue }
+        // `next.aliases` holds only canonical owning slots (via `frame_var_loc`), so
+        // `ast.frames[dst].aliases[src_s]` starts absent or `.None`; any `.Some` seen here is a
+        // forwarding slot written by an earlier iteration of this loop.
+        if src_s < ast.frames[dst].aliases.len()
+            && ast.frames[dst].aliases[src_s] is .Some(redir)
+        {
+            next.aliases[i] = .Some(redir)
+            continue
+        }
+        let moved = std.mem.replace(mut ast.frames[dst].vars[src_s], .Null)
+        next.vars[i] = move moved
+        next.aliases[i] = .None
+        if i + 1 < n {
+            while ast.frames[dst].aliases.len() <= src_s {
+                ast.frames[dst].aliases.push(.None)
+            }
+            ast.frames[dst].aliases[src_s] = .Some(VarLoc.Frame { frame: dst, slot: i })
+        }
+    }
     ast.frames[dst] = move next
 }
 
@@ -272,15 +382,9 @@ priv fn call_step_args(
         if ast.funcs[func].params[i].kind is .Filter { continue }
         let expr = if i < ast.frames[frame].funcs.len() { ast.frames[frame].funcs[i].body } else { args[i] }
         if multiple(ast.flow, expr) { return .Branch { expr, next: i + 1 } }
+        if try_push_var_call_arg(mut ast, frame, expr)? { continue }
         match ast.nodes[expr.raw] {
             Node.Literal { value } => ast.frames[frame].vars.push(clone_value(value)),
-            Node.Var { index } => ast.frames[frame].vars.push(clone_value(ast.vars[index].value)),
-            Node.EnvVar { levels, slot } => {
-                let fr = frame_at(ast, levels)
-                if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
-                let val = clone_value(ast.frames[fr].vars[slot])
-                ast.frames[frame].vars.push(move val)
-            },
             _ => {
                 let .Some(val) = eval_one(mut ast, expr, input)? else { return .Empty }
                 ast.frames[frame].vars.push(move val)
@@ -410,7 +514,10 @@ priv fn call_arguments(
 ) needs { std.sys.Stdio, QueryHost } fails { Fault } {
     let caller = ast.cur
     let saved = ast.frames[frame].vars.len()
-    defer { ast.cur = caller; truncate_vec_values_iter(mut ast.frames[frame].vars, saved) }
+    defer {
+        ast.cur = caller
+        truncate_frame_vars(mut ast, frame, saved)
+    }
     match call_step(mut ast, func, frame, start, input)? {
         .Empty => (),
         .Ready { body } => {
