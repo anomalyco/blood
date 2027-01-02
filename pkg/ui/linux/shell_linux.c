@@ -183,7 +183,33 @@ UI_LINUX_INTERNAL uint64_t mono_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
 }
 
-static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev) {
+static inline bool is_scroll_end(HostEvent ev) {
+    return ev.kind == EV_SCROLL && ui_inbox_is_terminal_scroll(ev.mods);
+}
+
+static void latch_scroll_end_locked(LinuxShell *s, uint32_t mods, uint64_t ts) {
+    if (s->scroll_end_pending) return;
+    s->scroll_end_pending = true;
+    s->scroll_end_mods = mods;
+    s->scroll_end_ns = ts;
+}
+
+// Re-latches an evicted terminal EV_SCROLL when no other terminal scroll remains queued.
+// Because ui_inbox_evict_rank places terminal scrolls at rank 4, eviction happens only when every
+// other slot is rank 0 (or another terminal scroll), so the re-latched close is intentionally
+// delivered after the never-drop event(s) that evicted it and ahead of latched UI_EV_HIDDEN/EV_QUIT.
+static void relatch_scroll_end_locked(LinuxShell *s, HostEvent evicted) {
+    for (uint32_t i = s->head; i != s->tail; i = (i + 1u) % INBOX_CAP) {
+        if (is_scroll_end(s->inbox[i])) return;
+    }
+    latch_scroll_end_locked(s, evicted.mods, evicted.t_ns);
+}
+
+static bool flush_scroll_end_locked(LinuxShell *s);
+
+static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev,
+                             HostEvent *evicted_out) {
+    uint32_t next = (*tail + 1u) % INBOX_CAP;
     if (head != *tail) {
         HostEvent *prev = &ring[(*tail + INBOX_CAP - 1u) % INBOX_CAP];
         if (ev.kind == EV_RESIZE && prev->kind == EV_RESIZE && prev->mods == ev.mods) {
@@ -192,10 +218,11 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
             prev->t_ns = ev.t_ns;
             return true;
         }
-        if (ev.kind == EV_MOVE && prev->kind == EV_MOVE && prev->mods == ev.mods) {
-            prev->a = ev.a;
-            prev->b = ev.b;
-            prev->t_ns = ev.t_ns;
+        // Keep distinct-modifier moves separate while room remains; once full, replace the
+        // trailing move so a newer position (e.g. re-entry after releasing Shift) is not dropped.
+        if (ev.kind == EV_MOVE && prev->kind == EV_MOVE
+            && (prev->mods == ev.mods || next == head)) {
+            *prev = ev;
             return true;
         }
         if (ev.kind == EV_TICK
@@ -204,11 +231,10 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
             return true;
         }
     }
-    uint32_t next = (*tail + 1u) % INBOX_CAP;
     if (next == head) {
         if (ev.kind == EV_QUIT) return false;
         if (!ui_inbox_is_never_drop(ev.kind)) return false;
-        if (!ui_inbox_evict_one(ring, INBOX_CAP, head, tail)) return false;
+        if (!ui_inbox_evict_one_out(ring, INBOX_CAP, head, tail, evicted_out)) return false;
         next = (*tail + 1u) % INBOX_CAP;
     }
     ring[*tail] = ev;
@@ -217,8 +243,10 @@ static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, Hos
 }
 
 static bool push_core_locked(LinuxShell *s, HostEvent ev) {
-    bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev);
+    HostEvent evicted = { 0 };
+    bool queued = push_ring_locked(s->inbox, s->head, &s->tail, ev, &evicted);
 #if UI_LINUX_HAS_SHELL
+    if (is_scroll_end(evicted)) relatch_scroll_end_locked(s, evicted);
     if (ev.kind == EV_RESIZE) {
         // The window has this size even when the event finds no room, so none queued may keep an older one.
         if (!queued) stamp_resizes_locked(s, ev.a, ev.b);
@@ -230,6 +258,10 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
 }
 
 static bool push_locked(LinuxShell *s, HostEvent ev) {
+#if UI_LINUX_HAS_SHELL
+    // Guarded like push_core_locked so standalone slice tests compile without scroll-latch fields.
+    if (s->scroll_end_pending || s->scroll_end_move_pending) (void)flush_scroll_end_locked(s);
+#endif
     if (ev.kind == EV_QUIT) {
         if (!s->quit_pending && push_core_locked(s, ev)) return true;
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns);
@@ -241,6 +273,25 @@ static bool push_locked(LinuxShell *s, HostEvent ev) {
         if (ev.t_ns > s->ev_hidden_pending_ns) s->ev_hidden_pending_ns = ev.t_ns;
         return true;
     }
+#if UI_LINUX_HAS_SHELL
+    if (s->scroll_end_pending) {
+        // Never let a newer scroll or coalescing move overtake a latched terminal scroll;
+        // retain the latest move (such as pointer leave) to flush right behind it.
+        if (ev.kind == EV_SCROLL) return is_scroll_end(ev);
+        if (ev.kind == EV_MOVE) {
+            s->scroll_end_move = ev;
+            s->scroll_end_move_pending = true;
+            return true;
+        }
+    } else if (s->scroll_end_move_pending && ev.kind == EV_MOVE) {
+        s->scroll_end_move = ev;
+        return true;
+    }
+    if (is_scroll_end(ev)) {
+        if (!push_core_locked(s, ev)) latch_scroll_end_locked(s, ev.mods, ev.t_ns);
+        return true;
+    }
+#endif
     return push_core_locked(s, ev);
 }
 
@@ -253,6 +304,22 @@ static bool flush_quit_locked(LinuxShell *s) {
         return true;
     }
     return false;
+}
+
+static bool flush_scroll_end_locked(LinuxShell *s) {
+    if (s->scroll_end_pending) {
+        HostEvent ev = { .kind = EV_SCROLL, .mods = s->scroll_end_mods, .t_ns = s->scroll_end_ns };
+        if (!push_core_locked(s, ev)) return false;
+        s->scroll_end_pending = false;
+        s->scroll_end_mods = 0u;
+        s->scroll_end_ns = 0uLL;
+    }
+    if (s->scroll_end_move_pending) {
+        if (!push_core_locked(s, s->scroll_end_move)) return false;
+        s->scroll_end_move_pending = false;
+        s->scroll_end_move = (HostEvent){ 0 };
+    }
+    return true;
 }
 
 static void flush_hidden_locked(LinuxShell *s) {
@@ -291,7 +358,8 @@ static bool repaint_due_locked(const LinuxShell *s) {
 // With no shell event waiting, every queued post is older than the next one to arrive.
 // Runs on posting threads too, so it reads only what s->mu guards.
 static void sync_post_lead_locked(LinuxShell *s) {
-    if (s->head != s->tail || s->ev_hidden_pending || s->repaint_pending) return;
+    if (s->head != s->tail || s->scroll_end_pending || s->scroll_end_move_pending || s->ev_hidden_pending
+        || s->repaint_pending) return;
     LinuxPosts *p = &s->posts;
     p->lead = (p->tail + INBOX_CAP - p->head) % INBOX_CAP + (p->quit_pending ? 1u : 0u);
 }
@@ -299,7 +367,7 @@ static void sync_post_lead_locked(LinuxShell *s) {
 // A quit latches only while the ring is full, so the next pop always has room to queue it.
 static bool post_locked(LinuxShell *s, HostEvent ev) {
     LinuxPosts *p = &s->posts;
-    if ((ev.kind == EV_QUIT && p->quit_pending) || !push_ring_locked(p->ring, p->head, &p->tail, ev)) {
+    if ((ev.kind == EV_QUIT && p->quit_pending) || !push_ring_locked(p->ring, p->head, &p->tail, ev, NULL)) {
         if (ev.kind != EV_QUIT) return false;
         ui_inbox_latch_quit(&p->quit_pending, &p->quit_pending_mods, &p->quit_pending_ns, ev.mods, ev.t_ns);
     } else if (ev.kind == EV_RESIZE) {
@@ -317,7 +385,7 @@ static HostEvent pop_post_locked(LinuxShell *s) {
     if (p->lead > 0u) p->lead--;
     if (p->quit_pending) {
         (void)push_ring_locked(p->ring, p->head, &p->tail, (HostEvent){
-            .kind = EV_QUIT, .mods = p->quit_pending_mods, .t_ns = p->quit_pending_ns });
+            .kind = EV_QUIT, .mods = p->quit_pending_mods, .t_ns = p->quit_pending_ns }, NULL);
         p->quit_pending = false;
     }
     return ev;
@@ -335,10 +403,11 @@ static void drop_posts_locked(LinuxShell *s) {
     p->lead = 0u;
 }
 
-static void push(LinuxShell *s, HostEvent ev) {
+static bool push(LinuxShell *s, HostEvent ev) {
     pthread_mutex_lock(&s->mu);
-    (void)push_locked(s, ev);
+    bool ok = push_locked(s, ev);
     pthread_mutex_unlock(&s->mu);
+    return ok;
 }
 
 static void signal_wake(LinuxShell *s) {
@@ -588,8 +657,8 @@ UI_LINUX_INTERNAL bool ui_linux_push_locked(LinuxShell *s, HostEvent ev) {
 }
 #endif
 
-UI_LINUX_INTERNAL void ui_linux_push(LinuxShell *s, HostEvent ev) {
-    push(s, ev);
+UI_LINUX_INTERNAL bool ui_linux_push(LinuxShell *s, HostEvent ev) {
+    return push(s, ev);
 }
 
 UI_LINUX_INTERNAL void ui_linux_wake(LinuxShell *s) {
@@ -1152,6 +1221,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
             } else {
                 s->custom_headless = true;
                 s->max_frames = s->live_frame_limit;
+                if (s->max_frames == 0) s->max_frames = 1;
             }
         }
         s->scale = (kind & UI_WINDOW_SCALE_1X) != 0 ? 1.0f : 2.0f;
@@ -1455,6 +1525,7 @@ static inline uint64_t linux_finish_drain_repaint(
 static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
+    (void)flush_scroll_end_locked(s);
     flush_hidden_locked(s);
     (void)flush_quit_locked(s);
     while (written < ev_cap) {
@@ -1474,6 +1545,7 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             s->head = (s->head + 1u) % INBOX_CAP;
             s->posts.lead = 1u;
             if (s->repaint_turn > 1u) s->repaint_turn--;
+            if (s->scroll_end_pending || s->scroll_end_move_pending) (void)flush_scroll_end_locked(s);
         } else {
             break;
         }
@@ -1539,7 +1611,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     if (s->kind == UI_SURFACE_HEADLESS) {
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;
-        bool empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
+        bool empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending
+            && !s->scroll_end_pending && !s->scroll_end_move_pending && s->posts.head == s->posts.tail;
         bool bounded = custom && s->max_frames > 0;
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
@@ -1549,7 +1622,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         uint64_t n = drain_events(s, host, ev_buf, ev_cap);
         if (n > 0 || !bounded) return n;
         pthread_mutex_lock(&s->mu);
-        bool still_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
+        bool still_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending
+            && !s->scroll_end_pending && !s->scroll_end_move_pending && s->posts.head == s->posts.tail;
         if (ui_shell_core_is_closing(&s->core) || !still_empty || s->max_frames <= 0) {
             pthread_mutex_unlock(&s->mu);
             return 0;
@@ -1571,7 +1645,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     uint64_t now = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
-    bool inbox_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending;
+    bool inbox_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending
+        && !s->scroll_end_pending && !s->scroll_end_move_pending;
     bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
@@ -2378,6 +2453,11 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->quit_pending_ns = 0uLL;
     s->ev_hidden_pending = false;
     s->ev_hidden_pending_ns = 0uLL;
+    s->scroll_end_pending = false;
+    s->scroll_end_mods = 0u;
+    s->scroll_end_ns = 0uLL;
+    s->scroll_end_move_pending = false;
+    s->scroll_end_move = (HostEvent){ 0 };
     s->repaint_pending = false;
     s->repaint_turn = 0u;
     for (uint32_t src = s->head; src != s->tail; src = (src + 1u) % INBOX_CAP) {
