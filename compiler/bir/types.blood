@@ -1174,6 +1174,117 @@ pub fn can_move_reg(f: FnOwnership, inst: InstOwnership, reg: u32) -> bool {
     !f.regs[reg.to_u64()].borrowed && has_index(inst.single_use_dead, reg)
 }
 
+/// Maximum same-block forward lookahead (in instructions, not aggregate operand arity) for
+/// [[can_move_enum_field_part]], bounding degenerate basic blocks while covering wide destructures.
+priv const ENUM_FIELD_MOVE_SCAN_CAP: u64 = 256
+
+/// Whether `place` stays directly inside its root slot (no `Deref` or `Index` projection).
+@inline
+priv fn place_is_direct_slot(place: BirPlace) -> bool {
+    for p in place.projections {
+        if !(p is .Field { .. } | .Variant { .. } | .UnionField { .. }) { return false }
+    }
+    true
+}
+
+/// Whether `reg` has a direct non-reference aggregate type, so projecting it cannot dereference a
+/// `view`/`mut` pointer into another register's cell.
+@inline
+priv fn reg_is_direct_agg(m: BirModule, f: BirFunction, reg: u32) -> bool {
+    let ru = reg.to_u64()
+    if ru >= f.reg_types.len() { return false }
+    let tu = f.reg_types[ru].to_u64()
+    tu < m.types.len() && m.types[tu] is .Enum { .. } | .Struct { .. } | .Tuple { .. }
+}
+
+/// Whether an intervening instruction's `OwnershipOp` neither touches `src` nor dereferences a
+/// pointer that could alias `src`'s cell.
+priv fn field_move_own_ok(row: Option<OwnershipOp>, src: u32) -> bool {
+    match row {
+        .None | .Some(.End { .. } | .ScopeEnd { .. }) => true
+        .Some(.Fill { access: .Root { at }, src: v } | .Replace { access: .Root { at }, src: v }) =>
+            operand_reg(v) != src && place_is_direct_slot(at)
+        .Some(.CopyReg { dst, src: v }) => dst != src && operand_reg(v) != src
+        .Some(.Drop { access: .Root { at }, .. } | .Lend { access: .Root { at }, .. }) =>
+            place_is_direct_slot(at)
+        .Some(_) => false
+    }
+}
+
+/// Whether a non-final `BirOp.ExtractEnumField` at `(bi, ii)` may move its field out of an owned
+/// inline enum register `src` (zeroing that field in place instead of retaining it): every
+/// remaining use of `src` before it dies (`single_use_dead`) in the same block is a disjoint
+/// `ExtractEnumField` of the same `(enum_hash, variant_idx)`, and no intervening instruction can
+/// call out, redefine `src`, or dereference a pointer into `src`'s cell.
+///
+/// Returns `false` when `src` is already dead at `(bi, ii)` (callers keep [[can_move_reg]] for the
+/// final whole-register move). Callers must separately verify the variant is not a boxed recursive
+/// cell (`!is_cell`) and not `BirRepr.Union`, and (in LLVM) that `src`'s cell is writable and not
+/// a staged constant.
+pub fn can_move_enum_field_part(
+    m: BirModule,
+    f: BirFunction,
+    own: FnOwnership,
+    bi: u64,
+    ii: u64,
+) -> bool {
+    if bi >= f.blocks.len() || bi >= own.blocks.len() { return false }
+    let insts = f.blocks[bi].insts
+    let oinsts = own.blocks[bi].insts
+    let n = insts.len()
+    if n != oinsts.len() || ii >= n { return false }
+    if insts[ii].ownership is .Some { return false }
+    let .ExtractEnumField { dst, enum_hash, variant_idx, field_idx, src } = insts[ii].op else {
+        return false
+    }
+    let su = src.to_u64()
+    let du = dst.to_u64()
+    if dst == src || su >= own.regs.len() || du >= own.regs.len() { return false }
+    if own.regs[su].borrowed || own.regs[du].borrowed { return false }
+    if su >= f.reg_types.len() { return false }
+    let stu = f.reg_types[su].to_u64()
+    if stu >= m.types.len() { return false }
+    if !(m.types[stu] is .Enum { def } && def == enum_hash) { return false }
+    if has_index(oinsts[ii].single_use_dead, src) || has_index(oinsts[ii].dead_uses, src) {
+        return false
+    }
+    let rem = n - ii - 1
+    let limit = if rem > ENUM_FIELD_MOVE_SCAN_CAP { ii + 1 + ENUM_FIELD_MOVE_SCAN_CAP } else { n }
+    let reads: Vec<u32> = []
+    for k in (ii + 1)..limit {
+        let inst = insts[k]
+        let info = oinsts[k]
+        if inst.op is .ExtractEnumField {
+            dst: d2, enum_hash: eh2, variant_idx: vi2, field_idx: fi2, src: s2,
+        } && s2 == src {
+            if inst.ownership is .Some || d2 == src { return false }
+            if eh2 != enum_hash || vi2 != variant_idx || fi2 == field_idx { return false }
+            if has_index(info.single_use_dead, src) { return true }
+            if has_index(info.dead_uses, src) { return false }
+            continue
+        }
+        if has_index(info.dead_uses, src) || has_index(info.single_use_dead, src) { return false }
+        if !field_move_own_ok(inst.ownership, src) { return false }
+        let (d0, d1) = op_defs(inst.op)
+        if (d0 is .Some(r0) && r0 == src) || (d1 is .Some(r1) && r1 == src) { return false }
+        let op_ok = match inst.op {
+            .StorePlace { place, .. } => place_is_direct_slot(place)
+            .ExtractEnumField { src: s2, .. } | .ExtractEnumTag { src: s2, .. } =>
+                reg_is_direct_agg(m, f, s2)
+            .ExtractField { base, .. } => reg_is_direct_agg(m, f, base)
+            .Copy { .. } | .Cast { .. } | .Const { .. } | .StrConst { .. }
+            | .Unary { .. } | .Binary { .. } | .DropSlot { .. }
+            | .MakeStruct { .. } | .MakeTuple { .. } | .MakeEnum { .. } => true
+            _ => false
+        }
+        if !op_ok { return false }
+        reads.clear()
+        op_push_reads(inst.op, mut reads)
+        if has_index(reads, src) { return false }
+    }
+    false
+}
+
 /// Whether `reg` is a borrowed `BirTypeNode.Str` defined solely by a `BirOp.StrConst` (or a
 /// `StrSlice` chain of borrowed `Str` registers rooted in one), matching `own_cap0_str_regs`.
 /// Such registers hold immortal `cap == 0` `.rodata` handles whose `RcFlags.borrowed` bit only
