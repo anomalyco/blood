@@ -16,6 +16,10 @@ export const FLAG_HAS_FOCUS_VALUE = 32
 export const FLAG_MODAL = 64
 export const FLAG_UNCHANGED = 128
 export const FLAG_POINTER_CAPTURE = 256
+export const FLAG_SCROLL_CONSUMED = 512
+
+export const RESIZE_SCALE_SHIFT = 8
+export const RESIZE_SCALE_ONE = 65536
 
 export const SURFACE_VISIBLE = 1
 export const SURFACE_OVERLAY = 2

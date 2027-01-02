@@ -1,6 +1,6 @@
 import {
   ABI_VERSION, HEADER_WORDS, HEADER_BYTES, MAX_EDIT_BYTES,
-  FLAG_RING, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, FLAG_POINTER_CAPTURE, SURFACE_VISIBLE, SURFACE_OVERLAY, CTRL_OVERLAY,
+  FLAG_RING, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, FLAG_POINTER_CAPTURE, FLAG_SCROLL_CONSUMED, SURFACE_VISIBLE, SURFACE_OVERLAY, CTRL_OVERLAY,
   HEADER, STRIDE, A11Y, SURFACE, decodeWakeup,
 } from './abi.js'
 import { readRuns } from './render.js'
@@ -409,6 +409,7 @@ export async function openWindow(source, width, height, reduced, opts = {}) {
           unchanged,
           planesReused: canReuse,
           pointerCapture: !quit && !!(flags & FLAG_POINTER_CAPTURE),
+          scrollConsumed: !quit && !!(flags & FLAG_SCROLL_CONSUMED),
           wakeup: decodeWakeup(flags, deadlineNs),
           focus,
           focusRev,
