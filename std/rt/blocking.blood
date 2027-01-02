@@ -150,6 +150,9 @@ priv fn blocking_base_cap_at(page: u64) -> u64 {
 /// exhausted so the pool never oversubscribes the budget (waiters run queued children inline).
 @overflow(wrap)
 pub fn blocking_cap_at(page: u64) -> u64 {
+    if pool_spawn_sealed(page) {
+        return std.rt.atomic_load_at<u64>(page + BLK_TOTAL_OFF, std.sync.Ordering.Acquire)
+    }
     let base: u64 = blocking_base_cap_at(page);
     let budget: u64 = std.rt.atomic_load_at<u64>(page + BLK_BUDGET_OFF, std.sync.Ordering.SeqCst);
     if budget == 0 { return base }
@@ -210,7 +213,7 @@ pub fn blocking_counts() -> (u64, u64, u64) {
 @overflow(trap)
 priv fn blocking_spawn_on(page: u64, created_a: u64) -> bool {
     let arg: u64 = if page != 0 && (page & 3) == 0 && page > POOL_SLOTS { page | POOL_BLOCKING_ARG_TAG } else { BLOCKING_ENTRY_ARG };
-    spawn_worker_raw(arg, created_a)
+    spawn_worker_raw_on(page, arg, created_a) == 0
 }
 
 /// One-word scratch cell whose address [[blocking_spawn_guarded]] hands to the spawn as `created_a`.
@@ -467,6 +470,12 @@ priv fn blocking_finish_spawn_at(page: u64) {
 priv fn blocking_spawn_fail_arm_locked(page: u64) {
     std.rt.atomic_store_at<u64>(page + BLK_SPAWN_ARM_GEN_OFF, pool_ld(page + BLK_SPAWN_ARM_GEN_OFF) + 1, std.sync.Ordering.SeqCst);
     std.rt.atomic_store_at<u64>(page + BLK_SPAWN_FAIL_OFF, 1, std.sync.Ordering.SeqCst);
+    if pool_spawn_sealed(page) {
+        std.rt.atomic_store_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, 0, .SeqCst)
+        std.rt.atomic_store_at<u64>(page + BLK_SPAWN_BACKOFF_OFF, 0, .Release)
+        std.rt.atomic_store_at<u64>(page + BLK_SPAWN_RETRY_NS_OFF, 0, .SeqCst)
+        return
+    }
     let want: u64 = sub_sat_u64(pool_ld(page + BLK_QUEUED_OFF), pool_ld(page + BLK_IDLE_OFF));
     let def: u64 = add_sat_u64(pool_ld(page + BLK_SPAWN_DEFERRED_OFF), 1);
     std.rt.atomic_store_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, if def > want { want } else { def }, std.sync.Ordering.SeqCst);
@@ -486,6 +495,7 @@ priv fn blocking_spawn_fail_arm_locked(page: u64) {
 /// success, or the failure's backoff ([[blocking_spawn_fail_arm_locked]]) elapsed.
 @overflow(wrap)
 priv fn blocking_spawn_retry_ok(page: u64) -> bool {
+    if pool_spawn_sealed(page) { return false }
     if std.rt.atomic_load_at<u64>(page + BLK_SPAWN_FAIL_OFF, std.sync.Ordering.SeqCst) == 0 { return true }
     let r: u64 = std.rt.atomic_load_at<u64>(page + BLK_SPAWN_RETRY_NS_OFF, std.sync.Ordering.SeqCst);
     r == 0 || std.rt.monotonic_ns() >= r
@@ -501,7 +511,8 @@ priv fn blocking_spawn_due(page: u64) -> bool {
 /// configured cap and the shared OS-thread budget has a unit (or a retired thread's) free.
 @overflow(wrap)
 priv fn blocking_spawn_room_ok(page: u64) -> bool {
-    std.rt.atomic_load_at<u64>(page + BLK_TOTAL_OFF, std.sync.Ordering.SeqCst) < blocking_base_cap_at(page)
+    !pool_spawn_sealed(page)
+        && std.rt.atomic_load_at<u64>(page + BLK_TOTAL_OFF, std.sync.Ordering.SeqCst) < blocking_base_cap_at(page)
         && shared_budget_room_on(page) != 0
 }
 
@@ -629,13 +640,19 @@ pub fn blocking_fork(live: u64, code: u64, env: u64, pay: u64) -> std.Result<(),
         let _ = std.rt.atomic_fetch_add_at<u32>(page + BLK_WAKE_OFF, 1, std.sync.Ordering.Release);
         wake_one = true
     } else if total < base_cap {
-        if shared_budget_try_reserve(page) {
+        let sealed = pool_spawn_sealed(page)
+        if !sealed && shared_budget_try_reserve(page) {
             std.rt.atomic_store_at<u64>(page + BLK_TOTAL_OFF, total + 1, std.sync.Ordering.SeqCst);
             need_spawn = true
         } else if total == 0 || blocking_in_job() {
-            // No idle worker is left for it and no unit for a new one: no worker exists, or every
+            // No idle worker is left for it and no new worker can start: no worker exists, or every
             // worker may be this job's own producer (a nested fork) or waiting on it.
             refuse = true
+        } else if sealed {
+            if idle > 0 {
+                let _ = std.rt.atomic_fetch_add_at<u32>(page + BLK_WAKE_OFF, 1, std.sync.Ordering.Release)
+                wake_one = true
+            }
         } else {
             // Busy workers exist and none of them is this producer: queue behind them, and owe the
             // job a worker for when a unit frees (never more than the jobs without a thread).
@@ -923,7 +940,7 @@ priv fn blocking_take_or_exit(san: bool) -> u64 {
         std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
         return fast
     }
-    if pool_ld(page + BLK_IDLE_OFF) >= BLOCKING_MAX_IDLE {
+    if !pool_spawn_sealed(page) && pool_ld(page + BLK_IDLE_OFF) >= BLOCKING_MAX_IDLE {
         blocking_retire_locked(page, ctx);
         std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
         worker_teardown(true);
@@ -948,9 +965,10 @@ priv fn blocking_take_or_exit(san: bool) -> u64 {
             std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
             break got
         }
-        let now: u64 = std.rt.monotonic_ns();
+        let sealed = pool_spawn_sealed(page)
+        let now: u64 = if sealed { 0 } else { std.rt.monotonic_ns() };
         let idle: u64 = pool_ld(page + BLK_IDLE_OFF);
-        if now >= deadline || idle >= BLOCKING_MAX_IDLE {
+        if !sealed && (now >= deadline || idle >= BLOCKING_MAX_IDLE) {
             blocking_retire_locked(page, ctx);
             std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
             worker_teardown(true);
@@ -960,7 +978,11 @@ priv fn blocking_take_or_exit(san: bool) -> u64 {
         if ctx != 0u64 { rt_store_u64(ctx, WCTX_IDLE, 1u64) }
         let seq: u32 = std.rt.atomic_load_at<u32>(page + BLK_WAKE_OFF, std.sync.Ordering.Relaxed);
         std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
-        park_u32_timeout(page + BLK_WAKE_OFF, seq, deadline - now);
+        if sealed {
+            std.rt.park_u32(page + BLK_WAKE_OFF, seq)
+        } else {
+            park_u32_timeout(page + BLK_WAKE_OFF, seq, deadline - now)
+        }
         std.rt.mutex_lock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF);
         pool_st(page + BLK_IDLE_OFF, sub_sat_u64(pool_ld(page + BLK_IDLE_OFF), 1));
         if ctx != 0u64 { rt_store_u64(ctx, WCTX_IDLE, 0u64) }
