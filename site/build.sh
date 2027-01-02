@@ -26,6 +26,7 @@ fi
 mkdir -p target
 export BLOOD_CALLS=off
 
+"$BLOOD_BIN" pkg fetch
 "$BLOOD_BIN" --db "$BLOOD_DB" check --all-errors
 "$BLOOD_BIN" --db "$BLOOD_DB" lint
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
