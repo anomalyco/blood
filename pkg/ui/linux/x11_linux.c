@@ -43,6 +43,7 @@ UI_LINUX_INTERNAL void configure_x11_window_size(LinuxShell *s) {
     uint32_t pw = lpw < 16L ? 16u : (lpw > 65535L ? 65535u : (uint32_t)lpw);
     uint32_t ph = lph < 16L ? 16u : (lph > 65535L ? 65535u : (uint32_t)lph);
     uint32_t vals[2] = { pw, ph };
+    s->x11_disp_valid = false;
     xcb_configure_window(s->xcb, s->xwin, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, vals);
     xcb_flush(s->xcb);
 }
@@ -145,6 +146,7 @@ UI_LINUX_INTERNAL bool x11_set_panel_origin(LinuxShell *s, float x, float y) {
         x11_apply_min_size(s);
     }
     uint32_t values[] = { (uint32_t)(int32_t)px, (uint32_t)(int32_t)py };
+    s->x11_disp_valid = false;
     xcb_void_cookie_t move = xcb_configure_window_checked(s->xcb, s->xwin,
         XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, values);
     xcb_generic_error_t *err = xcb_request_check(s->xcb, move);
@@ -1375,6 +1377,34 @@ static void x11_finish_withdraw(LinuxShell *s) {
     }
 }
 
+// Subscribe to root workarea and RandR changes so fill_x11_display can cache window metrics;
+// any missing extension or failed request leaves caching disabled (fail-open).
+static void x11_init_display_cache(LinuxShell *s) {
+    s->x11_disp_can_cache = false;
+    s->x11_disp_valid = false;
+    s->x11_randr_ev = 0u;
+    if (!s->xcb || s->xroot == XCB_WINDOW_NONE || xcb_connection_has_error(s->xcb)) return;
+    if (s->net_workarea != XCB_ATOM_NONE && s->xroot != s->xroot0) {
+        uint32_t root_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+        xcb_generic_error_t *err = xcb_request_check(
+            s->xcb, xcb_change_window_attributes_checked(
+                s->xcb, s->xroot, XCB_CW_EVENT_MASK, &root_mask));
+        if (err || xcb_connection_has_error(s->xcb)) { free(err); return; }
+    }
+#if UI_LINUX_HAS_XRANDR
+    const xcb_query_extension_reply_t *rr = xcb_get_extension_data(s->xcb, &xcb_randr_id);
+    if (!rr || !rr->present || rr->first_event < 64u || rr->first_event > 126u) return;
+    uint16_t rr_mask = (uint16_t)(XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE
+                                | XCB_RANDR_NOTIFY_MASK_CRTC_CHANGE
+                                | XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE);
+    xcb_generic_error_t *rr_err = xcb_request_check(
+        s->xcb, xcb_randr_select_input_checked(s->xcb, s->xroot, rr_mask));
+    if (rr_err || xcb_connection_has_error(s->xcb)) { free(rr_err); return; }
+    s->x11_randr_ev = rr->first_event;
+#endif
+    s->x11_disp_can_cache = true;
+}
+
 UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     int screen_num = 0;
     s->xcb = xcb_connect(NULL, &screen_num);
@@ -1436,6 +1466,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     s->net_full = intern(s->xcb, "_NET_WM_STATE_FULLSCREEN");
     s->net_above = intern(s->xcb, "_NET_WM_STATE_ABOVE");
     s->net_workarea = intern(s->xcb, "_NET_WORKAREA");
+    x11_init_display_cache(s);
     s->wm_state = intern(s->xcb, "WM_STATE");
     X11ClipState *cs = x11_clip_acquire(s);
     if (cs) {
@@ -1551,6 +1582,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             }
         } else if (type == XCB_CONFIGURE_NOTIFY) {
             const xcb_configure_notify_event_t *cn = (const xcb_configure_notify_event_t *)ev;
+            if (cn->window == s->xwin) s->x11_disp_valid = false;
             if (cn->window == s->xwin && cn->width > 0u && cn->height > 0u) {
                 s->x11_w_px = cn->width;
                 s->x11_h_px = cn->height;
@@ -1677,6 +1709,9 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                        && pn->window == s->xroot0 && pn->atom == XCB_ATOM_RESOURCE_MANAGER
                        && (pn->state == XCB_PROPERTY_NEW_VALUE || pn->state == XCB_PROPERTY_DELETE)) {
                 scale_dirty = true;
+            } else if (!synthetic && s->net_workarea != XCB_ATOM_NONE
+                       && pn->window == s->xroot && pn->atom == s->net_workarea) {
+                s->x11_disp_valid = false;
             } else if (!s->no_key && s->xkb_ctx && s->xkb_rules_names != XCB_ATOM_NONE
                        && pn->window == s->xroot && pn->atom == s->xkb_rules_names
                        && pn->state == XCB_PROPERTY_NEW_VALUE) {
@@ -1704,6 +1739,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         } else if (type == XCB_MAP_NOTIFY) {
             const xcb_map_notify_event_t *mn = (const xcb_map_notify_event_t *)ev;
             if (mn->window == s->xwin) {
+                s->x11_disp_valid = false;
                 exposed = true;
                 if (!synthetic && x11_can_sync_wm_state(s)
                     && (s->x11_mapped || x11_seq_at_least(ev->full_sequence, s->x11_map_seq))) {
@@ -1711,6 +1747,21 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                     x11_sync_net_wm_state(s);
                 }
             }
+        } else if (type == XCB_REPARENT_NOTIFY) {
+            const xcb_reparent_notify_event_t *rn = (const xcb_reparent_notify_event_t *)ev;
+            if (rn->window == s->xwin) s->x11_disp_valid = false;
+        } else if (type == XCB_UNMAP_NOTIFY) {
+            const xcb_unmap_notify_event_t *un = (const xcb_unmap_notify_event_t *)ev;
+            if (un->window == s->xwin) s->x11_disp_valid = false;
+        } else if (type == XCB_GRAVITY_NOTIFY) {
+            const xcb_gravity_notify_event_t *gn = (const xcb_gravity_notify_event_t *)ev;
+            if (gn->window == s->xwin) s->x11_disp_valid = false;
+#if UI_LINUX_HAS_XRANDR
+        } else if (s->x11_randr_ev != 0u
+                   && (type == (uint8_t)(s->x11_randr_ev + XCB_RANDR_SCREEN_CHANGE_NOTIFY)
+                       || type == (uint8_t)(s->x11_randr_ev + XCB_RANDR_NOTIFY))) {
+            s->x11_disp_valid = false;
+#endif
         } else if (s->x11_xkb_ev != 0u && type == s->x11_xkb_ev && !s->no_key) {
             // XKB MapNotify/NewKeyboardNotify carry only the changed range, not the keysym payload
             // at send time: refresh immediately so persistent remaps, layout switches, and delayed
@@ -2013,6 +2064,12 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     s->x11_h_px = 0u;
     s->x11_mapped = false;
     s->x11_acked_full = false;
+    s->x11_disp_can_cache = false;
+    s->x11_disp_valid = false;
+    s->x11_disp_primary = false;
+    s->x11_randr_ev = 0u;
+    memset(s->x11_disp_frame, 0, sizeof(s->x11_disp_frame));
+    memset(s->x11_disp_vis, 0, sizeof(s->x11_disp_vis));
     if (s->kind == UI_SURFACE_XCB) s->cur_kind = UI_CURSOR_DEFAULT;
 }
 
@@ -2029,6 +2086,7 @@ UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, uint64_t host, int timeout) {
 
 UI_LINUX_INTERNAL void x11_set_visible(LinuxShell *s) {
     if (!s || s->dead || !s->xcb || !s->xwin) return;
+    s->x11_disp_valid = false;
     bool managed = !(s->no_key || s->is_overlay);
     if (!ui_shell_core_is_visible(&s->core)) {
         s->x11_mapped = false;
@@ -2103,6 +2161,7 @@ UI_LINUX_INTERNAL void x11_set_title(LinuxShell *s) {
 
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s) {
     if (!s->xcb || s->dead) return 0;
+    s->x11_disp_valid = false;
     // A mapped window leaves its last WM-observed state so a refused request can be retried,
     // matching Wayland; a hidden, withdrawing, or pre-map window flips the desired state.
     // Explicit _NET_WM_STATE_ADD (1) / _NET_WM_STATE_REMOVE (0) avoids inverting on races.
@@ -2184,8 +2243,30 @@ UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind) {
     return 1uLL;
 }
 
+static void x11_write_display_metrics(
+    const LinuxShell *s, const int32_t f[4], const int32_t v[4],
+    bool primary, UiDisplayMetrics *out
+) {
+    float sc = s->scale > 0.0f ? s->scale : 1.0f;
+    memset(out, 0, sizeof(*out));
+    out->frame = (blood_f32x4){
+        (float)f[0] / sc, (float)f[1] / sc, (float)f[2] / sc, (float)f[3] / sc
+    };
+    out->visible = (blood_f32x4){
+        (float)v[0] / sc, (float)v[1] / sc, (float)v[2] / sc, (float)v[3] / sc
+    };
+    out->safe_insets = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
+    out->scale = sc;
+    out->flags = UI_DISPLAY_TOP_LEFT_ORIGIN | (primary ? UI_DISPLAY_IS_PRIMARY : 0u);
+}
+
 UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out) {
     if (!s->xcb || xcb_connection_has_error(s->xcb) || s->xscr_w == 0 || s->xscr_h == 0) return 0u;
+    if (!at_pointer && s->x11_disp_can_cache && s->x11_disp_valid) {
+        x11_write_display_metrics(s, s->x11_disp_frame, s->x11_disp_vis, s->x11_disp_primary, out);
+        return 1u;
+    }
+    bool cache_ok = !at_pointer && s->x11_disp_can_cache;
     int32_t px = 0;
     int32_t py = 0;
     if (at_pointer) {
@@ -2208,8 +2289,8 @@ UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDi
                 px = tr->dst_x;
                 py = tr->dst_y;
                 free(tr);
-            }
-        }
+            } else { cache_ok = false; }
+        } else { cache_ok = false; }
     }
     int32_t fx = 0, fy = 0;
     int32_t fw = (int32_t)s->xscr_w, fh = (int32_t)s->xscr_h;
@@ -2223,13 +2304,15 @@ UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDi
         xcb_randr_get_output_primary_reply_t *pr = xcb_randr_get_output_primary_reply(
             s->xcb, xcb_randr_get_output_primary(s->xcb, s->xroot), NULL);
         if (pr) { prim_out = pr->output; free(pr); }
+        else { cache_ok = false; }
         xcb_randr_crtc_t *crtcs = xcb_randr_get_screen_resources_current_crtcs(sr);
         int nc = xcb_randr_get_screen_resources_current_crtcs_length(sr);
         bool matched = false;
         for (int i = 0; i < nc; i++) {
             xcb_randr_get_crtc_info_reply_t *ci = xcb_randr_get_crtc_info_reply(
                 s->xcb, xcb_randr_get_crtc_info(s->xcb, crtcs[i], sr->config_timestamp), NULL);
-            if (!ci) continue;
+            if (!ci) { cache_ok = false; continue; }
+            if (ci->status != XCB_RANDR_SET_CONFIG_SUCCESS) cache_ok = false;
             if (ci->width > 0 && ci->height > 0 &&
                 px >= ci->x && px < (int32_t)ci->x + (int32_t)ci->width &&
                 py >= ci->y && py < (int32_t)ci->y + (int32_t)ci->height) {
@@ -2250,12 +2333,13 @@ UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDi
             if (matched) break;
         }
         free(sr);
-    }
+    } else { cache_ok = false; }
 #endif
     int32_t vx = fx, vy = fy, vw = fw, vh = fh;
     if (s->net_workarea != XCB_ATOM_NONE) {
         xcb_get_property_reply_t *wr = xcb_get_property_reply(
             s->xcb, xcb_get_property(s->xcb, 0, s->xroot, s->net_workarea, XCB_ATOM_CARDINAL, 0, 4), NULL);
+        if (!wr) cache_ok = false;
         if (wr && xcb_get_property_value_length(wr) >= 16) {
             const uint32_t *wa = (const uint32_t *)xcb_get_property_value(wr);
             int64_t wx0 = (int64_t)wa[0], wy0 = (int64_t)wa[1];
@@ -2272,13 +2356,15 @@ UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDi
         }
         free(wr);
     }
-    float sc = s->scale > 0.0f ? s->scale : 1.0f;
-    memset(out, 0, sizeof(*out));
-    out->frame = (blood_f32x4){ (float)fx / sc, (float)fy / sc, (float)fw / sc, (float)fh / sc };
-    out->visible = (blood_f32x4){ (float)vx / sc, (float)vy / sc, (float)vw / sc, (float)vh / sc };
-    out->safe_insets = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
-    out->scale = sc;
-    out->flags = UI_DISPLAY_TOP_LEFT_ORIGIN | (primary ? UI_DISPLAY_IS_PRIMARY : 0u);
+    int32_t frame_px[4] = { fx, fy, fw, fh };
+    int32_t vis_px[4] = { vx, vy, vw, vh };
+    if (cache_ok && !xcb_connection_has_error(s->xcb)) {
+        memcpy(s->x11_disp_frame, frame_px, sizeof(frame_px));
+        memcpy(s->x11_disp_vis, vis_px, sizeof(vis_px));
+        s->x11_disp_primary = primary;
+        s->x11_disp_valid = true;
+    }
+    x11_write_display_metrics(s, frame_px, vis_px, primary, out);
     return 1u;
 }
 
