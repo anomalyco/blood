@@ -274,14 +274,15 @@ static inline uint64_t ui_clamp_scale_milli(uint64_t scale_milli, bool is_panel)
 #define UI_CAP_DRIFT_LIFT        (1uLL << 19)
 #endif
 
-// Canvas drift lift ABI (DriftLift in ui_host_abi_gen.h; kind constants in
-// pkg/ui/window/drift_lift.blood, flags and limits in pkg/ui/window/host_abi.blood).
+// Canvas drift lift ABI (DriftLift in ui_host_abi_gen.h; kinds and DRIFT_LIFT_MAX in
+// pkg/ui/window/drift_lift.blood; flags in pkg/ui/window/host_abi.blood).
 #define UI_DRIFT_LIFT_SPIN           0u
 #define UI_DRIFT_LIFT_BREATHE        1u
 #define UI_DRIFT_LIFT_ALLOW_DRIVE    (1uLL << 0)
 #define UI_DRIFT_LIFT_NON_DRIFT_LIVE (1uLL << 1)
 #define UI_DRIFT_LIFT_MAX            8u
-#define UI_DRIFT_LIFT_MAX_PX         512u
+
+// Prototype contracts for ui_host_abi_gen.h (64 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
@@ -307,9 +308,14 @@ static inline uint64_t ui_clamp_scale_milli(uint64_t scale_milli, bool is_panel)
 // - blood_ui_set_drift_lifts (UI_CAP_DRIFT_LIFT): stages validated window-space canvas drift lifts
 //   before the next onscreen blood_ui_present_frame; returns 1 when accepted, 0 when unsupported,
 //   closed, off-main where unsupported, or given invalid input. Non-macOS hosts implement a no-op
-//   returning 0. Flags use UI_DRIFT_LIFT_* above.
+//   returning 0. Flags use UI_DRIFT_LIFT_* above. Hosts must also verify shaped glyph/icon ink
+//   overlap (including self-clipped scroll and deferred vertical clip) before skipping a lifted
+//   stroke; planner text bounds are pre-shaping. With DRIFT_LIFT_ALLOW_DRIVE, when active == 0,
+//   drift_total > 0, and not every drifting stroke lifts, the host re-arms the display link until
+//   every drifting stroke lifts.
 // - blood_ui_drift_all_lifted (UI_CAP_DRIFT_LIFT): returns 1 when the latest committed onscreen
 //   present lifted every drifting stroke in the accepted plan, 0 otherwise (including unsupported).
+//   Dropped or uncommitted presents (blood_ui_present_frame returns 0) never change this result.
 // - blood_ui_present_frame: clips is FrameBuffers.clips (StrokeInst.meta[0] / TriInst.meta[0]
 //   index it; the host appends its own text and icon clips after it).
 // - blood_ui_font_metrics: out[0..4] = ascent, descent (positive), leading, cap height in points;
