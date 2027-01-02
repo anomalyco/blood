@@ -260,6 +260,8 @@ static bool            g_close_menu_syncing = false;
 static void sync_close_menu_item(bool tabbed);
 static void sync_close_menu_for_key_window(NSWindow *ignoring);
 static bool            g_app_inited = false;
+static bool            g_menus_built = false;
+static NSString       *g_app_name = nil;
 static int32_t         g_launch_prev_pid = 0;
 static atomic_bool     g_launch_prev_pid_captured = false;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
@@ -3024,7 +3026,6 @@ static void detach_appkit(MacShell *s) {
 // receive standard Cmd+Z/X/C/V/A shortcuts through [NSApp sendEvent:].
 static void build_native_menus(UiAppDelegate *del, NSString *app_name) {
     NSMenu *menubar = [[NSMenu alloc] init];
-    [NSApp setMainMenu:menubar];
 
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
     [menubar addItem:appItem];
@@ -3067,8 +3068,11 @@ static void build_native_menus(UiAppDelegate *del, NSString *app_name) {
     g_close_menu_tabbed = false;
     g_close_menu_desired = false;
     [winItem setSubmenu:winMenu];
+    [NSApp setMainMenu:menubar];
     [NSApp setWindowsMenu:winMenu];
 }
+
+static void ensure_native_menus(void);
 
 // Keeps Window -> Close in sync with the key window's `tabbed` flag: when true, moves it to
 // Close Window (Cmd+Shift+W) so Cmd+W reaches the app as EV_KEY to close a tab. Only writes on
@@ -3158,6 +3162,7 @@ static bool event_matches_edit_char(NSEvent *e, unichar lower, bool has_cmd) {
 // its canonical (mods, ch) chord so remapped equivalents and non-Latin layouts deliver the chord
 // edit_core.blood expects while other Edit items (Emoji & Symbols, Dictation, custom) still run.
 static bool match_blood_edit_key(NSEvent *e, uint32_t *mods_out, int32_t *ch_out) {
+    ensure_native_menus();
     NSMenu *bar = [NSApp mainMenu];
     if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
     if (!g_edit_menu || g_edit_menu.supermenu != bar) return false;
@@ -3203,6 +3208,7 @@ static bool match_blood_edit_key(NSEvent *e, uint32_t *mods_out, int32_t *ch_out
 // When `skip_close_key` is true (a Cmd chord addressed to a non-key tabbed window), skips the
 // Window submenu on W/keyCode 13 without mutating `g_close_menu_item` or closing the key window.
 static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
+    ensure_native_menus();
     NSMenu *bar = [NSApp mainMenu];
     if (!bar || !e || e.type != NSEventTypeKeyDown) return false;
     bool has_cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0;
@@ -3257,6 +3263,25 @@ static NSApplicationActivationPolicy initial_activation_policy(NSDictionary *inf
     return NSApplicationActivationPolicyRegular;
 }
 
+// Builds the main menu bar once on the first poll, wait, or menu key lookup so menu construction
+// stays off the open-to-first-frame path. One-shot so callers clearing NSApp.mainMenu keep it nil.
+static void ensure_native_menus(void) {
+    if (g_menus_built || !g_app_inited || !NSApp || !g_app_delegate) return;
+    if (![NSThread isMainThread]) return;
+    g_menus_built = true;
+    NSString *name = g_app_name ? g_app_name : resolve_app_name([NSBundle mainBundle]);
+    build_native_menus(g_app_delegate, name);
+    // Register any standard window already ordered front on frame 0 before setWindowsMenu:.
+    for (NSWindow *w in NSApp.windows) {
+        if (w.isVisible && !w.isExcludedFromWindowsMenu && ![w isKindOfClass:[NSPanel class]]) {
+            [NSApp addWindowsItem:w title:(w.title ?: @"") filename:NO];
+        }
+    }
+    // build_native_menus resets g_close_menu_{tabbed,desired} = false;
+    // converge if a tabbed window already became key during frame 0's reveal.
+    sync_close_menu_for_key_window(nil);
+}
+
 static void ensure_app_initialized(void) {
     if (g_app_inited) return;
     bool had_app = (NSApp != nil);
@@ -3269,7 +3294,7 @@ static void ensure_app_initialized(void) {
     if (cur != policy) [NSApp setActivationPolicy:policy];
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
-    build_native_menus(g_app_delegate, resolve_app_name(bundle));
+    g_app_name = resolve_app_name(bundle);
     [NSApp finishLaunching];
     // Install after finishLaunching so AppKit does not replace it with its default quit handler.
     [[NSAppleEventManager sharedAppleEventManager]
@@ -3990,6 +4015,7 @@ static uint64_t blood_ui_poll_impl(
 
     @autoreleasepool {
         capture_launch_prev_pid_once();
+        ensure_native_menus();
         NSDate *until = (has_pending || wait_ms == 0uLL)
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
@@ -4418,6 +4444,7 @@ void blood_ui_wait(uint64_t wait_ms) {
     uint64_t capped = wait_ms > 2000uLL ? 2000uLL : wait_ms;
     if ([NSThread isMainThread] && NSApp != nil && !tl_live_poll.in_appkit_send && !any_live_windowed_shell()) {
         @autoreleasepool {
+            ensure_native_menus();
             NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)capped / 1000.0];
             for (uint32_t i = 0u; i < 64u; i++) {
                 NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny
