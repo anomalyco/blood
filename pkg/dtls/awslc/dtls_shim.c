@@ -15,7 +15,19 @@
  * - Upstream AWS-LC is maintained separately; this shim is unaudited and makes no FIPS claim.
  */
 
-#ifndef _WIN32
+#ifdef _WIN32
+/* Keep <winsock2.h> -> <windows.h> from pulling in <wincrypt.h>, whose
+ * X509_NAME / PKCS7_SIGNER_INFO macros collide with AWS-LC headers. */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOCRYPT
+#define NOCRYPT
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#else
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -30,6 +42,13 @@
 
 #ifdef _WIN32
 #include <winsock2.h>
+#undef X509_NAME
+#undef X509_EXTENSIONS
+#undef X509_CERT_PAIR
+#undef PKCS7_ISSUER_AND_SERIAL
+#undef PKCS7_SIGNER_INFO
+#undef OCSP_REQUEST
+#undef OCSP_RESPONSE
 #else
 #include <sys/time.h>
 #endif
@@ -59,7 +78,7 @@
 #error "pkg/dtls/awslc requires AWS-LC built with thread support"
 #endif
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
 #define BLOOD_DTLS_THREAD_LOCAL __declspec(thread)
 #else
 #define BLOOD_DTLS_THREAD_LOCAL _Thread_local
