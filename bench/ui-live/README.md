@@ -95,6 +95,7 @@ Flags (also accepted as `--flag=value`; pass `--help` for full usage):
 | `table_virt` | 10k-row, 6-column virtualized table scrolling via `shift_list`. |
 | `table_naive` | 10k-row, 6-column unvirtualized `v.scroll` table via `set_host_scroll`. |
 | `stream_16` | 3-pane chat appending one word every 16 ms. |
+| `stream_16_prose` | Same layout as `stream_16`, appending prose chunks (punctuation, Unicode, URLs, spaces, and paragraph breaks) every 16 ms. |
 | `stream_16_cached` | Same as `stream_16` with `col_rev` on rails and static messages. |
 | `stream_16_surface` | `stream_16` plus a 160 pt `View.surface_styled` slot (slot 1). |
 | `stream_50` | 3-pane chat appending one word every 50 ms. |
@@ -111,7 +112,7 @@ Notes on mode behavior:
 - Scrolling modes clamp to `[0, max_scroll_y]` and reverse at either bound (or
   stay at `0` when all rows fit inside the viewport, which fails closed with
   0 frames).
-- `stream_*` appends words into a single growing text node without scrolling, so
+- `stream_*` appends text into a single growing text node without scrolling, so
   per-frame cost grows over a run; compare runs with matching `--frames` or
   `--duration-ms`.
 - `tabs_cached` wraps each tab in `col_rev`; `MemoBook` retains a bounded LRU of
