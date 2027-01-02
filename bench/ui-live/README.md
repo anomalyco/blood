@@ -3,10 +3,12 @@
 Opt-in 1280x800 live and headless UI workload suite and interleaved ABBA runner
 over `pkg/ui`. Live backing scale and refresh rate depend on the host display.
 
-`bench/ui-live` is pure Blood with no own `ffi:` block (it depends on `ui` with
-`allow_ffi: true` so live runs can open a real `ui.Window` via
-`ui.WindowHost`). It is kept separate from `bench/ui`, which runs only headless
-workloads with no `WindowHost` calls.
+`bench/ui-live` is pure Blood apart from a lazy macOS-only GPU power helper
+(`gpu_power_mac.c`, resolved with `dlopen`/`dlsym` and linked only under
+`ffi.macos`; no native sources compile on Linux, Windows, or Wasm). It depends
+on `ui` with `allow_ffi: true` so live runs can open a real `ui.Window` via
+`ui.WindowHost`. It is kept separate from `bench/ui`, which runs only headless
+workloads with no `WindowHost` or native calls.
 
 ## Check, test, and build
 
@@ -61,7 +63,23 @@ Flags (also accepted as `--flag=value`; pass `--help` for full usage):
 
 - `--mode <MODE>` (default `launch`): canonical mode name from the table below.
 - `--headless`: run with `ui.Window.headless` and `ui.OutlineText`. Cannot be
-  combined with `--shot` or `--duration-ms` (exits `2`).
+  combined with `--shot`, `--duration-ms`, `--offscreen`, or `--gpu-power` (exits
+  `2`).
+- `--offscreen`: open `ui.SurfaceMode.Headless {}` (offscreen GPU renderer)
+  instead of a standard window. Works with `--duration-ms`, `--frames`, and
+  `--gpu-power`; poll timeouts synthesize ~60 Hz ticks so spinner, scroll, and
+  stream modes advance without a WindowServer display link. Cannot be combined
+  with `--headless` (exits `2`).
+- `--gpu-power`: sample macOS GPU energy through IOReport during the timed
+  phase. Reports `gpu_power_status` (`ok` / `unavailable`), `gpu_energy_nj`,
+  `gpu_mw`, and `gpu_delta_mw` (signed delta above an idle baseline); missing
+  IOReport or `GPU Energy` reports `unavailable` with `null` values, never a
+  fabricated `0.0 mW`. macOS-only helper; other hosts cleanly report
+  `unavailable`.
+- `--gpu-idle-mw <MW>`: optional idle baseline in mW for `gpu_delta_mw`
+  (requires `--gpu-power`; exits `2` otherwise or for negative/non-finite
+  values). When omitted, an `idle` run uses its own measured mW as baseline
+  (`gpu_delta_mw` = `0.0`) and other modes report `null`.
 - `--tabs <2|4>` (default `4`): tab count for `tabs_plain` and `tabs_cached`.
 - `--frames <N>` (`1..=1000000`): timed frame count. `launch` defaults to `1`
   (live and headless) and accepts at most `1`; other `--headless` modes default
@@ -140,6 +158,9 @@ non-`idle` modes. Each metric is paired by `slot.round` and summarized with
 
 Non-`idle` modes report `frame_p50_ns`, `frame_p95_ns`, `instr_per_frame` (when
 every slot reports hardware instructions), `peak_rss_bytes`, and `warm_allocs`.
+When every child summary carries `gpu_energy_nj` (forward `--gpu-power` after
+`--`), the report also includes a `gpu_energy_nj` metric in `nj`. Forward
+`--gpu-idle-mw` the same way to compute each child's `gpu_delta_mw`.
 `idle` allows 0 frames and reports `wall_ns`, total `instructions` (when
 present), `peak_rss_bytes`, and `warm_allocs` instead of per-frame metrics.
 `abba` rejects `--frames` for live `idle` (exit `2`) so a candidate that paints
@@ -173,8 +194,21 @@ and `frame_p95_ns` (computed via `std.perf.BenchStats.from_batches`).
 | `peak_rss_bytes` | u64 | `std.perf.peak_rss_bytes()` (`0` if unavailable). |
 | `rss_bytes` | u64 | `std.perf.rss_bytes()` (`0` if unavailable). |
 | `warm_allocs` | u64 | `std.perf.heap_allocs()` delta across the timed phase. |
+| `gpu_power_status` | string | `off` (flag not requested), `ok`, or `unavailable`. |
+| `gpu_energy_nj` | u64 or null | Timed-phase IOReport `GPU Energy` delta in nJ. |
+| `gpu_mw` | f64 or null | `gpu_energy_nj` over `wall_ns` in mW. |
+| `gpu_delta_mw` | f64 or null | Signed delta above `--gpu-idle-mw` (idle self-baseline is `0.0`); null without a baseline or when unavailable. |
 
-`phys_footprint_bytes`, `energy_nj`, and self `user_time` / `system_time` are
-omitted because `std.perf` does not expose a self `RUSAGE_INFO_V6` snapshot yet.
+The GPU probe settles (drains `ui.WindowHost.gpu_fence` and sleeps briefly)
+before its opening sample, and drains the fence with a bounded wait before its
+closing sample; windowed drains poll `sh.poll` to keep the main thread
+responsive. Only non-idle presentations with `sh.present(...) > 0` count as
+frames, so failed presents fail closed as zero/short-frame runs.
+`GPU Energy` from IOReport is system-wide GPU energy, not per-process: run on a
+quiet host and use idle baselines/ABBA comparisons; on a locked display
+WindowServer scanout is inactive.
+
+`phys_footprint_bytes` and self `user_time` / `system_time` are omitted because
+`std.perf` does not expose a self `RUSAGE_INFO_V6` snapshot yet.
 `Window.present` returns GPU microseconds, which `ui-live` currently discards;
 GPU frame-time and startup-trace fields are not yet recorded.
