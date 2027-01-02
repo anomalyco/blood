@@ -164,6 +164,7 @@ priv struct ReactorHub {
     priv core: Option<ClientReactorCore>,
     priv waker: Option<std.sys.Waker>,
     priv roots: Option<std.sync.Shared<tls.TrustStore>>,
+    priv roots_flight: Option<RootsFlight>,
     priv init_done: std.sync.Shared<std.sync.WaitFlag>,
     priv shutdown_done: std.sync.Shared<std.sync.WaitFlag>,
     priv waiters: Vec<WaitSlot>,
@@ -273,6 +274,18 @@ priv enum EnsureState {
     NeedOpen { old_flag: std.sync.Shared<std.sync.WaitFlag> },
 }
 
+priv struct RootsFlight {
+    priv flag: std.sync.Shared<std.sync.WaitFlag>,
+    priv err: std.sync.Shared<std.sync.Mutex<Option<http.RequestError>>>,
+}
+
+priv enum RootsState {
+    Ready { roots: std.sync.Shared<tls.TrustStore> },
+    Cancelled,
+    Wait { flight: RootsFlight },
+    NeedLoad { err: std.sync.Shared<std.sync.Mutex<Option<http.RequestError>>> },
+}
+
 priv struct ExtraCore {
     priv core: Option<ClientReactorCore>,
     priv waker: Option<std.sys.Waker>,
@@ -308,6 +321,7 @@ priv fn reactor_hub_new() -> std.sync.Mutex<ReactorHub> {
         core: Option.None,
         waker: Option.None,
         roots: Option.None,
+        roots_flight: Option.None,
         init_done: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
         shutdown_done: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
         waiters: Vec.new_linear<WaitSlot>(),
@@ -588,6 +602,38 @@ priv fn reactor_rotate_init_flag(mut h: ReactorHub) -> std.sync.Shared<std.sync.
         mut h.init_done,
         std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
     )
+}
+
+priv fn reactor_release_roots_flight(move rf: RootsFlight) {
+    let RootsFlight { flag, err } = move rf
+    std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+    std.sync.Shared.release_mutex<Option<http.RequestError>>(move err)
+}
+
+priv fn reactor_notify_roots_flight(move rf: RootsFlight) {
+    let RootsFlight { flag, err } = move rf
+    reactor_notify_flag(move flag)
+    std.sync.Shared.release_mutex<Option<http.RequestError>>(move err)
+}
+
+/// Replaces an active `h.roots_flight` wait flag with a fresh unset flag under the hub mutex (while
+/// preserving the flight's error slot) and returns the previous flag so `cancel_all` wakes
+/// old-epoch followers outside the lock without leaving a sticky-set flag for new-epoch callers.
+priv fn reactor_rotate_roots_flag(mut h: ReactorHub) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    let cur: Option<RootsFlight> = std.mem.replace<Option<RootsFlight>>(mut h.roots_flight, Option.None)
+    match move cur {
+        .Some(RootsFlight { flag, err }) => {
+            let fresh = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            // `h.roots_flight` was just replaced with `.None` above, so `prev` is always `.None`.
+            let prev: Option<RootsFlight> = std.mem.replace<Option<RootsFlight>>(
+                mut h.roots_flight,
+                Option.Some(RootsFlight { flag: move fresh, err: move err }),
+            )
+            if move prev is .Some(p) { reactor_release_roots_flight(move p) }
+            Option.Some(move flag)
+        },
+        .None => Option.None,
+    }
 }
 
 priv fn reactor_hub_cancelled_now(hub: std.sync.Mutex<ReactorHub>, epoch0: u64) -> bool {
@@ -1791,9 +1837,19 @@ priv fn reactor_hub_close(hub: std.sync.Mutex<ReactorHub>) needs { std.sys.Net, 
 priv fn reactor_hub_close_tls(hub: std.sync.Mutex<ReactorHub>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     loop {
         let wakes: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear<std.sync.Shared<std.sync.WaitFlag>>()
+        let drop_roots_errs: Vec<std.sync.Shared<std.sync.Mutex<Option<http.RequestError>>>> =
+            Vec.new_linear<std.sync.Shared<std.sync.Mutex<Option<http.RequestError>>>>()
         let action: CloseAction = std.sync.Mutex.with<ReactorHub, CloseAction>(hub, |mut h: ReactorHub| -> CloseAction {
             let newly_closed: bool = !h.closed
             h.closed = true
+            if newly_closed {
+                let rf_opt: Option<RootsFlight> =
+                    std.mem.replace<Option<RootsFlight>>(mut h.roots_flight, Option.None)
+                if move rf_opt is .Some(RootsFlight { flag, err }) {
+                    wakes.push_linear(move flag)
+                    drop_roots_errs.push_linear(move err)
+                }
+            }
             if h.initializing {
                 if newly_closed {
                     wakes.push_linear(reactor_rotate_init_flag(mut h))
@@ -1839,6 +1895,12 @@ priv fn reactor_hub_close_tls(hub: std.sync.Mutex<ReactorHub>) needs { std.sys.N
             let sd: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.share<std.sync.WaitFlag>(h.shutdown_done)
             CloseAction.ShutdownNow { core: move core_opt, waker: move waker_opt, done: move sd }
         })
+        Vec.drain_with<std.sync.Shared<std.sync.Mutex<Option<http.RequestError>>>>(
+            move drop_roots_errs,
+            |move e: std.sync.Shared<std.sync.Mutex<Option<http.RequestError>>>| {
+                std.sync.Shared.release_mutex<Option<http.RequestError>>(move e)
+            },
+        )
         match move action {
             CloseAction.DoneNow => {
                 reactor_notify_wakes(move wakes)
@@ -1864,7 +1926,7 @@ priv fn reactor_hub_close_tls(hub: std.sync.Mutex<ReactorHub>) needs { std.sys.N
 
 priv fn reactor_hub_drop(move h: ReactorHub) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let ReactorHub {
-        issuer, core, waker, roots, init_done, shutdown_done, waiters, upload_cmds, open_cmds,
+        issuer, core, waker, roots, roots_flight, init_done, shutdown_done, waiters, upload_cmds, open_cmds,
         ready, ..
     } = move h
     reactor_wipe_upload_cmds(move upload_cmds)
@@ -1877,6 +1939,9 @@ priv fn reactor_hub_drop(move h: ReactorHub) needs { std.sys.Net, std.sys.Poll, 
     }
     if move roots is .Some(r) {
         std.sync.Shared.release<tls.TrustStore>(move r)
+    }
+    if move roots_flight is .Some(rf) {
+        reactor_release_roots_flight(move rf)
     }
     Vec.drain_with<OpenCmd>(move open_cmds, |move cmd: OpenCmd| {
         let OpenCmd { wid: _, prep, epoch: _ } = move cmd
@@ -2251,44 +2316,230 @@ priv fn reactor_wait_for_tls(
 // Caller-side TLS trust-store loading, request preparation, and budget math
 // ---------------------------------------------------------------------------
 
+/// Checks caller-local cancellation, remaining `connect_dl`/`total_dl`, and `hub_cancelled` in the
+/// same precedence order as [[reactor_ensure_open_tls]], [[reactor_wait_flag_bounded]], and
+/// [[reactor_prepare_err]].
+priv fn reactor_roots_caller_err(
+    method: http.Method,
+    url: str,
+    orig_timeout: http.ClientTimeout,
+    connect_dl: Option<u64>,
+    total_dl: Option<u64>,
+    tok: std.tasks.CancelToken,
+    hub_cancelled: bool,
+) -> Option<http.ClientError> needs { std.sys.Clock, std.tasks.Tasks } {
+    if reactor_is_cancelled(tok) {
+        return Option.Some(reactor_cancelled_err(method, url))
+    }
+    if connect_dl is .Some(_) || total_dl is .Some(_) {
+        let exp: Option<http.ClientError> = try {
+            let _ = reactor_remaining_timeout(method, url, std.sys.Clock.now(), connect_dl, total_dl, orig_timeout)?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        if exp is .Some(err) { return Option.Some(err) }
+    }
+    if hub_cancelled {
+        return Option.Some(reactor_cancelled_err(method, url))
+    }
+    Option.None
+}
+
+/// Computes the next transition for [[reactor_load_roots]] under the hub mutex.
+priv fn reactor_load_roots_step(mut h: ReactorHub, epoch0: u64) -> RootsState {
+    if h.closed || h.cancel_all_epoch != epoch0 {
+        return RootsState.Cancelled
+    }
+    if h.roots is .Some(r) {
+        return RootsState.Ready { roots: std.sync.Shared.share<tls.TrustStore>(r) }
+    }
+    if h.roots_flight is .Some(rf) {
+        return RootsState.Wait {
+            flight: RootsFlight {
+                flag: std.sync.Shared.share<std.sync.WaitFlag>(rf.flag),
+                err: std.sync.Shared.share<std.sync.Mutex<Option<http.RequestError>>>(rf.err),
+            },
+        }
+    }
+    let flag = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let err = std.sync.Shared.new_mutex<Option<http.RequestError>>(Option.None)
+    let leader_err = std.sync.Shared.share<std.sync.Mutex<Option<http.RequestError>>>(err)
+    // `h.roots_flight` is `.None` above; `std.mem.replace` satisfies linear-field overwrite rules.
+    let prev = std.mem.replace<Option<RootsFlight>>(
+        mut h.roots_flight,
+        Option.Some(RootsFlight { flag: move flag, err: move err }),
+    )
+    if move prev is .Some(p) { reactor_release_roots_flight(move p) }
+    RootsState.NeedLoad { err: move leader_err }
+}
+
+/// Resolves a follower's joined `flight` after [[reactor_wait_flag_bounded]] returns, enforcing
+/// cancellation and deadline precedence before reading the flight's own URL-free failure slot.
+/// Returns `Option.None` when the flight succeeded and the caller should re-probe `h.roots`.
+priv fn reactor_roots_await_flight(
+    hub: std.sync.Mutex<ReactorHub>,
+    move flight: RootsFlight,
+    method: http.Method,
+    url: str,
+    orig_timeout: http.ClientTimeout,
+    connect_dl: Option<u64>,
+    total_dl: Option<u64>,
+    tok: std.tasks.CancelToken,
+    epoch0: u64,
+) -> Option<http.ClientError> needs { std.sys.Clock, std.tasks.Tasks } {
+    let RootsFlight { flag, err } = move flight
+    let wait_err = reactor_wait_flag_bounded(
+        hub, move flag, epoch0, method, url, orig_timeout, connect_dl, total_dl, tok,
+    )
+    if move wait_err is .Some(we) {
+        std.sync.Shared.release_mutex<Option<http.RequestError>>(move err)
+        return Option.Some(we)
+    }
+    // `flag` is now set (by leader completion, `cancel_all`, or `close`). Re-check `tok`,
+    // deadlines, and hub state before inspecting this flight's error slot (outside `hub` mutex).
+    let hub_cancelled = reactor_hub_cancelled_now(hub, epoch0)
+    let post_err = reactor_roots_caller_err(
+        method, url, orig_timeout, connect_dl, total_dl, tok, hub_cancelled,
+    )
+    let flight_kind: Option<http.RequestError> = if post_err is .None {
+        std.sync.Shared.with_mutex<Option<http.RequestError>, Option<http.RequestError>>(
+            err,
+            |mut slot: Option<http.RequestError>| -> Option<http.RequestError> { slot.clone() },
+        )
+    } else {
+        Option.None
+    }
+    std.sync.Shared.release_mutex<Option<http.RequestError>>(move err)
+    if move post_err is .Some(pe) { return Option.Some(pe) }
+    if move flight_kind is .Some(kind) {
+        return Option.Some(http.ClientError.Request { method, url: url.clone(), kind })
+    }
+    Option.None
+}
+
+/// Returns the hub's cached system `tls.TrustStore`, coalescing concurrent cold misses behind a
+/// single `tls.TrustStore.system()` call run outside the mutex.
+///
+/// Followers park via [[reactor_wait_flag_bounded]] and re-check cancellation and deadlines after
+/// wakeup (and on entry, before electing a loader). Each in-flight attempt owns its own URL-free
+/// error slot in [[RootsFlight]], so followers of a failed attempt observe that exact attempt's
+/// `RequestError` under their own `method` and `url` without a serialized retry storm or retaining
+/// errors on the hub, while callers arriving later start a fresh attempt. A successful load is
+/// cached whenever `!h.closed` (even if `cancel_all`, the leader's `tok`, or the leader's deadline
+/// fired mid-load) and wakes followers before the leader reports its own cancellation or timeout.
+/// Like [[reactor_ensure_open_tls]], cleanup covers normal return and typed `fails`, not traps.
 priv fn reactor_load_roots(
     hub: std.sync.Mutex<ReactorHub>,
     method: http.Method,
     url: str,
-) -> std.sync.Shared<tls.TrustStore> needs { std.sys.TlsRoots } fails { http.ClientError } {
-    let cached: Option<std.sync.Shared<tls.TrustStore>> =
-        std.sync.Mutex.with<ReactorHub, Option<std.sync.Shared<tls.TrustStore>>>(hub, |mut h: ReactorHub| -> Option<std.sync.Shared<tls.TrustStore>> {
-            match h.roots {
-                .Some(r) => Option.Some(std.sync.Shared.share<tls.TrustStore>(r)),
-                .None => Option.None,
-            }
-        })
-    if move cached is .Some(shared) { return shared }
-    let loaded: tls.TrustStore = try {
-        tls.TrustStore.system()?
+    orig_timeout: http.ClientTimeout,
+    connect_dl: Option<u64>,
+    total_dl: Option<u64>,
+    tok: std.tasks.CancelToken,
+    epoch0: u64,
+) -> std.sync.Shared<tls.TrustStore>
+    needs { std.sys.Clock, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { http.ClientError } {
+    let my_err: std.sync.Shared<std.sync.Mutex<Option<http.RequestError>>> = loop {
+        if reactor_roots_caller_err(method, url, orig_timeout, connect_dl, total_dl, tok, false) is .Some(err) {
+            fail err
+        }
+        let st: RootsState = std.sync.Mutex.with<ReactorHub, RootsState>(
+            hub,
+            |mut h: ReactorHub| -> RootsState { reactor_load_roots_step(mut h, epoch0) },
+        )
+        match move st {
+            RootsState.Ready { roots } => return roots,
+            RootsState.Cancelled => fail reactor_cancelled_err(method, url),
+            RootsState.Wait { flight } => {
+                if reactor_roots_await_flight(
+                    hub, move flight, method, url, orig_timeout, connect_dl, total_dl, tok, epoch0,
+                ) is .Some(err) {
+                    fail err
+                }
+            },
+            RootsState.NeedLoad { err } => break move err,
+        }
+    }
+    // Load the system trust store strictly outside the mutex as the sole in-flight loader.
+    // `h.closed` is monotonic, so even if `reactor_hub_close_tls` detached `h.roots_flight` to wake
+    // followers without waiting for `system_roots()`, no second loader can start.
+    let loaded_res: Result<tls.TrustStore, tls.Error> = try {
+        Result<tls.TrustStore, tls.Error>.Ok(tls.TrustStore.system()?)
     } catch {
-        err => fail map_fetch_error_for(method, url, FetchError.Tls { err }),
+        err => Result<tls.TrustStore, tls.Error>.Err(err),
     }
-    let fresh = std.sync.Shared.new<tls.TrustStore>(move loaded)
-    let returned = std.sync.Shared.share<tls.TrustStore>(fresh)
-    let pending: Option<std.sync.Shared<tls.TrustStore>> = Option.Some(fresh)
-    let unused: Option<std.sync.Shared<tls.TrustStore>> =
-        std.sync.Mutex.with<ReactorHub, Option<std.sync.Shared<tls.TrustStore>>>(hub, |mut h: ReactorHub| -> Option<std.sync.Shared<tls.TrustStore>> {
-            if !h.closed && h.roots is .None {
-                let take: Option<std.sync.Shared<tls.TrustStore>> =
-                    std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(mut pending, Option.None)
-                std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(mut h.roots, move take)
-            } else {
-                Option.None
+    match move loaded_res {
+        .Ok(loaded) => {
+            let fresh = std.sync.Shared.new<tls.TrustStore>(move loaded)
+            let returned = std.sync.Shared.share<tls.TrustStore>(fresh)
+            let pending: Option<std.sync.Shared<tls.TrustStore>> = Option.Some(move fresh)
+            let (cancelled, done_opt, unused): (
+                bool,
+                Option<RootsFlight>,
+                Option<std.sync.Shared<tls.TrustStore>>,
+            ) = std.sync.Mutex.with<
+                ReactorHub,
+                (bool, Option<RootsFlight>, Option<std.sync.Shared<tls.TrustStore>>),
+            >(hub, |mut h: ReactorHub| -> (bool, Option<RootsFlight>, Option<std.sync.Shared<tls.TrustStore>>) {
+                let done = std.mem.replace<Option<RootsFlight>>(mut h.roots_flight, Option.None)
+                let old: Option<std.sync.Shared<tls.TrustStore>> = if !h.closed && h.roots is .None {
+                    let take: Option<std.sync.Shared<tls.TrustStore>> =
+                        std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(mut pending, Option.None)
+                    std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(mut h.roots, move take)
+                } else {
+                    Option.None
+                }
+                (h.closed || h.cancel_all_epoch != epoch0, move done, move old)
+            })
+            if move done_opt is .Some(df) {
+                reactor_notify_roots_flight(move df)
             }
-        })
-    if move pending is .Some(extra0) {
-        std.sync.Shared.release<tls.TrustStore>(move extra0)
+            std.sync.Shared.release_mutex<Option<http.RequestError>>(move my_err)
+            if move pending is .Some(extra0) {
+                std.sync.Shared.release<tls.TrustStore>(move extra0)
+            }
+            if move unused is .Some(extra) {
+                std.sync.Shared.release<tls.TrustStore>(move extra)
+            }
+            if reactor_roots_caller_err(method, url, orig_timeout, connect_dl, total_dl, tok, cancelled) is .Some(ce) {
+                std.sync.Shared.release<tls.TrustStore>(move returned)
+                fail ce
+            }
+            returned
+        },
+        .Err(err) => {
+            let mapped: http.ClientError = map_fetch_error_for(method, url, FetchError.Tls { err })
+            // Publish this flight's URL-free error strictly before detaching `h.roots_flight` and
+            // notifying `flag`, and outside `hub` mutex so `hub` and `my_err` never nest.
+            std.sync.Shared.with_mutex<Option<http.RequestError>, ()>(
+                my_err,
+                |mut slot: Option<http.RequestError>| {
+                    if mapped is http.ClientError.Request { kind, .. } {
+                        slot = Option.Some(kind.clone())
+                    }
+                },
+            )
+            let (cancelled, done_opt): (bool, Option<RootsFlight>) =
+                std.sync.Mutex.with<ReactorHub, (bool, Option<RootsFlight>)>(
+                    hub,
+                    |mut h: ReactorHub| -> (bool, Option<RootsFlight>) {
+                        let done = std.mem.replace<Option<RootsFlight>>(mut h.roots_flight, Option.None)
+                        (h.closed || h.cancel_all_epoch != epoch0, move done)
+                    },
+                )
+            if move done_opt is .Some(df) {
+                reactor_notify_roots_flight(move df)
+            }
+            std.sync.Shared.release_mutex<Option<http.RequestError>>(move my_err)
+            if reactor_roots_caller_err(method, url, orig_timeout, connect_dl, total_dl, tok, cancelled) is .Some(ce) {
+                http.internal.client_error_zeroize(move mapped)
+                fail ce
+            }
+            fail mapped
+        },
     }
-    if move unused is .Some(extra) {
-        std.sync.Shared.release<tls.TrustStore>(move extra)
-    }
-    returned
 }
 
 priv fn reactor_clone_body(b: http.ClientBody) -> http.ClientBody {
@@ -2390,6 +2641,7 @@ priv fn reactor_prepare_attempt(
     total_dl: Option<u64>,
     tok: std.tasks.CancelToken,
     force_fresh: bool,
+    epoch0: u64,
     upload: UploadMode = UploadMode.Buffered,
 ) -> PreparedOpen needs { std.sys.Clock, std.sys.TlsRoots, HostLookup, std.tasks.Tasks, tls.Tls } fails { http.ClientError } {
     let method: http.Method = req.method
@@ -2422,10 +2674,13 @@ priv fn reactor_prepare_attempt(
     let roots_opt: Option<std.sync.Shared<tls.TrustStore>> = if parsed.scheme is http.Scheme.Https && !use_platform_roots {
         reactor_check_cancel(method, url, tok)?
         let loaded = try {
-            reactor_load_roots(hub, method, url)?
+            reactor_load_roots(hub, method, url, req.timeout, connect_dl, total_dl, tok, epoch0)?
         } catch {
             err => {
-                reactor_check_cancel(method, url, tok)?
+                if reactor_is_cancelled(tok) {
+                    http.internal.client_error_zeroize(move err)
+                    fail reactor_cancelled_err(method, url)
+                }
                 fail err
             },
         }
@@ -2673,7 +2928,7 @@ priv fn reactor_open_once(
         return .Err((reactor_cancelled_err(method, req.url), false))
     }
     let prep: PreparedOpen = try {
-        reactor_prepare_attempt(hub, cfg, req, connect_dl, total_dl, tok, force_fresh)?
+        reactor_prepare_attempt(hub, cfg, req, connect_dl, total_dl, tok, force_fresh, epoch0)?
     } catch {
         err => return .Err((reactor_prepare_err(hub, epoch0, req, tok, move err), false)),
     }
@@ -3072,7 +3327,7 @@ priv fn reactor_open_upload_once(
         return .Err((reactor_cancelled_err(method, req.url), false))
     }
     let prep: PreparedOpen = try {
-        reactor_prepare_attempt(hub, cfg, req, connect_dl, total_dl, tok, force_fresh, upload)?
+        reactor_prepare_attempt(hub, cfg, req, connect_dl, total_dl, tok, force_fresh, epoch0, upload)?
     } catch {
         err => return .Err((reactor_prepare_err(hub, epoch0, req, tok, move err), false)),
     }
@@ -3350,30 +3605,43 @@ priv fn reactor_ctrl_cmd_tls(
     hub: std.sync.Mutex<ReactorHub>,
     is_cancel_all: bool,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks, tls.Tls } {
-    let (wid_opt, init_wake): (Option<WaitId>, Option<std.sync.Shared<std.sync.WaitFlag>>) =
-        std.sync.Mutex.with<ReactorHub, (Option<WaitId>, Option<std.sync.Shared<std.sync.WaitFlag>>)>(hub, |mut h: ReactorHub| -> (Option<WaitId>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
-            if h.closed { return (Option.None, Option.None) }
-            let iw: Option<std.sync.Shared<std.sync.WaitFlag>> = if is_cancel_all {
-                h.cancel_all_epoch += 1u64
-                ready_bodies_cancel_all(mut h.ready, std.sys.Clock.now())
-                if h.initializing {
-                    Option.Some(reactor_rotate_init_flag(mut h))
-                } else {
-                    Option.None
-                }
+    let (wid_opt, init_wake, roots_wake): (
+        Option<WaitId>,
+        Option<std.sync.Shared<std.sync.WaitFlag>>,
+        Option<std.sync.Shared<std.sync.WaitFlag>>,
+    ) = std.sync.Mutex.with<
+        ReactorHub,
+        (Option<WaitId>, Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>),
+    >(hub, |mut h: ReactorHub| -> (Option<WaitId>, Option<std.sync.Shared<std.sync.WaitFlag>>, Option<std.sync.Shared<std.sync.WaitFlag>>) {
+        if h.closed { return (Option.None, Option.None, Option.None) }
+        let (iw, rw): (
+            Option<std.sync.Shared<std.sync.WaitFlag>>,
+            Option<std.sync.Shared<std.sync.WaitFlag>>,
+        ) = if is_cancel_all {
+            h.cancel_all_epoch += 1u64
+            ready_bodies_cancel_all(mut h.ready, std.sys.Clock.now())
+            let init_f: Option<std.sync.Shared<std.sync.WaitFlag>> = if h.initializing {
+                Option.Some(reactor_rotate_init_flag(mut h))
             } else {
                 Option.None
             }
-            if !h.has_leader && h.core is .None { return (Option.None, move iw) }
-            let wid: WaitId = reactor_alloc_waiter(mut h, WaitKind.Ctrl, http.Method.Get, "")
-            if is_cancel_all {
-                h.hi_cmds.push(HiCmd.CancelAll { wid })
-            } else {
-                h.hi_cmds.push(HiCmd.CloseIdle { wid })
-            }
-            (Option.Some(wid), move iw)
-        })
+            (move init_f, reactor_rotate_roots_flag(mut h))
+        } else {
+            (Option.None, Option.None)
+        }
+        if !h.has_leader && h.core is .None { return (Option.None, move iw, move rw) }
+        let wid: WaitId = reactor_alloc_waiter(mut h, WaitKind.Ctrl, http.Method.Get, "")
+        if is_cancel_all {
+            h.hi_cmds.push(HiCmd.CancelAll { wid })
+        } else {
+            h.hi_cmds.push(HiCmd.CloseIdle { wid })
+        }
+        (Option.Some(wid), move iw, move rw)
+    })
     if move init_wake is .Some(f) {
+        reactor_notify_flag(move f)
+    }
+    if move roots_wake is .Some(f) {
         reactor_notify_flag(move f)
     }
     let .Some(wid) = wid_opt else {
@@ -4209,7 +4477,7 @@ priv fn batch_start(
     let total_dl: Option<u64> = run.items[i].total_dl
     let epoch0: u64 = run.epoch0
     let prep: PreparedOpen = try {
-        reactor_prepare_attempt(hub, cfg, reqs[i], connect_dl, total_dl, tok, force_fresh)?
+        reactor_prepare_attempt(hub, cfg, reqs[i], connect_dl, total_dl, tok, force_fresh, epoch0)?
     } catch {
         err => {
             run.settle_err(i, reactor_prepare_err(hub, epoch0, reqs[i], tok, move err))

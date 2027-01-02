@@ -3195,10 +3195,11 @@ test "Client.Reactor caches TrustStore via Shared handle and a cancelled followe
         defer reactor_hub_shutdown(move hub)
 
         // (a) reactor_load_roots caches Shared<tls.TrustStore> with balanced refcounts.
-        let fingerprints_match = {
-            let r1 = reactor_load_roots(hub, http.Method.Get, "https://example.test/")?
+        let fingerprints_match = scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+            let r1 = reactor_load_roots(hub, http.Method.Get, "https://example.test/", http.ClientTimeout.default(), Option.None, Option.None, tok, 0u64)?
             defer std.sync.Shared.release<tls.TrustStore>(move r1)
-            let r2 = reactor_load_roots(hub, http.Method.Get, "https://example.test/")?
+            let r2 = reactor_load_roots(hub, http.Method.Get, "https://example.test/", http.ClientTimeout.default(), Option.None, Option.None, tok, 0u64)?
             defer std.sync.Shared.release<tls.TrustStore>(move r2)
             let fp1 = std.sync.Shared.with<tls.TrustStore, [u8; 32]>(r1, |roots: tls.TrustStore| -> [u8; 32] { roots.fingerprint() })
             let fp2 = std.sync.Shared.with<tls.TrustStore, [u8; 32]>(r2, |roots: tls.TrustStore| -> [u8; 32] { roots.fingerprint() })
@@ -3875,6 +3876,686 @@ test "batch_on_open rejects a foreign BodyHandle and settles the item without le
         })
         reactor_hub_shutdown(move hub)
         assert ok
+    }
+    }
+}
+
+@derive(Copy)
+priv struct ErGateRootsState {
+    priv calls: u64,
+    priv in_flight: u64,
+    priv max_in_flight: u64,
+    priv pause: bool,
+    priv fail_load: bool,
+}
+
+priv struct ErGate {
+    priv state: std.sync.Shared<std.sync.Mutex<ErGateRootsState>>,
+    priv entered: std.sync.Shared<std.sync.WaitFlag>,
+    priv release: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv fn er_gate_new(fail_load: bool) -> ErGate {
+    ErGate {
+        state: std.sync.Shared.new_mutex<ErGateRootsState>(ErGateRootsState {
+            calls: 0u64, in_flight: 0u64, max_in_flight: 0u64, pause: true, fail_load,
+        }),
+        entered: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+        release: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+    }
+}
+
+priv fn er_gate_close(move g: ErGate) {
+    let ErGate { state, entered, release } = move g
+    std.sync.Shared.release_mutex<ErGateRootsState>(move state)
+    std.sync.Shared.release<std.sync.WaitFlag>(move entered)
+    std.sync.Shared.release<std.sync.WaitFlag>(move release)
+}
+
+priv fn er_gate_snap(g: ErGate) -> ErGateRootsState {
+    std.sync.Shared.with_mutex<ErGateRootsState, ErGateRootsState>(g.state, |mut st: ErGateRootsState| -> ErGateRootsState { st })
+}
+
+priv fn er_gate_wait_entered(g: ErGate) -> bool {
+    std.sync.Shared.with<std.sync.WaitFlag, bool>(g.entered, |wf: std.sync.WaitFlag| -> bool { er_wait_flag_ms(wf, 5000u64) })
+}
+
+priv fn er_gate_release(g: ErGate) {
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(g.release, |wf: std.sync.WaitFlag| { wf.notify_all() })
+}
+
+priv layer ErGateRoots(
+    state: std.sync.Shared<std.sync.Mutex<ErGateRootsState>>,
+    entered: std.sync.Shared<std.sync.WaitFlag>,
+    release: std.sync.Shared<std.sync.WaitFlag>,
+): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let (should_pause, should_fail): (bool, bool) =
+            std.sync.Shared.with_mutex<ErGateRootsState, (bool, bool)>(state, |mut st: ErGateRootsState| -> (bool, bool) {
+                st.calls += 1u64
+                st.in_flight += 1u64
+                if st.in_flight > st.max_in_flight { st.max_in_flight = st.in_flight }
+                (st.pause, st.fail_load)
+            })
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(entered, |wf: std.sync.WaitFlag| { wf.notify_all() })
+        if should_pause {
+            // Bounds the paused fake loader if release is never notified (not follower wakeups).
+            let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(release, |wf: std.sync.WaitFlag| -> bool {
+                wf.wait_timeout(15_000_000_000u64)
+            })
+        }
+        std.sync.Shared.with_mutex<ErGateRootsState, ()>(state, |mut st: ErGateRootsState| {
+            st.in_flight -= 1u64
+        })
+        if should_fail {
+            fail std.sys.io(std.sys.IoKind.NotFound, "roots unavailable")
+        }
+        std.sys.RootSource.Der { certs: Vec.new<Vec<u8>>() }
+    }
+}
+
+priv layer ErSlowRoots(
+    cost_ms: u64,
+    fail_load: bool,
+    calls: std.sync.Shared<std.sync.Mutex<u64>>,
+): std.sys.TlsRoots needs { std.sys.Clock } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<u64, ()>(calls, |mut n: u64| { n += 1u64 })
+        std.sys.Clock.sleep(std.time.nanos(cost_ms * 1_000_000u64))
+        if fail_load {
+            fail std.sys.io(std.sys.IoKind.NotFound, "slow roots unavailable")
+        }
+        std.sys.RootSource.Der { certs: Vec.new<Vec<u8>>() }
+    }
+}
+
+priv fn er_hub_open_expect_tls_disabled(
+    hub: std.sync.Mutex<ReactorHub>,
+    cfg: ClientReactorConfig,
+    url: str,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, HostLookup, std.tasks.Tasks, tls.Tls } {
+    try {
+        let opened = reactor_open(hub, cfg, http.ClientRequest.get(url).with_timeout(scc_no_timeout()))?
+        let (_, _, body) = http.OpenedResponse.into_parts(move opened)
+        let _ = try reactor_close_body(hub, cfg, move body)
+        false
+    } catch {
+        err => err is http.ClientError.Request { kind: http.RequestError.Tls { kind: http.TlsErrorKind.Disabled, .. }, .. },
+    }
+}
+
+priv fn er_wait_roots_flag_rc(
+    hub: std.sync.Mutex<ReactorHub>,
+    want_rc: u64,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let ok: bool = std.sync.Mutex.with<ReactorHub, bool>(hub, |mut h: ReactorHub| -> bool {
+            match h.roots_flight {
+                .Some(rf) => {
+                    let is_set = std.sync.Shared.with<std.sync.WaitFlag, bool>(rf.flag, |wf: std.sync.WaitFlag| -> bool { wf.is_set() })
+                    !is_set && std.sync.Shared.strong_count<std.sync.WaitFlag>(rf.flag) == want_rc
+                },
+                .None => false,
+            }
+        })
+        if ok { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        er_sleep_ms(1u64)
+    }
+}
+
+priv fn er_try_load_roots(
+    hub: std.sync.Mutex<ReactorHub>,
+    method: http.Method,
+    url: str,
+    orig_timeout: http.ClientTimeout,
+    connect_dl: Option<u64>,
+    total_dl: Option<u64>,
+    epoch0: u64,
+) -> Result<std.sync.Shared<tls.TrustStore>, http.ClientError>
+    needs { std.sys.Clock, std.sys.TlsRoots, std.tasks.Tasks } {
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        try {
+            Result<std.sync.Shared<tls.TrustStore>, http.ClientError>.Ok(
+                reactor_load_roots(hub, method, url, orig_timeout, connect_dl, total_dl, tok, epoch0)?,
+            )
+        } catch {
+            err => Result<std.sync.Shared<tls.TrustStore>, http.ClientError>.Err(err),
+        }
+    }
+}
+
+priv fn er_load_roots_expect_cancelled(
+    hub: std.sync.Mutex<ReactorHub>,
+    url: str,
+    epoch0: u64,
+) -> bool needs { std.sys.Clock, std.sys.TlsRoots, std.tasks.Tasks } {
+    match er_try_load_roots(hub, http.Method.Get, url, scc_no_timeout(), Option.None, Option.None, epoch0) {
+        .Ok(r) => { std.sync.Shared.release<tls.TrustStore>(move r); false },
+        .Err(e) => er_is_cancelled(e),
+    }
+}
+
+priv fn er_load_roots_expect_timeout(
+    hub: std.sync.Mutex<ReactorHub>,
+    url: str,
+    to: http.ClientTimeout,
+    connect_dl: Option<u64>,
+    total_dl: Option<u64>,
+    want: http.TimeoutPhase,
+) -> bool needs { std.sys.Clock, std.sys.TlsRoots, std.tasks.Tasks } {
+    match er_try_load_roots(hub, http.Method.Get, url, to, connect_dl, total_dl, 0u64) {
+        .Ok(r) => { std.sync.Shared.release<tls.TrustStore>(move r); false },
+        .Err(e) => er_is_timeout_phase(e, want),
+    }
+}
+
+priv fn er_load_roots_expect_tls_err(
+    hub: std.sync.Mutex<ReactorHub>,
+    method: http.Method,
+    url: str,
+    forbidden: str,
+) -> bool needs { std.sys.Clock, std.sys.TlsRoots, std.tasks.Tasks } {
+    match er_try_load_roots(hub, method, url, scc_no_timeout(), Option.None, Option.None, 0u64) {
+        .Ok(r) => { std.sync.Shared.release<tls.TrustStore>(move r); false },
+        .Err(http.ClientError.Request { method: m, url: u, kind: http.RequestError.Tls { detail, .. } }) =>
+            m == method && u == url && !detail.contains(forbidden),
+        .Err(_) => false,
+    }
+}
+
+priv fn er_roots_cached_state(hub: std.sync.Mutex<ReactorHub>) -> (u64, bool) {
+    std.sync.Mutex.with<ReactorHub, (u64, bool)>(hub, |mut h: ReactorHub| -> (u64, bool) {
+        let rc = match h.roots {
+            .Some(r) => std.sync.Shared.strong_count<tls.TrustStore>(r),
+            .None => 0u64,
+        }
+        (rc, h.roots_flight is .None)
+    })
+}
+
+priv fn er_roots_res_rc(res: Result<std.sync.Shared<tls.TrustStore>, http.ClientError>) -> u64 {
+    match res {
+        .Ok(r) => std.sync.Shared.strong_count<tls.TrustStore>(r),
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn er_release_roots_res(move res: Result<std.sync.Shared<tls.TrustStore>, http.ClientError>) {
+    if move res is .Ok(r) { std.sync.Shared.release<tls.TrustStore>(move r) }
+}
+
+priv fn er_drop_roots_state(move st: RootsState) {
+    match move st {
+        RootsState.Ready { roots } => std.sync.Shared.release<tls.TrustStore>(move roots),
+        RootsState.Wait { flight } => reactor_release_roots_flight(move flight),
+        RootsState.NeedLoad { err } => std.sync.Shared.release_mutex<Option<http.RequestError>>(move err),
+        RootsState.Cancelled => (),
+    }
+}
+
+priv fn er_step_roots(hub: std.sync.Mutex<ReactorHub>, epoch0: u64) -> RootsState {
+    std.sync.Mutex.with<ReactorHub, RootsState>(hub, |mut h: ReactorHub| -> RootsState {
+        reactor_load_roots_step(mut h, epoch0)
+    })
+}
+
+priv fn er_step_need_load(hub: std.sync.Mutex<ReactorHub>) -> std.sync.Shared<std.sync.Mutex<Option<http.RequestError>>> needs { std.test.Asserts } {
+    match er_step_roots(hub, 0u64) {
+        RootsState.NeedLoad { err } => err,
+        other => {
+            er_drop_roots_state(move other)
+            assert false
+            std.sync.Shared.new_mutex<Option<http.RequestError>>(Option.None)
+        },
+    }
+}
+
+priv fn er_step_wait(hub: std.sync.Mutex<ReactorHub>) -> RootsFlight needs { std.test.Asserts } {
+    match er_step_roots(hub, 0u64) {
+        RootsState.Wait { flight } => flight,
+        other => {
+            er_drop_roots_state(move other)
+            assert false
+            RootsFlight {
+                flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+                err: std.sync.Shared.new_mutex<Option<http.RequestError>>(Option.None),
+            }
+        },
+    }
+}
+
+priv fn er_take_roots_flight(hub: std.sync.Mutex<ReactorHub>) -> Option<RootsFlight> {
+    std.sync.Mutex.with<ReactorHub, Option<RootsFlight>>(hub, |mut h: ReactorHub| -> Option<RootsFlight> {
+        std.mem.replace<Option<RootsFlight>>(mut h.roots_flight, Option.None)
+    })
+}
+
+priv fn er_fail_roots_flight(
+    hub: std.sync.Mutex<ReactorHub>,
+    move leader_err: std.sync.Shared<std.sync.Mutex<Option<http.RequestError>>>,
+    detail: str,
+) {
+    std.sync.Shared.with_mutex<Option<http.RequestError>, ()>(leader_err, |mut slot: Option<http.RequestError>| {
+        slot = Option.Some(http.RequestError.Tls { kind: http.TlsErrorKind.Protocol, detail: detail.clone() })
+    })
+    if er_take_roots_flight(hub) is .Some(df) { reactor_notify_roots_flight(move df) }
+    std.sync.Shared.release_mutex<Option<http.RequestError>>(move leader_err)
+}
+
+priv fn er_is_tls_detail(err: Option<http.ClientError>, want_method: http.Method, want_url: str, want_detail: str) -> bool {
+    match err {
+        .Some(http.ClientError.Request { method, url, kind: http.RequestError.Tls { kind: http.TlsErrorKind.Protocol, detail } }) =>
+            method == want_method && url == want_url && detail == want_detail,
+        _ => false,
+    }
+}
+
+test "Client.Reactor roots-load isolates per-flight failures and enforces deadlines" {
+    provide { tls.Disabled } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test } {
+        // (a) Delayed follower of failed attempt A gets A's exact error even after attempt B fails
+        // with B's error, and even after attempt C succeeds and caches h.roots (all releases stay
+        // outside the hub mutex).
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let err_a = er_step_need_load(hub)
+            let fol_a1 = er_step_wait(hub)
+            let fol_a2 = er_step_wait(hub)
+            er_fail_roots_flight(hub, move err_a, "err-A")
+
+            let err_b = er_step_need_load(hub)
+            let fol_b = er_step_wait(hub)
+            er_fail_roots_flight(hub, move err_b, "err-B")
+
+            scope {
+                let tok = std.tasks.scope_token()
+                let out_a1 = reactor_roots_await_flight(hub, move fol_a1, http.Method.Get, "https://a1.test/", scc_no_timeout(), Option.None, Option.None, tok, 0u64)
+                let out_b = reactor_roots_await_flight(hub, move fol_b, http.Method.Post, "https://b.test/", scc_no_timeout(), Option.None, Option.None, tok, 0u64)
+                assert er_is_tls_detail(out_a1, http.Method.Get, "https://a1.test/", "err-A")
+                assert er_is_tls_detail(out_b, http.Method.Post, "https://b.test/", "err-B")
+            }
+
+            // Attempt C succeeds and caches h.roots; still-delayed fol_a2 still gets err-A while a
+            // follower of C observes Option.None and then Ready.
+            let err_c = er_step_need_load(hub)
+            let fol_c = er_step_wait(hub)
+            let store = std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.new())
+            let (done_c, old_r) = std.sync.Mutex.with<ReactorHub, (Option<RootsFlight>, Option<std.sync.Shared<tls.TrustStore>>)>(
+                hub,
+                |mut h: ReactorHub| -> (Option<RootsFlight>, Option<std.sync.Shared<tls.TrustStore>>) {
+                    let df = std.mem.replace<Option<RootsFlight>>(mut h.roots_flight, Option.None)
+                    let prev = std.mem.replace<Option<std.sync.Shared<tls.TrustStore>>>(mut h.roots, Option.Some(move store))
+                    (move df, move prev)
+                },
+            )
+            if move done_c is .Some(df) { reactor_notify_roots_flight(move df) }
+            if move old_r is .Some(r) { std.sync.Shared.release<tls.TrustStore>(move r) }
+            std.sync.Shared.release_mutex<Option<http.RequestError>>(move err_c)
+
+            scope {
+                let tok = std.tasks.scope_token()
+                let out_a2 = reactor_roots_await_flight(hub, move fol_a2, http.Method.Put, "https://a2.test/", scc_no_timeout(), Option.None, Option.None, tok, 0u64)
+                let out_c = reactor_roots_await_flight(hub, move fol_c, http.Method.Get, "https://c.test/", scc_no_timeout(), Option.None, Option.None, tok, 0u64)
+                assert er_is_tls_detail(out_a2, http.Method.Put, "https://a2.test/", "err-A")
+                assert out_c is .None
+                let ready_c = er_step_roots(hub, 0u64)
+                assert ready_c is RootsState.Ready { .. }
+                er_drop_roots_state(move ready_c)
+            }
+        }
+
+        // (b) Already-expired connect_dl and total_dl fail on entry without invoking TlsRoots.
+        let to_c = http.ClientTimeout { connect_ms: 50u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 }
+        let to_t = http.ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 50u64, idle_ms: 0u64 }
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let calls = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls)
+            provide { ErSlowRoots(0u64, false, calls) } {
+                let now = std.sys.Clock.now()
+                assert er_load_roots_expect_timeout(hub, "https://exp-c.test/", to_c, Option.Some(now), Option.None, http.TimeoutPhase.Connect)
+                assert er_load_roots_expect_timeout(hub, "https://exp-t.test/", to_t, Option.None, Option.Some(now), http.TimeoutPhase.Total)
+            }
+            assert std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 { n }) == 0u64
+            assert er_roots_cached_state(hub) == (0u64, true)
+        }
+
+        // (c) Notification racing expiry: when a failed flight's flag is already set but the
+        // follower's connect_dl or total_dl has elapsed, the follower reports Timeout, not Tls.
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let err_r = er_step_need_load(hub)
+            let f_c = er_step_wait(hub)
+            let f_t = er_step_wait(hub)
+            let dl = std.sys.Clock.now() + 50_000_000u64
+            er_fail_roots_flight(hub, move err_r, "err-race")
+            std.sys.Clock.sleep(std.time.nanos(60_000_000u64))
+            scope {
+                let tok = std.tasks.scope_token()
+                let rc = reactor_roots_await_flight(hub, move f_c, http.Method.Get, "https://rc.test/", to_c, Option.Some(dl), Option.None, tok, 0u64)
+                let rt = reactor_roots_await_flight(hub, move f_t, http.Method.Get, "https://rt.test/", to_t, Option.None, Option.Some(dl), tok, 0u64)
+                assert rc is .Some(e) && er_is_timeout_phase(e, http.TimeoutPhase.Connect)
+                assert rt is .Some(e) && er_is_timeout_phase(e, http.TimeoutPhase.Total)
+            }
+        }
+
+        // (d) Leader finishing after its own deadline still publishes/clears the flight before
+        // returning Timeout (both Ok with connect_dl and Err with total_dl).
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let calls = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls)
+            provide { ErSlowRoots(80u64, false, calls) } {
+                let cdl = reactor_deadline_ms(std.sys.Clock.now(), to_c.connect_ms)
+                assert er_load_roots_expect_timeout(hub, "https://slow-ok.test/", to_c, cdl, Option.None, http.TimeoutPhase.Connect)
+            }
+            assert std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 { n }) == 1u64
+            assert er_roots_cached_state(hub) == (1u64, true)
+        }
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let calls = std.sync.Shared.new_mutex<u64>(0u64)
+            defer std.sync.Shared.release_mutex<u64>(move calls)
+            provide { ErSlowRoots(80u64, true, calls) } {
+                let tdl = reactor_deadline_ms(std.sys.Clock.now(), to_t.total_ms)
+                assert er_load_roots_expect_timeout(hub, "https://slow-err.test/", to_t, Option.None, tdl, http.TimeoutPhase.Total)
+            }
+            assert std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 { n }) == 1u64
+            assert er_roots_cached_state(hub) == (0u64, true)
+        }
+    }
+    }
+}
+
+test "Client.Reactor coalesces concurrent TrustStore.system loads on success and failure" {
+    if std.perf.steps() != 0u64 { return }
+    provide { tls.Disabled } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, HostLookup.Literal } {
+        let width: u64 = std.tasks.Tasks.width()
+        if width < 2u64 {
+            std.test.skip("requires at least 2 Tasks.Live workers")
+            return
+        }
+
+        // (a) Full reactor_open path: concurrent HTTPS callers deterministically overlap on
+        // roots_flight and share one TrustStore.system() call.
+        {
+            let listener: std.os.Fd = std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ER_LOOPBACK), 0u16),
+                std.sys.ListenOptions { backlog: 16 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let url_a: str = "https://127.0.0.1:${port}/a"
+            let url_b: str = "https://127.0.0.1:${port}/b"
+            let cfg: ClientReactorConfig = er_cfg_local()
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let g = er_gate_new(false)
+            defer er_gate_close(move g)
+            provide { ErGateRoots(g.state, g.entered, g.release) } {
+                scope {
+                    let t1 = fork { er_hub_open_expect_tls_disabled(hub, cfg, url_a) }
+                    assert er_gate_wait_entered(g)
+                    let t2 = fork { er_hub_open_expect_tls_disabled(hub, cfg, url_b) }
+                    if width >= 4u64 {
+                        let t3 = fork { er_hub_open_expect_tls_disabled(hub, cfg, url_b) }
+                        let t4 = fork { er_hub_open_expect_tls_disabled(hub, cfg, url_b) }
+                        assert er_wait_roots_flag_rc(hub, 4u64, 5000u64)
+                        er_gate_release(g)
+                        let ok3 = t3.join_ok(); let ok4 = t4.join_ok(); assert ok3 && ok4
+                    } else {
+                        assert er_wait_roots_flag_rc(hub, 2u64, 5000u64)
+                        er_gate_release(g)
+                    }
+                    let ok1 = t1.join_ok(); let ok2 = t2.join_ok(); assert ok1 && ok2
+                }
+            }
+            let snap = er_gate_snap(g)
+            assert snap.calls == 1u64 && snap.max_in_flight == 1u64 && snap.in_flight == 0u64
+            assert er_roots_cached_state(hub) == (1u64, true)
+        }
+
+        // (b) Direct reactor_load_roots: shared allocation identity, balanced refcounts, and
+        // subsequent cached hit.
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let g = er_gate_new(false)
+            defer er_gate_close(move g)
+            provide { ErGateRoots(g.state, g.entered, g.release) } {
+                scope {
+                    let t1 = fork { er_try_load_roots(hub, http.Method.Get, "https://a.test/", scc_no_timeout(), Option.None, Option.None, 0u64) }
+                    assert er_gate_wait_entered(g)
+                    let t2 = fork { er_try_load_roots(hub, http.Method.Post, "https://b.test/", scc_no_timeout(), Option.None, Option.None, 0u64) }
+                    if width >= 4u64 {
+                        let t3 = fork { er_try_load_roots(hub, http.Method.Get, "https://c.test/", scc_no_timeout(), Option.None, Option.None, 0u64) }
+                        let t4 = fork { er_try_load_roots(hub, http.Method.Get, "https://d.test/", scc_no_timeout(), Option.None, Option.None, 0u64) }
+                        assert er_wait_roots_flag_rc(hub, 4u64, 5000u64)
+                        let mid = er_gate_snap(g)
+                        assert mid.calls == 1u64 && mid.in_flight == 1u64
+                        er_gate_release(g)
+                        let r1 = t1.join_ok(); defer er_release_roots_res(move r1)
+                        let r2 = t2.join_ok(); defer er_release_roots_res(move r2)
+                        let r3 = t3.join_ok(); defer er_release_roots_res(move r3)
+                        let r4 = t4.join_ok(); defer er_release_roots_res(move r4)
+                        assert er_roots_res_rc(r1) == 5u64 && er_roots_res_rc(r2) == 5u64
+                        assert er_roots_res_rc(r3) == 5u64 && er_roots_res_rc(r4) == 5u64
+                    } else {
+                        assert er_wait_roots_flag_rc(hub, 2u64, 5000u64)
+                        let mid = er_gate_snap(g)
+                        assert mid.calls == 1u64 && mid.in_flight == 1u64
+                        er_gate_release(g)
+                        let r1 = t1.join_ok(); defer er_release_roots_res(move r1)
+                        let r2 = t2.join_ok(); defer er_release_roots_res(move r2)
+                        assert er_roots_res_rc(r1) == 3u64 && er_roots_res_rc(r2) == 3u64
+                    }
+                    let cached = er_try_load_roots(hub, http.Method.Get, "https://e.test/", scc_no_timeout(), Option.None, Option.None, 0u64)?
+                    assert std.sync.Shared.strong_count<tls.TrustStore>(cached) == 2u64
+                    std.sync.Shared.release<tls.TrustStore>(move cached)
+                }
+            }
+            let snap = er_gate_snap(g)
+            assert snap.calls == 1u64 && snap.max_in_flight == 1u64 && snap.in_flight == 0u64
+            assert er_roots_cached_state(hub) == (1u64, true)
+        }
+
+        // (c) Failure coalescing: concurrent followers share the failed attempt under their own
+        // method and URL without retrying or leaking the leader's URL; a later caller retries.
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let g = er_gate_new(true)
+            defer er_gate_close(move g)
+            provide { ErGateRoots(g.state, g.entered, g.release) } {
+                scope {
+                    let t1 = fork { er_load_roots_expect_tls_err(hub, http.Method.Get, "https://leader-secret.test/x", "follower.test") }
+                    assert er_gate_wait_entered(g)
+                    let t2 = fork { er_load_roots_expect_tls_err(hub, http.Method.Post, "https://follower.test/y", "leader-secret") }
+                    if width >= 3u64 {
+                        let t3 = fork { er_load_roots_expect_tls_err(hub, http.Method.Delete, "https://follower2.test/z", "leader-secret") }
+                        assert er_wait_roots_flag_rc(hub, 3u64, 5000u64)
+                        er_gate_release(g)
+                        assert t3.join_ok()
+                    } else {
+                        assert er_wait_roots_flag_rc(hub, 2u64, 5000u64)
+                        er_gate_release(g)
+                    }
+                    let ok1 = t1.join_ok(); let ok2 = t2.join_ok(); assert ok1 && ok2
+                    let fail_snap = er_gate_snap(g)
+                    assert fail_snap.calls == 1u64 && fail_snap.max_in_flight == 1u64
+                    assert er_roots_cached_state(hub) == (0u64, true)
+
+                    std.sync.Shared.with_mutex<ErGateRootsState, ()>(g.state, |mut st: ErGateRootsState| {
+                        st.pause = false
+                        st.fail_load = false
+                    })
+                    let retry = er_try_load_roots(hub, http.Method.Get, "https://retry.test/", scc_no_timeout(), Option.None, Option.None, 0u64)?
+                    std.sync.Shared.release<tls.TrustStore>(move retry)
+                }
+            }
+            let snap = er_gate_snap(g)
+            assert snap.calls == 2u64 && snap.max_in_flight == 1u64 && snap.in_flight == 0u64
+            assert er_roots_cached_state(hub) == (1u64, true)
+        }
+    }
+    }
+}
+
+test "Client.Reactor roots-load followers honor cancel, timeout, cancel_all, and close" {
+    if std.perf.steps() != 0u64 { return }
+    provide { tls.Disabled } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        if std.tasks.Tasks.width() < 2u64 {
+            std.test.skip("requires at least 2 Tasks.Live workers")
+            return
+        }
+
+        // (a) Follower connect_dl & total_dl timeouts, (b) follower scope cancel, (c) cancel_all
+        // rotates roots_flight.flag so an epoch-0 follower exits while the leader stays paused and
+        // an epoch-1 follower reuses the same load.
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let g = er_gate_new(false)
+            defer er_gate_close(move g)
+            provide { ErGateRoots(g.state, g.entered, g.release) } {
+                scope {
+                    let t1 = fork { er_load_roots_expect_cancelled(hub, "https://leader.test/", 0u64) }
+                    assert er_gate_wait_entered(g)
+                    assert er_wait_roots_flag_rc(hub, 1u64, 5000u64)
+
+                    // (a) Timed followers exit at connect_ms and total_ms while leader stays in flight.
+                    let to_c = http.ClientTimeout { connect_ms: 30u64, headers_ms: 0u64, total_ms: 0u64, idle_ms: 0u64 }
+                    let cdl = reactor_deadline_ms(std.sys.Clock.now(), to_c.connect_ms)
+                    assert er_load_roots_expect_timeout(hub, "https://timed-c.test/", to_c, cdl, Option.None, http.TimeoutPhase.Connect)
+                    let to_t = http.ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 30u64, idle_ms: 0u64 }
+                    let tdl = reactor_deadline_ms(std.sys.Clock.now(), to_t.total_ms)
+                    assert er_load_roots_expect_timeout(hub, "https://timed-t.test/", to_t, Option.None, tdl, http.TimeoutPhase.Total)
+                    assert er_gate_snap(g).in_flight == 1u64
+                    assert er_wait_roots_flag_rc(hub, 1u64, 5000u64)
+
+                    // (b) Cancelled follower (isolated child scope) wakes while leader stays in flight
+                    // and leaves roots_flight.flag unset.
+                    scope {
+                        let ctok: std.tasks.CancelToken = std.tasks.scope_token()
+                        let tc = fork { er_load_roots_expect_cancelled(hub, "https://cancel.test/", 0u64) }
+                        assert er_wait_roots_flag_rc(hub, 2u64, 5000u64)
+                        ctok.cancel()
+                        assert tc.join_ok()
+                    }
+                    assert er_gate_snap(g).in_flight == 1u64
+                    assert er_wait_roots_flag_rc(hub, 1u64, 5000u64)
+
+                    // (c) cancel_all wakes an unbounded epoch-0 follower and rotates the flag.
+                    let te0 = fork { er_load_roots_expect_cancelled(hub, "https://epoch0.test/", 0u64) }
+                    assert er_wait_roots_flag_rc(hub, 2u64, 5000u64)
+                    reactor_ctrl_cmd(hub, true)
+                    assert te0.join_ok()
+                    assert er_gate_snap(g).in_flight == 1u64
+                    assert er_wait_roots_flag_rc(hub, 1u64, 5000u64)
+
+                    let te1 = fork { er_try_load_roots(hub, http.Method.Get, "https://epoch1.test/", scc_no_timeout(), Option.None, Option.None, 1u64) }
+                    assert er_wait_roots_flag_rc(hub, 2u64, 5000u64)
+                    er_gate_release(g)
+                    assert t1.join_ok()
+                    let r1 = te1.join_ok()?
+                    std.sync.Shared.release<tls.TrustStore>(move r1)
+                }
+            }
+            let snap = er_gate_snap(g)
+            assert snap.calls == 1u64 && snap.max_in_flight == 1u64 && snap.in_flight == 0u64
+            assert er_roots_cached_state(hub) == (1u64, true)
+        }
+
+        // (d) Cancelling only the leader's own token (or expiring a failing leader's deadline) still
+        // publishes the outcome and wakes the sibling follower.
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let g = er_gate_new(false)
+            defer er_gate_close(move g)
+            let leader_src = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move leader_src)
+            provide { ErGateRoots(g.state, g.entered, g.release) } {
+                scope {
+                    let t1 = fork {
+                        try {
+                            let r = reactor_load_roots(hub, http.Method.Get, "https://leader-cancel.test/", scc_no_timeout(), Option.None, Option.None, leader_src.token(), 0u64)?
+                            std.sync.Shared.release<tls.TrustStore>(move r)
+                            false
+                        } catch {
+                            err => er_is_cancelled(err),
+                        }
+                    }
+                    assert er_gate_wait_entered(g)
+                    let t2 = fork { er_try_load_roots(hub, http.Method.Get, "https://sibling.test/", scc_no_timeout(), Option.None, Option.None, 0u64) }
+                    assert er_wait_roots_flag_rc(hub, 2u64, 5000u64)
+                    leader_src.cancel()
+                    er_gate_release(g)
+                    assert t1.join_ok()
+                    let r2 = t2.join_ok()?
+                    std.sync.Shared.release<tls.TrustStore>(move r2)
+                }
+            }
+            assert er_gate_snap(g).calls == 1u64
+            assert er_roots_cached_state(hub) == (1u64, true)
+        }
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let g = er_gate_new(true)
+            defer er_gate_close(move g)
+            let to_l = http.ClientTimeout { connect_ms: 0u64, headers_ms: 0u64, total_ms: 50u64, idle_ms: 0u64 }
+            provide { std.sys.Clock.Test, ErGateRoots(g.state, g.entered, g.release) } {
+                scope {
+                    let tdl = reactor_deadline_ms(std.sys.Clock.now(), to_l.total_ms)
+                    let t1 = fork { er_load_roots_expect_timeout(hub, "https://leader-exp.test/", to_l, Option.None, tdl, http.TimeoutPhase.Total) }
+                    assert er_gate_wait_entered(g)
+                    let t2 = fork { er_load_roots_expect_tls_err(hub, http.Method.Post, "https://sib-err.test/", "leader-exp") }
+                    assert (provide { std.sys.Clock.Live } { er_wait_roots_flag_rc(hub, 2u64, 5000u64) })
+                    // Advance the controlled clock past tdl only after t1 entered and t2 joined.
+                    std.sys.Clock.sleep(std.time.nanos(80_000_000u64))
+                    er_gate_release(g)
+                    let ok1 = t1.join_ok(); let ok2 = t2.join_ok(); assert ok1 && ok2
+                }
+            }
+            assert er_gate_snap(g).calls == 1u64
+            assert er_roots_cached_state(hub) == (0u64, true)
+        }
+
+        // (e) reactor_hub_close wakes a parked follower without waiting on the paused loader, and
+        // the finishing loader discards its store instead of caching into a closed hub.
+        {
+            let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+            defer reactor_hub_shutdown(move hub)
+            let g = er_gate_new(false)
+            defer er_gate_close(move g)
+            provide { ErGateRoots(g.state, g.entered, g.release) } {
+                scope {
+                    let t1 = fork { er_load_roots_expect_cancelled(hub, "https://close-leader.test/", 0u64) }
+                    assert er_gate_wait_entered(g)
+                    let t2 = fork { er_load_roots_expect_cancelled(hub, "https://close-follower.test/", 0u64) }
+                    assert er_wait_roots_flag_rc(hub, 2u64, 5000u64)
+                    reactor_hub_close(hub)
+                    assert t2.join_ok()
+                    assert er_gate_snap(g).in_flight == 1u64
+                    er_gate_release(g)
+                    assert t1.join_ok()
+                }
+            }
+            assert er_gate_snap(g).calls == 1u64
+            assert er_roots_cached_state(hub) == (0u64, true)
+        }
     }
     }
 }
