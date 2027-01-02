@@ -1,9 +1,13 @@
 /// Bound schedule executor (`Driver`) and deterministic `dry_run` inspector.
 ///
-/// `Driver` owns both its `Schedule` and its epoch-stamped `[Slot; 32]` table so callers can never
-/// accidentally pass one schedule's state into a different schedule. Evaluation is strictly
-/// iterative and zero-allocation.
+/// `Driver` owns both its `Schedule` and its epoch-stamped slot table (4 slots inline, spilling
+/// additional slots to `Vec`) so callers can never pass one schedule's state into a different
+/// schedule. Evaluation is strictly iterative, and performs zero heap allocations for schedules
+/// up to 33 nodes and 32 slots (larger trees allocate temporary evaluation scratch per step).
 namespace schedule
+
+/// Stateful execution slots stored inline inside one `Driver` before spilling to `Vec`.
+priv const INLINE_SLOTS: u64 = 4
 
 @derive(Copy)
 priv struct Slot {
@@ -20,23 +24,33 @@ priv struct SlotStep {
 }
 
 @derive(Copy)
-priv struct EvalCtx {
+priv enum HintState {
+    Active,
+    Cleared,
+}
+
+@derive(Copy)
+priv enum ContPhase {
+    Unary,
+    IntersectLeft,
+    IntersectRight,
+    UnionLeft,
+    UnionRight,
+    AndThenFirst,
+}
+
+@derive(Copy)
+priv struct EvalContext {
     priv origin_ns: u64,
     priv step: u64,
     priv epoch: u64,
     priv cap_ns: u64,
-    priv hint_ns: u64,
-    priv node: u8,
-    priv has_hint: bool,
+    priv node: u32,
+    priv hint: HintState,
 }
 
-// `phase` codes:
-// 0 = wait unary child (Capped / MinDelay / MaxElapsed / Jittered)
-// 1 = wait Intersect left
-// 2 = wait Intersect right (`saved_ns` = left delay)
-// 3 = wait Union left (`undo_mark` / `saved_epoch` scope left rollback)
-// 4 = wait Union right (`saved_done` = left done, `saved_ns` = left delay; `undo_mark` / `saved_epoch` scope right rollback)
-// 5 = wait AndThen first (`undo_mark` / `saved_epoch` scope first rollback)
+// 64 bytes (6 * u64 + 3 * u32 + 3 * 1 B + 1 B pad) to stay inside the 64-byte Copy budget.
+// The hint value is invariant across a step, so only `hint: HintState` is stored per frame.
 @derive(Copy)
 priv struct EvalCont {
     priv saved_ns: u64,
@@ -45,12 +59,12 @@ priv struct EvalCont {
     priv step: u64,
     priv epoch: u64,
     priv cap_ns: u64,
-    priv hint_ns: u64,
-    priv node: u8,
-    priv phase: u8,
-    priv undo_mark: u8,
+    priv node: u32,
+    priv undo_mark: u32,
+    priv fixed_mark: u32,
+    priv phase: ContPhase,
     priv saved_done: bool,
-    priv has_hint: bool,
+    priv hint: HintState,
 }
 
 priv const EMPTY_SLOT: Slot = Slot { a: 0, b: 0, c: 0, epoch: 0 }
@@ -62,18 +76,20 @@ priv const EMPTY_CONT: EvalCont = EvalCont {
     step: 0,
     epoch: 0,
     cap_ns: 0,
-    hint_ns: 0,
     node: 0,
-    phase: 0,
     undo_mark: 0,
+    fixed_mark: 0,
+    phase: .Unary,
     saved_done: false,
-    has_hint: false,
+    hint: .Cleared,
 }
 
-/// Stateful, zero-allocation executor binding one `Schedule` to its own execution slots.
+/// Stateful executor binding one `Schedule` to its own execution slots (4 inline, spilling
+/// overflow slots `4..` to `Vec`).
 pub struct Driver {
     priv schedule: Schedule,
-    priv slots: [Slot; 32],
+    priv slots: [Slot; 4],
+    priv spill_slots: Vec<Slot>,
     priv origin_ns: u64,
     priv last_now_ns: u64,
     priv step_count: u64,
@@ -82,7 +98,21 @@ pub struct Driver {
 }
 
 @inline(always)
-priv fn cont_from(ctx: EvalCtx, phase: u8) -> EvalCont {
+priv fn drv_slot(d: Driver, si: u64) -> Slot {
+    if si < INLINE_SLOTS { d.slots[si] } else { d.spill_slots[si - INLINE_SLOTS] }
+}
+
+@inline(always)
+priv fn drv_set_slot(mut d: Driver, si: u64, val: Slot) {
+    if si < INLINE_SLOTS {
+        d.slots[si] = val
+    } else {
+        d.spill_slots[si - INLINE_SLOTS] = val
+    }
+}
+
+@inline(always)
+priv fn cont_from(ctx: EvalContext, phase: ContPhase, fixed_mark: u64) -> EvalCont {
     EvalCont {
         saved_ns: 0,
         saved_epoch: 0,
@@ -90,18 +120,21 @@ priv fn cont_from(ctx: EvalCtx, phase: u8) -> EvalCont {
         step: ctx.step,
         epoch: ctx.epoch,
         cap_ns: ctx.cap_ns,
-        hint_ns: ctx.hint_ns,
         node: ctx.node,
-        phase,
         undo_mark: 0,
+        fixed_mark: fixed_mark.to_u32(),
+        phase,
         saved_done: false,
-        has_hint: ctx.has_hint,
+        hint: ctx.hint,
     }
 }
 
 @inline(always)
-priv fn apply_hint_raw(delay_ns: u64, has_hint: bool, hint_ns: u64) -> u64 {
-    if has_hint { std.num.max<u64>(delay_ns, hint_ns) } else { delay_ns }
+priv fn apply_hint(delay_ns: u64, state: HintState, hint_ns: u64) -> u64 {
+    match state {
+        .Active => std.num.max<u64>(delay_ns, hint_ns),
+        .Cleared => delay_ns,
+    }
 }
 
 @inline(always)
@@ -122,28 +155,28 @@ priv fn alloc_epoch(mut next_epoch: u64) -> u64 {
 }
 
 // Each AST node owns disjoint slots and logs each slot at most once per step, so `undo_len`
-// never exceeds `d.schedule.slots` (`<= MAX_SLOTS`).
+// never exceeds `d.schedule.slot_count()`.
 @inline(always)
 @overflow(wrap)
 priv fn undo_set_slot(
     mut d: Driver,
-    mut undo_idx: [u8],
+    mut undo_idx: [u32],
     mut undo_val: [Slot],
     mut undo_len: u64,
     si: u64,
     next: Slot,
 ) {
-    undo_idx[undo_len] = si.to_u8()
-    undo_val[undo_len] = d.slots[si]
+    undo_idx[undo_len] = si.to_u32()
+    undo_val[undo_len] = drv_slot(d, si)
     undo_len += 1
-    d.slots[si] = next
+    drv_set_slot(mut d, si, next)
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn undo_rollback(
     mut d: Driver,
-    undo_idx: [u8],
+    undo_idx: [u32],
     undo_val: [Slot],
     mut undo_len: u64,
     mark: u64,
@@ -152,7 +185,7 @@ priv fn undo_rollback(
     while undo_len > mark {
         undo_len -= 1
         let si: u64 = undo_idx[undo_len].to_u64()
-        d.slots[si] = undo_val[undo_len]
+        drv_set_slot(mut d, si, undo_val[undo_len])
     }
     d.next_epoch = saved_epoch
 }
@@ -176,7 +209,8 @@ priv fn eval_fixed(
         prev.a
     }
     if now_ns < tick {
-        SlotStep { delay_ns: tick - now_ns, slot: Slot { a: tick, b: 1, c: tick, epoch } }
+        let delay_ns: u64 = clamp_delay_ns(tick - now_ns)
+        SlotStep { delay_ns, slot: Slot { a: tick, b: 1, c: tick, epoch } }
     } else {
         let missed: u64 = (now_ns - tick) / interval_ns
         let advance: u64 = std.u64.saturating_mul(std.u64.saturating_add(missed, 1), interval_ns)
@@ -185,38 +219,44 @@ priv fn eval_fixed(
     }
 }
 
-/// Lowers pending `Fixed` wake deadlines in `mask` covered by `old_due` down to `new_due`.
-/// Every slot in `mask` is already in this step's undo log, so updating `slot.c` in place keeps
-/// `undo_len <= MAX_SLOTS` and still restores the pre-step slot on rollback.
+/// Lowers pending `Fixed` wake deadlines in `fixed_slots` whose representable deadline
+/// (`min(slot.c, max_due)`) is covered by `old_due` down to `new_due`. Comparing against `max_due`
+/// (`eff_now + MAX_DELAY_NS`) ensures a jitter-shortened wait whose raw `tick - eff_now` saturated
+/// at `MAX_DELAY_NS` still lowers `slot.c` instead of repeating the same tick, while keeping
+/// `slot.a` on the exact grid tick and leaving un-shortened or tighter-`capped` waits intact.
+/// Every listed slot is already in this step's undo log, so updating `slot.c` in place keeps
+/// `undo_len <= slot_count` and still restores the pre-step slot on rollback.
 @inline(always)
-@overflow(wrap)
-priv fn lower_fixed_due(mut d: Driver, mask: u32, old_due: u64, new_due: u64) {
-    let rem = mask
-    let si: u64 = 0
-    while rem != 0 {
-        if (rem & 1) != 0 && d.slots[si].c <= old_due && new_due < d.slots[si].c {
-            d.slots[si].c = new_due
+priv fn lower_fixed_due(
+    mut d: Driver,
+    fixed_slots: [u32],
+    old_due: u64,
+    new_due: u64,
+    max_due: u64,
+) {
+    for k in 0..fixed_slots.len() {
+        let si: u64 = fixed_slots[k].to_u64()
+        let sl: Slot = drv_slot(d, si)
+        let rep_due: u64 = std.num.min<u64>(sl.c, max_due)
+        if rep_due <= old_due && new_due < sl.c {
+            sl.c = new_due
+            drv_set_slot(mut d, si, sl)
         }
-        rem = rem >> 1
-        si += 1
     }
 }
 
-/// Raises jitter-lowered `Fixed` wake deadlines in `mask` up to `new_due`, never past `slot.a`.
+/// Raises jitter-lowered `Fixed` wake deadlines in `fixed_slots` up to `new_due`, never past
+/// `slot.a`.
 @inline(always)
-@overflow(wrap)
-priv fn raise_fixed_due(mut d: Driver, mask: u32, new_due: u64) {
-    let rem = mask
-    let si: u64 = 0
-    while rem != 0 {
-        if (rem & 1) != 0 {
-            let target = std.num.min<u64>(d.slots[si].a, new_due)
-            if d.slots[si].c < target {
-                d.slots[si].c = target
-            }
+priv fn raise_fixed_due(mut d: Driver, fixed_slots: [u32], new_due: u64) {
+    for k in 0..fixed_slots.len() {
+        let si: u64 = fixed_slots[k].to_u64()
+        let sl: Slot = drv_slot(d, si)
+        let target: u64 = std.num.min<u64>(sl.a, new_due)
+        if sl.c < target {
+            sl.c = target
+            drv_set_slot(mut d, si, sl)
         }
-        rem = rem >> 1
-        si += 1
     }
 }
 
@@ -228,7 +268,11 @@ priv fn eval_exp_ratio(
     den: u64,
     epoch: u64,
 ) -> SlotStep {
-    let acc: u64 = if prev.epoch == epoch { mul_div_sat_u64(prev.a, num, den) } else { base_ns }
+    let acc: u64 = if prev.epoch == epoch {
+        clamp_delay_ns(mul_div_sat_u64(prev.a, num, den))
+    } else {
+        base_ns
+    }
     SlotStep { delay_ns: acc, slot: Slot { a: acc, b: 0, c: 0, epoch } }
 }
 
@@ -242,21 +286,25 @@ priv fn eval_jitter(
     cap_ns: u64,
 ) -> SlotStep {
     match kind {
-        Jitter.Full => SlotStep { delay_ns: sample_inclusive(0, delay_ns, word), slot: prev },
-        Jitter.Equal => {
+        .Full => SlotStep { delay_ns: sample_inclusive(0, delay_ns, word), slot: prev },
+        .Equal => {
             let half: u64 = delay_ns / 2
             SlotStep { delay_ns: sample_inclusive(half, delay_ns, word), slot: prev }
         },
-        Jitter.Decorrelated => {
+        .Decorrelated => {
             let last: u64 = if prev.epoch == epoch { prev.a } else { delay_ns }
             let hi: u64 = std.num.max<u64>(delay_ns, std.u64.saturating_mul(last, 3))
             let drawn: u64 = sample_inclusive(delay_ns, hi, word)
             let out: u64 = std.num.min<u64>(cap_ns, drawn)
             SlotStep { delay_ns: out, slot: Slot { a: out, b: 0, c: 0, epoch } }
         },
-        Jitter.Range { min_bps, max_bps } => {
-            let lo: u64 = mul_div_sat_u64(delay_ns, min_bps.to_u64(), BPS_SCALE)
-            let hi: u64 = mul_div_sat_u64(delay_ns, max_bps.to_u64(), BPS_SCALE)
+        .Range(bounds) => {
+            let lo: u64 = clamp_delay_ns(
+                mul_div_sat_u64(delay_ns, bounds.min_bps.to_u64(), BPS_SCALE),
+            )
+            let hi: u64 = clamp_delay_ns(
+                mul_div_sat_u64(delay_ns, bounds.max_bps.to_u64(), BPS_SCALE),
+            )
             SlotStep { delay_ns: sample_inclusive(lo, hi, word), slot: prev }
         },
     }
@@ -264,13 +312,20 @@ priv fn eval_jitter(
 
 @inline(always)
 priv fn Driver.with_origin(move s: Schedule, origin: Option<u64>) -> Driver {
+    let slot_count: u64 = sched_slots(s).to_u64()
+    let spill_slots: Vec<Slot> = if slot_count > INLINE_SLOTS {
+        Vec.filled(slot_count - INLINE_SLOTS, EMPTY_SLOT)
+    } else {
+        []
+    }
     let (origin_ns, has_origin): (u64, bool) = match origin {
         .Some(t) => (t, true),
         .None => (0, false),
     }
     Driver {
         schedule: move s,
-        slots: [EMPTY_SLOT; 32],
+        slots: [EMPTY_SLOT; 4],
+        spill_slots,
         origin_ns,
         last_now_ns: origin_ns,
         step_count: 0,
@@ -281,9 +336,13 @@ priv fn Driver.with_origin(move s: Schedule, origin: Option<u64>) -> Driver {
 
 @inline(always)
 priv fn Driver.reset_origin(mut d: Driver, origin: Option<u64>) {
-    let used: u64 = d.schedule.slots.to_u64()
-    for i in 0..used {
+    let used: u64 = sched_slots(d.schedule).to_u64()
+    let inl: u64 = std.num.min<u64>(used, INLINE_SLOTS)
+    for i in 0..inl {
         d.slots[i] = EMPTY_SLOT
+    }
+    for i in 0..d.spill_slots.len() {
+        d.spill_slots[i] = EMPTY_SLOT
     }
     let (origin_ns, has_origin): (u64, bool) = match origin {
         .Some(t) => (t, true),
@@ -303,36 +362,50 @@ priv fn drv_steps(d: Driver) -> u64 { d.step_count }
 priv fn drv_finish(mut d: Driver, eff_now: u64, res_ns: u64) -> Step {
     let cur_step: u64 = d.step_count
     d.step_count = std.u64.saturating_add(cur_step, 1)
+    let delay: std.time.Duration = std.time.nanos(res_ns)
     Step.Continue {
-        delay_ns: res_ns,
-        next_at_ns: std.u64.saturating_add(eff_now, res_ns),
+        delay,
+        next_at_ns: std.u64.saturating_add(eff_now, delay.ns.to_u64()),
         step: cur_step,
     }
 }
 
 @inline(always)
-priv fn drv_step_leaf(mut d: Driver, eff_now: u64, has_hint: bool, hint_ns: u64) -> Step {
+priv fn drv_step_leaf(mut d: Driver, eff_now: u64, hint_ns: Option<u64>) -> Step {
     let step: u64 = d.step_count
-    let base: u64 = match d.schedule.nodes[0] {
-        Node.Never => return Step.Done,
-        Node.Forever => 0,
-        Node.Recurs { limit } => if step < limit { 0 } else { return Step.Done },
-        Node.Spaced { delay_ns } => delay_ns,
-        Node.Fixed { interval_ns, slot } => {
-            let st: SlotStep = eval_fixed(d.slots[slot.to_u64()], interval_ns, d.origin_ns, eff_now, 1)
-            d.slots[slot.to_u64()] = st.slot; st.delay_ns
+    let base: u64 = match sched_node(d.schedule, 0) {
+        .Never => return .Done,
+        .Forever => 0,
+        .Recurs { limit } => if step < limit { 0 } else { return .Done },
+        .Spaced { delay_ns } => delay_ns,
+        .Fixed { interval_ns, slot } => {
+            let si: u64 = slot.to_u64()
+            let st: SlotStep = eval_fixed(drv_slot(d, si), interval_ns, d.origin_ns, eff_now, 1)
+            drv_set_slot(mut d, si, st.slot)
+            st.delay_ns
         },
-        Node.Windowed { interval_ns } => interval_ns - (std.u64.saturating_sub(eff_now, d.origin_ns) % interval_ns),
-        Node.Linear { base_ns } => std.u64.saturating_mul(base_ns, std.u64.saturating_add(step, 1)),
-        Node.Exponential { base_ns } => sat_shl_u64(base_ns, step),
-        Node.ExponentialRatio { base_ns, num, den, slot } => {
-            let st: SlotStep = eval_exp_ratio(d.slots[slot.to_u64()], base_ns, num, den, 1)
-            d.slots[slot.to_u64()] = st.slot; st.delay_ns
+        .Windowed { interval_ns } => {
+            interval_ns - (std.u64.saturating_sub(eff_now, d.origin_ns) % interval_ns)
         },
-        Node.Fibonacci { one_ns } => eval_fibonacci(one_ns, step),
-        _ => return Step.Done,
+        .Linear { base_ns } => {
+            clamp_delay_ns(std.u64.saturating_mul(base_ns, std.u64.saturating_add(step, 1)))
+        },
+        .Exponential { base_ns } => clamp_delay_ns(sat_shl_u64(base_ns, step)),
+        .ExponentialRatio { base_ns, num, den, slot } => {
+            let si: u64 = slot.to_u64()
+            let st: SlotStep = eval_exp_ratio(drv_slot(d, si), base_ns, num, den, 1)
+            drv_set_slot(mut d, si, st.slot)
+            st.delay_ns
+        },
+        .Fibonacci { one_ns } => eval_fibonacci(one_ns, step),
+        .Capped | .MinDelay | .MaxElapsed | .Jittered | .ResetAfter
+            | .Intersect | .Union | .AndThen => return .Done,
     }
-    drv_finish(mut d, eff_now, apply_hint_raw(base, has_hint, hint_ns))
+    let out_ns: u64 = match hint_ns {
+        .Some(h) => std.num.max<u64>(base, h),
+        .None => base,
+    }
+    drv_finish(mut d, eff_now, out_ns)
 }
 
 @inline(always)
@@ -341,200 +414,216 @@ priv fn drv_step_stack(
     mut d: Driver,
     eff_now: u64,
     entropy: u64,
-    init_has_hint: bool,
-    init_hint_ns: u64,
-    root_node: u8,
+    hint_opt: Option<u64>,
+    root_node: u32,
     mut stack: [EvalCont],
-    mut undo_idx: [u8],
+    mut undo_idx: [u32],
     mut undo_val: [Slot],
+    mut fixed_buf: [u32],
 ) -> Step {
+    let (init_hint_state, init_hint_ns): (HintState, u64) = match hint_opt {
+        .Some(h) => (.Active, h),
+        .None => (.Cleared, 0),
+    }
     let sp: u64 = 0
     let undo_len: u64 = 0
+    // Invariant: a subtree entered at `fixed_len == base` returns with `res_flo == base` and its
+    // active pending `Fixed` slot indices occupying `fixed_buf[base..fixed_len]` (empty when
+    // `res_done`). Each `Fixed` node owns a distinct slot, so `fixed_len <= slot_count`.
+    let fixed_len: u64 = 0
+    let res_flo: u64 = 0
     let init_epoch: u64 = d.next_epoch
-    let cur: EvalCtx = EvalCtx {
+    let cur: EvalContext = EvalContext {
         origin_ns: d.origin_ns,
         step: d.step_count,
         epoch: 1,
-        cap_ns: std.u64.MAX,
-        hint_ns: init_hint_ns,
+        cap_ns: MAX_DELAY_NS,
         node: root_node,
-        has_hint: init_has_hint,
+        hint: init_hint_state,
     }
     let entering: bool = true
     let res_done: bool = false
     let res_ns: u64 = 0
-    // Bitmask of pending `Fixed` slots (0..MAX_SLOTS) backing the current result's wait; kept in
-    // a side array so `EvalCont` stays within the 64-byte `Copy` budget.
-    let res_fixed: u32 = 0
-    let saved_fixed: [u32; 32] = [0; 32]
     let draws: u64 = 0
     loop {
         if entering {
-            res_fixed = 0
-            let node: Node = d.schedule.nodes[cur.node.to_u64()]
+            res_flo = fixed_len
+            let node: Node = sched_node(d.schedule, cur.node.to_u64())
             match node {
-                Node.Never => {
+                .Never => {
                     res_done = true
                     entering = false
                 },
-                Node.Forever => {
+                .Forever => {
                     res_done = false
-                    res_ns = if cur.has_hint { cur.hint_ns } else { 0 }
+                    res_ns = apply_hint(0, cur.hint, init_hint_ns)
                     entering = false
                 },
-                Node.Recurs { limit } => {
+                .Recurs { limit } => {
                     if cur.step < limit {
                         res_done = false
-                        res_ns = if cur.has_hint { cur.hint_ns } else { 0 }
+                        res_ns = apply_hint(0, cur.hint, init_hint_ns)
                     } else {
                         res_done = true
                     }
                     entering = false
                 },
-                Node.Spaced { delay_ns } => {
+                .Spaced { delay_ns } => {
                     res_done = false
-                    res_ns = apply_hint_raw(delay_ns, cur.has_hint, cur.hint_ns)
+                    res_ns = apply_hint(delay_ns, cur.hint, init_hint_ns)
                     entering = false
                 },
-                Node.Fixed { interval_ns, slot } => {
+                .Fixed { interval_ns, slot } => {
                     let si: u64 = slot.to_u64()
-                    let st: SlotStep = eval_fixed(d.slots[si], interval_ns, cur.origin_ns, eff_now, cur.epoch)
+                    let st: SlotStep = eval_fixed(
+                        drv_slot(d, si), interval_ns, cur.origin_ns, eff_now, cur.epoch,
+                    )
                     undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, st.slot)
                     if st.slot.b != 0 {
-                        res_fixed = 1u32 << slot.to_u32()
+                        fixed_buf[fixed_len] = slot
+                        fixed_len += 1
                     }
                     res_done = false
-                    res_ns = apply_hint_raw(st.delay_ns, cur.has_hint, cur.hint_ns)
+                    res_ns = apply_hint(st.delay_ns, cur.hint, init_hint_ns)
                     entering = false
                 },
-                Node.Windowed { interval_ns } => {
+                .Windowed { interval_ns } => {
                     let elapsed: u64 = std.u64.saturating_sub(eff_now, cur.origin_ns)
                     let base: u64 = interval_ns - (elapsed % interval_ns)
                     res_done = false
-                    res_ns = apply_hint_raw(base, cur.has_hint, cur.hint_ns)
+                    res_ns = apply_hint(base, cur.hint, init_hint_ns)
                     entering = false
                 },
-                Node.Linear { base_ns } => {
-                    let base: u64 = std.u64.saturating_mul(base_ns, std.u64.saturating_add(cur.step, 1))
+                .Linear { base_ns } => {
+                    let raw: u64 = std.u64.saturating_mul(
+                        base_ns, std.u64.saturating_add(cur.step, 1),
+                    )
                     res_done = false
-                    res_ns = apply_hint_raw(base, cur.has_hint, cur.hint_ns)
+                    res_ns = apply_hint(clamp_delay_ns(raw), cur.hint, init_hint_ns)
                     entering = false
                 },
-                Node.Exponential { base_ns } => {
-                    let base: u64 = sat_shl_u64(base_ns, cur.step)
+                .Exponential { base_ns } => {
+                    let base: u64 = clamp_delay_ns(sat_shl_u64(base_ns, cur.step))
                     res_done = false
-                    res_ns = apply_hint_raw(base, cur.has_hint, cur.hint_ns)
+                    res_ns = apply_hint(base, cur.hint, init_hint_ns)
                     entering = false
                 },
-                Node.ExponentialRatio { base_ns, num, den, slot } => {
+                .ExponentialRatio { base_ns, num, den, slot } => {
                     let si: u64 = slot.to_u64()
-                    let st: SlotStep = eval_exp_ratio(d.slots[si], base_ns, num, den, cur.epoch)
+                    let st: SlotStep = eval_exp_ratio(
+                        drv_slot(d, si), base_ns, num, den, cur.epoch,
+                    )
                     undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, st.slot)
                     res_done = false
-                    res_ns = apply_hint_raw(st.delay_ns, cur.has_hint, cur.hint_ns)
+                    res_ns = apply_hint(st.delay_ns, cur.hint, init_hint_ns)
                     entering = false
                 },
-                Node.Fibonacci { one_ns } => {
+                .Fibonacci { one_ns } => {
                     let base: u64 = eval_fibonacci(one_ns, cur.step)
                     res_done = false
-                    res_ns = apply_hint_raw(base, cur.has_hint, cur.hint_ns)
+                    res_ns = apply_hint(base, cur.hint, init_hint_ns)
                     entering = false
                 },
-                Node.Capped { child, max_ns } => {
-                    stack[sp] = cont_from(cur, 0)
+                .Capped { child, max_ns } => {
+                    stack[sp] = cont_from(cur, .Unary, fixed_len)
                     sp += 1
                     cur.node = child
                     cur.cap_ns = std.num.min<u64>(cur.cap_ns, max_ns)
                 },
-                Node.MinDelay { child, .. } => {
-                    stack[sp] = cont_from(cur, 0)
+                .MinDelay { child, .. } => {
+                    stack[sp] = cont_from(cur, .Unary, fixed_len)
                     sp += 1
                     cur.node = child
                 },
-                Node.MaxElapsed { child, .. } => {
-                    stack[sp] = cont_from(cur, 0)
+                .MaxElapsed { child, .. } => {
+                    stack[sp] = cont_from(cur, .Unary, fixed_len)
                     sp += 1
                     cur.node = child
-                    cur.cap_ns = std.u64.MAX
+                    cur.cap_ns = MAX_DELAY_NS
                 },
-                Node.Jittered { child, .. } => {
-                    stack[sp] = cont_from(cur, 0)
+                .Jittered { child, .. } => {
+                    stack[sp] = cont_from(cur, .Unary, fixed_len)
                     sp += 1
                     cur.node = child
-                    cur.cap_ns = std.u64.MAX
-                    cur.has_hint = false
-                    cur.hint_ns = 0
+                    cur.cap_ns = MAX_DELAY_NS
+                    cur.hint = .Cleared
                 },
-                Node.ResetAfter { child, idle_ns, slot } => {
+                .ResetAfter { child, idle_ns, slot } => {
                     let si: u64 = slot.to_u64()
-                    let s0: Slot = d.slots[si]
+                    let s0: Slot = drv_slot(d, si)
                     if s0.epoch != cur.epoch {
                         let ce: u64 = alloc_epoch(mut d.next_epoch)
-                        undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, Slot { a: cur.origin_ns, b: cur.step, c: eff_now, epoch: cur.epoch })
-                        undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si + 1, Slot { a: ce, b: 0, c: 0, epoch: cur.epoch })
+                        let head = Slot {
+                            a: cur.origin_ns, b: cur.step, c: eff_now, epoch: cur.epoch,
+                        }
+                        let tail = Slot { a: ce, b: 0, c: 0, epoch: cur.epoch }
+                        undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, head)
+                        undo_set_slot(
+                            mut d, mut undo_idx, mut undo_val, mut undo_len, si + 1, tail,
+                        )
                         cur.node = child
                         cur.step = 0
                         cur.epoch = ce
                     } else if std.u64.saturating_sub(eff_now, s0.c) >= idle_ns {
                         let ce: u64 = alloc_epoch(mut d.next_epoch)
-                        undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, Slot { a: eff_now, b: cur.step, c: eff_now, epoch: cur.epoch })
-                        undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si + 1, Slot { a: ce, b: 0, c: 0, epoch: cur.epoch })
+                        let head = Slot { a: eff_now, b: cur.step, c: eff_now, epoch: cur.epoch }
+                        let tail = Slot { a: ce, b: 0, c: 0, epoch: cur.epoch }
+                        undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, head)
+                        undo_set_slot(
+                            mut d, mut undo_idx, mut undo_val, mut undo_len, si + 1, tail,
+                        )
                         cur.node = child
                         cur.origin_ns = eff_now
                         cur.step = 0
                         cur.epoch = ce
                     } else {
-                        let ce: u64 = d.slots[si + 1].a
-                        undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, Slot { a: s0.a, b: s0.b, c: eff_now, epoch: cur.epoch })
+                        let ce: u64 = drv_slot(d, si + 1).a
+                        let head = Slot { a: s0.a, b: s0.b, c: eff_now, epoch: cur.epoch }
+                        undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, head)
                         cur.node = child
                         cur.origin_ns = s0.a
                         cur.step = std.u64.saturating_sub(cur.step, s0.b)
                         cur.epoch = ce
                     }
                 },
-                Node.Intersect { left, .. } => {
-                    stack[sp] = cont_from(cur, 1)
+                .Intersect { left, .. } => {
+                    stack[sp] = cont_from(cur, .IntersectLeft, fixed_len)
                     sp += 1
                     cur.node = left
-                    cur.has_hint = false
-                    cur.hint_ns = 0
+                    cur.hint = .Cleared
                 },
-                Node.Union { left, right, slot } => {
-                    let si: u64 = slot.to_u64()
-                    let sl: Slot = d.slots[si]
+                .Union { left, right, slot } => {
+                    let sl: Slot = drv_slot(d, slot.to_u64())
                     let mask: u64 = if sl.epoch == cur.epoch { sl.a } else { 0 }
                     let l_done: bool = (mask & 1) != 0
                     if !l_done {
-                        let c: EvalCont = cont_from(cur, 3)
-                        c.undo_mark = undo_len.to_u8()
+                        let c: EvalCont = cont_from(cur, .UnionLeft, fixed_len)
+                        c.undo_mark = undo_len.to_u32()
                         c.saved_epoch = d.next_epoch
                         stack[sp] = c
                         sp += 1
                         cur.node = left
-                        cur.has_hint = false
-                        cur.hint_ns = 0
+                        cur.hint = .Cleared
                     } else {
-                        let c: EvalCont = cont_from(cur, 4)
+                        let c: EvalCont = cont_from(cur, .UnionRight, fixed_len)
                         c.saved_done = true
-                        c.undo_mark = undo_len.to_u8()
+                        c.undo_mark = undo_len.to_u32()
                         c.saved_epoch = d.next_epoch
                         stack[sp] = c
                         sp += 1
                         cur.node = right
-                        cur.has_hint = false
-                        cur.hint_ns = 0
+                        cur.hint = .Cleared
                     }
                 },
-                Node.AndThen { first, second, slot } => {
-                    let si: u64 = slot.to_u64()
-                    let sl: Slot = d.slots[si]
+                .AndThen { first, second, slot } => {
+                    let sl: Slot = drv_slot(d, slot.to_u64())
                     if sl.epoch == cur.epoch && sl.a == 1 {
                         cur.node = second
                         cur.origin_ns = sl.b
                         cur.step = std.u64.saturating_sub(cur.step, sl.c)
                     } else {
-                        let c: EvalCont = cont_from(cur, 5)
-                        c.undo_mark = undo_len.to_u8()
+                        let c: EvalCont = cont_from(cur, .AndThenFirst, fixed_len)
+                        c.undo_mark = undo_len.to_u32()
                         c.saved_epoch = d.next_epoch
                         stack[sp] = c
                         sp += 1
@@ -548,237 +637,338 @@ priv fn drv_step_stack(
             }
             sp -= 1
             let f: EvalCont = stack[sp]
-            let node: Node = d.schedule.nodes[f.node.to_u64()]
-            if f.phase == 0 {
-                if !res_done {
-                    match node {
-                        Node.Capped { max_ns, .. } => {
-                            res_ns = std.num.min<u64>(res_ns, max_ns)
-                        },
-                        Node.MinDelay { min_ns, .. } => {
-                            if min_ns > res_ns {
-                                res_ns = min_ns
-                                if res_fixed != 0 {
-                                    let due = std.u64.saturating_add(eff_now, res_ns)
-                                    raise_fixed_due(mut d, res_fixed, due)
+            let node: Node = sched_node(d.schedule, f.node.to_u64())
+            match f.phase {
+                .Unary => {
+                    if !res_done {
+                        match node {
+                            .Capped { max_ns, .. } => {
+                                res_ns = std.num.min<u64>(res_ns, max_ns)
+                            },
+                            .MinDelay { min_ns, .. } => {
+                                if min_ns > res_ns {
+                                    res_ns = min_ns
+                                    if fixed_len > res_flo {
+                                        let due = std.u64.saturating_add(eff_now, res_ns)
+                                        raise_fixed_due(mut d, fixed_buf[res_flo..fixed_len], due)
+                                    }
                                 }
-                            }
-                        },
-                        Node.MaxElapsed { limit_ns, .. } => {
-                            let elapsed: u64 = std.u64.saturating_sub(eff_now, f.origin_ns)
-                            if elapsed > limit_ns || res_ns > limit_ns - elapsed {
-                                res_done = true
-                            }
-                        },
-                        Node.Jittered { kind, slot, .. } => {
-                            let child_ns = res_ns
-                            let word: u64 = next_entropy(entropy, draws)
-                            draws += 1
-                            let prev: Slot = if slot == NO_SLOT { EMPTY_SLOT } else { d.slots[slot.to_u64()] }
-                            let st: SlotStep = eval_jitter(prev, kind, res_ns, word, f.epoch, f.cap_ns)
-                            if slot != NO_SLOT {
-                                undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, slot.to_u64(), st.slot)
-                            }
-                            res_ns = apply_hint_raw(st.delay_ns, f.has_hint, f.hint_ns)
-                            // `Decorrelated` draws `>= child_ns` and only shrinks via `cap_ns`,
-                            // so it must not lower `due` (matching `Capped`).
-                            if res_fixed != 0 {
-                                let new_due = std.u64.saturating_add(eff_now, res_ns)
-                                if res_ns < child_ns && !(kind is .Decorrelated) {
-                                    let old_due = std.u64.saturating_add(eff_now, child_ns)
-                                    lower_fixed_due(mut d, res_fixed, old_due, new_due)
-                                } else if res_ns > child_ns {
-                                    raise_fixed_due(mut d, res_fixed, new_due)
+                            },
+                            .MaxElapsed { limit_ns, .. } => {
+                                let elapsed: u64 = std.u64.saturating_sub(eff_now, f.origin_ns)
+                                if elapsed > limit_ns || res_ns > limit_ns - elapsed {
+                                    res_done = true
+                                    fixed_len = res_flo
                                 }
-                            }
-                        },
-                        _ => (),
-                    }
-                }
-            } else if f.phase == 1 {
-                if !res_done && node is .Intersect { right, .. } {
-                    let next_f: EvalCont = f
-                    next_f.phase = 2
-                    next_f.saved_ns = res_ns
-                    saved_fixed[sp] = res_fixed
-                    stack[sp] = next_f
-                    sp += 1
-                    cur = EvalCtx {
-                        origin_ns: f.origin_ns,
-                        step: f.step,
-                        epoch: f.epoch,
-                        cap_ns: f.cap_ns,
-                        hint_ns: 0,
-                        node: right,
-                        has_hint: false,
-                    }
-                    entering = true
-                }
-            } else if f.phase == 2 {
-                if !res_done {
-                    let hi = std.num.max<u64>(f.saved_ns, res_ns)
-                    let out_ns = apply_hint_raw(hi, f.has_hint, f.hint_ns)
-                    let merged = saved_fixed[sp] | res_fixed
-                    if merged != 0 && (out_ns > f.saved_ns || out_ns > res_ns) {
-                        raise_fixed_due(mut d, merged, std.u64.saturating_add(eff_now, out_ns))
-                    }
-                    res_ns = out_ns
-                    res_fixed = merged
-                }
-            } else if f.phase == 3 {
-                if res_done {
-                    undo_rollback(mut d, undo_idx, undo_val, mut undo_len, f.undo_mark.to_u64(), f.saved_epoch)
-                    res_fixed = 0
-                }
-                if node is .Union { right, slot, .. } {
-                    let sl: Slot = d.slots[slot.to_u64()]
-                    let r_was_done: bool = sl.epoch == f.epoch && (sl.a & 2) != 0
-                    let l_done: bool = res_done
-                    if r_was_done {
-                        if !l_done {
-                            let out_ns = apply_hint_raw(res_ns, f.has_hint, f.hint_ns)
-                            if res_fixed != 0 && out_ns > res_ns {
-                                let due = std.u64.saturating_add(eff_now, out_ns)
-                                raise_fixed_due(mut d, res_fixed, due)
-                            }
-                            res_ns = out_ns
+                            },
+                            .Jittered { kind, slot, .. } => {
+                                let child_ns = res_ns
+                                let word: u64 = next_entropy(entropy, draws)
+                                draws += 1
+                                let is_decorr: bool = kind is .Decorrelated
+                                let prev: Slot = if is_decorr {
+                                    drv_slot(d, slot.to_u64())
+                                } else {
+                                    EMPTY_SLOT
+                                }
+                                let st: SlotStep = eval_jitter(
+                                    prev, kind, res_ns, word, f.epoch, f.cap_ns,
+                                )
+                                if is_decorr {
+                                    undo_set_slot(
+                                        mut d, mut undo_idx, mut undo_val, mut undo_len,
+                                        slot.to_u64(), st.slot,
+                                    )
+                                }
+                                res_ns = apply_hint(st.delay_ns, f.hint, init_hint_ns)
+                                // `Decorrelated` draws `>= child_ns` and only shrinks via `cap_ns`,
+                                // so it must not lower `due` (matching `Capped`).
+                                if fixed_len > res_flo {
+                                    let new_due = std.u64.saturating_add(eff_now, res_ns)
+                                    if res_ns < child_ns && !is_decorr {
+                                        let old_due = std.u64.saturating_add(eff_now, child_ns)
+                                        let max_due = std.u64.saturating_add(eff_now, MAX_DELAY_NS)
+                                        lower_fixed_due(
+                                            mut d, fixed_buf[res_flo..fixed_len],
+                                            old_due, new_due, max_due,
+                                        )
+                                    } else if res_ns > child_ns {
+                                        raise_fixed_due(
+                                            mut d, fixed_buf[res_flo..fixed_len], new_due,
+                                        )
+                                    }
+                                }
+                            },
+                            .Never | .Forever | .Recurs | .Spaced | .Fixed | .Windowed | .Linear
+                                | .Exponential | .ExponentialRatio | .Fibonacci | .ResetAfter
+                                | .Intersect | .Union | .AndThen => (),
                         }
-                    } else {
+                    }
+                },
+                .IntersectLeft => {
+                    if res_done {
+                        fixed_len = f.fixed_mark.to_u64()
+                        res_flo = fixed_len
+                    } else if node is .Intersect { right, .. } {
                         let next_f: EvalCont = f
-                        next_f.phase = 4
-                        next_f.saved_done = l_done
+                        next_f.phase = .IntersectRight
                         next_f.saved_ns = res_ns
-                        next_f.undo_mark = undo_len.to_u8()
-                        next_f.saved_epoch = d.next_epoch
-                        saved_fixed[sp] = res_fixed
                         stack[sp] = next_f
                         sp += 1
-                        cur = EvalCtx {
+                        cur = EvalContext {
                             origin_ns: f.origin_ns,
                             step: f.step,
                             epoch: f.epoch,
                             cap_ns: f.cap_ns,
-                            hint_ns: 0,
                             node: right,
-                            has_hint: false,
+                            hint: .Cleared,
                         }
                         entering = true
                     }
-                }
-            } else if f.phase == 4 {
-                if res_done {
-                    undo_rollback(mut d, undo_idx, undo_val, mut undo_len, f.undo_mark.to_u64(), f.saved_epoch)
-                    res_fixed = 0
-                }
-                match node {
-                    Node.Union { slot, .. } => {
+                },
+                .IntersectRight => {
+                    let l_lo: u64 = f.fixed_mark.to_u64()
+                    if res_done {
+                        fixed_len = l_lo
+                        res_flo = l_lo
+                    } else {
+                        let hi = std.num.max<u64>(f.saved_ns, res_ns)
+                        let out_ns = apply_hint(hi, f.hint, init_hint_ns)
+                        if fixed_len > l_lo && (out_ns > f.saved_ns || out_ns > res_ns) {
+                            let due = std.u64.saturating_add(eff_now, out_ns)
+                            raise_fixed_due(mut d, fixed_buf[l_lo..fixed_len], due)
+                        }
+                        res_ns = out_ns
+                        res_flo = l_lo
+                    }
+                },
+                .UnionLeft => {
+                    let l_lo: u64 = f.fixed_mark.to_u64()
+                    if res_done {
+                        undo_rollback(
+                            mut d, undo_idx, undo_val, mut undo_len,
+                            f.undo_mark.to_u64(), f.saved_epoch,
+                        )
+                        fixed_len = l_lo
+                    }
+                    if node is .Union { right, slot, .. } {
+                        let sl: Slot = drv_slot(d, slot.to_u64())
+                        let r_was_done: bool = sl.epoch == f.epoch && (sl.a & 2) != 0
+                        let l_done: bool = res_done
+                        if r_was_done {
+                            res_flo = l_lo
+                            if !l_done {
+                                let out_ns = apply_hint(res_ns, f.hint, init_hint_ns)
+                                if fixed_len > l_lo && out_ns > res_ns {
+                                    let due = std.u64.saturating_add(eff_now, out_ns)
+                                    raise_fixed_due(mut d, fixed_buf[l_lo..fixed_len], due)
+                                }
+                                res_ns = out_ns
+                            }
+                        } else {
+                            let next_f: EvalCont = f
+                            next_f.phase = .UnionRight
+                            next_f.saved_done = l_done
+                            next_f.saved_ns = res_ns
+                            next_f.undo_mark = undo_len.to_u32()
+                            next_f.saved_epoch = d.next_epoch
+                            stack[sp] = next_f
+                            sp += 1
+                            cur = EvalContext {
+                                origin_ns: f.origin_ns,
+                                step: f.step,
+                                epoch: f.epoch,
+                                cap_ns: f.cap_ns,
+                                node: right,
+                                hint: .Cleared,
+                            }
+                            entering = true
+                        }
+                    }
+                },
+                .UnionRight => {
+                    let l_lo: u64 = f.fixed_mark.to_u64()
+                    let l_hi: u64 = res_flo
+                    if res_done {
+                        undo_rollback(
+                            mut d, undo_idx, undo_val, mut undo_len,
+                            f.undo_mark.to_u64(), f.saved_epoch,
+                        )
+                        fixed_len = l_hi
+                    }
+                    let r_hi: u64 = fixed_len
+                    if node is .Union { slot, .. } {
                         let r_done: bool = res_done
                         if f.saved_done && r_done {
                             res_done = true
+                            fixed_len = l_lo
+                            res_flo = l_lo
                         } else {
                             if f.saved_done || r_done {
                                 let si: u64 = slot.to_u64()
                                 let new_mask: u64 = if f.saved_done { 1 } else { 2 }
-                                let sl: Slot = d.slots[si]
+                                let sl: Slot = drv_slot(d, si)
                                 if sl.epoch != f.epoch || sl.a != new_mask {
-                                    undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, Slot { a: new_mask, b: 0, c: 0, epoch: f.epoch })
+                                    let next_sl = Slot { a: new_mask, b: 0, c: 0, epoch: f.epoch }
+                                    undo_set_slot(
+                                        mut d, mut undo_idx, mut undo_val, mut undo_len,
+                                        si, next_sl,
+                                    )
                                 }
                             }
-                            let (chosen, chosen_fixed, losing_fixed) = if f.saved_done {
-                                (res_ns, res_fixed, 0u32)
+                            let chosen: u64 = if f.saved_done {
+                                res_ns
                             } else if r_done {
-                                (f.saved_ns, saved_fixed[sp], 0u32)
+                                f.saved_ns
                             } else if f.saved_ns < res_ns {
-                                (f.saved_ns, saved_fixed[sp], res_fixed)
+                                if r_hi > l_hi {
+                                    raise_fixed_due(mut d, fixed_buf[l_hi..r_hi], std.u64.MAX)
+                                }
+                                fixed_len = l_hi
+                                f.saved_ns
                             } else if res_ns < f.saved_ns {
-                                (res_ns, res_fixed, saved_fixed[sp])
+                                if l_hi > l_lo {
+                                    raise_fixed_due(mut d, fixed_buf[l_lo..l_hi], std.u64.MAX)
+                                }
+                                let r_len: u64 = r_hi - l_hi
+                                if r_len > 0 && l_hi > l_lo {
+                                    std.slice.copy_within(mut fixed_buf, l_lo, l_hi, r_len)
+                                }
+                                fixed_len = l_lo + r_len
+                                res_ns
                             } else {
-                                (res_ns, saved_fixed[sp] | res_fixed, 0u32)
+                                res_ns
                             }
-                            if losing_fixed != 0 {
-                                raise_fixed_due(mut d, losing_fixed, std.u64.MAX)
-                            }
-                            let out_ns = apply_hint_raw(chosen, f.has_hint, f.hint_ns)
-                            if chosen_fixed != 0 && out_ns > chosen {
+                            let out_ns = apply_hint(chosen, f.hint, init_hint_ns)
+                            if fixed_len > l_lo && out_ns > chosen {
                                 let due = std.u64.saturating_add(eff_now, out_ns)
-                                raise_fixed_due(mut d, chosen_fixed, due)
+                                raise_fixed_due(mut d, fixed_buf[l_lo..fixed_len], due)
                             }
                             res_done = false
                             res_ns = out_ns
-                            res_fixed = chosen_fixed
+                            res_flo = l_lo
                         }
-                    },
-                    _ => (),
-                }
-            } else {
-                if res_done {
-                    undo_rollback(mut d, undo_idx, undo_val, mut undo_len, f.undo_mark.to_u64(), f.saved_epoch)
-                    if node is .AndThen { second, slot, .. } {
-                        let next_slot = Slot { a: 1, b: eff_now, c: f.step, epoch: f.epoch }
-                        undo_set_slot(
-                            mut d, mut undo_idx, mut undo_val, mut undo_len,
-                            slot.to_u64(), next_slot,
-                        )
-                        cur = EvalCtx {
-                            origin_ns: eff_now,
-                            step: 0,
-                            epoch: f.epoch,
-                            cap_ns: f.cap_ns,
-                            hint_ns: f.hint_ns,
-                            node: second,
-                            has_hint: f.has_hint,
-                        }
-                        entering = true
                     }
-                }
+                },
+                .AndThenFirst => {
+                    if res_done {
+                        let base: u64 = f.fixed_mark.to_u64()
+                        undo_rollback(
+                            mut d, undo_idx, undo_val, mut undo_len,
+                            f.undo_mark.to_u64(), f.saved_epoch,
+                        )
+                        fixed_len = base
+                        res_flo = base
+                        if node is .AndThen { second, slot, .. } {
+                            let next_slot = Slot { a: 1, b: eff_now, c: f.step, epoch: f.epoch }
+                            undo_set_slot(
+                                mut d, mut undo_idx, mut undo_val, mut undo_len,
+                                slot.to_u64(), next_slot,
+                            )
+                            cur = EvalContext {
+                                origin_ns: eff_now,
+                                step: 0,
+                                epoch: f.epoch,
+                                cap_ns: f.cap_ns,
+                                node: second,
+                                hint: f.hint,
+                            }
+                            entering = true
+                        }
+                    }
+                },
             }
         }
     }
     if res_done {
         undo_rollback(mut d, undo_idx, undo_val, mut undo_len, 0, init_epoch)
-        Step.Done
+        .Done
     } else {
         drv_finish(mut d, eff_now, res_ns)
     }
 }
 
-priv fn drv_step_s4(mut d: Driver, eff_now: u64, entropy: u64, hh: bool, hn: u64, root: u8) -> Step {
+priv fn drv_step_s4(
+    mut d: Driver, eff_now: u64, entropy: u64, hint_ns: Option<u64>, root: u32,
+) -> Step {
     let s4: [EvalCont; 4] = [EMPTY_CONT; 4]
-    let ui: [u8; 1] = [0u8; 1]
+    let ui: [u32; 1] = [0u32; 1]
     let uv: [Slot; 1] = [EMPTY_SLOT; 1]
-    drv_step_stack(mut d, eff_now, entropy, hh, hn, root, mut s4[0..4], mut ui[0..0], mut uv[0..0])
+    let fb: [u32; 1] = [0u32; 1]
+    drv_step_stack(
+        mut d, eff_now, entropy, hint_ns, root,
+        mut s4[0..4], mut ui[0..0], mut uv[0..0], mut fb[0..0],
+    )
 }
 
-// A subtree of at most `n` nodes holds at most `min(MAX_SLOTS, 2 * n - 1)` slots
+// A subtree of at most `n` nodes holds at most `2 * n - 1` slots
 // (1 leaf slot plus 2 slots per `ResetAfter` wrapper).
-priv fn drv_step_s4_slots(mut d: Driver, eff_now: u64, entropy: u64, hh: bool, hn: u64, root: u8) -> Step {
+priv fn drv_step_s4_slots(
+    mut d: Driver, eff_now: u64, entropy: u64, hint_ns: Option<u64>, root: u32,
+) -> Step {
     let s4: [EvalCont; 4] = [EMPTY_CONT; 4]
-    let ui: [u8; 9] = [0u8; 9]
+    let ui: [u32; 9] = [0u32; 9]
     let uv: [Slot; 9] = [EMPTY_SLOT; 9]
-    drv_step_stack(mut d, eff_now, entropy, hh, hn, root, mut s4[0..4], mut ui[0..9], mut uv[0..9])
+    let fb: [u32; 9] = [0u32; 9]
+    drv_step_stack(
+        mut d, eff_now, entropy, hint_ns, root,
+        mut s4[0..4], mut ui[0..9], mut uv[0..9], mut fb[0..9],
+    )
 }
 
-priv fn drv_step_med(mut d: Driver, eff_now: u64, entropy: u64, hh: bool, hn: u64, root: u8) -> Step {
+priv fn drv_step_med(
+    mut d: Driver, eff_now: u64, entropy: u64, hint_ns: Option<u64>, root: u32,
+) -> Step {
     let s12: [EvalCont; 12] = [EMPTY_CONT; 12]
-    let ui: [u8; 25] = [0u8; 25]
+    let ui: [u32; 25] = [0u32; 25]
     let uv: [Slot; 25] = [EMPTY_SLOT; 25]
-    drv_step_stack(mut d, eff_now, entropy, hh, hn, root, mut s12[0..12], mut ui[0..25], mut uv[0..25])
+    let fb: [u32; 25] = [0u32; 25]
+    drv_step_stack(
+        mut d, eff_now, entropy, hint_ns, root,
+        mut s12[0..12], mut ui[0..25], mut uv[0..25], mut fb[0..25],
+    )
 }
 
 @cold
-priv fn drv_step_deep(mut d: Driver, eff_now: u64, entropy: u64, hh: bool, hn: u64, root: u8) -> Step {
+priv fn drv_step_deep(
+    mut d: Driver, eff_now: u64, entropy: u64, hint_ns: Option<u64>, root: u32,
+) -> Step {
     let s32: [EvalCont; 32] = [EMPTY_CONT; 32]
-    let ui: [u8; 32] = [0u8; 32]
+    let ui: [u32; 32] = [0u32; 32]
     let uv: [Slot; 32] = [EMPTY_SLOT; 32]
-    drv_step_stack(mut d, eff_now, entropy, hh, hn, root, mut s32[0..32], mut ui[0..32], mut uv[0..32])
+    let fb: [u32; 32] = [0u32; 32]
+    drv_step_stack(
+        mut d, eff_now, entropy, hint_ns, root,
+        mut s32[0..32], mut ui[0..32], mut uv[0..32], mut fb[0..32],
+    )
+}
+
+@cold
+priv fn drv_step_heap(
+    mut d: Driver, eff_now: u64, entropy: u64, hint_ns: Option<u64>, root: u32, slot_count: u64,
+) -> Step {
+    let depth: u64 = root.to_u64()
+    let st: Vec<EvalCont> = Vec.filled(depth, EMPTY_CONT)
+    let ui: Vec<u32> = Vec.filled(slot_count, 0u32)
+    let uv: Vec<Slot> = Vec.filled(slot_count, EMPTY_SLOT)
+    let fb: Vec<u32> = Vec.filled(slot_count, 0u32)
+    drv_step_stack(
+        mut d, eff_now, entropy, hint_ns, root,
+        mut st[0..depth], mut ui[0..slot_count], mut uv[0..slot_count], mut fb[0..slot_count],
+    )
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn drv_step(mut d: Driver, now_ns: u64, entropy: u64, delay_hint_ns: Option<u64>) -> Step {
-    let len: u8 = d.schedule.len
+priv fn drv_step(
+    mut d: Driver,
+    now_ns: u64,
+    entropy: u64,
+    delay_hint: Option<std.time.Duration>,
+) -> Step {
+    let len: u64 = sched_len(d.schedule)
     if len == 0 {
-        return Step.Done
+        return .Done
     }
     let eff_now: u64 = if !d.has_origin {
         d.has_origin = true
@@ -791,79 +981,93 @@ priv fn drv_step(mut d: Driver, now_ns: u64, entropy: u64, delay_hint_ns: Option
         d.last_now_ns = now_ns
         now_ns
     }
-    let (hh, hn): (bool, u64) = match delay_hint_ns {
-        Option.Some(h) => (true, h),
-        Option.None => (false, 0),
+    let hint_ns: Option<u64> = match delay_hint {
+        .Some(h) => .Some(dur_to_ns(h)),
+        .None => .None,
     }
-    let root: u8 = len - 1
+    let root: u32 = (len - 1).to_u32()
     // Peel a root Intersect(left, Recurs { limit }) (e.g. with_recurs): root step only rises
     // until reset, so stopping when step >= limit is always exact. Only peel `root = left` when
     // no delay hint is present, because Intersect clears child hints and applies the hint after
     // combining (so inner `capped` / `max_elapsed` must not clamp or reject it).
     if root >= 2 {
-        if d.schedule.nodes[root.to_u64()] is Node.Intersect { left, right } {
-            if d.schedule.nodes[right.to_u64()] is Node.Recurs { limit } {
-                if d.step_count >= limit { return Step.Done }
-                if !hh { root = left }
+        if sched_node(d.schedule, root.to_u64()) is .Intersect { left, right } {
+            if sched_node(d.schedule, right.to_u64()) is .Recurs { limit } {
+                if d.step_count >= limit { return .Done }
+                if hint_ns is .None { root = left }
             }
         }
     }
-    if root == 0 { return drv_step_leaf(mut d, eff_now, hh, hn) }
-    if root < 5 {
-        if d.schedule.slots == 0 {
-            return drv_step_s4(mut d, eff_now, entropy, hh, hn, root)
+    if root == 0 { return drv_step_leaf(mut d, eff_now, hint_ns) }
+    let slots: u64 = sched_slots(d.schedule).to_u64()
+    if root < 5 && slots <= 9 {
+        if slots == 0 {
+            return drv_step_s4(mut d, eff_now, entropy, hint_ns, root)
         }
-        return drv_step_s4_slots(mut d, eff_now, entropy, hh, hn, root)
+        return drv_step_s4_slots(mut d, eff_now, entropy, hint_ns, root)
     }
-    if root < 13 { return drv_step_med(mut d, eff_now, entropy, hh, hn, root) }
-    drv_step_deep(mut d, eff_now, entropy, hh, hn, root)
+    if root < 13 && slots <= 25 {
+        return drv_step_med(mut d, eff_now, entropy, hint_ns, root)
+    }
+    if root <= 32 && slots <= 32 {
+        return drv_step_deep(mut d, eff_now, entropy, hint_ns, root)
+    }
+    drv_step_heap(mut d, eff_now, entropy, hint_ns, root, slots)
 }
 
-/// Creates a `Driver` that owns `s`; its origin anchors to the first `Driver.step` timestamp.
+/// Creates a `Driver` that owns `s`; its origin anchors to the first [[Driver.step]] timestamp.
 @inline
 pub fn Driver.new(move s: Schedule) -> Driver { Driver.with_origin(move s, .None) }
 
-/// Creates a `Driver` that owns `s` with its origin anchored immediately at `now_ns`.
+/// Creates a `Driver` that owns `s` with its origin anchored immediately at monotonic `now_ns`.
 @inline
 pub fn Driver.new_at(move s: Schedule, now_ns: u64) -> Driver {
     Driver.with_origin(move s, .Some(now_ns))
 }
 
-/// Starts a new `Driver` borrowing `s` (leaving `s` reusable); origin anchors on the first step.
+/// Starts a new `Driver` borrowing `s` (leaving `s` reusable; zero heap allocation while inline);
+/// origin anchors on the first step.
 @inline
-pub fn Schedule.start(s: Schedule) -> Driver { Driver.with_origin(move sched_dup(s), .None) }
+pub fn Schedule.start(s: Schedule) -> Driver { Driver.with_origin(move s.clone(), .None) }
 
-/// Starts a new `Driver` borrowing `s` with its origin anchored at `now_ns`.
+/// Starts a new `Driver` borrowing `s` with its origin anchored at monotonic `now_ns` (zero heap
+/// allocation while inline).
 @inline
 pub fn Schedule.start_at(s: Schedule, now_ns: u64) -> Driver {
-    Driver.with_origin(move sched_dup(s), .Some(now_ns))
+    Driver.with_origin(move s.clone(), .Some(now_ns))
 }
 
 /// Advances `d` at monotonic timestamp `now_ns` (backward readings clamp to the previous timestamp)
-/// using `entropy` for jitter and optional `delay_hint_ns` (such as HTTP `Retry-After`).
-/// `delay_hint_ns` applies `max(computed, hint)` outside `jittered`/`intersect`/`union`
-/// (including `with_recurs`) and is clamped/checked by any enclosing `capped` or `max_elapsed`.
-/// Keep `max_elapsed` outside those combinators (and `min_delay`) so an oversized hint returns
-/// `Step.Done` instead of exceeding the budget; place `capped` between them and `max_elapsed` to
-/// clamp the hint before that check. On `Step.Done`, slot and epoch state roll back and the step
-/// count is unchanged, while the anchored origin and last monotonic timestamp remain updated.
-pub fn Driver.step(mut d: Driver, now_ns: u64, entropy: u64, delay_hint_ns: Option<u64>) -> Step {
-    drv_step(mut d, now_ns, entropy, delay_hint_ns)
+/// using `entropy` for jitter and optional `delay_hint` (such as HTTP `Retry-After`; non-positive
+/// hints clamp to zero). `delay_hint` applies `max(computed, hint)` outside
+/// `jittered`/`intersect`/`union` (including `with_recurs`) and is clamped/checked by any enclosing
+/// `capped` or `max_elapsed`. Keep `max_elapsed` outside those combinators (and `min_delay`) so an
+/// oversized hint returns `Step.Done` instead of exceeding the budget; place `capped` between them
+/// and `max_elapsed` to clamp the hint before that check. On `Step.Done`, slot and epoch state roll
+/// back and the step count is unchanged, while the anchored origin and last monotonic timestamp
+/// remain updated.
+pub fn Driver.step(
+    mut d: Driver,
+    now_ns: u64,
+    entropy: u64,
+    delay_hint: Option<std.time.Duration>,
+) -> Step {
+    drv_step(mut d, now_ns, entropy, delay_hint)
 }
 
 /// Resets `d` to its initial unstarted state (origin re-anchors on the next `step`).
 pub fn Driver.reset(mut d: Driver) { d.reset_origin(.None) }
 
-/// Resets `d` and anchors its origin immediately at `now_ns`.
+/// Resets `d` and anchors its origin immediately at monotonic `now_ns`.
 pub fn Driver.reset_at(mut d: Driver, now_ns: u64) { d.reset_origin(.Some(now_ns)) }
 
 /// Number of `Step.Continue` transitions emitted since creation or the last `reset`.
 @inline
 pub fn Driver.steps(d: Driver) -> u64 { drv_steps(d) }
 
-/// Runs `s` in virtual time from `start_ns` using deterministic SplitMix64 entropy (`seed`),
-/// returning up to `max_steps` `Step.Continue` entries and stopping when `Step.Done` is reached
-/// (the terminal `Step.Done` is not appended).
+/// Runs `s` in virtual time from monotonic `start_ns` using deterministic SplitMix64 entropy
+/// (`seed`), returning up to `max_steps` `Step.Continue` entries and stopping when `Step.Done` is
+/// reached (the terminal `Step.Done` is not appended).
 pub fn dry_run(s: Schedule, start_ns: u64, max_steps: u64, seed: u64) -> Vec<Step> {
     let d: Driver = Schedule.start_at(s, start_ns)
     let rng: std.rand.Rng = std.rand.seeded(seed)
@@ -871,13 +1075,13 @@ pub fn dry_run(s: Schedule, start_ns: u64, max_steps: u64, seed: u64) -> Vec<Ste
     let out: Vec<Step> = []
     for _i in 0..max_steps {
         let word: u64 = rng.next()
-        let st: Step = d.step(now, word, Option.None)
+        let st: Step = d.step(now, word, .None)
         match st {
-            Step.Continue { next_at_ns, .. } => {
+            .Continue { next_at_ns, .. } => {
                 out.push(st)
                 now = next_at_ns
             },
-            Step.Done => break,
+            .Done => break,
         }
     }
     out
