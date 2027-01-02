@@ -72,11 +72,12 @@ priv fn read_part(
 
 /// Checkpoint compaction policy constants.
 /// Tuning these thresholds does not alter `WAL_FORMAT` or `BASE_FORMAT` (which
-/// bump whenever the on-disk layout or `std-store` changes): a store checkpoints on
-/// multiples of `L0` (8) post-genesis/post-base frames once its appended tail
-/// reaches `max(1, ceil(base / 4))` (using the initial publication's object extent
-/// before the first checkpoint), and `COMPACT_TAIL_CAP` (512) caps zero-byte or
-/// tiny-edit WAL growth without rewriting a large base after a handful of edits.
+/// bump whenever the on-disk layout or `std-store` changes): a store checkpoints
+/// once it has at least `L0` (8) post-genesis/post-base frames and its appended
+/// tail reaches `max(1, ceil(base / 4))` (using the initial publication's object
+/// extent before the first post-genesis checkpoint), and `COMPACT_TAIL_CAP` (512)
+/// caps zero-byte or tiny-edit WAL growth without rewriting a large base after a
+/// handful of edits.
 priv const COMPACT_L0_LIMIT: u64 = 8
 priv const COMPACT_TAIL_CAP: u64 = 512
 priv const COMPACT_RATIO_DIV: u64 = 4
@@ -88,11 +89,11 @@ priv const PACK_STREAM_BUF: u64 = 65_536
 
 /// Remaining staged bytes needed to compact at `tail_frames`: `.None` skips,
 /// `.Some(0)` compacts now, and `.Some(n)` compacts once `n` more bytes stage.
-/// An empty base uses a 1-byte floor so nonempty tails compact at the next L0
-/// boundary while fully empty tails still wait for `COMPACT_TAIL_CAP`.
+/// An empty base uses a 1-byte floor so nonempty tails compact once `tail_frames`
+/// reaches `COMPACT_L0_LIMIT` while fully empty tails wait for `COMPACT_TAIL_CAP`.
 priv fn compact_bytes_needed(tail_frames: u64, base_bytes: u64, tail_bytes: u64) -> Option<u64> {
     if tail_frames >= COMPACT_TAIL_CAP { return .Some(0) }
-    if tail_frames < COMPACT_L0_LIMIT || tail_frames % COMPACT_L0_LIMIT != 0 { return .None }
+    if tail_frames < COMPACT_L0_LIMIT { return .None }
     let rem = if base_bytes % COMPACT_RATIO_DIV == 0 { 0u64 } else { 1u64 }
     let ceil = base_bytes / COMPACT_RATIO_DIV + rem
     let limit = if ceil == 0 { 1u64 } else { ceil }
@@ -104,6 +105,19 @@ priv fn session_tail_frames(s: Session) -> u64 {
     if s.durable.frames.len() > 0 { s.durable.frames.len() - 1 } else { 0 }
 }
 
+/// Object extent through the initial post-genesis publication at `frames[first]`,
+/// or `empty` when no post-genesis frame has been appended yet.
+priv fn provisional_base_bytes(s: Session, first: u64, empty: u64) -> u64 {
+    let n = s.durable.frames.len()
+    if n > first + 1 {
+        s.durable.frames[first + 1].start
+    } else if n == first + 1 {
+        s.anchor.extent
+    } else {
+        empty
+    }
+}
+
 priv fn session_should_compact(s: Session, adding: u64) -> bool {
     // Never bypass the first publish's backing-pin installation at gen 0, and
     // never overflow the 32-bit checkpoint incarnation or ticket-ledger limits.
@@ -112,15 +126,12 @@ priv fn session_should_compact(s: Session, adding: u64) -> bool {
     if s.anchor.serial >= MAX_OBJECT / 32 { return false }
     let frames = std.u64.saturating_add(session_tail_frames(s), adding)
     let base_bytes = match s.durable.base {
-        .Some(b) => base_extent(b)
+        .Some(b) if b.log_gen != 0 => base_extent(b)
+        // A `log_gen == 0` checkpoint (from `reset_stale_backing`) omits the
+        // genesis frame from `frames`, so `frames[0]` is the first publication.
+        .Some(b) => provisional_base_bytes(s, 0, base_extent(b))
         // `frames[0]` is zero-extent genesis; `frames[2].start` is `frames[1]`'s end.
-        .None => if s.durable.frames.len() > 2 {
-            s.durable.frames[2].start
-        } else if s.durable.frames.len() == 2 {
-            s.anchor.extent
-        } else {
-            0
-        }
+        .None => provisional_base_bytes(s, 1, 0)
     }
     let tail_bytes = std.u64.saturating_sub(s.anchor.extent, base_bytes)
     let .Some(need) = compact_bytes_needed(frames, base_bytes, tail_bytes) else { return false }
@@ -518,15 +529,35 @@ priv fn read_checked(
     raw
 }
 
-priv fn check_children(entries: [IndexPage], p: IndexPage) fails { DiskFault } {
+/// Check the parent-dependent outer bounds of `entries` against `p`.
+/// For a slice already accepted by [[check_children]], `index.at + index.len`
+/// is strictly increasing across `entries`, so bounding the last entry bounds
+/// every earlier entry as well.
+priv fn check_children_bounds(entries: [IndexPage], p: IndexPage) fails { DiskFault } {
     let n = entries.len()
-    if n == 0 || n > FANOUT || entries[0].first != p.first || entries[n - 1].last != p.last || entries[0].start != p.start { fail DiskFault.Corrupt }
-    for i in 0..n {
+    if n == 0 || n > FANOUT { fail DiskFault.Corrupt }
+    let first = entries[0]
+    let last = entries[n - 1]
+    if first.first != p.first || last.last != p.last || first.start != p.start {
+        fail DiskFault.Corrupt
+    }
+    if last.index.at > p.index.at || last.index.len > p.index.at - last.index.at {
+        fail DiskFault.Corrupt
+    }
+}
+
+priv fn check_children(entries: [IndexPage], p: IndexPage) fails { DiskFault } {
+    check_children_bounds(entries, p)?
+    for i in 0..entries.len() {
         let e = entries[i]
         if !valid_page(e, p.index.at) { fail DiskFault.Corrupt }
         if i > 0 {
             let prior = entries[i - 1]
-            if !(digest_order(prior.last, e.first) is .Less) || prior.index.at + prior.index.len > e.index.at { fail DiskFault.Corrupt }
+            if !(digest_order(prior.last, e.first) is .Less)
+                || prior.index.at + prior.index.len > e.index.at
+            {
+                fail DiskFault.Corrupt
+            }
         }
     }
 }
@@ -551,6 +582,10 @@ priv fn find_child(nodes: [IndexPage], h: blood_core.ContentDigest) -> Option<In
     .Some(nodes[lo].clone())
 }
 
+/// Cached internal `IndexTree` pages keyed by `page.index.address`.
+/// Invariant: only [[locate_leaf]] inserts entries, and only after [[children]]
+/// validates them with [[check_children]], so cache hits need only the O(1)
+/// parent check in [[check_children_bounds]].
 priv struct Directory { priv pages: Map<blood_core.ContentDigest, Vec<IndexPage>> }
 
 priv fn locate_leaf(
@@ -564,7 +599,7 @@ priv fn locate_leaf(
         let key = page.index.address
         if d.pages.get_view(key) is .Some(nodes) {
             let entries = nodes.view_of()
-            check_children(entries, page)?
+            check_children_bounds(entries, page)?
             page = find_child(entries, h) ?? return .None
         } else {
             let entries = children(fd, page, mut reads)?
