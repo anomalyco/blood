@@ -492,6 +492,7 @@ int32_t blood_crypto_ecdsa_verify(
     int nid = 0;
     size_t coord_len = 0;
     if (!select_curve(curve, &nid, &coord_len) ||
+        coord_len > BC_MAX_EC_COORD_LEN ||
         pub_xy == NULL || pub_xy_len != 2u * coord_len ||
         !valid_buf(msg, msg_len) ||
         sig_rs == NULL || sig_rs_len != 2u * coord_len) {
@@ -499,8 +500,8 @@ int32_t blood_crypto_ecdsa_verify(
     }
 
     int32_t ret = BC_ERR_BACKEND;
-    uint8_t sec1[97];
-    uint8_t digest[48];
+    uint8_t sec1[1u + 2u * BC_MAX_EC_COORD_LEN];
+    uint8_t digest[BC_MAX_EC_COORD_LEN];
     memset(digest, 0, sizeof(digest));
     sec1[0] = 0x04u;
     memcpy(sec1 + 1, pub_xy, 2u * coord_len);
