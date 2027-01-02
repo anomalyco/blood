@@ -420,12 +420,47 @@ pub fn apple_xcrun_find(tool: str, fallback: str) -> str needs { std.os.Libc } {
     apple_xcrun_find_opt(tool) ?? fallback
 }
 
-/// Whether `lstat` reports `path` as absent (`ENOENT` or `ENOTDIR`); any other status (including
-/// symlinks and permission errors) counts as present so archive lookup fails closed.
-priv fn staticlib_entry_absent(path: str) -> bool needs { std.os.Libc } {
-    let st = std.sys.zero_stat()
-    let code = std.os.lstat_code(path, mut st)
-    code == std.os.ENOENT || code == std.os.ENOTDIR
+/// Ordered library candidate filenames for a plain POSIX `-l<lib>` lookup under `fmt` (shared and
+/// stub suffixes before `lib<lib>.a`), or `[]` for non-Mach-O/ELF formats and Apple `.o` names.
+/// Shared by [[staticlib_search_lib]] and `blood.emit` link-proof candidate generation.
+pub fn posix_lib_cands(lib: str, fmt: compiler.ObjFormat) -> Vec<str> {
+    match fmt {
+        .MachO => {
+            if lib.ends_with(".o") { return [] }
+            let ext = compiler.target_profile(compiler.LlvmTarget.Aarch64MacOs).dylib_ext()
+            ["lib$lib$ext", "lib$lib.tbd", "lib$lib.so", "lib$lib.a"]
+        }
+        .Elf => {
+            let ext = compiler.target_profile(compiler.LlvmTarget.X86_64Linux).dylib_ext()
+            ["lib$lib$ext", "lib$lib.a"]
+        }
+        .Coff | .Wasm => []
+    }
+}
+
+/// Winning classification of one plain library name searched across `lib_dirs` for a static
+/// archive build, shared by archive planning and `StaticLib` link proofs.
+@derive(Eq, Show)
+pub enum StaticlibLibHit {
+    /// Non-symlink regular `!<arch>\n` archive eligible for bundling.
+    Bundled { dir: str, path: str }
+    /// Shared library or stub (regular file, or symlink resolving to a regular file) shadowing any
+    /// sibling or later `.a` in linker search order.
+    Shared { dir: str, path: str }
+    /// Absent from every candidate slot in `lib_dirs`.
+    External
+    /// Invalid library name, unsupported format, symlink/thin/non-archive `.a`, dangling or
+    /// non-file shared entry, or `stat`/`lstat` error; callers fail closed without falling
+    /// through to later directories.
+    Invalid { msg: str }
+}
+
+/// Ordered result of [[staticlib_search_lib]]: every absent candidate path probed before `hit`, in
+/// linker search order, followed by the winning classification.
+@derive(Eq, Show)
+pub struct StaticlibLibSearch {
+    pub misses: Vec<str>
+    pub hit: StaticlibLibHit
 }
 
 /// Whether `path` is a non-symlink regular file beginning with the standard `!<arch>\n` header
@@ -443,24 +478,105 @@ priv fn staticlib_is_regular_archive(path: str) -> bool needs { std.os.Libc } {
     }
 }
 
-/// Resolve one plain `libs` name to a regular `lib<lib>.a` inside `lib_dirs`, returning
-/// `(matched_dir, archive_path)`. Checks shared/stub suffixes in the same order as
-/// `native_lib_cands` so a dynamic library is never shadowed by a `.a` and `prove_native_inputs`
-/// hashes the exact same candidate. Fails closed on any non-archive or symlink `lib<lib>.a`
-/// instead of falling through to a later directory.
-priv fn staticlib_resolve_lib_in_dirs(lib: str, lib_dirs: [str], is_apple: bool) -> Option<(str, str)> needs { std.os.Libc } {
-    if !link_lib_name_ok(lib) { return .None }
-    let shared_exts: Vec<str> = if is_apple { [".dylib", ".tbd", ".so"] } else { [".so"] }
-    for dir in lib_dirs {
-        for ext in shared_exts {
-            if !staticlib_entry_absent(join_root_rel(dir, "lib$lib$ext")) { return .None }
-        }
-        let ar = join_root_rel(dir, "lib$lib.a")
-        if staticlib_entry_absent(ar) { continue }
-        if staticlib_is_regular_archive(ar) { return .Some((dir.clone(), ar)) }
-        return .None
+/// Whether `path` resolves (following symlinks, without opening) to a regular file.
+priv fn staticlib_is_regular_file_follow(path: str) -> bool needs { std.os.Libc } {
+    let raw = std.bytes.of_str(path)
+    let st = try { std.os.stat_bytes(raw.view_of())? } catch {
+        std.os.Errno { .. } => return false
     }
-    .None
+    std.sys.stat_meta(st).kind is .File
+}
+
+@derive(Copy)
+priv enum StaticlibCandKind { Shared, Archive }
+
+priv fn staticlib_invalid_msg(path: str, kind: StaticlibCandKind) -> str {
+    match kind {
+        .Archive => "static archive cannot bundle '$path': expected a regular non-symlink static archive"
+        .Shared => "static archive cannot resolve shared library '$path': expected a regular file or symlink to a regular file"
+    }
+}
+
+/// Classify one candidate path on `disk`, returning `.None` only when it is provably absent.
+priv fn staticlib_probe_cand(
+    mut disk: Disk, dir: str, cand: str, kind: StaticlibCandKind,
+) -> Option<StaticlibLibHit> needs { std.os.Libc } {
+    if !disk.is_system() {
+        if !disk.mem_contains(cand) {
+            if pkg_dir_in_style(mut disk, .Posix, cand) {
+                return .Some(.Invalid { msg: staticlib_invalid_msg(cand, kind) })
+            }
+            return .None
+        }
+        if kind is .Shared { return .Some(.Shared { dir: dir.clone(), path: cand.clone() }) }
+        let ok = try { has_ar_magic(disk_read(mut disk, cand)?.view_of()) } catch {
+            std.NotFound {} => false
+            IoFailed { .. } => false
+        }
+        return if ok {
+            .Some(.Bundled { dir: dir.clone(), path: cand.clone() })
+        } else {
+            .Some(.Invalid { msg: staticlib_invalid_msg(cand, kind) })
+        }
+    }
+    let .Ok(meta_opt) = (try pkg_lstat_meta(cand)) else {
+        return .Some(.Invalid { msg: staticlib_invalid_msg(cand, kind) })
+    }
+    let .Some(meta) = meta_opt else { return .None }
+    match kind {
+        .Shared => {
+            if meta.kind is .File || (meta.kind is .Symlink && staticlib_is_regular_file_follow(cand)) {
+                .Some(.Shared { dir: dir.clone(), path: cand.clone() })
+            } else {
+                .Some(.Invalid { msg: staticlib_invalid_msg(cand, kind) })
+            }
+        }
+        .Archive => {
+            if meta.kind is .File && staticlib_is_regular_archive(cand) {
+                .Some(.Bundled { dir: dir.clone(), path: cand.clone() })
+            } else {
+                .Some(.Invalid { msg: staticlib_invalid_msg(cand, kind) })
+            }
+        }
+    }
+}
+
+/// Search `lib_dirs` (deduplicated in first-seen order) for one plain `libs` name using
+/// [[posix_lib_cands]], returning every absent candidate probed before the winner plus its
+/// [[StaticlibLibHit]]. Shared/stub regular files (and symlinks resolving to regular files) shadow
+/// any sibling or later `.a`; invalid entries and `stat`/`lstat` errors fail closed without falling
+/// through to later directories.
+pub fn staticlib_search_lib(
+    lib: str, lib_dirs: [str], fmt: compiler.ObjFormat, mut disk: Disk,
+) -> StaticlibLibSearch needs { std.os.Libc } {
+    if !link_lib_name_ok(lib) {
+        return StaticlibLibSearch {
+            misses: [],
+            hit: .Invalid { msg: "static archive cannot resolve library '$lib': invalid library name" },
+        }
+    }
+    let cands = posix_lib_cands(lib, fmt)
+    if cands.len() == 0 {
+        return StaticlibLibSearch {
+            misses: [],
+            hit: .Invalid { msg: "static archive cannot resolve library '$lib' for target format" },
+        }
+    }
+    let style: PathStyle = if disk.is_system() { host_path_style() } else { .Posix }
+    let seen_dirs = Set.new<str>()
+    let misses: Vec<str> = []
+    for dir in lib_dirs {
+        if !seen_dirs.insert_str_view(dir) { continue }
+        for rel in cands {
+            let cand = join_root_rel_for(dir, rel, style)
+            let kind: StaticlibCandKind = if rel.ends_with(".a") { .Archive } else { .Shared }
+            if staticlib_probe_cand(mut disk, dir, cand, kind) is .Some(hit) {
+                return StaticlibLibSearch { misses, hit }
+            }
+            misses.push(move cand)
+        }
+    }
+    StaticlibLibSearch { misses, hit: .External }
 }
 
 /// Resolve `inputs.libs` to static `.a` archives inside `inputs.lib_dirs` (package-confined
@@ -473,11 +589,13 @@ priv fn staticlib_resolve_bundled_archives(target: Target, inputs: LinkInputs) -
     if inputs.frameworks.len() > 0 || inputs.ld_flags.len() > 0 { return .None }
     if inputs.libs.len() == 0 && inputs.lib_dirs.len() == 0 { return .Some([]) }
     if inputs.libs.len() == 0 || inputs.lib_dirs.len() == 0 { return .None }
-    let is_apple = target.obj_format() is compiler.ObjFormat.MachO
+    let fmt = target.obj_format()
+    let disk = system_disk()
     let used_dirs = Set.new<str>()
     let out: Vec<str> = []
     for lib in inputs.libs {
-        let .Some((dir, ar)) = staticlib_resolve_lib_in_dirs(lib, inputs.lib_dirs.view_of(), is_apple) else {
+        let StaticlibLibSearch { hit, .. } = staticlib_search_lib(lib, inputs.lib_dirs.view_of(), fmt, mut disk)
+        let .Bundled { dir, path: ar } = move hit else {
             return .None
         }
         let _ = used_dirs.insert(dir)
@@ -726,6 +844,7 @@ priv struct ApplePrelinkLto {
     priv mode: LtoMode
     priv library: str
     priv opt: Option<OptLevel>
+    priv constraint_elim_off: bool = false
     priv cpu: str
     priv features: str
     priv anchor: str
@@ -750,6 +869,10 @@ priv fn staticlib_prelink_argv(spec: StaticlibPrelinkSpec, lto: Option<ApplePrel
         argv.push(safe_arg_path(cfg.library))
         argv.push(opt_level_lld_flag(cfg.opt ?? .O3))
         push_staticlib_lto_target_args(mut argv, cfg.cpu, cfg.features)
+        if cfg.constraint_elim_off {
+            argv.push("-mllvm")
+            argv.push(CONSTRAINT_ELIM_OFF_FLAG.clone())
+        }
         if cfg.mode is .Full {
             argv.push("-add_empty_section")
             argv.push("__TEXT")
@@ -848,6 +971,7 @@ pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scr
                     mode: plan.knobs.lto,
                     library,
                     opt: plan.knobs.opt,
+                    constraint_elim_off: plan.knobs.constraint_elim_off,
                     cpu: plan.lto_cpu.clone(),
                     features: plan.lto_features.clone(),
                     anchor: anchor_obj,

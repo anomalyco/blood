@@ -1,4 +1,5 @@
-/// Unit tests for non-blocking TLS `Terminate` close framing and `Net`-only connection probes.
+/// Unit tests for non-blocking TLS `Terminate` close framing, `Net`-only connection probes,
+/// untimed plain-TCP startup polling, and `COPY` completion row-count latching.
 namespace pg
 
 priv fn send_terminate_net_only(mut tr: Transport, data: [u8]) needs { std.sys.Net, tls.Tls } fails { Error } {
@@ -166,6 +167,160 @@ test "TLS Terminate is best-effort non-blocking and preserves record framing on 
                 assert note is .None
             }
         }
+    }
+    }
+}
+
+test "untimed plain startup polls WouldBlock on caller-supplied non-blocking sockets" {
+    provide { tls.Unaudited } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore } {
+        let net_state = std.sync.Shared.new_mutex<TlsWriteFaultState>(TlsWriteFaultState {})
+        defer std.sync.Shared.release_mutex<TlsWriteFaultState>(move net_state)
+        let nb_state = std.sync.Shared.new_mutex<FaultNonblockState>(FaultNonblockState {})
+        defer std.sync.Shared.release_mutex<FaultNonblockState>(move nb_state)
+        let poll_state = std.sync.Shared.new_mutex<CountingPollState>(CountingPollState {})
+        defer std.sync.Shared.release_mutex<CountingPollState>(move poll_state)
+        provide { TlsWriteFaultNetCtrl(net_state) } {
+            provide { FaultNonblockNetCtrl(nb_state) } {
+                provide { std.sim.NetEnv, std.sys.Random.Fixed, crypto.Unaudited, std.sys.TlsRoots.Empty } {
+                    provide { CountingFaultPoll(poll_state) } {
+                        // 1. Caller-supplied non-blocking fd with SslMode.Disable and connect_timeout_ms == 0:
+                        // short writes + EAGAIN on send and a delayed startup reply poll without calling set_nonblocking.
+                        {
+                            let (cfd, sfd) = sim_pair()?
+                            defer std.sys.Net.close_quiet(move sfd)
+                            if (try std.sys.Net.set_nonblocking(cfd, true)) is .Err(e) {
+                                std.sys.Net.close_quiet(move cfd)
+                                fail e
+                            }
+                            let raw = sim_net_fd_id(cfd.borrow())
+                            let rep: Vec<u8> = []
+                            srv_auth_ok(mut rep)
+                            srv_ready('I', mut rep)
+                            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 1_000_000 })
+                            srv_send(sfd, rep.view_of())
+                            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+                            fault_nonblock_configure(nb_state, false, false)
+                            counting_poll_configure(poll_state, false, false)
+                            std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, { mut st =>
+                                st = TlsWriteFaultState { client_raw: raw, eagain_every: 2u64, max_send_bytes: 5u64 }
+                            })
+                            let cfg = base_cfg(0u64)
+                            cfg.connect_timeout_ms = 0u64
+                            let conn = connect_with_stream(cfg, TcpTransport.new(move cfd))?
+                            assert !conn.is_closed()
+                            let nb_mid = std.sync.Shared.with_mutex<FaultNonblockState, u64>(nb_state, { mut st => st.set_calls })
+                            assert nb_mid == 0u64
+                            let ns = std.sync.Shared.with_mutex<TlsWriteFaultState, TlsWriteFaultState>(net_state, { mut st => st })
+                            assert ns.send_faults >= 1u64 && ns.short_sends >= 1u64
+                            let ps_mid = counting_poll_snapshot(poll_state)
+                            assert ps_mid.opens == 1u64 && ps_mid.waits > ns.send_faults
+                            let sent_res = try srv_read_all(sfd)
+                            // p.nonblocking stayed false, so close's Terminate still calls set_nonblocking once.
+                            std.sync.Shared.with_mutex<TlsWriteFaultState, ()>(net_state, { mut st => st = TlsWriteFaultState {} })
+                            conn.close()
+                            // StartupMessage arrived intact with no dropped or duplicated prefix.
+                            let sent = sent_res?
+                            let pos = 0u64
+                            let slen = read_u32_be(sent.view_of(), mut pos, "startup len")?
+                            assert slen.to_u64() == sent.len()
+                            let nb_end = std.sync.Shared.with_mutex<FaultNonblockState, u64>(nb_state, { mut st => st.set_calls })
+                            assert nb_end == 1u64
+                            assert counting_poll_snapshot(poll_state).closes == 1u64
+                        }
+
+                        // 2. Ready blocking fd with connect_timeout_ms == 0 stays blocking and opens no poller.
+                        {
+                            let (cfd, sfd) = sim_pair()?
+                            defer std.sys.Net.close_quiet(move sfd)
+                            let rep: Vec<u8> = []
+                            srv_auth_ok(mut rep)
+                            srv_ready('I', mut rep)
+                            srv_send(sfd, rep.view_of())
+                            fault_nonblock_configure(nb_state, false, false)
+                            counting_poll_configure(poll_state, false, false)
+                            let cfg = base_cfg(0u64)
+                            cfg.connect_timeout_ms = 0u64
+                            let conn = connect_with_stream(cfg, TcpTransport.new(move cfd))?
+                            assert !conn.is_closed()
+                            let nb_mid = std.sync.Shared.with_mutex<FaultNonblockState, u64>(nb_state, { mut st => st.set_calls })
+                            assert nb_mid == 0u64
+                            let ps_mid = counting_poll_snapshot(poll_state)
+                            assert ps_mid.opens == 0u64 && ps_mid.waits == 0u64
+                            conn.close()
+                        }
+                    }
+                }
+            }
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+    }
+}
+
+test "COPY latches the first CommandComplete row count and still invalidates later tags" {
+    provide { tls.Unaudited } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, crypto.Unaudited, std.sys.TlsRoots.Empty } {
+        {
+            let (conn, sfd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+
+            // Prime one cached statement, then finish COPY 5 followed by INSERT 0 1 and DISCARD ALL.
+            let r0: Vec<u8> = []
+            srv_ext_exec_ok(0u64, true, "UPDATE 1", mut r0)
+            srv_send(sfd, r0.view_of())
+            let _ = conn.exec("UPDATE t SET x = 1", [], 10u64, .Auto)?
+            assert conn.cached_stmt_count() == 1u64
+            let _ = srv_read_all(sfd)?
+
+            let r1: Vec<u8> = []
+            srv_copy_resp('G', 0u8, [0u16], mut r1)
+            srv_cmd_complete("COPY 5", mut r1)
+            srv_cmd_complete("INSERT 0 1", mut r1)
+            srv_cmd_complete("DISCARD ALL", mut r1)
+            srv_ready('I', mut r1)
+            srv_send(sfd, r1.view_of())
+            let n1 = conn.copy_in_chunks("COPY t FROM STDIN; INSERT INTO log VALUES (1); DISCARD ALL", [std.bytes.of_str("a\n")])?
+            assert n1 == 5u64 && conn.cached_stmt_count() == 0u64 && !conn.is_closed()
+            let _ = srv_read_all(sfd)?
+
+            // COPY 0 is also latched and not overwritten by a trailing positive tag.
+            let r2: Vec<u8> = []
+            srv_copy_resp('G', 0u8, [0u16], mut r2)
+            srv_cmd_complete("COPY 0", mut r2)
+            srv_cmd_complete("INSERT 0 1", mut r2)
+            srv_ready('I', mut r2)
+            srv_send(sfd, r2.view_of())
+            let n2 = conn.copy_in_chunks("COPY t FROM STDIN; INSERT INTO log VALUES (1)", [])?
+            assert n2 == 0u64 && !conn.is_closed()
+            let _ = srv_read_all(sfd)?
+
+            // copy_out shares copy_finish_to_ready and keeps COPY 2 over a trailing UPDATE 9.
+            let r3: Vec<u8> = []
+            srv_copy_resp('H', 0u8, [0u16], mut r3)
+            srv_copy_data(b"x\n", mut r3)
+            srv_copy_done(mut r3)
+            srv_cmd_complete("COPY 2", mut r3)
+            srv_cmd_complete("UPDATE 9", mut r3)
+            srv_ready('I', mut r3)
+            srv_send(sfd, r3.view_of())
+            let seen = 0u64
+            let n3 = conn.copy_out("COPY t TO STDOUT; UPDATE log SET n = 1", { chunk => seen += chunk.len() })?
+            assert n3 == 2u64 && seen == 2u64 && !conn.is_closed()
+            let _ = srv_read_all(sfd)?
+
+            // A trailing ErrorResponse after COPY still fails with Error.Server and stays open.
+            let r4: Vec<u8> = []
+            srv_copy_resp('G', 0u8, [0u16], mut r4)
+            srv_cmd_complete("COPY 3", mut r4)
+            srv_err_or_notice('E', "23505", "duplicate key", mut r4)
+            srv_ready('I', mut r4)
+            srv_send(sfd, r4.view_of())
+            let e4 = try conn.copy_in_chunks("COPY t FROM STDIN; INSERT INTO log VALUES (1)", [])
+            assert e4 is .Err(.Server(_)) && !conn.is_closed()
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
     }
     }
 }

@@ -236,6 +236,8 @@ static void set_text_input_selection(id<UITextInput> input,
     BloodIosRgba8 _lastTint;
     BOOL _lastNegative;
     BOOL _lastDark;
+    BOOL _lastReduceTransparency;
+    BOOL _numericBarStyleDirty;
 
     // State.
     uint64_t _activeId;
@@ -263,6 +265,7 @@ static void set_text_input_selection(id<UITextInput> input,
     self.backgroundColor = UIColor.clearColor;
     self.opaque = NO;
     _lastDark = YES;
+    _numericBarStyleDirty = YES;
 
     _clipView = [[BloodPassthroughView alloc] initWithFrame:CGRectZero];
     _clipView.backgroundColor = UIColor.clearColor;
@@ -306,8 +309,13 @@ static void set_text_input_selection(id<UITextInput> input,
     return btn;
 }
 
+static BOOL should_suppress_glass(void) {
+    return UIAccessibilityIsReduceTransparencyEnabled() ||
+           UIAccessibilityDarkerSystemColorsEnabled();
+}
+
 - (void)styleNumericBarChrome {
-    BOOL reduceTransparency = UIAccessibilityIsReduceTransparencyEnabled();
+    BOOL reduceTransparency = should_suppress_glass();
     BOOL isDark = _lastDark;
     _numericBar.overrideUserInterfaceStyle = isDark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
     BOOL useGlass = NO;
@@ -317,9 +325,11 @@ static void set_text_input_selection(id<UITextInput> input,
     }
     if (useGlass) {
         if (@available(iOS 26.0, *)) {
-            UIGlassContainerEffect *container = [[UIGlassContainerEffect alloc] init];
-            container.spacing = 8.0;
-            _numericBar.effect = container;
+            if (![_numericBar.effect isKindOfClass:UIGlassContainerEffect.class]) {
+                UIGlassContainerEffect *container = [[UIGlassContainerEffect alloc] init];
+                container.spacing = 8.0;
+                _numericBar.effect = container;
+            }
             _numericBar.backgroundColor = UIColor.clearColor;
         }
     } else {
@@ -410,6 +420,8 @@ static void set_text_input_selection(id<UITextInput> input,
                           23.0f,
                           YES,
                           YES);
+    _lastReduceTransparency = reduceTransparency;
+    _numericBarStyleDirty = NO;
 }
 
 - (void)buildNumericBar {
@@ -504,7 +516,7 @@ static void set_text_input_selection(id<UITextInput> input,
         [_numericStack.bottomAnchor constraintEqualToAnchor:_numericBar.contentView.bottomAnchor],
     ]];
 
-    [self styleNumericBarChrome];
+    _numericBarStyleDirty = YES;
 }
 
 - (void)attachKeyboardLayoutGuide:(UILayoutGuide *)guide {
@@ -514,6 +526,9 @@ static void set_text_input_selection(id<UITextInput> input,
 }
 
 - (void)refreshForEnvironmentChange {
+    // Defer rebuilding a hidden accessory bar's glass container until it is next shown.
+    _numericBarStyleDirty = YES;
+    if (_numericBar.hidden) return;
     [self styleNumericBarChrome];
 }
 
@@ -690,7 +705,10 @@ static void set_text_input_selection(id<UITextInput> input,
         _plusBtn.hidden = !showStep;
         _signBtn.hidden = !showSign;
 
-        if (!rgba_eq(editor.tintColor, _lastTint) || isNeg != _lastNegative || isDark != _lastDark) {
+        BOOL reduceTransparency = should_suppress_glass();
+        if (!rgba_eq(editor.tintColor, _lastTint) || isNeg != _lastNegative ||
+            isDark != _lastDark || reduceTransparency != _lastReduceTransparency ||
+            _numericBarStyleDirty) {
             _lastTint = editor.tintColor;
             _lastNegative = isNeg;
             _lastDark = isDark;
