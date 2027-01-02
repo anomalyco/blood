@@ -894,20 +894,35 @@ pub fn aggregate_return(m: BirModule, mut memo: AbiMemo, ty: u32) -> RetAbi {
     RetAbi.Sret { ty, size: sa.size, align: sa.align }
 }
 
-/// Outcome of one [[compiler.type_pred_walk]] step:
+/// Outcome of one [[compiler.type_pred_walk]] step, ordered `Clean < Defer < Unknown < Yes`:
 /// - `Clean`: reaches no witness or fail-closed row and did not touch any `seen` node, so the type
 ///   is safe to cache as `MemoCell.No` immediately.
 /// - `Defer`: found no witness, but hit a `seen` node (an active ancestor or an earlier deferred
 ///   node), so the answer may still turn `true` once a later field of that cycle is visited; only
-///   the root call flushes `seen` to `MemoCell.No` if the whole walk ends without `Yes`.
-/// - `Yes`: reaches a witness or fail-closed row; cached as `MemoCell.Yes` immediately.
+///   the root call flushes `seen` to `MemoCell.No` when the whole walk ends `Defer`.
+/// - `Unknown`: `TypePred.Linear` only; hit an out-of-range type id or missing nominal row with no
+///   resolved witness yet. Fails closed (`true`) to callers and stays `Unseen` in the cache.
+/// - `Yes`: reaches a witness (or fail-closed row for predicates other than `Linear`); cached as
+///   `MemoCell.Yes` immediately.
 @derive(Copy)
-priv enum InteriorMutWalk { Clean, Defer, Yes }
+priv enum InteriorMutWalk { Clean, Defer, Unknown, Yes }
+
+@inline priv fn type_pred_join(acc: InteriorMutWalk, step: InteriorMutWalk) -> InteriorMutWalk {
+    match (acc, step) {
+        (.Yes, _) | (_, .Yes) => .Yes
+        (.Unknown, _) | (_, .Unknown) => .Unknown
+        (.Defer, _) | (_, .Defer) => .Defer
+        (.Clean, .Clean) => .Clean
+    }
+}
 
 /// Fail-closed existential predicate over `BirTypeNode` shared by `interior_mut`,
-/// `owned_interior_mut`, `inline_interior_mut_*`, and `ty_carries_ptr`.
+/// `owned_interior_mut`, `inline_interior_mut_*`, `ty_carries_ptr`, `wraps_linear`, and
+/// `wraps_borrow`.
 @derive(Copy, Eq)
-priv enum TypePred { InteriorMut, OwnedMut, InlineMut(InlineRuntimeCell), CarriesPtr }
+priv enum TypePred {
+    InteriorMut, OwnedMut, InlineMut(InlineRuntimeCell), CarriesPtr, Linear, Borrow,
+}
 
 /// How [[compiler.type_pred_walk]] interacts with per-type `MemoCell` caches.
 @derive(Copy, Eq)
@@ -919,8 +934,7 @@ priv enum PredCacheMode {
     Write,
 }
 
-/// Visited-set and optional swapped-out cache state for [[compiler.type_pred_walk]] and
-/// [[compiler.block_wraps_walk]].
+/// Visited-set and optional swapped-out cache state for [[compiler.type_pred_walk]].
 /// `use_scratch` reuses a swapped-out `memo.val_parent` (always reset to `u32.MAX` before swapping
 /// back); otherwise `ids` + `spill` provide a local lazy `SpillU32Set` overlay.
 priv struct PredState {
@@ -938,23 +952,24 @@ priv struct PredState {
     match t {
         BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. }
         | BirTypeNode.Simd { .. } => .Some(false)
-        BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } =>
-            .Some(pred is .CarriesPtr)
+        BirTypeNode.Str | BirTypeNode.Fn { .. } => .Some(pred is .CarriesPtr)
+        BirTypeNode.Closure { .. } => .Some(pred is .CarriesPtr | .Linear | .Borrow)
         BirTypeNode.RuntimeCell { .. } => match pred {
             .InlineMut(cells) => .Some(cells is InlineRuntimeCell.Include)
             .InteriorMut | .OwnedMut | .CarriesPtr => .Some(true)
+            .Linear | .Borrow => .None
         }
         BirTypeNode.Buf { .. } => match pred {
-            .InteriorMut | .OwnedMut => .None
+            .InteriorMut | .OwnedMut | .Linear | .Borrow => .None
             .InlineMut(_) => .Some(false)
             .CarriesPtr => .Some(true)
         }
         // A `Mut` borrow is the address of the `T` it lends, so it is a pointer for any `T`.
         BirTypeNode.View { .. } | BirTypeNode.Slice { .. }
         | BirTypeNode.Mut { .. } => match pred {
-            .InteriorMut => .None
+            .InteriorMut | .Linear => .None
             .OwnedMut | .InlineMut(_) => .Some(false)
-            .CarriesPtr => .Some(true)
+            .CarriesPtr | .Borrow => .Some(true)
         }
         BirTypeNode.Array { len: 0u32, .. } =>
             if pred is .InlineMut(_) { .Some(false) } else { .None }
@@ -967,6 +982,8 @@ priv struct PredState {
     match pred {
         .InteriorMut => memo_get(memo.has_mut, slot)
         .CarriesPtr => memo_get(memo.carries_ptr, slot)
+        .Linear => memo_get(memo.wraps_linear, slot)
+        .Borrow => .None
         .OwnedMut => {
             if memo_get(memo.owned_mut, slot) is .Some(v) { return .Some(v) }
             if memo_get(memo.has_mut, slot) is .Some(false) { .Some(false) } else { .None }
@@ -975,6 +992,14 @@ priv struct PredState {
             if inline_mut_get(memo, slot, cells) is .Some(v) { return .Some(v) }
             if memo_get(memo.has_mut, slot) is .Some(false) { .Some(false) } else { .None }
         }
+    }
+}
+
+@inline priv fn type_pred_struct_hit(s: BirStructDef, pred: TypePred) -> bool {
+    match pred {
+        .InteriorMut | .OwnedMut | .InlineMut(_) => s.interior_mut
+        .Linear => s.linear
+        .CarriesPtr | .Borrow => false
     }
 }
 
@@ -990,14 +1015,16 @@ priv struct PredState {
 }
 
 /// Left-to-right 1-level check; stops at the first uncached child (`Option.None`) so the full
-/// DFS still caches earlier clean subtrees beside a later cached-dirty sibling.
+/// DFS still caches earlier clean subtrees beside a later cached-dirty sibling. Returns
+/// `.Some(true)` on missing rows and OOB children, so callers keeping those `Unseen`
+/// (`wraps_linear`) skip it.
 priv fn type_pred_flat(m: BirModule, memo: AbiMemo, slot: u64, pred: TypePred) -> Option<bool> {
     if type_pred_leaf(m.types[slot], pred) is .Some(v) { return .Some(v) }
     match m.types[slot] {
         BirTypeNode.Struct { def } => {
             let row = memo_struct_row(memo, def) ?? return .Some(true)
             let s = m.structs[row.to_u64()]
-            if !(pred is .CarriesPtr) && s.interior_mut { return .Some(true) }
+            if type_pred_struct_hit(s, pred) { return .Some(true) }
             for f in s.fields {
                 let k = type_pred_known(m, memo, f.ty, pred)
                 if !(k is .Some(false)) { return k }
@@ -1007,6 +1034,7 @@ priv fn type_pred_flat(m: BirModule, memo: AbiMemo, slot: u64, pred: TypePred) -
         BirTypeNode.Enum { def } => {
             let row = memo_enum_row(memo, def) ?? return .Some(true)
             let e = m.enums[row.to_u64()]
+            if (pred is .Linear) && e.linear { return .Some(true) }
             if e.variants.len() == 0 { return .Some(false) }
             if (pred is .CarriesPtr) && has_cells(e, m) { return .Some(true) }
             for i in 0..e.variants.len() {
@@ -1026,12 +1054,12 @@ priv fn type_pred_flat(m: BirModule, memo: AbiMemo, slot: u64, pred: TypePred) -
             .Some(false)
         }
         BirTypeNode.Array { elem, .. } | BirTypeNode.View { elem } | BirTypeNode.Slice { elem }
-        | BirTypeNode.Buf { elem } | BirTypeNode.Mut { elem } =>
+        | BirTypeNode.Buf { elem } | BirTypeNode.Mut { elem }
+        | BirTypeNode.RuntimeCell { elem, .. } =>
             type_pred_known(m, memo, elem, pred)
         // Handled by `type_pred_leaf` above.
         BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. }
-        | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. }
-        | BirTypeNode.RuntimeCell { .. } => .None
+        | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } => .None
     }
 }
 
@@ -1074,24 +1102,23 @@ priv fn type_pred_walk_fields(
 ) -> InteriorMutWalk {
     let out = InteriorMutWalk.Clean
     for f in fields {
-        match type_pred_walk(m, memo, f.ty, pred, mut st) {
-            .Yes => return .Yes
-            .Defer => out = .Defer
-            .Clean => ()
-        }
+        out = type_pred_join(out, type_pred_walk(m, memo, f.ty, pred, mut st))
+        if out is .Yes { return .Yes }
     }
     out
 }
 
-/// Cycle-sound 3-state DFS for `pred`. Checks OOB, `type_pred_leaf`, and cached `MemoCell`s before
-/// touching `st`'s visited set; writes intermediate `Yes`/`No` cells only when `st.mode is .Write`.
-/// Infallible so callers swapping `memo` buffers into `st` always swap them back.
+/// Cycle-sound 4-state DFS for `pred`. Checks OOB, `type_pred_leaf`, and cached `MemoCell`s before
+/// touching `st`'s visited set; writes intermediate `Yes`/`No` cells only when `st.mode is .Write`
+/// (`Defer` and `Unknown` stay `Unseen`). Infallible so callers swapping `memo` buffers into `st`
+/// always swap them back.
 priv fn type_pred_walk(
     m: BirModule, memo: AbiMemo, ty: u32, pred: TypePred, mut st: PredState,
 ) -> InteriorMutWalk {
     let nt = m.types.len()
     let slot = ty.to_u64()
-    if slot >= nt { return .Yes }
+    let missing: InteriorMutWalk = if pred is .Linear { .Unknown } else { .Yes }
+    if slot >= nt { return missing }
     if type_pred_leaf(m.types[slot], pred) is .Some(v) { return if v { .Yes } else { .Clean } }
     let cached = if st.mode is .Write { memo_get(st.cache, slot) }
         else { type_pred_memo_get(memo, slot, pred) }
@@ -1104,10 +1131,10 @@ priv fn type_pred_walk(
     let mark = st.ids.len()
     let res: InteriorMutWalk = match m.types[slot] {
         BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
-            .None => .Yes
+            .None => missing
             .Some(row) => {
                 let s = m.structs[row.to_u64()]
-                if !(pred is .CarriesPtr) && s.interior_mut { .Yes }
+                if type_pred_struct_hit(s, pred) { .Yes }
                 else if s.fields.len() == 0 { .Clean }
                 else {
                     pred_seen_push(mut st, nt, ty, slot)
@@ -1116,10 +1143,11 @@ priv fn type_pred_walk(
             }
         }
         BirTypeNode.Enum { def } => match memo_enum_row(memo, def) {
-            .None => .Yes
+            .None => missing
             .Some(row) => {
                 let e = m.enums[row.to_u64()]
-                if e.variants.len() == 0 { .Clean }
+                if (pred is .Linear) && e.linear { .Yes }
+                else if e.variants.len() == 0 { .Clean }
                 // A recursive variant is a headerless, uniquely owned heap cell
                 // (`@__blood_cell_alloc`), so the value is one pointer wide whatever its leaf
                 // fields hold: `enum List { Nil, Cons(u64, List) }` carries a heap pointer though
@@ -1131,11 +1159,10 @@ priv fn type_pred_walk(
                     let out = InteriorMutWalk.Clean
                     for i in 0..e.variants.len() {
                         if (pred is .InlineMut(_)) && is_cell(e, m, i.to_u32()) { continue }
-                        match type_pred_walk_fields(m, memo, e.variants[i].fields, pred, mut st) {
-                            .Yes => { out = .Yes; break }
-                            .Defer => out = .Defer
-                            .Clean => ()
-                        }
+                        let fs = e.variants[i].fields
+                        let step = type_pred_walk_fields(m, memo, fs, pred, mut st)
+                        out = type_pred_join(out, step)
+                        if out is .Yes { break }
                     }
                     out
                 }
@@ -1145,35 +1172,32 @@ priv fn type_pred_walk(
             pred_seen_push(mut st, nt, ty, slot)
             let out = InteriorMutWalk.Clean
             for t in items {
-                match type_pred_walk(m, memo, t, pred, mut st) {
-                    .Yes => { out = .Yes; break }
-                    .Defer => out = .Defer
-                    .Clean => ()
-                }
+                out = type_pred_join(out, type_pred_walk(m, memo, t, pred, mut st))
+                if out is .Yes { break }
             }
             out
         }
         BirTypeNode.Array { elem, .. } | BirTypeNode.View { elem } | BirTypeNode.Slice { elem }
-        | BirTypeNode.Buf { elem } | BirTypeNode.Mut { elem } => {
+        | BirTypeNode.Buf { elem } | BirTypeNode.Mut { elem }
+        | BirTypeNode.RuntimeCell { elem, .. } => {
             pred_seen_push(mut st, nt, ty, slot)
             type_pred_walk(m, memo, elem, pred, mut st)
         }
         // Handled by `type_pred_leaf` above.
         BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. }
-        | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. }
-        | BirTypeNode.RuntimeCell { .. } => .Clean
+        | BirTypeNode.Str | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. } => .Clean
     }
     if st.mode is .Write {
         match res {
-            .Yes => LazyBuf.set(mut st.cache, slot, MemoCell.Yes)
-            .Clean => if slot < LazyBuf.len(st.cache) {
-                LazyBuf.set(mut st.cache, slot, MemoCell.No)
-                if st.use_scratch && st.ids.len() == mark + 1 {
+            .Yes => LazyBuf.set_lazy(mut st.cache, nt, slot, .Unseen, .Yes)
+            .Clean => {
+                LazyBuf.set_lazy(mut st.cache, nt, slot, .Unseen, .No)
+                if slot < LazyBuf.len(st.cache) && st.use_scratch && st.ids.len() == mark + 1 {
                     let _ = st.ids.pop() ?? 0u32
                     LazyBuf.set(mut st.scratch, slot, std.u32.MAX)
                 }
             }
-            .Defer => ()
+            .Defer | .Unknown => ()
         }
     }
     res
@@ -1182,7 +1206,7 @@ priv fn type_pred_walk(
 @inline priv fn type_pred_probe(m: BirModule, memo: AbiMemo, ty: u32, pred: TypePred) -> bool {
     if type_pred_known(m, memo, ty, pred) is .Some(v) { return v }
     let st = PredState {}
-    type_pred_walk(m, memo, ty, pred, mut st) is .Yes
+    type_pred_walk(m, memo, ty, pred, mut st) is .Yes | .Unknown
 }
 
 /// True iff `ty` is an `@interior_mut` struct or transitively contains one (`Atomic`, `Mutex`,
@@ -1292,7 +1316,7 @@ priv fn type_pred_walk_scratch(
 ) -> bool {
     let st = PredState { use_scratch: true }
     std.mem.swap(mut memo.val_parent, mut st.scratch)
-    let yes = type_pred_walk(m, memo, ty, pred, mut st) is .Yes
+    let yes = type_pred_walk(m, memo, ty, pred, mut st) is .Yes | .Unknown
     pred_seen_clear_scratch(mut st)
     std.mem.swap(mut memo.val_parent, mut st.scratch)
     yes
