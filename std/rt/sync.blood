@@ -10924,9 +10924,11 @@ priv fn unwind_try_lock(lock_a: u64, owner_a: u64, my_tid: u64) -> bool {
 }
 
 /// Drains unstarted jobs belonging to `live` from this thread's own Chase-Lev deque `dq`,
-/// freeing spilled packets (`> JOB_INLINE`) and decrementing `live`. The stamp is read before
-/// the job's scope: a claimed tombstone (an inner scope's interior claim, already run) is dropped
-/// whatever scope it counted on, so it never hides an older job of `live` beneath it.
+/// freeing spilled packets (`> JOB_INLINE`) and decrementing `live`. Trailing claimed tombstones
+/// are popped regardless of scope; once a live entry of another scope stops the bottom pop, any
+/// older stamped (`st != 0`) entry of `live` in `[DQ_TOP, DQ_BOTTOM)` is claimed in place as a
+/// `STAMP_CLAIMED` tombstone so [[unwind_deques_clear_of]] never stalls on it. Unstamped (`st == 0`)
+/// interior entries are skipped because their ownership rests on the `DQ_TOP` CAS alone.
 @overflow(wrap)
 priv fn unwind_drain_own(dq: u64, live: u64) {
     loop {
@@ -10962,6 +10964,25 @@ priv fn unwind_drain_own(dq: u64, live: u64) {
         if st_a != 0 { std.rt.atomic_store_at<u64>(st_a, 0, std.sync.Ordering.Release) }
         // A tombstone (claimed from the interior by a joiner) is that joiner's to retire.
         if !owned { continue }
+        if pay > JOB_INLINE { rt_free(env) }
+        let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.AcqRel)
+    }
+    let ring: u64 = rt_load_u64(dq, DQ_RING);
+    if ring == 0u64 || rt_load_u64(dq, DQ_STAMPS) == 0u64 { return () }
+    let t: u64 = std.rt.atomic_load_at<u64>(dq + DQ_TOP, std.sync.Ordering.Acquire);
+    let b: u64 = pool_ld(dq + DQ_BOTTOM);
+    if b <= t { return () }
+    let n: u64 = if b - t > RING_SLOTS { RING_SLOTS } else { b - t };
+    for k: u64 in 0u64..n {
+        let i: u64 = t + k;
+        let st_a: u64 = dq_stamp_addr(dq, i);
+        let st: u64 = std.rt.atomic_load_at<u64>(st_a, std.sync.Ordering.Acquire);
+        if st == 0u64 || (st & (STAMP_CLAIMED | STAMP_WRITING)) != 0u64 { continue }
+        let s: u64 = ring + ((i & RING_MASK) << 6u64);
+        if pool_ld(s + JOB_CODE) == 0u64 || pool_ld(s + JOB_LIVE) != live { continue }
+        let pay: u64 = job_pay_bytes(pool_ld(s + JOB_PAY));
+        let env: u64 = if pay > JOB_INLINE { pool_ld(s + JOB_ENV) } else { 0u64 };
+        if !dq_claim_stamp(st_a, st) { continue }
         if pay > JOB_INLINE { rt_free(env) }
         let _ = std.rt.atomic_fetch_add_at<u64>(live, LIVE_DONE, std.sync.Ordering.AcqRel)
     }
@@ -11734,23 +11755,43 @@ pub fn scope_unwind(stop: u64) {
 }
 
 /// Lock-free count of live (non-tombstone) jobs in `page`'s injector ring. Writers under
-/// `INJ_LOCK_OFF` store `INJ_TOMBSTONES_OFF` (`Release`) strictly before advancing `INJ_HEAD_OFF`
-/// or lowering `INJ_TAIL_OFF`; bounded re-reads guard against racing updates and fall back to the
-/// raw `t - h` span (never undercounting a live job).
+/// `INJ_LOCK_OFF` store `INJ_TOMBSTONES_OFF` (`Release`) strictly before advancing `INJ_HEAD_OFF`,
+/// and [[pool_inj_compact_locked]] stores `INJ_TOMBSTONES_OFF = 0` (`Release`) and increments
+/// `INJ_COMPACT_GEN_OFF` (`Release`) strictly before lowering `INJ_TAIL_OFF` (`Release`). Bracketing
+/// the snapshot with `INJ_COMPACT_GEN_OFF` (`Acquire`) rejects up-then-down tail ABA across
+/// compaction (a down-then-up read opened after the generation bump can only overcount); bounded
+/// re-reads fall back to the raw `t - h` span (never undercounting a live job).
 @overflow(wrap)
 priv fn pool_inj_live_count_on(page: u64) -> u64 {
     for _: u64 in 0..4 {
-        let h: u64 = std.rt.atomic_load_at<u64>(page + INJ_HEAD_OFF, std.sync.Ordering.Acquire);
-        let t: u64 = std.rt.atomic_load_at<u64>(page + INJ_TAIL_OFF, std.sync.Ordering.Acquire);
+        let (g1, h, t) = pool_inj_snap_open(page);
         if t <= h { return 0 }
         let tomb: u64 = std.rt.atomic_load_at<u64>(page + INJ_TOMBSTONES_OFF, std.sync.Ordering.Acquire);
-        let h2: u64 = std.rt.atomic_load_at<u64>(page + INJ_HEAD_OFF, std.sync.Ordering.Acquire);
-        let t2: u64 = std.rt.atomic_load_at<u64>(page + INJ_TAIL_OFF, std.sync.Ordering.Acquire);
-        if h == h2 && t == t2 { return sub_sat_u64(t - h, tomb) }
+        if pool_inj_snap_valid(page, g1, h, t) { return sub_sat_u64(t - h, tomb) }
     }
     let h: u64 = std.rt.atomic_load_at<u64>(page + INJ_HEAD_OFF, std.sync.Ordering.Acquire);
     let t: u64 = std.rt.atomic_load_at<u64>(page + INJ_TAIL_OFF, std.sync.Ordering.Acquire);
     sub_sat_u64(t, h)
+}
+
+/// Opens a lock-free [[pool_inj_live_count_on]] snapshot `(compact_gen, head, tail)` (`Acquire`).
+@inline
+@overflow(wrap)
+priv fn pool_inj_snap_open(page: u64) -> (u64, u64, u64) {
+    let g1: u64 = std.rt.atomic_load_at<u64>(page + INJ_COMPACT_GEN_OFF, std.sync.Ordering.Acquire);
+    let h: u64 = std.rt.atomic_load_at<u64>(page + INJ_HEAD_OFF, std.sync.Ordering.Acquire);
+    let t: u64 = std.rt.atomic_load_at<u64>(page + INJ_TAIL_OFF, std.sync.Ordering.Acquire);
+    (g1, h, t)
+}
+
+/// Validates a snapshot from [[pool_inj_snap_open]] after reading `INJ_TOMBSTONES_OFF` (`Acquire`).
+@inline
+@overflow(wrap)
+priv fn pool_inj_snap_valid(page: u64, g1: u64, h: u64, t: u64) -> bool {
+    let h2: u64 = std.rt.atomic_load_at<u64>(page + INJ_HEAD_OFF, std.sync.Ordering.Acquire);
+    let t2: u64 = std.rt.atomic_load_at<u64>(page + INJ_TAIL_OFF, std.sync.Ordering.Acquire);
+    let g2: u64 = std.rt.atomic_load_at<u64>(page + INJ_COMPACT_GEN_OFF, std.sync.Ordering.Acquire);
+    g1 == g2 && h == h2 && t == t2
 }
 
 /// Lock-free check whether `page`'s injector ring holds a live (non-tombstone) job.
@@ -12044,8 +12085,8 @@ priv fn pool_inj_clear_slot_locked(s: u64, stamps: u64, idx: u64, cap: u64, i: u
 /// discarding internal tombstones and returning the new `INJ_TAIL_OFF`. Fork stamps and
 /// `cell`-index links move with their entries, and `INJ_COMPACT_GEN_OFF` counts every compaction
 /// that moved the tail. Caller must hold `INJ_LOCK_OFF`. Stores `INJ_TOMBSTONES_OFF = 0`
-/// (`Release`) strictly before lowering `INJ_TAIL_OFF` (`Release`) so [[pool_inj_live_count_on]]
-/// never undercounts.
+/// (`Release`) and bumps `INJ_COMPACT_GEN_OFF` (`Release`) strictly before lowering `INJ_TAIL_OFF`
+/// (`Release`) so [[pool_inj_live_count_on]] rejects tail ABA and never undercounts.
 @overflow(wrap)
 priv fn pool_inj_compact_locked(page: u64, ring: u64) -> u64 {
     let h: u64 = pool_ld(page + INJ_HEAD_OFF);
@@ -12081,7 +12122,7 @@ priv fn pool_inj_compact_locked(page: u64, ring: u64) -> u64 {
     }
     std.rt.atomic_store_at<u64>(page + INJ_TOMBSTONES_OFF, 0, std.sync.Ordering.Release);
     if dst != t {
-        pool_st(page + INJ_COMPACT_GEN_OFF, u64_add_wrap(pool_ld(page + INJ_COMPACT_GEN_OFF), 1));
+        std.rt.atomic_store_at<u64>(page + INJ_COMPACT_GEN_OFF, u64_add_wrap(pool_ld(page + INJ_COMPACT_GEN_OFF), 1), std.sync.Ordering.Release);
         std.rt.atomic_store_at<u64>(page + INJ_TAIL_OFF, dst, std.sync.Ordering.Release)
     }
     lock_dirty_leave(page, INJ_DIRTY_OFF, prev_dirty)
