@@ -1,0 +1,1361 @@
+/// Tests for PR 2b: `SigForeignSpec`, phantom `PathStep.Lifetime` slots, lexical `Op.ScopeEnd`
+/// foreign-drop scheduling, `dropck` (concrete and open `T`), `SlotBoundKind.{Drops,Clones,
+/// DropsAndClones}` effect propagation (`Cap.Ffi` / `deterministic = false`), and frontend
+/// partial-move / `!Freeze` clone enforcement.
+namespace blood.own;
+
+priv const FD_STD: str = """
+namespace std;
+trait Copy {}
+trait Clone {}
+trait Discard {}
+trait Storable {}
+trait Portable {}
+trait Shareable {}
+enum Result<T, E> { Ok { value: T }, Err { error: E } }
+fn std.buf_filled<T>(n: u64, move x: T) -> buf<T> = @intrinsic("buf_filled")
+fn std.buf_truncate<T>(mut b: buf<T>, n: u64) = @intrinsic("buf_truncate")
+"""
+
+priv struct FdStructPatch {
+    priv name: str
+    priv interior_mut: bool = false
+    priv spec: blood.SigForeignSpec
+}
+
+priv struct FdFnPatch {
+    priv name: str
+    priv sig: blood.FactsSig
+}
+
+priv struct FdBirPatch {
+    priv name: str
+    priv spec: compiler.BirForeignSpec
+}
+
+priv fn fd_hash(tag: u64) -> blood.Hash {
+    blood.Hash { a: tag, b: 0x2b2b, c: 0, d: 0 }
+}
+
+priv fn fd_origin(tag: u64) -> blood.NominalOrigin {
+    blood.NominalOrigin { a: 0xfd00_0000u64 | tag, b: 0x2bu64 }
+}
+
+priv fn fd_facts(
+    nparams: u64,
+    move rows: Vec<blood.ResultOrigin>,
+    move bounds: Vec<blood.SlotBound> = [],
+    pure: bool = true,
+) -> blood.FactsSig {
+    let reads: Vec<Vec<blood.ParamPath>> = Vec.filled(nparams, Vec.new<blood.ParamPath>())
+    let changes: Vec<Vec<blood.ParamPath>> = Vec.filled(nparams, Vec.new<blood.ParamPath>())
+    let flat: Vec<Vec<blood.ParamPath>> = []
+    for r in rows {
+        let ps: Vec<blood.ParamPath> = []
+        for src in r.sources {
+            if src.param() is .Some(p) { ps.push(p) }
+        }
+        flat.push(ps)
+    }
+    let s = blood.FactsSig {
+        hash: blood.zero_hash(),
+        reads, changes,
+        origins: [flat],
+        total: pure, deterministic: pure, worker_sync: pure,
+        slot_bounds: sorted_slot_bounds(bounds),
+        result_origins: [rows],
+        escapes: [],
+        host_reach: if pure { 0u32 } else { blood.Cap.Ffi.bit() },
+    }
+    s.hash = sig_hash(s)
+    s
+}
+
+priv fn fd_lt_row(lt: u32, kind: blood.LoanKind, input: u32) -> blood.ResultOrigin {
+    blood.ResultOrigin {
+        out_steps: [blood.PathStep.Lifetime { index: lt }],
+        kind,
+        sources: [blood.OriginSource.Storage { input, steps: [] }],
+    }
+}
+
+priv fn fd_held_lt_row(out_steps: Vec<blood.PathStep>, kind: blood.LoanKind, input: u32, lt: u32) -> blood.ResultOrigin {
+    blood.ResultOrigin {
+        out_steps: out_steps.clone(),
+        kind,
+        sources: [blood.OriginSource.Held { input, steps: [blood.PathStep.Lifetime { index: lt }] }],
+    }
+}
+
+/// Compiles a probe snippet while patching named struct `Sig`s into `StructRepr.Foreign` (before
+/// later items are type-checked!) and overriding named stub functions' `FactsSig`s.
+priv fn fd_compile(
+    src: str,
+    want: str,
+    spatches: Vec<FdStructPatch>,
+    fpatches: Vec<FdFnPatch>,
+) -> ProbeBody fails { NotFound, blood.Rejected, blood.Unsupported } {
+    let full = "${OWN_STD}\n${FD_STD}\n${src}"
+    let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    let deps = blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }
+    let std_authority: Option<(blood.PackageId, blood.PackageTrust)> = .Some((blood.PackageId.of_root("std"), .Std))
+    let summaries: Vec<Option<blood.FactsSig>> = []
+    let found = Option<ProbeBody>.None
+    let source = blood.parse(full)?
+    for round in 0..2 {
+        for i in 0..source.items.len() {
+            if round == 0 {
+                let _ = try {
+                    let d = blood.resolve.resolve_at(source, i.to_u32(), names, "std/fd_probe.blood")?
+                    names.bind(probe_name_of(source, i), blood.resolve.group_plain_hash(d.def, blood.TextSpan { lo: 0, hi: 0 })?)
+                    true
+                } catch { blood.Rejected { .. } => false, blood.Unsupported { .. } => false }
+                continue
+            }
+            let name = probe_name_of(source, i)
+            let draft = blood.resolve.resolve_at(source, i.to_u32(), names, "std/fd_probe.blood")?
+            let env0 = probe_deps(draft.def, deps)
+            let sig = try {
+                blood.check.sig_of(draft.def, env0)?
+            } catch {
+                blood.Rejected { diags } => {
+                    if name.ends_with(want) {
+                        let v = "sig:${blood.code_name(diags[0].code)}"
+                        found = .Some(probe_refused(name, env0, v, diags))
+                    }
+                    continue
+                }
+                _ => ?
+            }
+            for sp in spatches {
+                if name == sp.name {
+                    if sig.node is blood.SigNode.Struct { origin, fields, ownership, sealed, lang, attrs, .. } {
+                        sig.node = blood.SigNode.Struct {
+                            origin, fields: fields.clone(), ownership,
+                            repr: blood.StructRepr.Foreign, align: 0u32,
+                            interior_mut: sp.interior_mut, sealed,
+                            lang: lang.clone(), attrs,
+                            foreign: .Some(sp.spec.clone()),
+                        }
+                    }
+                }
+            }
+            let fn_override: Option<blood.FactsSig> = .None
+            for fp in fpatches {
+                if name == fp.name { fn_override = .Some(fp.sig.clone()); break }
+            }
+            if fn_override is .Some(_) {
+                let hash = blood.resolve.group_plain_hash(draft.def, blood.TextSpan { lo: 0, hi: 0 })?
+                if name != "" { names.bind(name, hash) }
+                deps.defs.push(hash)
+                deps.names.push(name.clone())
+                deps.sigs.push(sig)
+                deps.edges.push([if row == std.u32.MAX { Option<u32>.None } else { Option<u32>.Some(row) } for row in env0.slot])
+                summaries.push(move fn_override)
+                continue
+            }
+            let checked = try {
+                blood.check.check_draft_at(draft, env0, name, "std/fd_probe.blood", std_authority)?
+            } catch {
+                blood.Rejected { diags } => {
+                    if name.ends_with(want) {
+                        let v = "check:${blood.code_name(diags[0].code)}"
+                        found = .Some(probe_refused(name, env0, v, diags))
+                    }
+                    continue
+                }
+                blood.Unsupported { feature, .. } => {
+                    if name.ends_with(want) {
+                        let v = "check_unsup:${name}:${blood.feature_name(feature)}"
+                        found = .Some(probe_refused(name, env0, v, []))
+                    }
+                    continue
+                }
+            }
+            let closed = deps.clone()
+            closed.slot = []
+            for slot in checked.def.slots {
+                let row: u32 = for di in 0..deps.defs.len() { if deps.defs[di] == slot.target { break di.to_u32() } } else { std.u32.MAX }
+                closed.slot.push(row)
+            }
+            for old in checked.closing {
+                closed.slot.push(if old.to_u64() < env0.slot.len() { env0.slot[old.to_u64()] } else { std.u32.MAX })
+            }
+            for di in 0..deps.defs.len() { if !closed.slot.contains(di.to_u32()) { closed.slot.push(di.to_u32()) } }
+            let callees: Vec<Option<blood.FactsSig>> = []
+            for row in closed.slot { callees.push(probe_callee(summaries, row)) }
+            let summary = Option<blood.FactsSig>.None
+            let main = checked.cfg.blocks.rows.len() != 0
+            if main {
+                let cfg = checked.cfg.clone()
+                let body_diags: Vec<blood.Diag> = []
+                let body_v = try {
+                    let facts = check_body_full(cfg.clone(), closed, callees, .None)?.facts.sig
+                    summary = .Some(facts)
+                    "accepted"
+                } catch {
+                    blood.Rejected { diags } => {
+                        let code = blood.code_name(diags[0].code)
+                        body_diags = diags
+                        code
+                    }
+                    blood.Unsupported { feature, rule, .. } => {
+                        if feature is .Ownership && blood.partial_gap_reason(rule) is .Some(pg) {
+                            "gap:${blood.partial_gap_code(pg)}"
+                        } else {
+                            "unsupported:${blood.feature_name(feature)}"
+                        }
+                    }
+                }
+                if name.ends_with(want) {
+                    found = .Some(ProbeBody {
+                        name: name.clone(), cfg, env: closed.clone(),
+                        callees: callees.clone(), verdict: body_v, diags: body_diags,
+                    })
+                }
+            }
+            let hash = blood.resolve.group_plain_hash(checked.def, blood.TextSpan { lo: 0, hi: 0 })?
+            if name != "" { names.bind(name, hash) }
+            deps.defs.push(hash)
+            deps.names.push(name.clone())
+            deps.sigs.push(sig)
+            deps.edges.push([if row == std.u32.MAX { Option<u32>.None } else { Option<u32>.Some(row) } for row in closed.slot])
+            summaries.push(summary)
+        }
+    }
+    found ?? fail NotFound {}
+}
+
+priv fn fd_verdict(src: str, want: str, sp: Vec<FdStructPatch>, fp: Vec<FdFnPatch>) -> str fails { NotFound, blood.Rejected, blood.Unsupported } {
+    fd_compile(src, want, sp, fp)?.verdict
+}
+
+priv fn fd_summary(src: str, want: str, sp: Vec<FdStructPatch>, fp: Vec<FdFnPatch>) -> blood.FactsSig fails { NotFound, blood.Rejected, blood.Unsupported } {
+    let pb = fd_compile(src, want, sp, fp)?
+    assert pb.verdict == "accepted"
+    check_body_full(pb.cfg, pb.env, pb.callees, .None)?.facts.sig
+}
+
+priv fn fd_gate_run(
+    move pb: ProbeBody, bpatches: Vec<FdBirPatch>,
+) -> GateRun fails { blood.Rejected, blood.Unsupported, blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.OwnInvalid } {
+    let checked = check_body_full(pb.cfg, pb.env, pb.callees, .None)?
+    let env = gate_env(checked.cfg, pb.env)?
+    // Patch each foreign `BirStructDef` in `env.module` with its concrete `BirForeignSpec`.
+    for ti in 0..checked.cfg.types.nodes.len() {
+        let blood.TyNode.Named { slot, .. } = checked.cfg.types.nodes[ti] else { continue }
+        let .Some(row) = blood.row_at(pb.env, slot) else { continue }
+        let ru = row.to_u64()
+        if ru >= pb.env.names.len() { continue }
+        let rname = pb.env.names[ru]
+        let bty = env.types[ti].to_u64()
+        if bty >= env.module.types.len() { continue }
+        let compiler.BirTypeNode.Struct { def } = env.module.types[bty] else { continue }
+        for bp in bpatches {
+            if bp.name != rname { continue }
+            for si in 0..env.module.structs.len() {
+                if env.module.structs[si].def == def {
+                    env.module.structs[si].repr = compiler.BirRepr.Foreign
+                    env.module.structs[si].foreign = .Some(bp.spec.clone())
+                }
+            }
+        }
+    }
+    let planned = plan_cfg(checked.cfg, pb.env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, Map.new<blood.cfg.OpId, compiler.CSignature>(), mut env)?
+    let f = blood.cfg.emit_bir(env, planned)?
+    compiler.verify_fn(env.module, f)?
+    blood.prove.verify_bir_own(env.module, f)?
+    GateRun { planned, f, module: env.module }
+}
+
+priv fn fd_find_call_ref(pb: ProbeBody, run: GateRun, callee_name: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for oi in 0..pb.cfg.ops.rows.len() {
+        let blood.cfg.Op.Call { callee: .Slot { slot }, .. } = pb.cfg.ops.rows[oi] else { continue }
+        let su = slot.to_u64()
+        if su >= pb.env.slot.len() { continue }
+        let ru = pb.env.slot[su].to_u64()
+        if ru >= pb.env.names.len() || pb.env.names[ru] != callee_name { continue }
+        let want = compiler.symbol_hash(compiler.public_symbol("gate.call.$oi"))
+        for ri in 0..run.module.refs.len() {
+            if run.module.refs[ri] is .Callee { sym } && sym == want { out.push(ri.to_u32()) }
+        }
+    }
+    out
+}
+
+/// Returns `(block_idx, inst_idx)` of every `DropSlot` in `f` (in block/inst order) along with slot.
+priv fn fd_drop_events(f: compiler.BirFunction) -> Vec<(u64, u64, u32, u64)> {
+    let out: Vec<(u64, u64, u32, u64)> = []
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            if inst.op is .DropSlot { slot } {
+                let plen = match inst.ownership {
+                    .Some(.Drop { access: .Root { at }, .. }) => at.projections.len()
+                    _ => 0u64
+                }
+                out.push((bi, ii, slot, plen))
+            }
+        }
+    }
+    out
+}
+
+priv fn fd_first_call_pos(f: compiler.BirFunction, refs: Vec<u32>) -> Option<(u64, u64)> {
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii].op is .Call { callee, .. } && refs.contains(callee) {
+                return .Some((bi, ii))
+            }
+        }
+    }
+    .None
+}
+
+priv fn fd_make_struct_sig(
+    tag: u64,
+    ownership: blood.DeclOwnership,
+    interior_mut: bool,
+    move spec: blood.SigForeignSpec,
+    n_generics: u64 = 0u64,
+) -> blood.Sig {
+    let generics: Vec<blood.SigGeneric> = [blood.SigGeneric { bounds: [], linear: false } for _i in 0..n_generics]
+    blood.Sig {
+        hash: fd_hash(tag),
+        generics,
+        types: blood.Types { nodes: [] },
+        node: blood.SigNode.Struct {
+            origin: fd_origin(tag), fields: [], ownership,
+            repr: blood.StructRepr.Foreign, align: 0u32, interior_mut,
+            foreign: .Some(spec),
+        },
+    }
+}
+
+priv fn fd_ty(i: u64) -> blood.TyId { blood.Ordinal.of(i) }
+priv fn fd_named(s: u16, move args: Vec<blood.TyId>) -> blood.TyNode { .Named { slot: blood.SlotPath { slots: [s] }, args } }
+priv fn fd_set_block0_ops(mut g: blood.cfg.Cfg, move ops: Vec<blood.cfg.OpId>) {
+    let rows = g.blocks.rows.clone()
+    rows[0].ops = ops
+    g.blocks = blood.Column.from_rows(move rows)
+}
+priv fn fd_set_block0_term(mut g: blood.cfg.Cfg, move term: blood.cfg.Term) {
+    let rows = g.blocks.rows.clone()
+    rows[0].term = term
+    g.blocks = blood.Column.from_rows(move rows)
+}
+priv fn fd_mk_scc_fn(drops_else: bool, peer: u32) -> blood.cfg.Cfg {
+    let g = blood.cfg.Cfg {
+        entry: blood.Ordinal.of(0),
+        header: blood.cfg.FnHeader { param_count: 2u32, ret: blood.Ordinal.of(0) },
+        types: blood.Types { nodes: [.Unit, .Bool, .Param { index: 0u32 }] },
+    }
+    g.locals.append(blood.cfg.CfgLocal { ty: blood.Ordinal.of(1), binder: .View })
+    g.locals.append(blood.cfg.CfgLocal { ty: blood.Ordinal.of(2), binder: .Move })
+    let pc_path = blood.push_id(mut g.paths, blood.cfg.Path { root: .Local { local: blood.Ordinal.of(0) }, steps: [], up: .None })
+    let px_path = blood.push_id(mut g.paths, blood.cfg.Path { root: .Local { local: blood.Ordinal.of(1) }, steps: [], up: .None })
+    let pc = blood.push_id(mut g.places, blood.cfg.Place { root: .Local { local: blood.Ordinal.of(0) }, steps: [], ty: blood.Ordinal.of(1), path: pc_path, up: .None })
+    let px = blood.push_id(mut g.places, blood.cfg.Place { root: .Local { local: blood.Ordinal.of(1) }, steps: [], ty: blood.Ordinal.of(2), path: px_path, up: .None })
+    let tc = blood.push_id(mut g.temps, blood.Ordinal.of(1))
+    let tr = blood.push_id(mut g.temps, blood.Ordinal.of(0))
+    let tu = blood.push_id(mut g.temps, blood.Ordinal.of(0))
+    if drops_else {
+        let uc0 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pc, how: .Value, op: blood.Ordinal.of(0) })
+        let op0 = blood.push_id(mut g.ops, .Read { dst: tc, site: uc0 })
+        g.spans.append(.None)
+        let uc1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pc, how: .View, op: blood.Ordinal.of(1) })
+        let ux1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: px, how: .Move, op: blood.Ordinal.of(1) })
+        let op1 = blood.push_id(mut g.ops, .Call { dst: tr, callee: .Member { index: peer }, args: [.Site { site: uc1 }, .Site { site: ux1 }], type_args: [blood.Ordinal.of(2)], evidence: [], conventions: [.View, .Move] })
+        g.spans.append(.None)
+        let op2 = blood.push_id(mut g.ops, .Pure { dst: tu, scalar: .Lit { bits: 0 }, args: [], traps: false })
+        g.spans.append(.None)
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op0], term: .Branch { cond: tc, yes: blood.Ordinal.of(1), no: blood.Ordinal.of(2) }, loop_head: .None })
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op1], term: .Return { value: tr }, loop_head: .None })
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op2], term: .Return { value: tu }, loop_head: .None })
+    } else {
+        let uc1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: pc, how: .View, op: blood.Ordinal.of(0) })
+        let ux1 = blood.push_id(mut g.uses, blood.cfg.UseSite { place: px, how: .Move, op: blood.Ordinal.of(0) })
+        let op1 = blood.push_id(mut g.ops, .Call { dst: tr, callee: .Member { index: peer }, args: [.Site { site: uc1 }, .Site { site: ux1 }], type_args: [blood.Ordinal.of(2)], evidence: [], conventions: [.View, .Move] })
+        g.spans.append(.None)
+        let _ = blood.push_id(mut g.blocks, blood.cfg.Block { ops: [op1], term: .Return { value: tr }, loop_head: .None })
+    }
+    g
+}
+
+priv fn fd_pack<T: bind.Pack>(v: T) -> Vec<u8> {
+    let b = std.buf.new<u8>()
+    bind.Pack.pack(v, mut b)
+    Vec { items: b }
+}
+
+priv fn fd_unpack<T: bind.Pack>(bytes: Vec<u8>) -> Option<T> {
+    let input = bytes.view_of()
+    try {
+        let r: bind.Reader = bind.reader(input)?
+        let value: T = bind.Pack.unpack(input, mut r)?
+        bind.finished(input, r)?
+        Option.Some(value)
+    } catch { std.Malformed { .. } => Option.None, bind.TooLarge { .. } => Option.None }
+}
+
+test "foreign sig: shape validation, wire round-trip, PathStep.Lifetime, SlotBoundKind domain 3, and tier" {
+    let no_fields: Vec<blood.SigField> = []
+    let aligned_field: Vec<blood.SigField> = [blood.SigField { name: "x", ty: blood.TY_ZERO, align: 8u32, private: false, has_default: false }]
+    let ok_drop = blood.SigForeignSpec { has_private_fields: true, needs_drop: true, direct_drop: true, portable: true, shareable: true }
+    assert blood.sig_foreign_struct_shape_ok(.Affine, .Foreign, 0u32, false, no_fields, .Some(ok_drop.clone()))
+    assert blood.sig_foreign_struct_shape_ok(.Affine, .Default, 0u32, false, no_fields, .None)
+    assert blood.sig_foreign_struct_shape_ok(.Copy, .Foreign, 0u32, false, no_fields, .Some(blood.SigForeignSpec { lifetimes: [.View] }))
+    assert blood.sig_foreign_struct_shape_ok(.Affine, .Foreign, 0u32, true, no_fields, .Some(blood.SigForeignSpec { clone_thunk: true }))
+    assert blood.sig_foreign_struct_shape_ok(.Affine, .Foreign, 0u32, false, no_fields, .Some(blood.SigForeignSpec { needs_drop: true, lifetimes: [.Mut] }))
+    // Invalid shapes fail closed.
+    assert !blood.sig_foreign_struct_shape_ok(.Affine, .Foreign, 0u32, false, no_fields, .None)
+    assert !blood.sig_foreign_struct_shape_ok(.Affine, .Default, 0u32, false, no_fields, .Some(ok_drop.clone()))
+    assert !blood.sig_foreign_struct_shape_ok(.Linear, .Foreign, 0u32, false, no_fields, .Some(ok_drop.clone()))
+    assert !blood.sig_foreign_struct_shape_ok(.Affine, .Foreign, 8u32, false, no_fields, .Some(ok_drop.clone()))
+    assert !blood.sig_foreign_struct_shape_ok(.Affine, .Foreign, 0u32, false, aligned_field, .Some(ok_drop.clone()))
+    assert !blood.sig_foreign_struct_shape_ok(.Affine, .Foreign, 0u32, false, no_fields, .Some(blood.SigForeignSpec { direct_drop: true, needs_drop: false }))
+    assert !blood.sig_foreign_struct_shape_ok(.Copy, .Foreign, 0u32, false, no_fields, .Some(blood.SigForeignSpec { needs_drop: true }))
+    assert !blood.sig_foreign_struct_shape_ok(.Copy, .Foreign, 0u32, false, no_fields, .Some(blood.SigForeignSpec { clone_thunk: true }))
+    assert !blood.sig_foreign_struct_shape_ok(.Copy, .Foreign, 0u32, true, no_fields, .Some(blood.SigForeignSpec {}))
+    assert !blood.sig_foreign_struct_shape_ok(.Copy, .Foreign, 0u32, false, no_fields, .Some(blood.SigForeignSpec { lifetimes: [.Mut] }))
+    assert !blood.sig_foreign_struct_shape_ok(.Affine, .Foreign, 0u32, false, no_fields, .Some(blood.SigForeignSpec { clone_thunk: true, lifetimes: [.Mut] }))
+
+    // `SigForeignSpec` and `PathStep.Lifetime` pack/unpack and overlap rules.
+    let spec_lt = blood.SigForeignSpec { has_private_fields: true, needs_drop: true, lifetimes: [.View, .Mut] }
+    let raw_s = fd_pack(spec_lt.clone())
+    assert fd_unpack<blood.SigForeignSpec>(raw_s) == .Some(spec_lt)
+    let l0 = blood.PathStep.Lifetime { index: 0u32 }
+    let l1 = blood.PathStep.Lifetime { index: 1u32 }
+    let f0 = blood.PathStep.Field { index: 0u32 }
+    assert l0 == l0 && l0 != l1 && l0 != f0
+    assert std.Hash.hash(l0) != std.Hash.hash(l1)
+    assert blood.place.step_disjoint(l0, l1)
+    assert !blood.place.step_disjoint(l0, l0)
+    assert blood.place.step_disjoint(l0, f0) && blood.place.step_disjoint(f0, l0)
+    assert !blood.place.step_disjoint(l0, blood.PathStep.Element)
+    let raw_p = fd_pack(l1)
+    assert fd_unpack<blood.PathStep>(raw_p) == .Some(l1)
+
+    // `SlotBoundKind` domain-3 lattice stays disjoint from domain 0.
+    let dr = blood.SlotBoundKind.Drops
+    let cl = blood.SlotBoundKind.Clones
+    let dc = blood.SlotBoundKind.DropsAndClones
+    assert dr.domain() == 3u8 && cl.domain() == 3u8 && dc.domain() == 3u8
+    assert dr.is_own_effect() && cl.is_own_effect() && dc.is_own_effect()
+    assert !dr.is_service() && !dr.is_callback() && !dr.needs_portable() && !dr.needs_shareable()
+    assert dr.may_drop() && !dr.may_clone() && !cl.may_drop() && cl.may_clone() && dc.may_drop() && dc.may_clone()
+    assert dr.join(cl) == dc && cl.join(dr) == dc && dr.join(dr) == dr && dc.join(dr) == dc
+    let merged = sorted_slot_bounds([
+        blood.SlotBound { slot: 0u32, kind: cl },
+        blood.SlotBound { slot: 0u32, kind: .Portable },
+        blood.SlotBound { slot: 0u32, kind: dr },
+    ])
+    assert merged == [
+        blood.SlotBound { slot: 0u32, kind: .Portable },
+        blood.SlotBound { slot: 0u32, kind: dc },
+    ]
+    assert fd_unpack<Vec<blood.SlotBound>>(fd_pack(merged.clone())) == .Some(merged)
+
+    // `Cfg.validate` rejects `PathStep.Lifetime` in `Cfg.paths`.
+    let bad_g = gate_graph(1u32)
+    let _ = blood.push_id(mut bad_g.paths, blood.cfg.Path {
+        root: .Local { local: blood.Ordinal.of(0) },
+        steps: [l0],
+        up: .None,
+    })
+    let cfg_rejected = try { bad_g.validate()?; false } catch { blood.Unsupported { .. } => true }
+    assert cfg_rejected
+
+    // `inst_sig_tier`, `nominal_shell_facts`, and `privacy_sealed`.
+    let s_copy = fd_make_struct_sig(1, .Copy, false, blood.SigForeignSpec { portable: true, shareable: true })
+    let s_drop = fd_make_struct_sig(2, .Affine, false, ok_drop)
+    let s_clone = fd_make_struct_sig(3, .Affine, false, blood.SigForeignSpec { clone_thunk: true })
+    let s_tok = fd_make_struct_sig(4, .Affine, false, blood.SigForeignSpec { has_private_fields: true })
+    assert blood.query.inst_sig_tier(s_copy) is .TargetPure
+    assert blood.query.inst_sig_tier(s_tok) is .TargetPure
+    assert blood.query.inst_sig_tier(s_drop) is .HostEffectful
+    assert blood.query.inst_sig_tier(s_clone) is .HostEffectful
+    let env = blood.Sigs { slot: [0u32, 1u32], defs: [fd_hash(1), fd_hash(2)], sigs: [s_copy.clone(), s_drop.clone()], edges: [[], []] }
+    let sf = nominal_shell_facts(s_drop, env, [.None, .None], false)
+    assert (sf.flags & blood.SHELL_NEEDS_FIELDS) != 0u16
+    assert (sf.flags & blood.SHELL_NOT_CLONE) != 0u16
+    assert (sf.packet & 3u8) == 2u8
+    assert blood.resolve.privacy_sealed(env, 1u32, .Build) is .Some(_)
+    assert blood.resolve.privacy_sealed(env, 1u32, .Destructure) is .Some(_)
+    assert blood.resolve.privacy_sealed(env, 0u32, .Build) is .None
+}
+
+test "foreign types: TypeOwn classification, Send/Sync (incl. Sync + !Freeze), and generic fail-closed" {
+    // 0: RustCopy, 1: Match<'h>, 2: RustString, 3: RustCell (!Freeze+Clone),
+    // 4: RustMutex (Send+Sync+!Freeze), 5: RustRc (!Send+!Sync), 6: RustToken (move-only no-drop),
+    // 7: Guard<'a> (drop+Mut lt), 8: RustVec<T> (generic, private fields), 9: BloodCell (@interior_mut)
+    let sigs: Vec<blood.Sig> = [
+        fd_make_struct_sig(10, .Copy, false, blood.SigForeignSpec { portable: true, shareable: true }),
+        fd_make_struct_sig(11, .Copy, false, blood.SigForeignSpec { portable: true, shareable: true, lifetimes: [.View] }),
+        fd_make_struct_sig(12, .Affine, false, blood.SigForeignSpec { has_private_fields: true, needs_drop: true, clone_thunk: true, portable: true, shareable: true }),
+        fd_make_struct_sig(13, .Affine, true, blood.SigForeignSpec { has_private_fields: true, clone_thunk: true, portable: true, shareable: false }),
+        fd_make_struct_sig(14, .Affine, true, blood.SigForeignSpec { has_private_fields: true, needs_drop: true, direct_drop: true, portable: true, shareable: true }),
+        fd_make_struct_sig(15, .Affine, false, blood.SigForeignSpec { has_private_fields: true, needs_drop: true, clone_thunk: true, portable: false, shareable: false }),
+        fd_make_struct_sig(16, .Affine, false, blood.SigForeignSpec { has_private_fields: true, portable: true, shareable: true }),
+        fd_make_struct_sig(17, .Affine, false, blood.SigForeignSpec { has_private_fields: true, needs_drop: true, direct_drop: true, lifetimes: [.Mut] }),
+        fd_make_struct_sig(18, .Affine, false, blood.SigForeignSpec { has_private_fields: true, needs_drop: true, portable: true, shareable: true }, 1u64),
+        blood.Sig {
+            hash: fd_hash(19), generics: [], types: blood.Types { nodes: [] },
+            node: .Struct { origin: fd_origin(19), fields: [], ownership: .Affine, interior_mut: true },
+        },
+        // 10: malformed (repr Foreign, foreign None)
+        blood.Sig {
+            hash: fd_hash(20), generics: [], types: blood.Types { nodes: [] },
+            node: .Struct { origin: fd_origin(20), fields: [], ownership: .Affine, repr: .Foreign },
+        },
+    ]
+    let n = sigs.len()
+    let env = blood.Sigs {
+        slot: [i.to_u32() for i in 0..n],
+        defs: [fd_hash(10u64 + i) for i in 0..n],
+        sigs,
+        edges: Vec.filled(n, Vec.new<Option<u32>>()),
+    }
+    let nodes: Vec<blood.TyNode> = [
+        fd_named(0, []),                        // 0: RustCopy
+        fd_named(1, []),                        // 1: Match<'h>
+        fd_named(2, []),                        // 2: RustString
+        fd_named(3, []),                        // 3: RustCell
+        fd_named(4, []),                        // 4: RustMutex
+        fd_named(5, []),                        // 5: RustRc
+        fd_named(6, []),                        // 6: RustToken
+        fd_named(7, []),                        // 7: Guard<'a>
+        .Array { elem: fd_ty(7), len: 0u32 },   // 8: [Guard; 0]
+        .Array { elem: fd_ty(7), len: 2u32 },   // 9: [Guard; 2]
+        .Buf { elem: fd_ty(7) },                // 10: buf<Guard>
+        .View { elem: fd_ty(7) },               // 11: view Guard
+        .Tuple { items: [fd_ty(3)] },           // 12: (RustCell,)
+        fd_named(9, []),                        // 13: BloodCell
+        .Tuple { items: [fd_ty(3), fd_ty(13)] }, // 14: (RustCell, BloodCell)
+        .Int { signed: false, bits: 64u8 },     // 15: u64
+        .Str,                                   // 16: str
+        .View { elem: fd_ty(16) },              // 17: view str
+        fd_named(8, [fd_ty(15)]),               // 18: RustVec<u64>
+        fd_named(8, [fd_ty(17)]),               // 19: RustVec<view str>
+        fd_named(10, []),                       // 20: malformed
+    ]
+    let ctx = type_ctx_new(fd_hash(99), blood.Types { nodes }, env, [])
+    let m = type_memo_new()
+    let tbl = type_own_table(ctx, mut m)
+
+    assert tbl[0].kind is .Bits && tbl[0].copyable && tbl[0].implicit_copy && !tbl[0].has_foreign_drop && !tbl[0].has_foreign_own
+    assert tbl[1].kind is .Bits && tbl[1].copyable && tbl[1].implicit_copy && tbl[1].holds_ref && !tbl[1].needs_dropck
+    assert tbl[2].kind is .Owner && tbl[2].copyable && !tbl[2].implicit_copy && tbl[2].has_foreign_drop && tbl[2].has_foreign_clone && !tbl[2].needs_dropck
+    assert tbl[3].kind is .Owner && tbl[3].inline_cell && tbl[3].copyable && !tbl[3].implicit_copy && tbl[3].has_foreign_clone && !tbl[3].has_foreign_drop
+    assert tbl[4].kind is .MoveOnly && tbl[4].inline_cell && !tbl[4].copyable && tbl[4].has_foreign_drop
+    assert tbl[6].kind is .MoveOnly && !tbl[6].copyable && !tbl[6].has_foreign_drop && !tbl[6].has_foreign_clone && tbl[6].has_foreign_own
+    assert tbl[7].kind is .MoveOnly && !tbl[7].copyable && tbl[7].holds_ref && tbl[7].has_foreign_drop && tbl[7].needs_dropck && tbl[7].is_foreign_unsplit
+    assert !tbl[8].has_foreign_drop && !tbl[8].needs_dropck
+    assert tbl[9].has_foreign_drop && tbl[9].needs_dropck
+    assert tbl[10].has_foreign_drop && tbl[10].needs_dropck
+    assert !tbl[11].has_foreign_drop && !tbl[11].needs_dropck && tbl[11].implicit_copy
+    assert tbl[12].inline_cell && tbl[12].copyable && !tbl[12].implicit_copy
+    assert tbl[13].inline_cell && !tbl[13].copyable
+    assert tbl[14].inline_cell && !tbl[14].copyable
+    assert !tbl[18].holds_ref && tbl[18].has_foreign_drop
+    assert tbl[19].holds_ref && tbl[19].has_foreign_drop && tbl[19].needs_dropck
+    assert tbl[20].kind_refused is .Some(_)
+
+    // Crossing: foreign `Send`/`Sync` never inspect exposed fields; `Sync + !Freeze` allowed;
+    // lifetime-bearing is never `Portable`; generic foreign fails closed.
+    let bs: Vec<blood.SlotBound> = []
+    assert collect_crossing(ctx, mut m, fd_ty(0), .Portable, 0, mut bs)?
+    assert collect_crossing(ctx, mut m, fd_ty(0), .Shareable, 0, mut bs)?
+    assert !collect_crossing(ctx, mut m, fd_ty(1), .Portable, 0, mut bs)?
+    assert collect_crossing(ctx, mut m, fd_ty(1), .Shareable, 0, mut bs)?
+    assert collect_crossing(ctx, mut m, fd_ty(3), .Portable, 0, mut bs)?
+    assert !collect_crossing(ctx, mut m, fd_ty(3), .Shareable, 0, mut bs)?
+    assert !collect_crossing(ctx, mut m, fd_ty(3), .Scoped, 0, mut bs)?
+    assert collect_crossing(ctx, mut m, fd_ty(4), .Portable, 0, mut bs)?
+    assert collect_crossing(ctx, mut m, fd_ty(4), .Shareable, 0, mut bs)?
+    assert collect_crossing(ctx, mut m, fd_ty(4), .Scoped, 0, mut bs)?
+    assert !collect_crossing(ctx, mut m, fd_ty(5), .Portable, 0, mut bs)?
+    assert !collect_crossing(ctx, mut m, fd_ty(5), .Shareable, 0, mut bs)?
+    assert !collect_crossing(ctx, mut m, fd_ty(5), .Scoped, 0, mut bs)?
+    assert !collect_crossing(ctx, mut m, fd_ty(18), .Portable, 0, mut bs)?
+    assert !collect_crossing(ctx, mut m, fd_ty(18), .Shareable, 0, mut bs)?
+    assert !collect_crossing(ctx, mut m, fd_ty(18), .Scoped, 0, mut bs)?
+    let bad_cx = try { let _ = collect_crossing(ctx, mut m, fd_ty(20), .Portable, 0, mut bs)?; false } catch { blood.Unsupported { .. } => true }
+    assert bad_cx
+
+    // `Packet` is never proven for foreign structs (even `Copy`).
+    let q = TypeQuery.new()
+    let gr = type_grants_of(ctx)
+    assert TypeQuery.basic(mut q, gr, ctx.types, ctx.env, .Packet, fd_ty(0))? == 2u8
+}
+
+test "foreign check: CallTypeRule (Copy/Clone/Storable) and private-field struct literal rejection" {
+    let sp: Vec<FdStructPatch> = [
+        FdStructPatch { name: "p.RCopy", spec: blood.SigForeignSpec {} },
+        FdStructPatch { name: "p.RMatch", spec: blood.SigForeignSpec { has_private_fields: true, lifetimes: [.View] } },
+        FdStructPatch { name: "p.RFile", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: true, direct_drop: true } },
+        FdStructPatch { name: "p.RStr", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: true, clone_thunk: true } },
+        FdStructPatch { name: "p.RCell", interior_mut: true, spec: blood.SigForeignSpec { has_private_fields: true, clone_thunk: true } },
+        FdStructPatch { name: "p.RTok", spec: blood.SigForeignSpec { has_private_fields: true } },
+        FdStructPatch { name: "p.RPub", spec: blood.SigForeignSpec { has_private_fields: false } },
+        FdStructPatch { name: "p.RVec", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: true } },
+    ]
+    let pre = """
+namespace p;
+@derive(Copy) struct RCopy { pub x: u64 }
+@derive(Copy) struct RMatch {}
+struct RFile {}
+struct RStr {}
+struct RCell {}
+struct RTok {}
+struct RPub { pub x: u64 }
+struct RVec<T> {}
+fn need_copy<T: std.Copy>(x: T) {}
+fn need_clone<T: std.Clone>(x: T) {}
+fn need_storable<T: std.Storable>(x: T) {}
+"""
+    let fp: Vec<FdFnPatch> = []
+    assert fd_verdict("${pre}\nfn t(x: RCopy) { need_copy<RCopy>(x) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(x: RMatch) { need_copy<RMatch>(x) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(x: RStr) { need_copy<RStr>(x) }", ".t", sp, fp)?.starts_with("check:")
+    assert fd_verdict("${pre}\nfn t(x: RCell) { need_copy<RCell>(x) }", ".t", sp, fp)?.starts_with("check:")
+    assert fd_verdict("${pre}\nfn t(x: RStr) { need_clone<RStr>(x) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(x: RCell) { need_clone<RCell>(x) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(x: RCopy) { need_clone<RCopy>(x) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(x: RFile) { need_clone<RFile>(x) }", ".t", sp, fp)?.starts_with("check:")
+    assert fd_verdict("${pre}\nfn t(x: RTok) { need_clone<RTok>(x) }", ".t", sp, fp)?.starts_with("check:")
+    assert fd_verdict("${pre}\nfn t(x: RFile) { need_storable<RFile>(x) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(x: RMatch) { need_storable<RMatch>(x) }", ".t", sp, fp)?.starts_with("check:")
+    assert fd_verdict("${pre}\nfn t(x: RVec<u64>) { need_storable<RVec<u64>>(x) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(x: RVec<view str>) { need_storable<RVec<view str>>(x) }", ".t", sp, fp)?.starts_with("check:")
+    assert fd_verdict("${pre}\nfn t() -> RFile { RFile {} }", ".t", sp, fp)? == "check:privacy_violation"
+    assert fd_verdict("${pre}\nfn t() -> RFile { RFile }", ".t", sp, fp)?.starts_with("check:")
+    assert fd_verdict("${pre}\nfn t() -> RPub { RPub { x: 7u64 } }", ".t", sp, fp)? == "accepted"
+}
+
+test "foreign lifetimes: phantom slots, Held forwarding, disjoint 'a/'b, and exclusive Mut slot" {
+    let sp: Vec<FdStructPatch> = [
+        FdStructPatch { name: "p.Match", spec: blood.SigForeignSpec { has_private_fields: true, lifetimes: [.View] } },
+        FdStructPatch { name: "p.Two", spec: blood.SigForeignSpec { has_private_fields: true, lifetimes: [.View, .View] } },
+        FdStructPatch { name: "p.MutGuard", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: true, direct_drop: true, lifetimes: [.Mut] } },
+    ]
+    let fp: Vec<FdFnPatch> = [
+        FdFnPatch { name: "p.find", sig: fd_facts(1, [fd_lt_row(0, .View, 0)]) },
+        FdFnPatch { name: "p.as_str", sig: fd_facts(1, [fd_held_lt_row([], .View, 0, 0)]) },
+        FdFnPatch { name: "p.use_match", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.use_str", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.mk_two", sig: fd_facts(2, [fd_lt_row(0, .View, 0), fd_lt_row(1, .View, 1)]) },
+        FdFnPatch { name: "p.first", sig: fd_facts(1, [fd_held_lt_row([], .View, 0, 0)]) },
+        FdFnPatch { name: "p.lock_mut", sig: fd_facts(1, [fd_lt_row(0, .Mut, 0)]) },
+        FdFnPatch { name: "p.eat_mg", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.read_vec", sig: fd_facts(1, []) },
+    ]
+    let pre = """
+namespace p;
+@derive(Copy) struct Match {}
+@derive(Copy) struct Two {}
+struct MutGuard {}
+fn find(s: std.Vec<u8>) -> Match { loop {} }
+fn as_str(m: Match) -> view str { loop {} }
+fn use_match(m: Match) {}
+fn use_str(s: view str) {}
+fn mk_two(a: std.Vec<u8>, b: std.Vec<u8>) -> Two { loop {} }
+fn first(t: Two) -> view str { loop {} }
+fn lock_mut(mut s: std.Vec<u8>) -> MutGuard { loop {} }
+fn eat_mg(move g: MutGuard) {}
+fn read_vec(s: std.Vec<u8>) {}
+"""
+    // Copy non-drop `Match<'h>` uses NLL: live while used, released after last use, cannot escape.
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let m = find(s); std.Vec.push<u8>(mut s, 1u8); use_match(m) }", ".t", sp, fp)? == "live_view"
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let m = find(s); use_match(m); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t() -> Match { let s = std.Vec.new<u8>(); find(s) }", ".t", sp, fp)? == "view_escapes"
+
+    // `Held` forwarding: `as_str(m)` keeps `s` borrowed even after `m`'s scope ends.
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let v = { let m = find(s); as_str(m) }; use_str(v); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let v = { let m = find(s); as_str(m) }; std.Vec.push<u8>(mut s, 1u8); use_str(v) }", ".t", sp, fp)? == "live_view"
+    let fwd_sig = fd_summary("${pre}\nfn fwd(m: Match) -> Match { m }", ".fwd", sp, fp)?
+    assert fwd_sig.result_origins.len() == 1
+        && fwd_sig.result_origins[0].any(|r| r.out_steps == [blood.PathStep.Lifetime { index: 0u32 }]
+            && r.kind is .View
+            && r.sources.contains(blood.OriginSource.Held { input: 0u32, steps: [blood.PathStep.Lifetime { index: 0u32 }] }))
+
+    // Disjoint `'a` and `'b` slots on `Two<'a, 'b>`.
+    assert fd_verdict("${pre}\nfn t() { let a = std.Vec.new<u8>(); let b = std.Vec.new<u8>(); let tw = mk_two(a, b); let v = first(tw); std.Vec.push<u8>(mut b, 1u8); use_str(v) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t() { let a = std.Vec.new<u8>(); let b = std.Vec.new<u8>(); let tw = mk_two(a, b); let v = first(tw); std.Vec.push<u8>(mut a, 1u8); use_str(v) }", ".t", sp, fp)? == "live_view"
+
+    // Exclusive `Mut` lifetime slot blocks even shared reads until `ScopeEnd` or `move`.
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let g = lock_mut(mut s); read_vec(s) }", ".t", sp, fp)? == "live_view"
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); { let g = lock_mut(mut s) }; read_vec(s); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let g = lock_mut(mut s); eat_mg(move g); read_vec(s) }", ".t", sp, fp)? == "accepted"
+    // Reassigning `g = lock_mut(mut s)` while old `g` is still live fails (RHS runs before drop).
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let g = lock_mut(mut s); g = lock_mut(mut s) }", ".t", sp, fp)? == "live_view"
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let g = lock_mut(mut s); eat_mg(move g); g = lock_mut(mut s) }", ".t", sp, fp)? == "accepted"
+}
+
+test "foreign dropck: lexical ScopeEnd, branches, overwrites, loops, partial Pair, Vec<Guard>, and multi-local ScopeEnd" {
+    let sp: Vec<FdStructPatch> = [
+        FdStructPatch { name: "p.Guard", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: true, direct_drop: true, lifetimes: [.View] } },
+    ]
+    let fp: Vec<FdFnPatch> = [
+        FdFnPatch { name: "p.lock", sig: fd_facts(1, [fd_lt_row(0, .View, 0)]) },
+        FdFnPatch { name: "p.eat", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.eat_vec", sig: fd_facts(1, []) },
+    ]
+    let pre = """
+namespace p;
+struct Guard {}
+struct Pair { a: Guard, b: Guard }
+fn lock(s: std.Vec<u8>) -> Guard { loop {} }
+fn eat(move g: Guard) {}
+fn eat_vec(move v: std.Vec<Guard>) {}
+"""
+    // Declaration order: `s` before `g` passes; `g` before `s` fails `view_escapes`.
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let g = lock(s) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t() { let g: std.Option<Guard> = .None; let s = std.Vec.new<u8>(); g = .Some { value: lock(s) } }", ".t", sp, fp)? == "view_escapes"
+
+    // Mutation while `g` is still live (even with zero explicit uses after `lock`).
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let g = lock(s); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "live_view"
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); { let g = lock(s) }; std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let g = lock(s); eat(move g); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+
+    // Branch-sensitive may-init masking.
+    assert fd_verdict("${pre}\nfn t(c: bool) { let s = std.Vec.new<u8>(); let g = lock(s); if c { eat(move g); std.Vec.push<u8>(mut s, 1u8) } }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(c: bool) { let s = std.Vec.new<u8>(); let g = lock(s); if c { eat(move g) }; std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "live_view"
+    assert fd_verdict("${pre}\nfn t(c: bool) { let s = std.Vec.new<u8>(); let g = lock(s); if c { eat(move g) } else { eat(move g) }; std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+
+    // Overwrite `dropck`: mutating `s1` before `g = lock(s2)` drops old `g` is rejected; after is ok.
+    assert fd_verdict("${pre}\nfn t() { let s1 = std.Vec.new<u8>(); let s2 = std.Vec.new<u8>(); let g = lock(s1); std.Vec.push<u8>(mut s1, 1u8); g = lock(s2) }", ".t", sp, fp)? == "live_view"
+    assert fd_verdict("${pre}\nfn t() { let s1 = std.Vec.new<u8>(); let s2 = std.Vec.new<u8>(); let g = lock(s1); g = lock(s2); std.Vec.push<u8>(mut s1, 1u8) }", ".t", sp, fp)? == "accepted"
+
+    // Loop-local `ScopeEnd` clears `may_init` across the backedge (no false `view_escapes`).
+    assert fd_verdict("${pre}\nfn t(n: u64) { let i: u64 = 0u64; while i < n { let s = std.Vec.new<u8>(); let g = lock(s); i = i + 1u64 } }", ".t", sp, fp)? == "accepted"
+    let pb_loop_bad = fd_compile("${pre}\nfn t(n: u64) { let g: std.Option<Guard> = .None; let i: u64 = 0u64; while i < n { let s = std.Vec.new<u8>(); g = .Some { value: lock(s) }; i = i + 1u64 } }", ".t", sp, fp)?
+    assert pb_loop_bad.verdict == "live_view" || pb_loop_bad.verdict == "view_escapes"
+    assert pb_loop_bad.diags.any(|d| d.code is blood.Code.ViewEscapes)
+
+    // Partial `Pair`: moving `p.a` releases `s1`, while `p.b` keeps `s2` borrowed to `ScopeEnd`.
+    assert fd_verdict("${pre}\nfn t() { let s1 = std.Vec.new<u8>(); let s2 = std.Vec.new<u8>(); let p = Pair { a: lock(s1), b: lock(s2) }; eat(move p.a); std.Vec.push<u8>(mut s1, 1u8) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t() { let s1 = std.Vec.new<u8>(); let s2 = std.Vec.new<u8>(); let p = Pair { a: lock(s1), b: lock(s2) }; eat(move p.a); std.Vec.push<u8>(mut s2, 1u8) }", ".t", sp, fp)? == "live_view"
+
+    // Transitive non-inline `Vec<Guard<'a>>`.
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let v = std.Vec.new<Guard>(); std.Vec.push<Guard>(mut v, lock(s)); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "live_view"
+    assert fd_verdict("${pre}\nfn t() { let s = std.Vec.new<u8>(); let v = std.Vec.new<Guard>(); std.Vec.push<Guard>(mut v, lock(s)); eat_vec(move v); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t() { { let s = std.Vec.new<u8>(); let a = [lock(s)]; for _g in a { let _ = 0u64 } } }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t() { { let s = std.Vec.new<u8>(); for _g in [lock(s)] { let _ = 0u64 }; std.Vec.push<u8>(mut s, 1u8) } }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t() { { let s = std.Vec.new<u8>(); let v = std.Vec.new<Guard>(); std.Vec.push<Guard>(mut v, lock(s)); for _g in v { let _ = 0u64 } } }", ".t", sp, fp)? == "accepted"
+
+    // Single multi-local `Op.ScopeEnd`: merge the two trailing `ScopeEnd` ops into one.
+    let pb_ok = fd_compile("${pre}\nfn t() { let s = std.Vec.new<u8>(); let g = lock(s) }", ".t", sp, fp)?
+    let g_ok = pb_ok.cfg.clone()
+    let merged_ok: Vec<blood.LocalId> = []
+    let kept_ok: Vec<blood.cfg.OpId> = []
+    for id in g_ok.blocks.rows[0].ops {
+        if g_ok.ops.rows[blood.Ordinal.index(id)] is .ScopeEnd { locals } {
+            for l in locals { merged_ok.push(l) }
+        } else { kept_ok.push(id) }
+    }
+    assert merged_ok.len() == 2u64
+    let se_ok = blood.push_id(mut g_ok.ops, .ScopeEnd { locals: merged_ok })
+    g_ok.spans.append(.None)
+    kept_ok.push(se_ok)
+    fd_set_block0_ops(mut g_ok, move kept_ok)
+    let _ = check_body_full(g_ok, pb_ok.env, pb_ok.callees, .None)?
+
+    let pb_bad = fd_compile("${pre}\nfn t() { let g: std.Option<Guard> = .None; let s = std.Vec.new<u8>(); g = .Some { value: lock(s) } }", ".t", sp, fp)?
+    let g_bad = pb_bad.cfg.clone()
+    let merged_bad: Vec<blood.LocalId> = []
+    let kept_bad: Vec<blood.cfg.OpId> = []
+    for id in g_bad.blocks.rows[0].ops {
+        if g_bad.ops.rows[blood.Ordinal.index(id)] is .ScopeEnd { locals } {
+            for l in locals { merged_bad.push(l) }
+        } else { kept_bad.push(id) }
+    }
+    assert merged_bad.len() == 2u64
+    let se_bad = blood.push_id(mut g_bad.ops, .ScopeEnd { locals: merged_bad })
+    g_bad.spans.append(.None)
+    kept_bad.push(se_bad)
+    fd_set_block0_ops(mut g_bad, move kept_bad)
+    let bad_code = try { let _ = check_body_full(g_bad, pb_bad.env, pb_bad.callees, .None)?; "accepted" }
+        catch { blood.Rejected { diags } => blood.code_name(diags[0].code), _ => ? }
+    assert bad_code == "view_escapes"
+}
+
+test "foreign dropck: open type parameter T enforces dropck unless Copy, Storable, linear, moved, or borrowed" {
+    let sp: Vec<FdStructPatch> = []
+    let mk_row = blood.ResultOrigin {
+        out_steps: [], kind: .View,
+        sources: [blood.OriginSource.Storage { input: 0u32, steps: [] }],
+    }
+    let fp: Vec<FdFnPatch> = [
+        FdFnPatch { name: "p.mk_t", sig: fd_facts(1, [mk_row]) },
+        FdFnPatch { name: "p.eat_t", sig: fd_facts(1, [], [blood.SlotBound { slot: 0u32, kind: .Drops }]) },
+        FdFnPatch { name: "p.peek_t", sig: fd_facts(1, []) },
+    ]
+    let pre = """
+namespace p;
+fn mk_t<T>(s: std.Vec<u8>) -> T { loop {} }
+fn eat_t<T>(move x: T) {}
+fn peek_t<T>(x: T) {}
+"""
+    assert fd_verdict("${pre}\nfn t<T>() { let s = std.Vec.new<u8>(); let x: T = mk_t<T>(s); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "live_view"
+    assert fd_verdict("${pre}\nfn t<T>() { let x: std.Option<T> = .None; let s = std.Vec.new<u8>(); x = .Some { value: mk_t<T>(s) } }", ".t", sp, fp)? == "view_escapes"
+    assert fd_verdict("${pre}\nfn t<T>() { let s = std.Vec.new<u8>(); { let x: T = mk_t<T>(s) }; std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t<T: std.Copy>() { let s = std.Vec.new<u8>(); let x: T = mk_t<T>(s); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t<T: std.Storable>() { let s = std.Vec.new<u8>(); let x: T = mk_t<T>(s); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t<T>(mut v: std.Vec<T>, move y: T) { let x = std.buf_get<T>(v.items, 0u64); peek_t<T>(x); std.Vec.push<T>(mut v, move y) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t<T>(x: T, mut s: std.Vec<u8>) { std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t<T>() { let s = std.Vec.new<u8>(); let v = std.Vec.new<T>(); std.Vec.push<T>(mut v, mk_t<T>(s)); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp)? == "view_escapes"
+    // `mk_t` returning `Option<T>` with `out_steps: [VariantField(1, 0)]` is `ValMode.Own`, so moving it out ends dropck.
+    let mk_opt_row = blood.ResultOrigin {
+        out_steps: [blood.PathStep.VariantField { variant: 1u32, index: 0u32 }],
+        kind: .View,
+        sources: [blood.OriginSource.Storage { input: 0u32, steps: [] }],
+    }
+    let fp2: Vec<FdFnPatch> = [
+        FdFnPatch { name: "p.mk_opt", sig: fd_facts(1, [mk_opt_row]) },
+        FdFnPatch { name: "p.eat_opt", sig: fd_facts(1, [], [blood.SlotBound { slot: 0u32, kind: .Drops }]) },
+    ]
+    let pre2 = """
+namespace p;
+fn mk_opt<T>(s: std.Vec<u8>) -> std.Option<T> { loop {} }
+fn eat_opt<T>(move x: std.Option<T>) {}
+"""
+    assert fd_verdict("${pre2}\nfn t<T>() { let s = std.Vec.new<u8>(); let x = mk_opt<T>(s); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp2)? == "live_view"
+    // Moving `x` into an inner scope ends `x`'s `dropck` before `s` is mutated (while `x`'s own scope is still open).
+    assert fd_verdict("${pre2}\nfn t<T>() { let s = std.Vec.new<u8>(); let x = mk_opt<T>(s); { let y = move x }; std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp2)? == "accepted"
+    // Overwriting `x` with `.None` drops old `x`, releasing `s` afterward (but not before).
+    assert fd_verdict("${pre2}\nfn t<T>() { let s = std.Vec.new<u8>(); let x = mk_opt<T>(s); x = .None; std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp2)? == "accepted"
+    assert fd_verdict("${pre2}\nfn t<T>() { let s = std.Vec.new<u8>(); let x = mk_opt<T>(s); std.Vec.push<u8>(mut s, 1u8); x = .None }", ".t", sp, fp2)? == "live_view"
+    // `move` parameter drops at `Return`, after inner `s`'s `ScopeEnd`.
+    assert fd_verdict("${pre2}\nfn t<T>(move x: std.Option<T>) { let s = std.Vec.new<u8>(); x = mk_opt<T>(s) }", ".t", sp, fp2)? == "view_escapes"
+    // Transitive `Vec<T>` returned with an element borrow stays `dropck`-live until `ScopeEnd`.
+    let mk_vec_row = blood.ResultOrigin {
+        out_steps: [blood.PathStep.Field { index: 0u32 }, blood.PathStep.Element],
+        kind: .View,
+        sources: [blood.OriginSource.Storage { input: 0u32, steps: [] }],
+    }
+    let fp3: Vec<FdFnPatch> = [FdFnPatch { name: "p.mk_vt", sig: fd_facts(1, [mk_vec_row]) }]
+    let pre3 = "namespace p;\nfn mk_vt<T>(s: std.Vec<u8>) -> std.Vec<T> { loop {} }\n"
+    assert fd_verdict("${pre3}fn t<T>() { let s = std.Vec.new<u8>(); let v = mk_vt<T>(s); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp3)? == "live_view"
+    assert fd_verdict("${pre3}fn t<T: std.Copy>() { let s = std.Vec.new<u8>(); let v = mk_vt<T>(s); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp3)? == "accepted"
+    assert fd_verdict("${pre3}fn t<T: std.Storable>() { let s = std.Vec.new<u8>(); let v = mk_vt<T>(s); std.Vec.push<u8>(mut s, 1u8) }", ".t", sp, fp3)? == "accepted"
+}
+
+test "foreign plan: lexical reverse-order DropSlot, Maybe/partial/enum/Vec drops, Trap, and verify_bir_own" {
+    let sp: Vec<FdStructPatch> = [
+        FdStructPatch { name: "p.File", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: true, direct_drop: true } },
+        FdStructPatch { name: "p.Cell", interior_mut: true, spec: blood.SigForeignSpec { has_private_fields: true, clone_thunk: true } },
+    ]
+    let bp: Vec<FdBirPatch> = [
+        FdBirPatch { name: "p.File", spec: compiler.BirForeignSpec { size: 4u64, align: 4u32, field_offsets: [], has_private_fields: true, direct_drop: true, drop_sym: .Some("rust_file_drop") } },
+        FdBirPatch { name: "p.Cell", spec: compiler.BirForeignSpec { size: 8u64, align: 8u32, field_offsets: [], has_private_fields: true, clone_sym: .Some("rust_cell_clone") } },
+    ]
+    let fp: Vec<FdFnPatch> = [
+        FdFnPatch { name: "p.mk", sig: fd_facts(0, []) },
+        FdFnPatch { name: "p.eat", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.mk_res", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.mk_vec", sig: fd_facts(0, []) },
+        FdFnPatch { name: "p.eat_vec", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.work", sig: fd_facts(0, []) },
+        FdFnPatch { name: "p.after", sig: fd_facts(0, []) },
+    ]
+    let pre = """
+namespace p;
+struct File {}
+struct Cell {}
+struct Pair { a: File, b: File }
+fn mk() -> File { loop {} }
+fn eat(move f: File) {}
+fn mk_res(c: bool) -> std.Result<File, File> { loop {} }
+fn mk_vec() -> std.Vec<File> { loop {} }
+fn eat_vec(move v: std.Vec<File>) {}
+fn work() { let _ = 1u64 }
+fn after() { let _ = 2u64 }
+"""
+    // 1. Reverse declaration order strictly between `work()` and `after()`.
+    let pb1 = fd_compile("${pre}\nfn t() { { let a = mk(); let b = mk(); work() }; after() }", ".t", sp, fp)?
+    let pb1_c = pb1.clone()
+    let r1 = fd_gate_run(move pb1, bp)?
+    let w1_refs = fd_find_call_ref(pb1_c, r1, "p.work")
+    let a1_refs = fd_find_call_ref(pb1_c, r1, "p.after")
+    assert w1_refs.len() == 1u64
+    assert a1_refs.len() == 1u64
+    let w1 = fd_first_call_pos(r1.f, w1_refs) ?? (999u64, 999u64)
+    let a1 = fd_first_call_pos(r1.f, a1_refs) ?? (888u64, 888u64)
+    let d1 = fd_drop_events(r1.f)
+    assert d1.len() == 2u64
+    assert d1[0].0 == w1.0 && d1[1].0 == w1.0 && a1.0 == w1.0
+    assert w1.1 < d1[0].1 && d1[0].1 < d1[1].1 && d1[1].1 < a1.1
+    assert d1[0].2 > d1[1].2 // `b` (later slot) dropped before `a` (earlier slot)
+
+    // 2. `move` parameters drop after `work()` in reverse declaration order (slot 1 then slot 0).
+    let pb2 = fd_compile("${pre}\nfn t(move a: File, move b: File) { work() }", ".t", sp, fp)?
+    let pb2_c = pb2.clone()
+    let r2 = fd_gate_run(move pb2, bp)?
+    let w2 = fd_first_call_pos(r2.f, fd_find_call_ref(pb2_c, r2, "p.work")) ?? (999u64, 999u64)
+    let d2 = fd_drop_events(r2.f)
+    assert d2.len() == 2u64
+    assert w2.1 < d2[0].1 && d2[0].1 < d2[1].1
+    assert d2[0].2 == 1u32 && d2[1].2 == 0u32
+
+    // 3. Conditional move (`SlotState.Maybe`) drops at `ScopeEnd` BEFORE `after()`, with `needs_zero`.
+    let pb3 = fd_compile("${pre}\nfn t(c: bool) { { let g = mk(); if c { eat(move g) } }; after() }", ".t", sp, fp)?
+    let pb3_c = pb3.clone()
+    let r3 = fd_gate_run(move pb3, bp)?
+    let a3 = fd_first_call_pos(r3.f, fd_find_call_ref(pb3_c, r3, "p.after")) ?? (0u64, 0u64)
+    let d3 = fd_drop_events(r3.f)
+    assert d3.len() == 1u64
+    assert d3[0].0 == a3.0 && d3[0].1 < a3.1
+    let .Some(own3) = r3.f.counted else { assert false; return }
+    assert own3.slots[d3[0].2.to_u64()].needs_zero
+
+    // 4. Conditionally partially moved `Pair { a, b }` drops whole at `ScopeEnd` before `after()`.
+    let pb4 = fd_compile("${pre}\nfn t(c: bool) { { let p = Pair { a: mk(), b: mk() }; if c { eat(move p.a) } }; after() }", ".t", sp, fp)?
+    let pb4_c = pb4.clone()
+    let r4 = fd_gate_run(move pb4, bp)?
+    let a4 = fd_first_call_pos(r4.f, fd_find_call_ref(pb4_c, r4, "p.after")) ?? (0u64, 0u64)
+    let d4 = fd_drop_events(r4.f)
+    assert d4.len() == 1u64 && d4[0].3 == 0u64
+    assert d4[0].0 == a4.0 && d4[0].1 < a4.1
+    let .Some(own4) = r4.f.counted else { assert false; return }
+    assert own4.slots[d4[0].2.to_u64()].needs_zero
+
+    // 5a. Consuming `match` on `Result<File, File>` drops the `.Err` arm on entry before `after()`
+    // and passes `verify_fn` + `verify_bir_own` with no `File` left live at `after()`.
+    let pb5 = fd_compile("${pre}\nfn t(c: bool) { { let r = mk_res(c); match r { .Ok { value } => eat(move value), .Err { .. } => () } }; after() }", ".t", sp, fp)?
+    let pb5_c = pb5.clone()
+    let r5 = fd_gate_run(move pb5, bp)?
+    let a5 = fd_first_call_pos(r5.f, fd_find_call_ref(pb5_c, r5, "p.after")) ?? (999u64, 999u64)
+    let .Some(own5) = r5.f.counted else { assert false; return }
+    assert own5.blocks.any(|b| b.dead_on_entry.len() > 0u64)
+    // Slot 1 (`r`) is already `Uninit` on entry to `after()`'s block.
+    assert own5.blocks[a5.0].entry[1] is compiler.SlotState.Uninit
+
+    // 5b. Direct in-place slot-level partial move of `Result<File, File>` (taking `.Ok.0` on one
+    // branch, leaving `.Err.0` on the other) emits a whole-slot `DropSlot` with `needs_zero` at
+    // `ScopeEnd([r])` (no `PartialGap.BranchFieldState`) and passes `verify_fn` + `verify_bir_own`.
+    let pb5b_seed = fd_compile("${pre}\nfn t(c: bool) { let r = mk_res(c); eat(mk()); after() }", ".t", sp, fp)?
+    let file_row = for i in 0..pb5b_seed.env.names.len() { if pb5b_seed.env.names[i] == "p.File" { break i.to_u32() } } else { std.u32.MAX }
+    let res_row = for i in 0..pb5b_seed.env.names.len() { if pb5b_seed.env.names[i] == "std.Result" { break i.to_u32() } } else { std.u32.MAX }
+    let eat_slot = for i in 0..pb5b_seed.env.slot.len() { let r = pb5b_seed.env.slot[i].to_u64(); if r < pb5b_seed.env.names.len() && pb5b_seed.env.names[r] == "p.eat" { break i.to_u16() } } else { 0u16 }
+    let after_slot = for i in 0..pb5b_seed.env.slot.len() { let r = pb5b_seed.env.slot[i].to_u64(); if r < pb5b_seed.env.names.len() && pb5b_seed.env.names[r] == "p.after" { break i.to_u16() } } else { 0u16 }
+    let file_slot = for i in 0..pb5b_seed.env.slot.len() { if pb5b_seed.env.slot[i] == file_row { break i.to_u16() } } else { 0u16 }
+    let res_slot = for i in 0..pb5b_seed.env.slot.len() { if pb5b_seed.env.slot[i] == res_row { break i.to_u16() } } else { 0u16 }
+    let g5b = blood.cfg.Cfg {
+        entry: blood.Ordinal.of(0),
+        header: blood.cfg.FnHeader { param_count: 1u32, ret: fd_ty(0) },
+        types: blood.Types { nodes: [
+            .Unit,                                // 0: ()
+            fd_named(file_slot, []),              // 1: File
+            fd_named(res_slot, [fd_ty(1), fd_ty(1)]), // 2: Result<File, File>
+        ] },
+    }
+    g5b.locals.append(blood.cfg.CfgLocal { ty: fd_ty(2), binder: .Move }) // 0: param r
+    g5b.locals.append(blood.cfg.CfgLocal { ty: fd_ty(2), binder: .Move }) // 1: local x
+    let pr_p = blood.push_id(mut g5b.paths, blood.cfg.Path { root: .Local { local: blood.Ordinal.of(0) }, steps: [], up: .None })
+    let px_p = blood.push_id(mut g5b.paths, blood.cfg.Path { root: .Local { local: blood.Ordinal.of(1) }, steps: [], up: .None })
+    let px0_p = blood.push_id(mut g5b.paths, blood.cfg.Path { root: .Local { local: blood.Ordinal.of(1) }, steps: [.VariantField { variant: 0u32, index: 0u32 }], up: .Some(px_p) })
+    let pr = blood.push_id(mut g5b.places, blood.cfg.Place { root: .Local { local: blood.Ordinal.of(0) }, steps: [], ty: fd_ty(2), path: pr_p, up: .None })
+    let px = blood.push_id(mut g5b.places, blood.cfg.Place { root: .Local { local: blood.Ordinal.of(1) }, steps: [], ty: fd_ty(2), path: px_p, up: .None })
+    let px0 = blood.push_id(mut g5b.places, blood.cfg.Place { root: .Local { local: blood.Ordinal.of(1) }, steps: [.VariantField { variant: 0u32, index: 0u32 }], ty: fd_ty(1), path: px0_p, up: .Some(px) })
+    let t_r = blood.push_id(mut g5b.temps, fd_ty(2))
+    let t_sw = blood.push_id(mut g5b.temps, fd_ty(2))
+    let t_e = blood.push_id(mut g5b.temps, fd_ty(0))
+    let t_a = blood.push_id(mut g5b.temps, fd_ty(0))
+    let u_r = blood.push_id(mut g5b.uses, blood.cfg.UseSite { place: pr, how: .Move, op: blood.Ordinal.of(0) })
+    let o0 = blood.push_id(mut g5b.ops, .Read { dst: t_r, site: u_r }); g5b.spans.append(.None)
+    let o1 = blood.push_id(mut g5b.ops, .Fill { dst: px, src: t_r }); g5b.spans.append(.None)
+    let u_sw = blood.push_id(mut g5b.uses, blood.cfg.UseSite { place: px, how: .View, op: blood.Ordinal.of(2) })
+    let o2 = blood.push_id(mut g5b.ops, .Read { dst: t_sw, site: u_sw }); g5b.spans.append(.None)
+    let t_ok = blood.push_id(mut g5b.temps, fd_ty(1))
+    let u_ok = blood.push_id(mut g5b.uses, blood.cfg.UseSite { place: px0, how: .Move, op: blood.Ordinal.of(3) })
+    let o3a = blood.push_id(mut g5b.ops, .Read { dst: t_ok, site: u_ok }); g5b.spans.append(.None)
+    let o3 = blood.push_id(mut g5b.ops, .Call { dst: t_e, callee: .Slot { slot: eat_slot }, args: [.Temp { temp: t_ok }], type_args: [], evidence: [], conventions: [.Move] }); g5b.spans.append(.None)
+    let o4 = blood.push_id(mut g5b.ops, .ScopeEnd { locals: [blood.Ordinal.of(1)] }); g5b.spans.append(.None)
+    let o5 = blood.push_id(mut g5b.ops, .Call { dst: t_a, callee: .Slot { slot: after_slot }, args: [], type_args: [], evidence: [], conventions: [] }); g5b.spans.append(.None)
+    let _ = blood.push_id(mut g5b.blocks, blood.cfg.Block { ops: [o0, o1, o2], term: .Switch { on: t_sw, arms: [blood.cfg.Arm { tag: 0u64, to: blood.Ordinal.of(1) }], default: .Some(blood.Ordinal.of(2)) }, loop_head: .None })
+    let _ = blood.push_id(mut g5b.blocks, blood.cfg.Block { ops: [o3a, o3], term: .Goto { to: blood.Ordinal.of(3) }, loop_head: .None })
+    let _ = blood.push_id(mut g5b.blocks, blood.cfg.Block { ops: [], term: .Goto { to: blood.Ordinal.of(3) }, loop_head: .None })
+    let _ = blood.push_id(mut g5b.blocks, blood.cfg.Block { ops: [o4, o5], term: .Return { value: t_a }, loop_head: .None })
+    let pb5b = ProbeBody { name: "p.t5b", cfg: g5b, env: pb5b_seed.env.clone(), callees: pb5b_seed.callees.clone(), verdict: "accepted" }
+    let pb5b_c = pb5b.clone()
+    let r5b = fd_gate_run(move pb5b, bp)?
+    let a5b = fd_first_call_pos(r5b.f, fd_find_call_ref(pb5b_c, r5b, "p.after")) ?? (0u64, 0u64)
+    let d5b = fd_drop_events(r5b.f)
+    assert d5b.len() == 1u64 && d5b[0].2 == 1u32 && d5b[0].3 == 0u64
+    assert d5b[0].0 == a5b.0 && d5b[0].1 < a5b.1
+    let .Some(own5b) = r5b.f.counted else { assert false; return }
+    assert own5b.slots[1].needs_zero
+
+    // 6. Transitive `Vec<File>` conditional move drops at `ScopeEnd` before `after()`.
+    let pb6 = fd_compile("${pre}\nfn t(c: bool) { { let v = mk_vec(); if c { eat_vec(move v) } }; after() }", ".t", sp, fp)?
+    let pb6_c = pb6.clone()
+    let r6 = fd_gate_run(move pb6, bp)?
+    let a6 = fd_first_call_pos(r6.f, fd_find_call_ref(pb6_c, r6, "p.after")) ?? (0u64, 0u64)
+    let d6 = fd_drop_events(r6.f)
+    assert d6.len() == 1u64 && d6[0].0 == a6.0 && d6[0].1 < a6.1
+
+    // 7. Loop-local `File` with `continue` drops cleanly and passes `verify_bir_own`.
+    let pb7 = fd_compile("${pre}\nfn t(n: u64, c: bool) { let i: u64 = 0u64; while i < n { i = i + 1u64; let g = mk(); if c { continue }; work() } }", ".t", sp, fp)?
+    let r7 = fd_gate_run(move pb7, bp)?
+    assert fd_drop_events(r7.f).len() == 2u64
+
+    // 8. `defer` interleaves in LIFO order with lexical foreign drops: `g2`, then `work()`, then `g1`.
+    let pb8 = fd_compile("${pre}\nfn t() { let g1 = mk(); defer { work() }; let g2 = mk() }", ".t", sp, fp)?
+    let pb8_c = pb8.clone()
+    let r8 = fd_gate_run(move pb8, bp)?
+    let w8_refs = fd_find_call_ref(pb8_c, r8, "p.work")
+    let trace8: Vec<str> = []
+    let cur8: u64 = 0u64
+    for _step in 0..r8.f.blocks.len() {
+        for inst in r8.f.blocks[cur8].insts {
+            match inst.op {
+                .DropSlot { slot } => trace8.push("drop:${slot}")
+                .Call { callee, .. } if w8_refs.contains(callee) => trace8.push("work")
+                _ => ()
+            }
+        }
+        match r8.f.blocks[cur8].term {
+            .Jump { target } => cur8 = target.to_u64()
+            .Return => break
+            _ => { assert false; break }
+        }
+    }
+    assert trace8 == ["drop:1", "work", "drop:0"]
+
+    // 9. `!Freeze` `Cell` explicit `.clone()` verifies through `verify_bir_own`.
+    let pb9 = fd_compile("${pre}\nfn t(c: Cell) -> Cell { c.clone() }", ".t", sp, fp)?
+    let _ = fd_gate_run(move pb9, bp)?
+
+    // 10. Un-closed `File` is NOT dropped before `Term.Trap`, while `ScopeEnd` before `Trap` IS.
+    let pb10 = fd_compile("${pre}\nfn t(move a: File) { work() }", ".t", sp, fp)?
+    let g10 = pb10.cfg.clone()
+    fd_set_block0_term(mut g10, blood.cfg.Term.Trap { kind: compiler.BirTrapKind.BoundsCheck })
+    let c10 = check_body_full(g10, pb10.env, pb10.callees, .None)?
+    assert c10.live.owner_drops.len() == 0u64
+    let pb11 = fd_compile("${pre}\nfn t() { { let a = mk() }; work() }", ".t", sp, fp)?
+    let g11 = pb11.cfg.clone()
+    fd_set_block0_term(mut g11, blood.cfg.Term.Trap { kind: compiler.BirTrapKind.BoundsCheck })
+    let c11 = check_body_full(g11, pb11.env, pb11.callees, .None)?
+    assert c11.live.owner_drops.len() == 1u64
+
+    // 11. `for` over a local `[File; 2]` keeps `xs` alive until its lexical `}` (between `work()`
+    // and `after()`); `for` over an inline temporary `[File; 2]` drops right after the loop
+    // (before `work()`), never deferred to function return.
+    let pb12 = fd_compile("${pre}\nfn t() { { let xs = [mk(), mk()]; for _x in xs { let _ = 0u64 }; work() }; after() }", ".t", sp, fp)?
+    let pb12_c = pb12.clone()
+    let r12 = fd_gate_run(move pb12, bp)?
+    let w12 = fd_first_call_pos(r12.f, fd_find_call_ref(pb12_c, r12, "p.work")) ?? (999u64, 999u64)
+    let a12 = fd_first_call_pos(r12.f, fd_find_call_ref(pb12_c, r12, "p.after")) ?? (888u64, 888u64)
+    let d12 = fd_drop_events(r12.f)
+    assert d12.len() == 1u64 && d12[0].0 == w12.0 && d12[0].0 == a12.0 && w12.1 < d12[0].1 && d12[0].1 < a12.1
+
+    let pb13 = fd_compile("${pre}\nfn t() { { for _x in [mk(), mk()] { let _ = 0u64 }; work() }; after() }", ".t", sp, fp)?
+    let pb13_c = pb13.clone()
+    let r13 = fd_gate_run(move pb13, bp)?
+    let w13 = fd_first_call_pos(r13.f, fd_find_call_ref(pb13_c, r13, "p.work")) ?? (999u64, 999u64)
+    let d13 = fd_drop_events(r13.f)
+    assert d13.len() == 1u64 && d13[0].0 == w13.0 && d13[0].1 < w13.1
+
+    // 12. `Vec<MutGuard>` with a `SeedOrigin.Escape` loan drops at its inner `ScopeEnd` (before
+    // `after()`), not deferred to function return by its own `before_op_active` dropck loan.
+    let sp_mg: Vec<FdStructPatch> = [
+        FdStructPatch { name: "p.MutGuard", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: true, direct_drop: true, lifetimes: [.Mut] } },
+    ]
+    let bp_mg: Vec<FdBirPatch> = [
+        FdBirPatch { name: "p.MutGuard", spec: compiler.BirForeignSpec { size: 8u64, align: 8u32, field_offsets: [], has_private_fields: true, direct_drop: true, drop_sym: .Some("rust_mg_drop") } },
+    ]
+    let fp_mg: Vec<FdFnPatch> = [
+        FdFnPatch { name: "p.lock_mut", sig: fd_facts(1, [fd_lt_row(0, .Mut, 0)]) },
+        FdFnPatch { name: "p.after", sig: fd_facts(0, []) },
+    ]
+    let src_mg = """
+namespace p;
+struct MutGuard {}
+fn lock_mut(mut n: u64) -> MutGuard { loop {} }
+fn after() { let _ = 2u64 }
+fn t() -> u64 {
+    let n = 10u64
+    {
+        let v = std.Vec.new<MutGuard>()
+        std.Vec.push<MutGuard>(mut v, lock_mut(mut n))
+    }
+    after()
+    n
+}
+"""
+    let pb14 = fd_compile(src_mg, ".t", sp_mg, fp_mg)?
+    let pb14_c = pb14.clone()
+    let r14 = fd_gate_run(move pb14, bp_mg)?
+    let a14 = fd_first_call_pos(r14.f, fd_find_call_ref(pb14_c, r14, "p.after")) ?? (888u64, 888u64)
+    let d14 = [e for e in fd_drop_events(r14.f) if e.2 == 1u32]
+    assert d14.len() == 1u64 && d14[0].0 == a14.0 && d14[0].1 < a14.1
+}
+
+test "foreign effects: Drops/Clones SlotBoundKind, Cap.Ffi, deterministic, SCC, evidence, remap, and cfg_host_reach" {
+    let sp: Vec<FdStructPatch> = [
+        FdStructPatch { name: "p.RFile", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: true, direct_drop: true } },
+        FdStructPatch { name: "p.RStr", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: true, clone_thunk: true } },
+        FdStructPatch { name: "p.RCell", interior_mut: true, spec: blood.SigForeignSpec { has_private_fields: true, clone_thunk: true } },
+        FdStructPatch { name: "p.RTok", spec: blood.SigForeignSpec { has_private_fields: true } },
+        FdStructPatch { name: "p.RCopy", spec: blood.SigForeignSpec {} },
+    ]
+    let fp: Vec<FdFnPatch> = [
+        FdFnPatch { name: "p.mk_any", sig: fd_facts(0, []) },
+    ]
+    let pre = """
+namespace p;
+struct RFile {}
+struct RStr {}
+struct RCell {}
+struct RTok {}
+@derive(Copy) struct RCopy { pub x: u64 }
+fn mk_any<T>() -> T { loop {} }
+fn consume<T>(move x: T) {}
+fn id<T>(move x: T) -> T { x }
+fn peek<T>(x: T) -> u64 { 0u64 }
+fn dup<T: std.Clone>(x: T) -> T { x.clone() }
+fn dup_drop<T: std.Clone>(x: T) { let _ = x.clone() }
+fn consume_copy<T: std.Copy>(move x: T) {}
+fn overwrite<T>(mut x: T, move y: T) { x = y }
+fn pair_first<T, U>(move x: T, move y: U) -> T { x }
+fn cond_drop<T>(c: bool, move x: T) -> std.Option<T> { if c { .Some { value: x } } else { .None } }
+fn bset<T>(mut b: buf<T>, move x: T) { std.buf_set<T>(mut b, 0u64, move x) }
+fn btrunc<T>(mut b: buf<T>) { std.buf_truncate<T>(mut b, 0u64) }
+fn bfill<T: std.Clone>(move x: T) -> buf<T> { std.buf_filled<T>(2u64, move x) }
+fn unused_tmp<T>() { let _ = mk_any<T>() }
+fn fwd_consume<U>(move u: U) { consume<U>(move u) }
+fn fwd_consume_copy<U: std.Copy>(move u: U) { consume<U>(move u) }
+fn apply_move<T>(move x: T, f: |move T| -> ()) { f(move x) }
+fn apply_view<T>(x: T, f: |T| -> u64) -> u64 { f(x) }
+fn cl_drop<T>(move x: T) { apply_move<T>(move x, { move y => () }) }
+fn cl_view<T>(x: T) -> u64 { apply_view<T>(x, { y => peek<T>(y) }) }
+"""
+    let d0: Vec<blood.SlotBound> = [blood.SlotBound { slot: 0u32, kind: .Drops }]
+    let d1: Vec<blood.SlotBound> = [blood.SlotBound { slot: 1u32, kind: .Drops }]
+    let c0: Vec<blood.SlotBound> = [blood.SlotBound { slot: 0u32, kind: .Clones }]
+    let dc0: Vec<blood.SlotBound> = [blood.SlotBound { slot: 0u32, kind: .DropsAndClones }]
+    let empty: Vec<blood.SlotBound> = []
+    let ffi = blood.Cap.Ffi.bit()
+
+    let s_con = fd_summary(pre, ".consume", sp, fp)?
+    assert s_con.slot_bounds.len() == 1u64
+    assert s_con.slot_bounds == d0
+    assert s_con.host_reach == 0u32
+    assert s_con.deterministic
+    assert s_con.total
+    assert fd_summary(pre, ".id", sp, fp)?.slot_bounds == empty
+    assert fd_summary(pre, ".peek", sp, fp)?.slot_bounds == empty
+    assert fd_summary(pre, ".dup", sp, fp)?.slot_bounds == c0
+    assert fd_summary(pre, ".dup_drop", sp, fp)?.slot_bounds == dc0
+    assert fd_summary(pre, ".consume_copy", sp, fp)?.slot_bounds == empty
+    assert fd_summary(pre, ".overwrite", sp, fp)?.slot_bounds == d0
+    assert fd_summary(pre, ".pair_first", sp, fp)?.slot_bounds == d1
+    assert fd_summary(pre, ".cond_drop", sp, fp)?.slot_bounds == d0
+    assert fd_summary(pre, ".bset", sp, fp)?.slot_bounds == d0
+    assert fd_summary(pre, ".btrunc", sp, fp)?.slot_bounds == d0
+    assert fd_summary(pre, ".bfill", sp, fp)?.slot_bounds == dc0
+    assert fd_summary(pre, ".unused_tmp", sp, fp)?.slot_bounds == d0
+    assert fd_summary(pre, ".fwd_consume", sp, fp)?.slot_bounds == d0
+    assert fd_summary(pre, ".fwd_consume_copy", sp, fp)?.slot_bounds == empty
+    assert fd_summary(pre, ".cl_drop", sp, fp)?.slot_bounds == d0
+    assert fd_summary(pre, ".cl_view", sp, fp)?.slot_bounds == empty
+
+    // Instantiations: pure Blood and no-drop foreign stay pure; foreign drop/clone charges `Cap.Ffi`.
+    let p_u64 = fd_summary("${pre}\nfn t() { consume<u64>(1u64) }", ".t", sp, fp)?
+    assert p_u64.host_reach == 0u32 && p_u64.deterministic && p_u64.worker_sync && p_u64.total
+    let p_str = fd_summary("${pre}\nfn t(move s: str) { consume<str>(move s) }", ".t", sp, fp)?
+    assert p_str.host_reach == 0u32 && p_str.deterministic && p_str.total
+    let p_tok = fd_summary("${pre}\nfn t(move x: RTok) { consume<RTok>(move x) }", ".t", sp, fp)?
+    assert p_tok.host_reach == 0u32 && p_tok.deterministic && p_tok.total
+    let p_id = fd_summary("${pre}\nfn t(move x: RFile) -> RFile { id<RFile>(move x) }", ".t", sp, fp)?
+    assert p_id.host_reach == 0u32 && p_id.deterministic && p_id.total
+    let p_cp = fd_summary("${pre}\nfn t(x: RCopy) -> RCopy { dup<RCopy>(x) }", ".t", sp, fp)?
+    assert p_cp.host_reach == 0u32 && p_cp.deterministic && p_cp.total
+
+    let f_file = fd_summary("${pre}\nfn t(move x: RFile) { consume<RFile>(move x) }", ".t", sp, fp)?
+    assert (f_file.host_reach & ffi) != 0u32 && !f_file.deterministic && !f_file.worker_sync && !f_file.total
+    let f_vec = fd_summary("${pre}\nfn t(move x: std.Vec<RFile>) { consume<std.Vec<RFile>>(move x) }", ".t", sp, fp)?
+    assert (f_vec.host_reach & ffi) != 0u32 && !f_vec.deterministic && !f_vec.worker_sync && !f_vec.total
+    let f_dup = fd_summary("${pre}\nfn t(x: RStr) -> RStr { dup<RStr>(x) }", ".t", sp, fp)?
+    assert (f_dup.host_reach & ffi) != 0u32 && !f_dup.deterministic && !f_dup.worker_sync && !f_dup.total
+    let f_cell = fd_summary("${pre}\nfn t(x: RCell) -> RCell { dup<RCell>(x) }", ".t", sp, fp)?
+    assert (f_cell.host_reach & ffi) != 0u32 && !f_cell.deterministic
+    let f_dir = fd_summary("${pre}\nfn t(move x: RFile) {}", ".t", sp, fp)?
+    assert (f_dir.host_reach & ffi) != 0u32 && !f_dir.deterministic
+    let f_cl = fd_summary("${pre}\nfn t(move x: RFile) { apply_move<RFile>(move x, { move y => () }) }", ".t", sp, fp)?
+    assert (f_cl.host_reach & ffi) != 0u32 && !f_cl.deterministic
+
+    // `cfg_host_reach` (without ownership solving) catches `consume<RFile>` and leaves `consume<u64>` at 0.
+    let pb_hr_f = fd_compile("${pre}\nfn t(move x: RFile) { consume<RFile>(move x) }", ".t", sp, fp)?
+    assert (cfg_host_reach(pb_hr_f.cfg, pb_hr_f.env, pb_hr_f.callees, blood.TARGET_OS_ALL)? & ffi) != 0u32
+    let pb_hr_p = fd_compile("${pre}\nfn t() { consume<u64>(1u64) }", ".t", sp, fp)?
+    assert cfg_host_reach(pb_hr_p.cfg, pb_hr_p.env, pb_hr_p.callees, blood.TARGET_OS_ALL)? == 0u32
+
+    // Recursive SCC propagation: `a<T>` conditionally drops `x` or calls `b<T>`; `b<T>` calls `a<T>`.
+    let e_empty = gate_sigs()
+    let solved = solve_scc_sigs_with([
+        SccMemberInput { cfg: fd_mk_scc_fn(false, 1u32), env: e_empty.clone(), base_callees: [], slot_to_member: [], self_row: .None },
+        SccMemberInput { cfg: fd_mk_scc_fn(true, 0u32), env: e_empty, base_callees: [], slot_to_member: [], self_row: .None },
+    ], 1u64)?
+    assert solved[0].facts.sig.slot_bounds == d0
+    assert solved[1].facts.sig.slot_bounds == d0
+
+    // `remap_impl_trait_bounds` for domain-3 `Drops` / `Clones`.
+    let rfile_sig = fd_make_struct_sig(30, .Affine, false, blood.SigForeignSpec { needs_drop: true })
+    let copy_trait_sig = blood.Sig {
+        hash: fd_hash(31), generics: [], types: blood.Types { nodes: [] },
+        node: .Trait { origin: blood.check.sn_origin(blood.resolve.origin("std", "Copy", 0)), ops: [] },
+    }
+    let impl_sig = blood.Sig {
+        hash: fd_hash(32),
+        generics: [
+            blood.SigGeneric { bounds: [], linear: false },
+            blood.SigGeneric { bounds: [blood.SigBound { target: blood.SlotPath { slots: [1u16] }, args: [] }], linear: false },
+        ],
+        types: blood.Types { nodes: [
+            .Named { slot: blood.SlotPath { slots: [0u16] }, args: [] }, // 0: RFile
+            .Int { signed: false, bits: 64u8 },                          // 1: u64
+            .Param { index: 0u32 },                                      // 2: U
+            .Param { index: 1u32 },                                      // 3: C: Copy
+        ] },
+        node: .Impl { target: blood.SlotPath { slots: [] }, args: [blood.Ordinal.of(1)], self_ty: blood.Ordinal.of(0), ops: [] },
+    }
+    let r_env = blood.Sigs {
+        slot: [0u32, 1u32, 2u32],
+        defs: [fd_hash(30), fd_hash(31), fd_hash(32)],
+        sigs: [rfile_sig, copy_trait_sig, impl_sig.clone()],
+        edges: [[], [], [.Some(0u32), .Some(1u32)]],
+    }
+    let rb: Vec<blood.SlotBound> = []
+    let rfe = false
+    assert remap_impl_trait_bounds(impl_sig, .Some(2u32), r_env, 1u64, [blood.Ordinal.of(1)], blood.Ordinal.of(0), d0, mut rb, mut rfe)? is .None
+    assert rb.len() == 0u64 && !rfe // `u64` is pure
+    assert remap_impl_trait_bounds(impl_sig, .Some(2u32), r_env, 1u64, [blood.Ordinal.of(1)], blood.Ordinal.of(0), d1, mut rb, mut rfe)? is .None
+    assert rb.len() == 0u64 && rfe // `Self = RFile` sets `foreign_effect`
+    rfe = false
+    assert remap_impl_trait_bounds(impl_sig, .Some(2u32), r_env, 1u64, [blood.Ordinal.of(2)], blood.Ordinal.of(3), [blood.SlotBound { slot: 0u32, kind: .Drops }, blood.SlotBound { slot: 1u32, kind: .Drops }], mut rb, mut rfe)? is .None
+    assert rb == d0 && !rfe // `U` forwarded, `C: Copy` discharged
+
+    // `Evidence.Impl` carrying domain-3 `Drops(0)` instantiated at `RFile` charges `Cap.Ffi` + `!deterministic`,
+    // while instantiated at `u64` stays pure.
+    let ev_impl_sig = blood.Sig {
+        hash: fd_hash(33),
+        generics: [blood.SigGeneric { bounds: [], linear: false }],
+        types: blood.Types { nodes: [.Param { index: 0u32 }] },
+        node: .Impl { target: blood.SlotPath { slots: [] }, args: [], self_ty: fd_ty(0), ops: [] },
+    }
+    let ev_fn_sig = blood.Sig {
+        hash: fd_hash(34), generics: [], types: blood.Types { nodes: [.Unit] },
+        node: .Fn { params: [], ret: fd_ty(0), needs: [], fails: [], has_requires: false, intrinsic: .None, inline: false, budget: .None, from: [] },
+    }
+    let ev_env = blood.Sigs {
+        slot: [0u32, 1u32, 2u32],
+        defs: [fd_hash(30), fd_hash(33), fd_hash(34)],
+        sigs: [fd_make_struct_sig(30, .Affine, false, blood.SigForeignSpec { needs_drop: true }), ev_impl_sig, ev_fn_sig],
+        edges: [[], [], []],
+    }
+    let ev_callees: Vec<Option<blood.FactsSig>> = [
+        .None,
+        .Some(fd_facts(0, [], [blood.SlotBound { slot: 0u32, kind: .Drops }])),
+        .Some(fd_facts(0, [])),
+    ]
+    for is_foreign in [false, true] {
+        let eg = blood.cfg.Cfg {
+            entry: blood.Ordinal.of(0),
+            header: blood.cfg.FnHeader { param_count: 0u32, ret: fd_ty(0) },
+            types: blood.Types { nodes: [.Unit, .Int { signed: false, bits: 64u8 }, fd_named(0u16, [])] },
+            evidence: [.Impl { slot: blood.SlotPath { slots: [1u16] }, args: [if is_foreign { fd_ty(2) } else { fd_ty(1) }], inner: [] }],
+        }
+        let td = blood.push_id(mut eg.temps, fd_ty(0))
+        let oc = blood.push_id(mut eg.ops, .Call { dst: td, callee: .Slot { slot: 2u16 }, args: [], type_args: [], evidence: [blood.Ordinal.of(0)], conventions: [] })
+        eg.spans.append(.None)
+        let _ = blood.push_id(mut eg.blocks, blood.cfg.Block { ops: [oc], term: .Return { value: td }, loop_head: .None })
+        let es = check_body_full(eg, ev_env, ev_callees, .None)?.facts.sig
+        if is_foreign {
+            assert (es.host_reach & ffi) != 0u32 && !es.deterministic && !es.worker_sync && !es.total
+        } else {
+            assert es.host_reach == 0u32 && es.deterministic && es.worker_sync && es.total
+        }
+    }
+}
+
+test "foreign partial moves and !Freeze clone enforcement" {
+    let sp: Vec<FdStructPatch> = [
+        FdStructPatch { name: "p.RStr", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: true, clone_thunk: true } },
+        FdStructPatch { name: "p.RTok", spec: blood.SigForeignSpec { has_private_fields: true } },
+        FdStructPatch { name: "p.DirectDrop", spec: blood.SigForeignSpec { needs_drop: true, direct_drop: true } },
+        FdStructPatch { name: "p.TransDrop", spec: blood.SigForeignSpec { needs_drop: true, direct_drop: false } },
+        FdStructPatch { name: "p.PrivNoDrop", spec: blood.SigForeignSpec { has_private_fields: true, needs_drop: false } },
+        FdStructPatch { name: "p.PubNoDrop", spec: blood.SigForeignSpec { has_private_fields: false, needs_drop: false } },
+        FdStructPatch { name: "p.RCell", interior_mut: true, spec: blood.SigForeignSpec { has_private_fields: true, clone_thunk: true } },
+    ]
+    let fp: Vec<FdFnPatch> = [
+        FdFnPatch { name: "p.mk_str", sig: fd_facts(0, []) },
+        FdFnPatch { name: "p.eat_str", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.peek_str", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.eat_tok", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.eat_dd", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.bump", sig: fd_facts(1, []) },
+        FdFnPatch { name: "p.peek_cell", sig: fd_facts(1, []) },
+    ]
+    let pre = """
+namespace p;
+struct RStr {}
+struct RTok {}
+struct DirectDrop { pub inner: RStr, pub count: u64 }
+struct TransDrop { pub inner: RStr, pub count: u64 }
+struct PrivNoDrop { pub tok: RTok, pub count: u64 }
+struct PubNoDrop { pub a: RTok, pub b: RTok }
+struct RCell {}
+fn mk_str() -> RStr { loop {} }
+fn eat_str(move s: RStr) {}
+fn peek_str(s: RStr) {}
+fn eat_tok(move t: RTok) {}
+fn eat_dd(move d: DirectDrop) {}
+fn bump(mut n: u64) {}
+fn peek_cell(c: RCell) {}
+"""
+    // Partial moves out of `direct_drop`, `needs_drop`, and `has_private_fields` fail with `PartialGap.ForeignDrop` (8).
+    assert fd_verdict("${pre}\nfn t(move d: DirectDrop) { eat_str(move d.inner) }", ".t", sp, fp)? == "gap:8"
+    assert fd_verdict("${pre}\nfn t(move d: TransDrop) { eat_str(move d.inner) }", ".t", sp, fp)? == "gap:8"
+    assert fd_verdict("${pre}\nfn t(move d: PrivNoDrop) { eat_tok(move d.tok) }", ".t", sp, fp)? == "gap:8"
+    // Indexed move of a foreign-drop element is rejected by `check` (and by `own` with `gap:8` on a forged `Use.Move`).
+    assert fd_verdict("${pre}\nfn t(move a: [RStr; 2]) { eat_str(move a[0]) }", ".t", sp, fp)? == "check:move_from_index"
+    let pb_idx = fd_compile("${pre}\nfn t(move a: [RStr; 2]) { peek_str(a[0]) }", ".t", sp, fp)?
+    let g_idx = pb_idx.cfg.clone()
+    let urows = g_idx.uses.rows.clone()
+    let flipped = false
+    for ui in 0..urows.len() {
+        if g_idx.place_view(urows[ui].place).indexes() {
+            urows[ui].how = blood.cfg.Use.Move
+            flipped = true
+        }
+    }
+    assert flipped
+    g_idx.uses = blood.Column.from_rows(move urows)
+    let idx_v = try { let _ = check_body_full(g_idx, pb_idx.env, pb_idx.callees, .None)?; "accepted" }
+        catch {
+            blood.Rejected { diags } => blood.code_name(diags[0].code)
+            blood.Unsupported { feature, rule, .. } => if feature is .Ownership && blood.partial_gap_reason(rule) is .Some(pg) { "gap:${blood.partial_gap_code(pg)}" } else { "unsupported" }
+        }
+    assert idx_v == "gap:8"
+    // All-`pub` no-drop foreign struct allows partial move.
+    assert fd_verdict("${pre}\nfn t(move d: PubNoDrop) { eat_tok(move d.a) }", ".t", sp, fp)? == "accepted"
+
+    // Copy read, view borrow, mut borrow, explicit `.clone()`, and full-parent field replace all pass.
+    assert fd_verdict("${pre}\nfn t(move d: DirectDrop) -> u64 { d.count }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(move d: DirectDrop) { peek_str(d.inner) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(move d: DirectDrop) { bump(mut d.count) }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(move d: DirectDrop) -> RStr { d.inner.clone() }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(move d: DirectDrop) { d.count = 9u64; d.inner = mk_str() }", ".t", sp, fp)? == "accepted"
+    // Replacing a field after whole or conditional move fails `use_after_move`.
+    assert fd_verdict("${pre}\nfn t(move d: DirectDrop) { eat_dd(move d); d.count = 9u64 }", ".t", sp, fp)? == "use_after_move"
+    assert fd_verdict("${pre}\nfn t(c: bool, move d: DirectDrop) { if c { eat_dd(move d) }; d.count = 9u64 }", ".t", sp, fp)? == "use_after_move"
+
+    // `!Freeze` `clone_thunk`: explicit `.clone()` allowed; bitwise snapshot rejected; uncloneable `.clone()` rejected.
+    assert fd_verdict("${pre}\nfn t(c: RCell) -> RCell { c.clone() }", ".t", sp, fp)? == "accepted"
+    assert fd_verdict("${pre}\nfn t(c: RCell) { let snap = c; peek_cell(snap) }", ".t", sp, fp)? == "not_copyable"
+    assert fd_verdict("${pre}\nfn t(x: RTok) -> RTok { x.clone() }", ".t", sp, fp)? == "not_copyable"
+}

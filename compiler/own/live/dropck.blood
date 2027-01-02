@@ -1,0 +1,663 @@
+/// Scope-aware forward may-initialization (`ScopeDropInit`) and backward `dropck` holder
+/// liveness (`DropckPlan`) for `live.blood` and `sig/effects.blood`.
+///
+/// Unlike `flow`'s standing-state lattice (which intentionally leaves `Op.ScopeEnd` as a no-op),
+/// `ScopeDropInit` clears owned tracked leaves at `Op.ScopeEnd` so a loop-local binding dropped at
+/// the end of iteration `k` is empty at the start of iteration `k + 1` and never produces a
+/// spurious overwrite drop across the backedge.
+namespace blood.own;
+
+/// Forward 1-bit-per-leaf may-be-initialized table over a subset of `BodyDomains.leaves`,
+/// cleared at `Op.ScopeEnd` for `owned` leaves. Empty (`!active`) when `tracked` is all zero.
+priv struct ScopeDropInit {
+    priv active: bool = false
+    priv ow: u32 = 0u32
+    /// Leaves tracked for overwrite drops (`RootCap.Owned` and `RootCap.Inout`, excluding
+    /// `in_place_borrow` locals).
+    priv tracked: Vec<u64> = []
+    /// Subset of `tracked` with `RootCap.Owned` (dropped at `Op.ScopeEnd` and exit terminators).
+    priv owned: Vec<u64> = []
+    /// Per-block entry may-init bitsets (`bcount * ow`).
+    priv entry: Vec<u64> = []
+    /// Per-block exit may-init bitsets (`bcount * ow`).
+    priv exit: Vec<u64> = []
+}
+
+/// Mutable 1-bit-per-leaf scratch implementing `StandingSink` so `ScopeDropInit` reuses
+/// `flow_step_standing_op` (including union and consumed-enum clearing) without duplicating it.
+priv struct ScopeInitBits {
+    priv bits: Vec<u64>
+}
+
+priv fn scope_init_write_leaves(d: BodyDomains, mut bits: Vec<u64>, path: OwnPathId, full: bool) {
+    let pi = blood.Ordinal.index(path)
+    if d.tree.paths[pi].has_element || d.tree.paths[pi].has_deref { return }
+    let blood.cfg.Root.Local { local } = d.tree.paths[pi].root else { return }
+    let li = blood.Ordinal.index(local)
+    if li + 1u64 < d.local_leaf_off.len() {
+        let lo = d.local_leaf_off[li].to_u64()
+        let hi = d.local_leaf_off[li + 1u64].to_u64()
+        for k in lo..hi {
+            let i = d.local_leaf_ids[k].to_u64()
+            if own_path_covers(d.tree, path, d.leaves[i].path) {
+                if full { own_set(mut bits, 0u64, i) } else { own_clear(mut bits, 0u64, i) }
+            }
+        }
+        return
+    }
+    for i in 0..d.leaves.len() {
+        if own_path_covers(d.tree, path, d.leaves[i].path) {
+            if full { own_set(mut bits, 0u64, i) } else { own_clear(mut bits, 0u64, i) }
+        }
+    }
+}
+
+impl StandingSink for ScopeInitBits {
+    @inline fn set_full(mut s: Self, _g: blood.cfg.Cfg, d: BodyDomains, path: OwnPathId, value: u64) {
+        scope_init_write_leaves(d, mut s.bits, path, value == STANDING_FULL)
+    }
+    @inline fn set_leaves(mut s: Self, _g: blood.cfg.Cfg, d: BodyDomains, path: OwnPathId, value: u64) {
+        scope_init_write_leaves(d, mut s.bits, path, value == STANDING_FULL)
+    }
+}
+
+@inline
+priv fn scope_init_mask(mut bits: Vec<u64>, mask: Vec<u64>) {
+    let w = std.num.min(bits.len(), mask.len())
+    for k in 0..w { bits[k] = bits[k] & mask[k] }
+}
+
+/// Applies only the `Release.Take` half of `flow_step_standing_op` (before an op's `Fill`/`Bind`).
+priv fn scope_init_apply_takes(
+    g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, id: blood.cfg.OpId, mut cur: ScopeInitBits,
+) {
+    let oi = blood.Ordinal.index(id)
+    let t_lo = d.op_touch_off[oi].to_u64()
+    let t_hi = d.op_touch_off[oi + 1u64].to_u64()
+    for ti in t_lo..t_hi {
+        if d.op_touches[ti].operand is blood.cfg.Operand.Site { site } {
+            let ui = blood.Ordinal.index(site)
+            if mode.rpo.use_consumer[ui] == id && mode.releases[ui] == blood.Release.Take {
+                let up = g.uses.rows[ui].place
+                if !(d.has_element_take && g.place_view(up).indexes()) {
+                    flow_mark_take_standing(g, d, mut cur, flow_path(g, d, up))
+                }
+            }
+        }
+    }
+}
+
+/// Clears every `owned` leaf belonging to `locals` (at `Op.ScopeEnd`).
+priv fn scope_init_clear_locals(d: BodyDomains, owned: Vec<u64>, locals: Vec<blood.LocalId>, mut bits: Vec<u64>) {
+    for local in locals {
+        let rli = blood.Ordinal.index(local)
+        if rli + 1u64 >= d.local_leaf_off.len() { continue }
+        let lo = d.local_leaf_off[rli].to_u64()
+        let hi = d.local_leaf_off[rli + 1u64].to_u64()
+        for k in lo..hi {
+            let li = d.local_leaf_ids[k].to_u64()
+            if own_bit(owned, 0u64, li) { own_clear(mut bits, 0u64, li) }
+        }
+    }
+}
+
+/// Advances `cur` across `id`, masking to `tracked` and clearing `owned` leaves at `Op.ScopeEnd`.
+priv fn scope_init_step_op(
+    g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult,
+    tracked: Vec<u64>, owned: Vec<u64>, id: blood.cfg.OpId, mut cur: ScopeInitBits,
+) {
+    flow_step_standing_op(g, d, mode, id, mut cur)
+    scope_init_mask(mut cur.bits, tracked)
+    let oi = blood.Ordinal.index(id)
+    if g.ops.rows[oi] is blood.cfg.Op.ScopeEnd { locals } {
+        scope_init_clear_locals(d, owned, locals, mut cur.bits)
+    }
+}
+
+/// Clears leaves of non-selected enum variants along a `Term.Switch` edge `from -> to`.
+priv fn scope_init_narrow_edge(
+    g: blood.cfg.Cfg, d: BodyDomains, from: blood.cfg.BlockId, to: blood.cfg.BlockId, mut bits: Vec<u64>,
+) {
+    let .Some((selected, tag)) = flow_edge_variant(g, d, from, to) else { return }
+    let .Some(rli) = d_root_local(d, selected) else { return }
+    if rli + 1u64 >= d.local_leaf_off.len() { return }
+    let slen = d.tree.paths[blood.Ordinal.index(selected)].steps.len()
+    let lo = d.local_leaf_off[rli].to_u64()
+    let hi = d.local_leaf_off[rli + 1u64].to_u64()
+    for k in lo..hi {
+        let li = d.local_leaf_ids[k].to_u64()
+        let lp = d.leaves[li].path
+        if !own_path_covers(d.tree, selected, lp) { continue }
+        let lpi = blood.Ordinal.index(lp)
+        if d.tree.paths[lpi].steps.len() > slen
+            && d.tree.paths[lpi].steps[slen] is blood.PathStep.VariantField { variant }
+            && variant.to_u64() != tag
+        {
+            own_clear(mut bits, 0u64, li)
+        }
+    }
+}
+
+/// Whether writing directly to `path` (no `Element`/`Deref`) overwrites at least one leaf set in
+/// `bits & mask` (either a leaf covered by `path`, or an unsplit leaf strictly covering `path`).
+priv fn scope_init_overwrites_any(d: BodyDomains, bits: Vec<u64>, mask: Vec<u64>, path: OwnPathId) -> bool {
+    let .Some(rli) = d_root_local(d, path) else { return false }
+    if rli + 1u64 >= d.local_leaf_off.len() { return false }
+    let lo = d.local_leaf_off[rli].to_u64()
+    let hi = d.local_leaf_off[rli + 1u64].to_u64()
+    for k in lo..hi {
+        let li = d.local_leaf_ids[k].to_u64()
+        if !own_bit(mask, 0u64, li) || !own_bit(bits, 0u64, li) { continue }
+        let lp = d.leaves[li].path
+        if own_path_covers(d.tree, path, lp) || own_path_covers(d.tree, lp, path) { return true }
+    }
+    false
+}
+
+/// Solves forward scope-aware may-initialization for `tracked` (`owned` cleared at `Op.ScopeEnd`).
+priv fn solve_scope_drop_init(
+    g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult,
+    move tracked: Vec<u64>, move owned: Vec<u64>,
+) -> ScopeDropInit {
+    let ow = tracked.len()
+    if ow == 0u64 || !tracked.any(|w| w != 0u64) { return ScopeDropInit {} }
+    let bcount = g.blocks.rows.len()
+    let entry = Vec.filled(bcount * ow, 0u64)
+    let exit = Vec.filled(bcount * ow, 0u64)
+    let e0 = blood.Ordinal.index(g.entry)
+    let pc = g.header.param_count
+    for li in 0..d.leaves.len() {
+        if !own_bit(tracked, 0u64, li) { continue }
+        if d.leaves[li].root_local is .Some(rl) && rl < pc {
+            own_set(mut entry, e0 * ow, li)
+        }
+    }
+    let cur = ScopeInitBits { bits: Vec.filled(ow, 0u64) }
+    let edge = Vec.filled(ow, 0u64)
+    let queued = Vec.filled(bcount, false)
+    let queue: Vec<blood.cfg.BlockId> = Vec.with_capacity(mode.rpo.order.len())
+    for bid in mode.rpo.order {
+        let bi = blood.Ordinal.index(bid)
+        if !queued[bi] { queued[bi] = true; queue.push(bid) }
+    }
+    let qhead: u64 = 0u64
+    while qhead < queue.len() {
+        let bid = queue[qhead]
+        qhead += 1u64
+        let b = blood.Ordinal.index(bid)
+        queued[b] = false
+        let bo = b * ow
+        for k in 0..ow { cur.bits[k] = entry[bo + k] }
+        for id in g.blocks.rows[b].ops {
+            scope_init_step_op(g, d, mode, tracked, owned, id, mut cur)
+        }
+        for k in 0..ow { exit[bo + k] = cur.bits[k] }
+        let is_switch = g.blocks.rows[b].term is blood.cfg.Term.Switch
+        for succ in mode.rpo.succs[b] {
+            let s = blood.Ordinal.index(succ)
+            if !mode.rpo.reached[s] { continue }
+            for k in 0..ow { edge[k] = cur.bits[k] }
+            if is_switch { scope_init_narrow_edge(g, d, bid, succ, mut edge) }
+            let so = s * ow
+            let changed = false
+            for k in 0..ow {
+                let nw = entry[so + k] | edge[k]
+                if nw != entry[so + k] { entry[so + k] = nw; changed = true }
+            }
+            if changed && !queued[s] { queued[s] = true; queue.push(succ) }
+        }
+    }
+    ScopeDropInit { active: true, ow: ow.to_u32(), tracked, owned, entry, exit }
+}
+
+/// Sparse backward `dropck` holder-liveness overlay. Active only when a body has at least one
+/// owned/inout `needs_dropck` leaf (concrete foreign-drop holding a borrow/param, or an owned
+/// open type parameter that is neither `Copy`, `linear`, nor `Storable`) and `hw > 0`.
+priv struct DropckPlan {
+    priv active: bool = false
+    priv hw: u32 = 0u32
+    priv init: ScopeDropInit = ScopeDropInit {}
+    /// Indices of `needs_dropck` leaves in `BodyDomains.leaves` that reach at least one view slot.
+    priv leaves: Vec<u32> = []
+    /// CSR offsets (`leaves.len() + 1`) and `ViewSlotId` indices kept live by dropping `leaves[i]`.
+    priv slot_off: Vec<u32> = []
+    priv slot_ids: Vec<u32> = []
+    /// Per-block `dropck` holder liveness at entry (already masked by `may_init`) and exit.
+    priv drop_entry: Vec<u64> = []
+    priv drop_exit: Vec<u64> = []
+    /// `Op.ScopeEnd` op index -> `needs_dropck` leaf indices possibly live and dropped there.
+    priv scope_leaves: Map<u32, Vec<u32>> = Map.new()
+    /// Op index (`ScopeEnd`, `Fill`, `Bind`) -> `OwnPathId`s whose view slots dropping there uses.
+    priv op_paths: Map<u32, Vec<OwnPathId>> = Map.new()
+    /// Op index -> `needs_dropck` leaf indices cleared by a definite `Release.Take` at that op.
+    priv take_leaves: Map<u32, Vec<u32>> = Map.new()
+    /// Exit block index -> `OwnPathId`s of `owned` `needs_dropck` leaves still live at exit.
+    priv term_paths: Map<u32, Vec<OwnPathId>> = Map.new()
+}
+
+@inline
+priv fn dropck_has_scope_end(plan: DropckPlan, oi: u64) -> bool {
+    plan.active && plan.scope_leaves.get_view(oi.to_u32()) is .Some(_)
+}
+
+priv fn dropck_scope_end_leaves(plan: DropckPlan, oi: u64) -> Vec<u32> {
+    if !plan.active { return [] }
+    plan.scope_leaves.get_cloned(oi.to_u32()) ?? []
+}
+
+/// Fills `out` (length `hw`) with the union of view slots belonging to `plan.leaves` currently set
+/// in `leaf_bits[off .. off + ow]`.
+priv fn dropck_fill_init_mask(plan: DropckPlan, leaf_bits: Vec<u64>, off: u64, mut out: Vec<u64>) {
+    for k in 0..out.len() { out[k] = 0u64 }
+    for i in 0..plan.leaves.len() {
+        let li = plan.leaves[i].to_u64()
+        if !own_bit(leaf_bits, off, li) { continue }
+        let lo = plan.slot_off[i].to_u64()
+        let hi = plan.slot_off[i + 1u64].to_u64()
+        for si in lo..hi {
+            own_set(mut out, 0u64, plan.slot_ids[si].to_u64())
+        }
+    }
+}
+
+/// Replays `plan.init` across block `b` without needing `ModeResult`, using `plan.take_leaves` for
+/// definite `Release.Take` clears, storing `(n + 1) * ow` words in `mi`.
+priv fn dropck_trace_init(g: blood.cfg.Cfg, d: BodyDomains, plan: DropckPlan, b: u64, mut mi: Vec<u64>) {
+    let ow = plan.init.ow.to_u64()
+    let ops = g.blocks.rows[b].ops
+    let n = ops.len()
+    live_ensure_words(mut mi, (n + 1u64) * ow)
+    let cur = ScopeInitBits { bits: Vec.filled(ow, 0u64) }
+    for k in 0..ow {
+        let w = plan.init.entry[b * ow + k]
+        cur.bits[k] = w
+        mi[k] = w
+    }
+    for i in 0..n {
+        let oi = blood.Ordinal.index(ops[i])
+        if plan.take_leaves.get_view(oi.to_u32()) is .Some(taken) {
+            for li in taken { own_clear(mut cur.bits, 0u64, li.to_u64()) }
+        }
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Fill { dst, .. } => flow_mark_fill_standing(g, d, mut cur, flow_path(g, d, dst))
+            blood.cfg.Op.Bind { local, .. } => {
+                if flow_root(d, blood.cfg.Root.Local { local }) is .Some(into) {
+                    StandingSink.set_full(mut cur, g, d, into, STANDING_FULL)
+                }
+            }
+            blood.cfg.Op.ScopeEnd { locals } => scope_init_clear_locals(d, plan.init.owned, locals, mut cur.bits)
+            _ => ()
+        }
+        scope_init_mask(mut cur.bits, plan.init.tracked)
+        let dst_off = (i + 1u64) * ow
+        for k in 0..ow { mi[dst_off + k] = cur.bits[k] }
+    }
+}
+
+/// Applies one op's backward `dropck` kill-then-gen transfer into `sink`.
+priv fn dropck_reverse_op<S: LiveSink>(
+    g: blood.cfg.Cfg, d: BodyDomains, plan: DropckPlan, id: blood.cfg.OpId, mut sink: S,
+) {
+    let oi = blood.Ordinal.index(id)
+    let empty_keep: Vec<bool> = []
+    match g.ops.rows[oi] {
+        blood.cfg.Op.Fill { dst, .. } => {
+            let path = flow_path(g, d, dst)
+            let pi = blood.Ordinal.index(path)
+            if !d.tree.paths[pi].has_element && !d.tree.paths[pi].has_deref {
+                live_kill_sub(d, pi, empty_keep, mut sink)
+            }
+        }
+        blood.cfg.Op.Bind { local, .. } => {
+            if flow_root(d, blood.cfg.Root.Local { local }) is .Some(path) {
+                live_kill_sub(d, blood.Ordinal.index(path), empty_keep, mut sink)
+            }
+        }
+        blood.cfg.Op.ScopeEnd { locals } => {
+            for local in locals {
+                let rli = blood.Ordinal.index(local)
+                if rli < d.local_root_cap.len() && d.local_root_cap[rli] == RootCap.Owned {
+                    if flow_root(d, blood.cfg.Root.Local { local }) is .Some(path) {
+                        live_kill_sub(d, blood.Ordinal.index(path), empty_keep, mut sink)
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    if plan.take_leaves.get_view(oi.to_u32()) is .Some(taken) {
+        for li in taken {
+            let lp = d.leaves[li.to_u64()].path
+            live_kill_sub(d, blood.Ordinal.index(lp), empty_keep, mut sink)
+        }
+    }
+    if plan.op_paths.get_view(oi.to_u32()) is .Some(paths) {
+        for p in paths { live_path(d, p, mut sink) }
+    }
+}
+
+/// ORs `plan`'s per-point `dropck` holder liveness (masked by `may_init`) into `hp`
+/// (`(n + 1) * hw` words) for block `b`.
+priv fn dropck_overlay_block(
+    g: blood.cfg.Cfg, d: BodyDomains, plan: DropckPlan, b: u64, hw: u64, mut hp: Vec<u64>,
+) {
+    if !plan.active || hw == 0u64 || plan.hw.to_u64() != hw || b >= g.blocks.rows.len() { return }
+    let ow = plan.init.ow.to_u64()
+    let n = g.blocks.rows[b].ops.len()
+    let mi: Vec<u64> = []
+    dropck_trace_init(g, d, plan, b, mut mi)
+    let mask = Vec.filled(hw, 0u64)
+    let dh = LiveBits { bits: Vec.filled(hw, 0u64) }
+    for k in 0..hw { dh.bits[k] = plan.drop_exit[b * hw + k] }
+    if plan.term_paths.get_view(b.to_u32()) is .Some(paths) {
+        for p in paths { live_path(d, p, mut dh) }
+    }
+    dropck_fill_init_mask(plan, mi, n * ow, mut mask)
+    for k in 0..hw {
+        dh.bits[k] = dh.bits[k] & mask[k]
+        hp[n * hw + k] = hp[n * hw + k] | dh.bits[k]
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        dropck_reverse_op(g, d, plan, g.blocks.rows[b].ops[i], mut dh)
+        dropck_fill_init_mask(plan, mi, i * ow, mut mask)
+        for k in 0..hw {
+            dh.bits[k] = dh.bits[k] & mask[k]
+            hp[i * hw + k] = hp[i * hw + k] | dh.bits[k]
+        }
+    }
+}
+
+/// Builds `ScopeDropInit` for `dropck` and/or lexical `foreign_drop` leaves, plus the solved
+/// `DropckPlan` (empty when no `needs_dropck` leaf reaches a view slot or `hw == 0`).
+priv fn build_dropck_and_scope_init(
+    g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, in_place_borrow: Vec<bool>, hw: u64,
+) -> (DropckPlan, Vec<u64>, ScopeDropInit) {
+    let nleaves = d.leaves.len()
+    let ow = (nleaves + 63u64) / 64u64
+    if ow == 0u64 { return (DropckPlan {}, [], ScopeDropInit {}) }
+    let has_any_dc = false
+    let has_any_fd = false
+    for li in 0..nleaves {
+        let leaf = d.leaves[li]
+        if !leaf.frees() { continue }
+        let ti = blood.Ordinal.index(leaf.ty)
+        if ti >= d.type_own.len() { continue }
+        let own = d.type_own[ti]
+        if own.needs_dropck && hw > 0u64 { has_any_dc = true }
+        if own.has_foreign_drop { has_any_fd = true }
+        if has_any_dc && has_any_fd { break }
+    }
+    if !has_any_dc && !has_any_fd { return (DropckPlan {}, [], ScopeDropInit {}) }
+    let tracked = Vec.filled(ow, 0u64)
+    let owned = Vec.filled(ow, 0u64)
+    let dc_mask = if has_any_dc { Vec.filled(ow, 0u64) } else { [] }
+    let fd_mask = if has_any_fd { Vec.filled(ow, 0u64) } else { [] }
+    // Hidden compiler locals (notably `LocalRole.LoopSource` from `for x in arr`) that have no
+    // `Op.ScopeEnd` must stay under NLL so they drop right when the loop finishes rather than
+    // waiting until function return.
+    let scoped_locals: Vec<bool> = if has_any_fd {
+        let sl = Vec.filled(g.locals.rows.len(), false)
+        for op in g.ops.rows {
+            if op is blood.cfg.Op.ScopeEnd { locals } {
+                for l in locals {
+                    let idx = blood.Ordinal.index(l)
+                    if idx < sl.len() { sl[idx] = true }
+                }
+            }
+        }
+        sl
+    } else { [] }
+    let fd_groups: Vec<OwnPathId> = []
+    for li in 0..nleaves {
+        let leaf = d.leaves[li]
+        if !leaf.frees() { continue }
+        let .Some(rl) = leaf.root_local else { continue }
+        let rli = rl.to_u64()
+        if rli >= d.local_root_cap.len() { continue }
+        let cap = d.local_root_cap[rli]
+        if cap == RootCap.ReadOnly { continue }
+        if rli < in_place_borrow.len() && in_place_borrow[rli] { continue }
+        let ti = blood.Ordinal.index(leaf.ty)
+        if ti >= d.type_own.len() { continue }
+        let own = d.type_own[ti]
+        let is_dc = has_any_dc && own.needs_dropck
+        let unscoped_hidden = has_any_fd && rli < g.locals.rows.len()
+            && !(g.locals.rows[rli].role is blood.LocalRole.User)
+            && !scoped_locals[rli]
+        let is_fd = has_any_fd && own.has_foreign_drop && cap == RootCap.Owned && !unscoped_hidden
+        if !is_dc && !is_fd { continue }
+        own_set(mut tracked, 0u64, li)
+        if cap == RootCap.Owned { own_set(mut owned, 0u64, li) }
+        if is_dc { own_set(mut dc_mask, 0u64, li) }
+        if is_fd {
+            own_set(mut fd_mask, 0u64, li)
+            if live_enum_group(d, leaf.path) is .Some(grp) && !fd_groups.contains(grp) {
+                fd_groups.push(grp)
+            }
+        }
+    }
+    // Keep every variant leaf of an enum containing a foreign-drop variant together so the enum
+    // drops once at its lexical `ScopeEnd` rather than partially on an earlier NLL edge.
+    if fd_groups.len() > 0u64 {
+        for li in 0..nleaves {
+            let leaf = d.leaves[li]
+            if !leaf.frees() || own_bit(fd_mask, 0u64, li) { continue }
+            let .Some(rl) = leaf.root_local else { continue }
+            let rli = rl.to_u64()
+            if rli >= d.local_root_cap.len() || d.local_root_cap[rli] != RootCap.Owned { continue }
+            if rli < in_place_borrow.len() && in_place_borrow[rli] { continue }
+            if fd_groups.any(|grp| own_path_covers(d.tree, grp, leaf.path)) {
+                own_set(mut fd_mask, 0u64, li)
+                own_set(mut tracked, 0u64, li)
+                own_set(mut owned, 0u64, li)
+            }
+        }
+    }
+    let init = solve_scope_drop_init(g, d, mode, move tracked, move owned)
+    if !init.active { return (DropckPlan {}, [], ScopeDropInit {}) }
+    let out_fd = if has_any_fd && fd_mask.any(|w| w != 0u64) { fd_mask } else { [] }
+    let keep_fd = out_fd.len() > 0u64
+    let need_dc = has_any_dc && dc_mask.any(|w| w != 0u64)
+    let (plan, out_init) = if need_dc && keep_fd {
+        let dc_init = init.clone()
+        (solve_dropck_plan(g, d, mode, move dc_init, dc_mask, hw), init)
+    } else if need_dc {
+        (solve_dropck_plan(g, d, mode, move init, dc_mask, hw), ScopeDropInit {})
+    } else if keep_fd {
+        (DropckPlan {}, init)
+    } else {
+        (DropckPlan {}, ScopeDropInit {})
+    }
+    (plan, out_fd, out_init)
+}
+
+priv fn dropck_record_overwrite(
+    d: BodyDomains, bits: Vec<u64>, dc_mask: Vec<u64>, path: OwnPathId, dst_dropck: bool, mut out: Vec<OwnPathId>,
+) {
+    let pi = blood.Ordinal.index(path)
+    if d.tree.paths[pi].has_element || d.tree.paths[pi].has_deref { return }
+    let .Some(rli) = d_root_local(d, path) else { return }
+    if rli + 1u64 >= d.local_leaf_off.len() { return }
+    let lo = d.local_leaf_off[rli].to_u64()
+    let hi = d.local_leaf_off[rli + 1u64].to_u64()
+    for k in lo..hi {
+        let li = d.local_leaf_ids[k].to_u64()
+        if !own_bit(dc_mask, 0u64, li) || !own_bit(bits, 0u64, li) { continue }
+        let lp = d.leaves[li].path
+        if own_path_covers(d.tree, path, lp) {
+            out.push(lp)
+        } else if dst_dropck && own_path_covers(d.tree, lp, path) {
+            // Projected write of a `needs_dropck` field inside an unsplit leaf (e.g. `s.x = new_x`).
+            if !out.contains(path) { out.push(path) }
+        }
+    }
+}
+
+priv fn solve_dropck_plan(
+    g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult,
+    move init: ScopeDropInit, dc_mask: Vec<u64>, hw: u64,
+) -> DropckPlan {
+    let leaves: Vec<u32> = []
+    let slot_off: Vec<u32> = [0u32]
+    let slot_ids: Vec<u32> = []
+    let tmp = LiveBits { bits: Vec.filled(hw, 0u64) }
+    let nslots = d.view_slots.len()
+    let active_dc = Vec.filled(dc_mask.len(), 0u64)
+    for li in 0..d.leaves.len() {
+        if !own_bit(dc_mask, 0u64, li) { continue }
+        for k in 0..hw { tmp.bits[k] = 0u64 }
+        live_path(d, d.leaves[li].path, mut tmp)
+        let before = slot_ids.len()
+        for wi in 0..hw {
+            let rem = tmp.bits[wi]
+            while rem != 0u64 {
+                let bit = wi * 64u64 + rem.trailing_zeros()
+                rem = rem & (rem - 1u64)
+                if bit < nslots { slot_ids.push(bit.to_u32()) }
+            }
+        }
+        if slot_ids.len() > before {
+            leaves.push(li.to_u32())
+            slot_off.push(slot_ids.len().to_u32())
+            own_set(mut active_dc, 0u64, li)
+        }
+    }
+    if leaves.len() == 0u64 { return DropckPlan {} }
+    let ow = init.ow.to_u64()
+    let scope_leaves = Map.new<u32, Vec<u32>>()
+    let op_paths = Map.new<u32, Vec<OwnPathId>>()
+    let take_leaves = Map.new<u32, Vec<u32>>()
+    let term_paths = Map.new<u32, Vec<OwnPathId>>()
+    let cur = ScopeInitBits { bits: Vec.filled(ow, 0u64) }
+    let prev = Vec.filled(ow, 0u64)
+    let any_gen = false
+    for bid in mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        for k in 0..ow { cur.bits[k] = init.entry[b * ow + k] }
+        for id in g.blocks.rows[b].ops {
+            let oi = blood.Ordinal.index(id)
+            for k in 0..ow { prev[k] = cur.bits[k] }
+            scope_init_apply_takes(g, d, mode, id, mut cur)
+            let taken: Vec<u32> = []
+            for k in 0..ow {
+                let cleared = (prev[k] & ~cur.bits[k]) & active_dc[k]
+                let rem = cleared
+                while rem != 0u64 {
+                    taken.push((k * 64u64 + rem.trailing_zeros()).to_u32())
+                    rem = rem & (rem - 1u64)
+                }
+            }
+            if taken.len() > 0u64 { take_leaves.insert(oi.to_u32(), move taken) }
+            match g.ops.rows[oi] {
+                blood.cfg.Op.Fill { dst, .. } => {
+                    let path = flow_path(g, d, dst)
+                    let dti = blood.Ordinal.index(g.places.rows[blood.Ordinal.index(dst)].ty)
+                    let dst_dc = dti >= d.type_own.len() || d.type_own[dti].needs_dropck
+                    let paths: Vec<OwnPathId> = []
+                    dropck_record_overwrite(d, cur.bits, active_dc, path, dst_dc, mut paths)
+                    if paths.len() > 0u64 {
+                        any_gen = true
+                        op_paths.insert(oi.to_u32(), move paths)
+                    }
+                    flow_mark_fill_standing(g, d, mut cur, path)
+                }
+                blood.cfg.Op.Bind { local, .. } => {
+                    if flow_root(d, blood.cfg.Root.Local { local }) is .Some(into) {
+                        let paths: Vec<OwnPathId> = []
+                        dropck_record_overwrite(d, cur.bits, active_dc, into, true, mut paths)
+                        if paths.len() > 0u64 {
+                            any_gen = true
+                            op_paths.insert(oi.to_u32(), move paths)
+                        }
+                        StandingSink.set_full(mut cur, g, d, into, STANDING_FULL)
+                    }
+                }
+                blood.cfg.Op.ScopeEnd { locals } => {
+                    let sl: Vec<u32> = []
+                    let paths: Vec<OwnPathId> = []
+                    for local in locals {
+                        let rli = blood.Ordinal.index(local)
+                        if rli + 1u64 >= d.local_leaf_off.len() { continue }
+                        let lo = d.local_leaf_off[rli].to_u64()
+                        let hi = d.local_leaf_off[rli + 1u64].to_u64()
+                        for k in lo..hi {
+                            let li = d.local_leaf_ids[k].to_u64()
+                            if own_bit(init.owned, 0u64, li) && own_bit(active_dc, 0u64, li) && own_bit(cur.bits, 0u64, li) {
+                                sl.push(li.to_u32())
+                                paths.push(d.leaves[li].path)
+                            }
+                        }
+                    }
+                    if sl.len() > 0u64 {
+                        any_gen = true
+                        scope_leaves.insert(oi.to_u32(), move sl)
+                        op_paths.insert(oi.to_u32(), move paths)
+                    }
+                    scope_init_clear_locals(d, init.owned, locals, mut cur.bits)
+                }
+                _ => ()
+            }
+            scope_init_mask(mut cur.bits, init.tracked)
+        }
+        if mode_is_exit_term(g.blocks.rows[b].term) {
+            let paths: Vec<OwnPathId> = []
+            for k in 0..ow {
+                let rem = cur.bits[k] & init.owned[k] & active_dc[k]
+                while rem != 0u64 {
+                    let li = k * 64u64 + rem.trailing_zeros()
+                    rem = rem & (rem - 1u64)
+                    paths.push(d.leaves[li].path)
+                }
+            }
+            if paths.len() > 0u64 {
+                any_gen = true
+                term_paths.insert(b.to_u32(), move paths)
+            }
+        }
+    }
+    if !any_gen { return DropckPlan {} }
+    let plan = DropckPlan {
+        active: true, hw: hw.to_u32(), init, leaves, slot_off, slot_ids,
+        scope_leaves, op_paths, take_leaves, term_paths,
+    }
+    let bcount = g.blocks.rows.len()
+    let dkill = Vec.filled(bcount * hw, 0u64)
+    let dgen = Vec.filled(bcount * hw, 0u64)
+    let gk = LiveGenKill { kill: Vec.filled(hw, 0u64), gen: Vec.filled(hw, 0u64) }
+    let mask = Vec.filled(hw, 0u64)
+    let mi: Vec<u64> = []
+    for bid in mode.rpo.order {
+        let b = blood.Ordinal.index(bid)
+        let n = g.blocks.rows[b].ops.len()
+        dropck_trace_init(g, d, plan, b, mut mi)
+        for k in 0..hw { gk.kill[k] = 0u64; gk.gen[k] = 0u64 }
+        if plan.term_paths.get_view(b.to_u32()) is .Some(paths) {
+            for p in paths { live_path(d, p, mut gk) }
+        }
+        dropck_fill_init_mask(plan, mi, n * ow, mut mask)
+        for k in 0..hw {
+            gk.kill[k] = gk.kill[k] | ~mask[k]
+            gk.gen[k] = gk.gen[k] & mask[k]
+        }
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            dropck_reverse_op(g, d, plan, g.blocks.rows[b].ops[i], mut gk)
+            dropck_fill_init_mask(plan, mi, i * ow, mut mask)
+            for k in 0..hw {
+                gk.kill[k] = gk.kill[k] | ~mask[k]
+                gk.gen[k] = gk.gen[k] & mask[k]
+            }
+        }
+        for k in 0..hw {
+            dkill[b * hw + k] = gk.kill[k]
+            dgen[b * hw + k] = gk.gen[k]
+        }
+    }
+    let (drop_entry, drop_exit) = mode_solve_backward(mode.rpo, bcount, hw, dkill, dgen)
+    plan.drop_entry = move drop_entry
+    plan.drop_exit = move drop_exit
+    plan
+}
