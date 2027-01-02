@@ -232,7 +232,7 @@ test "get a user" {
 | [`pkg/`](pkg/) | 第一方包 |
 | [`editors/`](editors/README.md) | VS Code、Zed、Neovim 和 Sublime Text 的编辑器配置 |
 | [`compiler/`](compiler/) | 自举编译器 |
-| [`bench/wasm/`](bench/wasm/README.md) | WebAssembly 基准测试 |
+| [`bench/`](bench/README.md) | 基准测试 |
 | [`skills/blood/`](skills/blood/SKILL.md) | 供编码 Agent 阅读的使用说明 |
 
 ## 问题反馈与许可证

@@ -1,0 +1,602 @@
+/// CLI entry point and live/headless workload drivers for `bench/ui-live`.
+namespace bench.ui_live
+
+priv const MAX_SAMPLE_CAP: u64 = 65_536u64
+priv const LIVE_SAMPLE_RATE_HZ: u64 = 480u64
+priv const LIVE_SAMPLE_SLACK: u64 = 128u64
+priv const MAX_FRAMES: u64 = 1_000_000u64
+priv const MAX_DURATION_MS: u64 = 3_600_000u64
+priv const MAX_WARMUP: u64 = 100_000u64
+priv const MAX_ROUNDS: u64 = 1_000u64
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const DEFAULT_LIVE_DURATION_MS: u64 = 3000u64
+priv const DEFAULT_HEADLESS_FRAMES: u64 = 60u64
+priv const DEFAULT_LIVE_WARMUP: u64 = 10u64
+priv const DEFAULT_HEADLESS_WARMUP: u64 = 2u64
+priv const HEADLESS_TICK_NS: u64 = 8_333_333u64
+priv const WARMUP_IDLE_CAP_NS: u64 = 200_000_000u64
+priv const WARMUP_NO_TICK_CAP_NS: u64 = 2_000_000_000u64
+priv const FRAME_STALL_CAP_NS: u64 = 3_000_000_000u64
+priv const IDLE_STOP_CAP_NS: u64 = 500_000_000u64
+priv const TAB_INTERVAL_NS: u64 = 150_000_000u64
+priv const TAB_INITIAL_DELAY_NS: u64 = 800_000_000u64
+priv const SCROLL_SETTLE_NS: u64 = 200_000_000u64
+priv const CHILD_TIMEOUT_SLACK_MS: u64 = 60_000u64
+
+@derive(cli.Command)
+@cli.Command(
+    name: "ui-live",
+    about: "1280x800 live and headless UI workload suite and ABBA runner (JSON stdout)",
+)
+priv enum RawCli {
+    @cli.Command(root: true, help: "Run one workload and emit a single-line JSON summary")
+    Run {
+        @cli.Command(default: "launch", value_name: "MODE", help: "Workload mode")
+        mode: Mode,
+        @cli.Command(help: "Run without a window server using ui.Window.headless")
+        headless: bool,
+        @cli.Command(default: "4", value_name: "N", help: "Tab count for tabs_* modes (2 or 4)")
+        tabs: u64,
+        @cli.Command(value_name: "N", help: "Timed frame count (1..=1000000)")
+        frames: Option<u64>,
+        @cli.Command(
+            long: "duration-ms",
+            value_name: "MS",
+            help: "Live timed duration in milliseconds (1..=3600000)",
+        )
+        duration_ms: Option<u64>,
+        @cli.Command(value_name: "N", help: "Warmup frames before timing (0..=100000)")
+        warmup: Option<u64>,
+        @cli.Command(
+            value_name: "N",
+            help: "Override list/table row count (1..=1000000; table_naive max 100000)",
+        )
+        rows: Option<u64>,
+        @cli.Command(value_name: "PATH", help: "Save initial live frame PNG and exit")
+        shot: Option<str>,
+    },
+    @cli.Command(help: "Run interleaved ABBA comparisons between two ui-live binaries")
+    Abba {
+        @cli.Command(long: "bin-a", value_name: "PATH", help: "Baseline ui-live binary")
+        bin_a: str,
+        @cli.Command(long: "bin-b", value_name: "PATH", help: "Candidate ui-live binary")
+        bin_b: str,
+        @cli.Command(value_name: "MODE", help: "Workload mode")
+        mode: Mode,
+        @cli.Command(default: "3", value_name: "N", help: "ABBA rounds (1..=1000)")
+        rounds: u64,
+        @cli.Command(help: "Emit a single-line JSON report instead of text")
+        json: bool,
+        @cli.Command(
+            positional: true,
+            value_name: "ARG",
+            help: "Extra arguments forwarded to each child after --",
+        )
+        extra: Vec<str>,
+    },
+}
+
+priv struct RunConfig {
+    mode: Mode
+    headless: bool
+    tabs: u64
+    frames: u64
+    duration_ms: u64
+    warmup: u64
+    rows: u64
+    shot_path: str
+}
+
+priv enum Command {
+    Run(RunConfig)
+    Abba(AbbaConfig)
+}
+
+@derive(Copy, Eq)
+priv enum LiveStop {
+    Done
+    Quit
+    Stalled
+}
+
+priv enum LiveOutcome {
+    Summary { summary: RunSummary }
+    ShotDone { ok: bool }
+    Failed { err: RunError }
+    OpenFailed
+}
+
+priv fn check_live_stop(mode: Mode, stop: LiveStop, rendered: u64, exp: u64) -> Option<RunError> {
+    match stop {
+        .Quit => .Some(.Quit)
+        .Stalled => if mode is .Idle { .None } else { .Some(.Stalled { rendered }) }
+        .Done => check_run_frames(mode, rendered, exp)
+    }
+}
+
+@derive(Copy)
+priv struct WaitSchedule {
+    stream_period: u64
+    next_stream_ns: u64
+    next_tab_ns: u64
+    deadline_ns: u64
+}
+
+priv fn check_range(flag: str, val: u64, lo: u64, hi: u64) -> u64 fails { cli.Usage } {
+    if val < lo || val > hi { fail cli.refuse("${flag} must be in ${lo}..=${hi} (got ${val})") }
+    val
+}
+
+priv fn check_opt(flag: str, v: Option<u64>, lo: u64, hi: u64, d: u64) -> u64 fails { cli.Usage } {
+    match v { .Some(x) => check_range(flag, x, lo, hi)?, .None => d }
+}
+
+priv fn validate_run(move raw: RawCli) -> RunConfig fails { cli.Usage } {
+    let .Run { mode, headless, tabs, frames, duration_ms, warmup, rows, shot } = move raw else {
+        fail cli.refuse("expected workload run arguments")
+    }
+    if tabs != 2u64 && tabs != 4u64 { fail cli.refuse("--tabs must be 2 or 4 (got ${tabs})") }
+    let frames_val = check_opt("--frames", frames, 1u64, MAX_FRAMES, 0u64)?
+    let dur_val = check_opt("--duration-ms", duration_ms, 1u64, MAX_DURATION_MS, 0u64)?
+    let def_warmup = if headless { DEFAULT_HEADLESS_WARMUP } else { DEFAULT_LIVE_WARMUP }
+    let warmup_val = check_opt("--warmup", warmup, 0u64, MAX_WARMUP, def_warmup)?
+    let max_rows = if mode is .TableNaive { MAX_TABLE_NAIVE_ROWS } else { MAX_ROWS }
+    let rows_val = check_opt("--rows", rows, 1u64, max_rows, 0u64)?
+    let shot_path: str = match move shot {
+        .Some(p) => { if p.len() == 0u64 { fail cli.refuse("--shot must not be empty") }; p }
+        .None => ""
+    }
+    if headless {
+        if shot_path.len() > 0u64 { fail cli.refuse("--shot is not supported with --headless") }
+        if dur_val > 0u64 { fail cli.refuse("--duration-ms is not supported with --headless") }
+    }
+    if mode is .Launch {
+        if frames_val > 1u64 { fail cli.refuse("--mode launch supports at most --frames 1") }
+        if dur_val > 0u64 { fail cli.refuse("--duration-ms is not supported with --mode launch") }
+    }
+    if !headless && mode is .Idle && frames_val > 0u64 && dur_val == 0u64 {
+        fail cli.refuse("--mode idle requires --duration-ms when --frames is set")
+    }
+    let final_frames = frames_val
+    let final_dur = dur_val
+    if final_frames == 0u64 && final_dur == 0u64 {
+        if mode is .Launch { final_frames = 1u64 }
+        else if headless { final_frames = DEFAULT_HEADLESS_FRAMES }
+        else { final_dur = DEFAULT_LIVE_DURATION_MS }
+    }
+    RunConfig {
+        mode, headless, tabs, frames: final_frames, duration_ms: final_dur,
+        warmup: warmup_val, rows: rows_val, shot_path,
+    }
+}
+
+priv fn validate_cli(move raw: RawCli) -> Command fails { cli.Usage } {
+    match move raw {
+        .Abba { bin_a, bin_b, mode, rounds, json, extra } => {
+            if bin_a.len() == 0u64 { fail cli.refuse("--bin-a must not be empty") }
+            if bin_b.len() == 0u64 { fail cli.refuse("--bin-b must not be empty") }
+            let r = check_range("--rounds", rounds, 1u64, MAX_ROUNDS)?
+            let child_args: Vec<str> = ["--mode", mode.name()]
+            for ex in extra { child_args.push(ex.clone()) }
+            let child_raw: RawCli = match (try cli.parse<RawCli>(child_args)) {
+                .Ok(c) => c
+                .Err(u) => {
+                    if u.code == 0u8 { fail cli.refuse("forwarded args must not request --help") }
+                    fail u
+                }
+            }
+            let child = validate_run(move child_raw)?
+            if child.mode != mode { fail cli.refuse("forwarded args must not override --mode") }
+            if child.shot_path.len() > 0u64 { fail cli.refuse("--shot is not supported in abba") }
+            if mode is .Idle && !child.headless && child.frames > 0u64 {
+                fail cli.refuse("--frames is not supported for live idle in abba")
+            }
+            let base_ms = if child.duration_ms > 0u64 { child.duration_ms } else { MAX_DURATION_MS }
+            let timeout_ms = std.u64.saturating_add(base_ms, CHILD_TIMEOUT_SLACK_MS)
+            .Abba(AbbaConfig {
+                bin_a, bin_b, mode, rounds: r, json_out: json, expected_frames: child.frames,
+                child_timeout_ns: std.u64.saturating_mul(timeout_ms, NS_PER_MS), extra: move extra,
+            })
+        }
+        other => .Run(validate_run(move other)?)
+    }
+}
+
+priv fn parse_cli_bytes(args: [std.bytes.Bytes]) -> Command fails { cli.Usage } {
+    let raw: RawCli = cli.parse_bytes<RawCli>(args)?
+    validate_cli(move raw)?
+}
+
+priv fn frame_has_output(kind: ui.engine.FrameKind, sh: ui.Window) -> bool {
+    !(kind is ui.engine.FrameKind.Idle)
+        && (sh.core.fb.quads.len() > 0u64 || sh.core.fb.runs.len() > 0u64)
+}
+
+priv fn step_headless_once(
+    mut state: AppState,
+    mut w: ui.Scene<Msg>,
+    mut sh: ui.Window,
+    list_id: ui.Id,
+    table_id: ui.Id,
+    tick_ns: u64,
+) -> ui.engine.FrameKind {
+    let mode = state.mode
+    if mode is .Spinner {
+        if w.wants_frame_now() {
+            w.input_with(mut state, .Tick { now_ns: tick_ns }, app_draw, app_on)
+        }
+    } else if uses_scroll(mode) {
+        advance_scroll(mut state, mut w, list_id, table_id, tick_ns)
+    } else if stream_period_ns(mode) > 0u64 {
+        advance_stream(mut state, mut w)
+    } else if uses_tabs(mode) {
+        advance_tab(mut state, mut w)
+    }
+    w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+}
+
+/// Runs a deterministic headless workload using `ui.Window.headless` and `ui.OutlineText`.
+/// Returns `(summary, non_empty_frames)` where `non_empty_frames` counts every painted
+/// frame with at least one quad or text run (including the initial frame).
+priv fn run_headless(cfg: RunConfig) -> (RunSummary, u64) needs { std.sys.Clock } {
+    let state = make_app_state(cfg.mode, cfg.tabs, cfg.rows)
+    let cap = scene_capacity(cfg.mode, state.table_rows)
+    let w = ui.Scene.open<Msg>(cap, WIN_W, WIN_H)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let list_id = ui.key("root").child("list")
+    let table_id = ui.key("root").child("table")
+    let is_launch = cfg.mode is .Launch
+    let target = if cfg.frames > 0u64 { cfg.frames }
+        else if is_launch { 1u64 }
+        else { DEFAULT_HEADLESS_FRAMES }
+    let sample_cap = if target > MAX_SAMPLE_CAP { MAX_SAMPLE_CAP } else { target }
+    let frame_ns = Vec.with_capacity<u64>(sample_cap)
+    let tick_ns: u64 = HEADLESS_TICK_NS
+    let non_empty: u64 = 0u64
+
+    if !is_launch {
+        let k0 = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        if frame_has_output(k0, sh) { non_empty = non_empty + 1u64 }
+        if cfg.mode is .ListFocused {
+            focus_filter_field(mut state, mut w)
+            let kf = w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+            if frame_has_output(kf, sh) { non_empty = non_empty + 1u64 }
+        }
+        for _ in 0u64..cfg.warmup {
+            tick_ns = std.u64.saturating_add(tick_ns, HEADLESS_TICK_NS)
+            let _ = step_headless_once(mut state, mut w, mut sh, list_id, table_id, tick_ns)
+        }
+    }
+
+    let hw = std.perf.HwCounters.open()
+    let h0 = hw.read()
+    let a0 = std.perf.heap_allocs()
+    let t_start = std.sys.Clock.now()
+    let rendered: u64 = 0u64
+
+    for i in 0u64..target {
+        let f0 = std.sys.Clock.now()
+        let kind = if is_launch && i == 0u64 {
+            w.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        } else {
+            tick_ns = std.u64.saturating_add(tick_ns, HEADLESS_TICK_NS)
+            step_headless_once(mut state, mut w, mut sh, list_id, table_id, tick_ns)
+        }
+        let f1 = std.sys.Clock.now()
+        if !(kind is ui.engine.FrameKind.Idle) {
+            rendered = rendered + 1u64
+            if frame_has_output(kind, sh) { non_empty = non_empty + 1u64 }
+            if frame_ns.len() < sample_cap {
+                frame_ns.push(std.u64.saturating_sub(f1, f0))
+            }
+        }
+    }
+
+    let t_end = std.sys.Clock.now()
+    let a1 = std.perf.heap_allocs()
+    let h1 = hw.read()
+    hw.close()
+    let counters = finish_counters(h0, h1, a0, a1)
+    let wall = std.u64.saturating_sub(t_end, t_start)
+    (build_summary(cfg.mode.name(), rendered, wall, frame_ns.view_of(), counters), non_empty)
+}
+
+priv fn rem_ms(now_ns: u64, target_ns: u64) -> u64 {
+    if target_ns <= now_ns { return 0u64 }
+    let ms = (target_ns - now_ns) / NS_PER_MS
+    if ms == 0u64 { 1u64 } else { ms }
+}
+
+priv fn duration_deadline(start_ns: u64, duration_ms: u64) -> u64 {
+    if duration_ms == 0u64 { return 0u64 }
+    std.u64.saturating_add(start_ns, std.u64.saturating_mul(duration_ms, NS_PER_MS))
+}
+
+priv fn live_sample_cap(cfg: RunConfig) -> u64 {
+    let est = if cfg.frames > 0u64 {
+        cfg.frames
+    } else {
+        let scaled = std.u64.saturating_mul(cfg.duration_ms, LIVE_SAMPLE_RATE_HZ) / 1000u64
+        std.u64.saturating_add(scaled, LIVE_SAMPLE_SLACK)
+    }
+    if est == 0u64 { LIVE_SAMPLE_SLACK }
+    else if est > MAX_SAMPLE_CAP { MAX_SAMPLE_CAP }
+    else { est }
+}
+
+priv fn scene_is_quiescent(mode: Mode, wants_now: bool, stream_period: u64) -> bool {
+    !uses_scroll(mode) && !wants_now && stream_period == 0u64 && !uses_tabs(mode)
+}
+
+priv fn compute_wait_ms(mode: Mode, wants_now: bool, now_ns: u64, ws: WaitSchedule) -> u64 {
+    let base: u64 = if uses_scroll(mode) || wants_now {
+        16u64
+    } else if ws.stream_period > 0u64 {
+        rem_ms(now_ns, ws.next_stream_ns)
+    } else if uses_tabs(mode) {
+        rem_ms(now_ns, ws.next_tab_ns)
+    } else {
+        1000u64
+    }
+    if ws.deadline_ns > 0u64 {
+        let dl = rem_ms(now_ns, ws.deadline_ns)
+        if dl < base { return dl }
+    }
+    base
+}
+
+priv fn run_live(cfg: RunConfig) -> LiveOutcome
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio }
+{
+    let mode = cfg.mode
+    let sh = ui.Window.open(WIN_W, WIN_H, "Live", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return .OpenFailed }
+    defer sh.close()
+
+    let state = make_app_state(mode, cfg.tabs, cfg.rows)
+    let cap = scene_capacity(mode, state.table_rows)
+    let w = ui.Scene.open<Msg>(cap, WIN_W, WIN_H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        32u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let sample_cap = live_sample_cap(cfg)
+    let frame_ns = Vec.with_capacity<u64>(sample_cap)
+
+    let hw = std.perf.HwCounters.open()
+    let h0 = hw.read()
+    let a0 = std.perf.heap_allocs()
+    let init_t0 = std.sys.Clock.now()
+    let init_kind = w.step_host_with(state, mut sh, app_draw)
+    if mode is .ListFocused {
+        focus_filter_field(mut state, mut w)
+        let fk = w.step_host_with(state, mut sh, app_draw)
+        init_kind = init_kind.join(fk)
+    }
+    // Drive spinner via wants_frame_now() rather than forcing continuous ticks.
+    let keep_active = uses_scroll(mode) || w.wants_frame_now()
+    if cfg.shot_path.len() > 0u64 {
+        hw.close()
+        if init_kind is ui.engine.FrameKind.Idle {
+            let _ = write_stdout("SHOT ok=false path=${cfg.shot_path}\n")
+            return .ShotDone { ok: false }
+        }
+        let _ = sh.present_offscreen(mut w, init_kind, false)
+        let shot_ok = sh.screenshot(cfg.shot_path)
+        let wrote_ok = write_stdout("SHOT ok=${shot_ok} path=${cfg.shot_path}\n")
+        return .ShotDone { ok: shot_ok && wrote_ok }
+    }
+    let last_active = false
+    if !(init_kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, init_kind, keep_active)
+        last_active = keep_active
+    }
+    let init_t1 = std.sys.Clock.now()
+
+    if mode is .Launch {
+        let a1 = std.perf.heap_allocs()
+        let h1 = hw.read()
+        hw.close()
+        if init_kind is ui.engine.FrameKind.Idle { return .Failed { err: .ZeroFrames } }
+        let elapsed = std.u64.saturating_sub(init_t1, init_t0)
+        frame_ns.push(elapsed)
+        let counters = finish_counters(h0, h1, a0, a1)
+        let sum = build_summary(mode.name(), 1u64, elapsed, frame_ns.view_of(), counters)
+        return .Summary { summary: sum }
+    }
+
+    let start_ns = init_t1
+    let list_id = ui.key("root").child("list")
+    let table_id = ui.key("root").child("table")
+    let stream_period = stream_period_ns(mode)
+    let next_stream_ns = std.u64.saturating_add(start_ns, stream_period)
+    let next_tab_ns = std.u64.saturating_add(start_ns, TAB_INITIAL_DELAY_NS)
+    let scroll_ready_ns = std.u64.saturating_add(start_ns, SCROLL_SETTLE_NS)
+    let warmup_done: u64 = 0u64
+    let measuring = cfg.warmup == 0u64
+    let t_start = init_t1
+    let last_progress_ns = init_t1
+    let deadline_ns: u64 = 0u64
+    if measuring {
+        h0 = hw.read()
+        a0 = std.perf.heap_allocs()
+        t_start = std.sys.Clock.now()
+        last_progress_ns = t_start
+        deadline_ns = duration_deadline(t_start, cfg.duration_ms)
+    }
+    let rendered: u64 = 0u64
+    let stop: LiveStop = .Done
+
+    loop {
+        let now_before = std.sys.Clock.now()
+        let wants_now = w.wants_frame_now()
+        let quiescent = scene_is_quiescent(mode, wants_now, stream_period)
+        let active_deadline: u64 = 0u64
+
+        if !measuring {
+            let cap_ns = if quiescent { WARMUP_IDLE_CAP_NS } else { WARMUP_NO_TICK_CAP_NS }
+            let warmup_dl = std.u64.saturating_add(last_progress_ns, cap_ns)
+            if now_before >= warmup_dl {
+                measuring = true
+                h0 = hw.read()
+                a0 = std.perf.heap_allocs()
+                t_start = std.sys.Clock.now()
+                last_progress_ns = t_start
+                deadline_ns = duration_deadline(t_start, cfg.duration_ms)
+            } else {
+                active_deadline = warmup_dl
+            }
+        }
+        if measuring {
+            if cfg.frames > 0u64 && rendered >= cfg.frames { break }
+            active_deadline = if deadline_ns > 0u64 {
+                deadline_ns
+            } else {
+                let cap_ns = if quiescent { IDLE_STOP_CAP_NS } else { FRAME_STALL_CAP_NS }
+                std.u64.saturating_add(last_progress_ns, cap_ns)
+            }
+            if now_before >= active_deadline {
+                if deadline_ns == 0u64 { stop = .Stalled }
+                break
+            }
+        }
+
+        let ws = WaitSchedule {
+            stream_period,
+            next_stream_ns,
+            next_tab_ns,
+            deadline_ns: active_deadline,
+        }
+        let wait_ms = compute_wait_ms(mode, wants_now, now_before, ws)
+        let n = {
+            let into: [ui.engine.HostEvent] =
+                std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+            sh.poll(wait_ms, mut into)
+        }
+        let got_tick = false
+        let quit = false
+        let tick_ns: u64 = 0u64
+        for i in 0u64..n {
+            let e = ev.get(i)
+            if e.kind == ui.engine.EV_QUIT { quit = true }
+            if e.kind == ui.engine.EV_TICK {
+                got_tick = true
+                tick_ns = e.t_ns
+            }
+        }
+        if quit {
+            stop = .Quit
+            break
+        }
+
+        let now = std.sys.Clock.now()
+        let f0 = now
+        if got_tick && (mode is .Spinner) && w.wants_frame_now() {
+            w.input_with(mut state, .Tick { now_ns: tick_ns }, app_draw, app_on)
+        }
+        if got_tick && uses_scroll(mode) && now >= scroll_ready_ns {
+            advance_scroll(mut state, mut w, list_id, table_id, tick_ns)
+        }
+        if stream_period > 0u64 && now >= next_stream_ns {
+            advance_stream(mut state, mut w)
+            next_stream_ns = std.u64.saturating_add(next_stream_ns, stream_period)
+            if next_stream_ns < now {
+                next_stream_ns = std.u64.saturating_add(now, stream_period)
+            }
+        }
+        if uses_tabs(mode) && now >= next_tab_ns {
+            advance_tab(mut state, mut w)
+            next_tab_ns = std.u64.saturating_add(now, TAB_INTERVAL_NS)
+        }
+
+        let kind = w.step_host_with(state, mut sh, app_draw)
+        let active = uses_scroll(mode) || w.wants_frame_now()
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, active)
+            last_active = active
+            let f1 = std.sys.Clock.now()
+            last_progress_ns = f1
+            if measuring {
+                rendered = rendered + 1u64
+                if frame_ns.len() < sample_cap {
+                    frame_ns.push(std.u64.saturating_sub(f1, f0))
+                }
+            } else {
+                warmup_done = warmup_done + 1u64
+                if warmup_done >= cfg.warmup {
+                    measuring = true
+                    h0 = hw.read()
+                    a0 = std.perf.heap_allocs()
+                    t_start = std.sys.Clock.now()
+                    last_progress_ns = t_start
+                    deadline_ns = duration_deadline(t_start, cfg.duration_ms)
+                }
+            }
+        } else if sh.has_pending_submit() || (last_active && !active) {
+            let _ = sh.present(mut w, kind, active)
+            last_active = active
+        }
+    }
+
+    let t_end = std.sys.Clock.now()
+    let a1 = std.perf.heap_allocs()
+    let h1 = hw.read()
+    hw.close()
+    if check_live_stop(mode, stop, rendered, cfg.frames) is .Some(err) {
+        return .Failed { err }
+    }
+    let counters = finish_counters(h0, h1, a0, a1)
+    let wall = std.u64.saturating_sub(t_end, t_start)
+    .Summary { summary: build_summary(mode.name(), rendered, wall, frame_ns.view_of(), counters) }
+}
+
+/// Entry point for `bench.ui_live.main`.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+    } {
+        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        let cmd: Command = match (try parse_cli_bytes(raw_args.view_of())) {
+            .Ok(c) => c
+            .Err(usage) => return cli.report(move usage)
+        }
+        match move cmd {
+            .Abba(cfg) => run_abba(cfg)
+            .Run(cfg) => {
+                let mode = cfg.mode
+                let expected = cfg.frames
+                if cfg.headless {
+                    let (sum, _) = run_headless(cfg)
+                    if check_run_frames(mode, sum.frames, expected) is .Some(err) {
+                        std.sys.Stdio.eprintln(
+                            "ui-live: ${run_error_text(err, mode.name(), sum.mode)}",
+                        )
+                        return 1u8
+                    }
+                    let line = "${format_summary_json(sum)}\n"
+                    return if write_stdout(line) { 0u8 } else { 2u8 }
+                }
+                let outcome = provide { ui.WindowHost } { run_live(cfg) }
+                match outcome {
+                    .Summary { summary } => {
+                        let line = "${format_summary_json(summary)}\n"
+                        if write_stdout(line) { 0u8 } else { 2u8 }
+                    }
+                    .ShotDone { ok } => if ok { 0u8 } else { 2u8 }
+                    .Failed { err } => {
+                        let mn = mode.name()
+                        std.sys.Stdio.eprintln("ui-live: ${run_error_text(err, mn, mn)}")
+                        1u8
+                    }
+                    .OpenFailed => {
+                        std.sys.Stdio.eprintln("ui-live: failed to open window")
+                        2u8
+                    }
+                }
+            }
+        }
+    }
+}

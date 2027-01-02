@@ -64,9 +64,6 @@ bool       ui_mac_a11y_update(
     uint64_t focus_id, bool focus_changed
 );
 bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
-void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
-void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);
-void       ui_mac_a11y_sync_cursor_rects(UiMacA11y *a);
 void      *ui_mac_a11y_root_children(UiMacA11y *a);
 void      *ui_mac_a11y_focused_element(UiMacA11y *a);
 void      *ui_mac_a11y_hit_test(UiMacA11y *a, float screen_x, float screen_y);

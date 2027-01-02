@@ -202,6 +202,7 @@ pub service Exchange {
     fn on_send(_meta: RequestMeta, mut _head: http.ResponseHead) {}
 
     /// Produces the next response body chunk for an active [[Outcome.Pull]] `flight`.
+    /// Output may span multiple downstream frames; the next pull waits for queue space.
     fn pull(_meta: RequestMeta, _flight: FlightId, mut _out: std.bytes.Bytes) -> PullStep {
         PullStep.Done
     }
@@ -506,12 +507,14 @@ priv struct ActivePull {
     priv chunked: bool,
     priv empty_pulls: u64 = 0u64,
     priv just_waited: bool = false,
+    priv pending: Option<PullOutput> = .None,
 }
 
 priv struct ActivePipe {
     priv id: http.ConnId,
     priv pending: Option<PipeOutput> = .None,
     priv end: PipeEnd = .Close,
+    priv refill_queued: bool = false,
 }
 
 /// A single transform can expand beyond the queue budget. Keep its original buffer
@@ -533,7 +536,24 @@ priv fn ActivePipe.discard(mut pipe: ActivePipe) {
 priv fn ExchangeState.remove_pipe(mut st: ExchangeState, raw_id: u64) -> bool {
     let .Some(pipe) = st.pipes.remove(raw_id) else { return false }
     pipe.discard()
+    if st.pipes.is_empty() {
+        st.refill_queue.clear()
+    }
     true
+}
+
+priv fn ExchangeState.enqueue_pipe_refill(mut st: ExchangeState, id: http.ConnId) {
+    let .Some(idx) = st.pipes.index_of_opt(id.raw()) else { return }
+    let push = false
+    st.pipes.with_value_mut(idx) { mut pipe =>
+        if pipe.id == id && !pipe.refill_queued {
+            pipe.refill_queued = true
+            push = true
+        }
+    }
+    if push {
+        st.refill_queue.push(id)
+    }
 }
 
 priv struct ActiveWorker {
@@ -555,6 +575,8 @@ priv struct ExchangeState {
     priv workers: Map<u64, ActiveWorker>,
     // Keyed by ConnId.raw() for in-flight Outcome.Pipe exchanges routed through PipeLane.
     priv pipes: Map<u64, ActivePipe>,
+    // Deduplicated queue of in-flight pipes awaiting pending-output drain or PipeLane.refill.
+    priv refill_queue: Vec<http.ConnId>,
     // Keyed by ConnId.slot (one pending 101 upgrade per slot; prevents unbounded growth on rejected/failed upgrades).
     priv upgrades: Map<u32, ActiveExchange>,
 }
@@ -567,6 +589,7 @@ priv fn exchange_state_new() -> ExchangeState {
         pulls: Map.new(),
         workers: Map.new(),
         pipes: Map.new(),
+        refill_queue: Vec.new(),
         upgrades: Map.new(),
     }
 }
@@ -602,6 +625,7 @@ priv fn exchange_session_new_tls() -> ExchangeSession {
 pub fn ExchangeSession.close(move s: ExchangeSession) {
     let ExchangeSession { state, is_tls: _ } = move s
     let st = std.sync.Mutex.into_inner<ExchangeState>(move state)
+    pull_discard_all(mut st)
     let pipes = st.pipes.values_view_mut()
     for pipe in mut pipes {
         pipe.discard()
@@ -825,10 +849,12 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): http.
                         let _ = http.finish_chunks(mut tx, move cw, "")
                     } else if yielded {
                         http.internal.abort_chunks(move cw)
+                        let pending = pull_spill_inline(mut tx, start_tx)
                         let raw_id: u64 = id.raw()
                         std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
                             let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
-                            let _ = st.pulls.put(raw_id, ActivePull { id, meta, flight, chunked, empty_pulls, just_waited: hit_wait })
+                            pull_put(mut st, ActivePull { id, meta, flight, chunked, empty_pulls,
+                                just_waited: hit_wait, pending: pending.take() })
                         })
                         return http.StreamAction.StartSse { config: exchange_pull_stream_config() }
                     } else {
@@ -882,7 +908,7 @@ priv fn exchange_deliver_events(
         SseHub.unsubscribe_all(ev.id)
         let (entry, was_pipe): (Option<ActiveExchange>, bool) = std.sync.Mutex.with<ExchangeState, (Option<ActiveExchange>, bool)>(session.state, { mut st: ExchangeState =>
             let raw_id: u64 = ev.id.raw()
-            let _ = st.pulls.remove(raw_id)
+            pull_remove(mut st, raw_id)
             let _ = st.workers.remove(raw_id)
             let had_pipe = st.remove_pipe(raw_id)
             (st.streams.remove(raw_id), had_pipe)
@@ -924,7 +950,7 @@ priv fn deliver_exchange_sockets(mut r: Reactor) needs { http.internal.ServiceDi
 
 priv fn exchange_remove_pull(session: ExchangeSession, raw_id: u64) {
     std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
-        let _ = st.pulls.remove(raw_id)
+        pull_remove(mut st, raw_id)
     })
 }
 
@@ -1069,13 +1095,16 @@ priv fn pump_exchange_pulls_with(
         for p in st.pulls.values_view() {
             if p.just_waited {
                 clear_ids.push(p.id.raw())
-            } else {
-                out.push(ActivePull { id: p.id, meta: p.meta, flight: p.flight, chunked: p.chunked, empty_pulls: p.empty_pulls, just_waited: false })
+            }
+            if !p.just_waited || p.pending is .Some {
+                out.push(ActivePull { id: p.id, meta: p.meta, flight: p.flight,
+                    chunked: p.chunked, empty_pulls: p.empty_pulls, just_waited: p.just_waited })
             }
         }
         for cid in clear_ids {
             if st.pulls.remove(cid) is .Some(prev) {
-                let _ = st.pulls.put(cid, ActivePull { id: prev.id, meta: prev.meta, flight: prev.flight, chunked: prev.chunked, empty_pulls: prev.empty_pulls, just_waited: false })
+                prev.just_waited = false
+                let _ = st.pulls.put(cid, move prev)
             }
         }
         out
@@ -1102,97 +1131,56 @@ priv fn pump_exchange_pulls_with(
         if queued >= EXCHANGE_PULL_HIGH_WATER {
             continue
         }
-        let stopped: bool = false
-        let removed: bool = false
-        let async_pending: bool = false
+        let cur = PullCursor { queued, pause: act.just_waited,
+            pending: exchange_take_pull_pending(session, raw_id) }
         let empty_pulls: u64 = act.empty_pulls
         for _step in 0u64..EXCHANGE_PULL_TURN_STEPS {
+            if cur.pending is .Some {
+                if pull_push(mut cur, session, act, mut chunk, mut frame, host) { continue }
+                break
+            }
             chunk.clear()
             match Exchange.pull(act.meta, act.flight, mut chunk) {
                 .More => {
                     if chunk.len() > 0u64 {
                         empty_pulls = 0u64
-                        exchange_encode_pull_frame(mut frame, chunk.view_of(), act.chunked, false)
-                        match host(.PushPull { id: act.id, finish: .Open }, frame.view_of()) {
-                            .Push(.Sent) => {
-                                queued = 0u64
-                                async_pending = false
-                            }
-                            .PushAsync { queued: q } => {
-                                queued = q
-                                async_pending = true
-                                if queued >= EXCHANGE_PULL_HIGH_WATER {
-                                    stopped = true
-                                    break
-                                }
-                            }
-                            .Push(.Queued) => {
-                                stopped = true
-                                break
-                            }
-                            .Push(.Overflow) | .Push(.Stale) | .Push(.Closed) => {
-                                exchange_remove_pull(session, raw_id)
-                                removed = true
-                                stopped = true
-                                break
-                            }
-                            .Flag(_) | .Queued(_) => {
-                                assert false
-                                stopped = true
-                                break
-                            }
-                        }
+                        cur.pending = .Some(PullOutput { bytes: std.mem.take(mut chunk) })
                     } else {
                         empty_pulls += 1u64
                         if empty_pulls >= EXCHANGE_MAX_EMPTY_PULLS {
                             exchange_remove_pull(session, raw_id)
                             let _ = expect_stream_flag(host(.Finish { id: act.id, reason: .Overflow }, b""))
-                            removed = true
-                            stopped = true
+                            cur.state = .Removed
                             break
                         }
+                        continue
                     }
                 }
                 .Wait => {
                     if chunk.len() > 0u64 {
                         empty_pulls = 0u64
-                        exchange_encode_pull_frame(mut frame, chunk.view_of(), act.chunked, false)
-                        match expect_stream_push(host(.PushPull { id: act.id, finish: .Open }, frame.view_of())) {
-                            .Sent | .Queued => ()
-                            .Overflow | .Stale | .Closed => {
-                                exchange_remove_pull(session, raw_id)
-                                removed = true
-                            }
-                        }
+                        cur.pause = true
+                        cur.pending = .Some(PullOutput { bytes: std.mem.take(mut chunk) })
+                    } else {
+                        cur.state = .Stopped
+                        break
                     }
-                    stopped = true
-                    break
                 }
                 .Done => {
-                    exchange_encode_pull_frame(mut frame, chunk.view_of(), act.chunked, true)
-                    exchange_remove_pull(session, raw_id)
-                    let _ = expect_stream_push(host(.PushPull { id: act.id, finish: .Close }, frame.view_of()))
-                    removed = true
-                    stopped = true
-                    break
+                    cur.pending = .Some(PullOutput { bytes: std.mem.take(mut chunk), end: .Close })
                 }
                 .Abort => {
                     exchange_remove_pull(session, raw_id)
                     let _ = expect_stream_flag(host(.Finish { id: act.id, reason: .IoError }, b""))
-                    removed = true
-                    stopped = true
+                    cur.state = .Removed
                     break
                 }
             }
+            if !pull_push(mut cur, session, act, mut chunk, mut frame, host) { break }
         }
-        if !removed && empty_pulls != act.empty_pulls {
-            std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
-                if st.pulls.remove(raw_id) is .Some(prev) {
-                    let _ = st.pulls.put(raw_id, ActivePull { id: prev.id, meta: prev.meta, flight: prev.flight, chunked: prev.chunked, empty_pulls, just_waited: prev.just_waited })
-                }
-            })
-        }
-        if !stopped && !async_pending && queued < EXCHANGE_PULL_HIGH_WATER && expect_stream_flag(host(.IsAlive(act.id), b"")) {
+        pull_save(mut cur, session, raw_id, empty_pulls, act.empty_pulls)
+        let drained = cur.state is .Ready && cur.queued < EXCHANGE_PULL_HIGH_WATER
+        if drained && expect_stream_flag(host(.IsAlive(act.id), b"")) {
             has_more = true
         }
     }
@@ -1348,7 +1336,7 @@ priv fn exchange_apply_worker_outcome(
             let chunked: bool = act.minor >= 1u8
             std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
                 let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
-                let _ = st.pulls.put(raw_id, ActivePull { id: conn, meta, flight, chunked })
+                pull_put(mut st, ActivePull { id: conn, meta, flight, chunked })
             })
             // Pulls are pumped before workers, so poll again at once for the first chunk.
             true
@@ -1493,6 +1481,12 @@ priv fn exchange_remove_pipe(session: ExchangeSession, raw_id: u64) {
     })
 }
 
+priv fn exchange_enqueue_pipe_refill(session: ExchangeSession, id: http.ConnId) {
+    std.sync.Mutex.with(session.state) { mut st =>
+        st.enqueue_pipe_refill(id)
+    }
+}
+
 @derive(Copy)
 priv enum PipeProgress { Refill, Repoll, Stop }
 
@@ -1527,7 +1521,11 @@ priv fn PipeOutput.push<T: Transport>(
         if !output.finish { PipeLane.finish_conn(r.id, mut r.poll, id, true, now_ns) }
         return .Stop
     }
-    if last { return if r.can_refill(id) { .Refill } else { .Stop } }
+    if last {
+        if r.can_refill(id) { return .Refill }
+        exchange_enqueue_pipe_refill(session, id)
+        return .Stop
+    }
     std.sync.Mutex.with(session.state) { mut st =>
         let pending = PipeOutput {
             bytes: std.mem.take(mut output.bytes),
@@ -1536,7 +1534,29 @@ priv fn PipeOutput.push<T: Transport>(
             finish: output.finish,
             end: output.end,
         }
-        st.pipes.insert(id.raw(), ActivePipe { id, pending: .Some(move pending), end: output.end })
+        if st.pipes.index_of_opt(id.raw()) is .Some(idx) {
+            let push = false
+            let pending_opt: Option<PipeOutput> = .Some(move pending)
+            st.pipes.with_value_mut(idx) { mut pipe =>
+                if pipe.id == id {
+                    pipe.discard()
+                    pipe.pending = pending_opt.take()
+                    pipe.end = output.end
+                    if !pipe.refill_queued {
+                        pipe.refill_queued = true
+                        push = true
+                    }
+                }
+            }
+            if pending_opt.take() is .Some(unused) {
+                unused.bytes.zeroize()
+            }
+            if push {
+                st.refill_queue.push(id)
+            }
+        } else {
+            pending.bytes.zeroize()
+        }
     }
     if status is .Sent { .Repoll } else { .Stop }
 }
@@ -1673,10 +1693,22 @@ priv fn pump_exchange_pipes_core<T: Transport>(
                 http.internal.abort_chunks(move cw)
                 match push_pull_raw_core(mut r, mut t, conn, buf.view_of(), now.ms, false) {
                     .Sent | .Queued => {
-                        if end is .KeepAlive {
-                            let raw_id = conn.raw()
-                            std.sync.Mutex.with(session.state) { mut st =>
-                                st.pipes.insert(raw_id, ActivePipe { id: conn, end: .KeepAlive })
+                        let raw_id = conn.raw()
+                        std.sync.Mutex.with(session.state) { mut st =>
+                            if st.pipes.index_of_opt(raw_id) is .Some(idx) {
+                                let push = false
+                                st.pipes.with_value_mut(idx) { mut pipe =>
+                                    if pipe.id == conn {
+                                        pipe.end = end
+                                        if !pipe.refill_queued {
+                                            pipe.refill_queued = true
+                                            push = true
+                                        }
+                                    }
+                                }
+                                if push {
+                                    st.refill_queue.push(conn)
+                                }
                             }
                         }
                     },
@@ -1730,8 +1762,13 @@ priv fn pump_exchange_pipes_core<T: Transport>(
                         finish,
                         end,
                     }
-                    let _ = output.push(mut r, mut t, session, conn, now.ms, now_ns, mut frame)
+                    let progress = output.push(mut r, mut t, session, conn, now.ms, now_ns, mut frame)
                     buf = move output.bytes
+                    if progress is .Refill {
+                        exchange_enqueue_pipe_refill(session, conn)
+                    }
+                } else {
+                    exchange_enqueue_pipe_refill(session, conn)
                 }
             },
             PipeAction.Abort { conn } => {
@@ -1744,15 +1781,41 @@ priv fn pump_exchange_pipes_core<T: Transport>(
     let ready_conns: Vec<http.ConnId> = []
     let pending: Vec<(http.ConnId, PipeOutput)> = []
     std.sync.Mutex.with(session.state) { mut st =>
-        let pipes = st.pipes.values_view_mut()
-        for pipe in mut pipes {
-            if r.can_refill(pipe.id) {
-                if pipe.pending.take() is .Some(output) {
-                    pending.push((pipe.id, move output))
-                } else {
-                    ready_conns.push(pipe.id)
+        if !st.refill_queue.is_empty() {
+            let queued = std.mem.take(mut st.refill_queue)
+            let keep = 0u64
+            for i in 0u64..queued.len() {
+                let id = queued[i]
+                let .Some(idx) = st.pipes.index_of_opt(id.raw()) else { continue }
+                let can = r.can_refill(id)
+                let retain = false
+                let ready = false
+                let taken: Option<PipeOutput> = .None
+                st.pipes.with_value_mut(idx) { mut pipe =>
+                    if pipe.id == id && pipe.refill_queued {
+                        if can {
+                            pipe.refill_queued = false
+                            if pipe.pending.take() is .Some(output) {
+                                taken = .Some(move output)
+                            } else {
+                                ready = true
+                            }
+                        } else {
+                            retain = true
+                        }
+                    }
+                }
+                if retain {
+                    queued[keep] = id
+                    keep += 1u64
+                } else if taken.take() is .Some(output) {
+                    pending.push((id, move output))
+                } else if ready {
+                    ready_conns.push(id)
                 }
             }
+            queued.truncate(keep)
+            st.refill_queue = move queued
         }
     }
     let more_output = false
@@ -1765,11 +1828,16 @@ priv fn pump_exchange_pipes_core<T: Transport>(
             .Stop => (),
         }
     }
-    let aborts: Vec<http.ConnId> = []
-    let more_refill: bool = PipeLane.refill(rid, mut r.poll, ready_conns.view_of(), now_ns, mut aborts)
-    for cid in aborts {
-        exchange_remove_pipe(session, cid.raw())
-        let _ = close_stream_reason_core(mut r, mut t, cid, http.StreamCloseReason.IoError)
+    let more_refill: bool = if ready_conns.is_empty() {
+        false
+    } else {
+        let aborts: Vec<http.ConnId> = []
+        let more = PipeLane.refill(rid, mut r.poll, ready_conns.view_of(), now_ns, mut aborts)
+        for cid in aborts {
+            exchange_remove_pipe(session, cid.raw())
+            let _ = close_stream_reason_core(mut r, mut t, cid, http.StreamCloseReason.IoError)
+        }
+        more
     }
 
     if r.closed_streams.len() > 0u64 || r.detached.len() > 0u64 {

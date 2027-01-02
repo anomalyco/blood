@@ -2,12 +2,29 @@
 
 Declarative benchmark registry and unified `blood-dev bench-run` runner for Blood suites.
 
+## Boundary
+
+This repository keeps Blood-vs-Blood regression benchmarks, compiler and CLI sweeps, and in-tree
+regression probes (such as `bench/ui`, `bench/ui-live`, `bench/everyday`, `bench/compress`,
+`bench/concurrency-arena`, `bench/io-uring`, `bench/tui-stack`, `bench/bsqlite/native`,
+`bench/wasm/resolver-probe`, `bench/backend`, `bench/bvr`, `bench/tasks`, `bench/ingress`,
+`rebuild-http-sqlite`, and `verb-sweep`).
+
+External-rival and cross-language comparison suites (including `1brc`, `jsonbench`, `wasm`,
+`zoekt`, `scheduler-eval`, and VT parser comparisons) are maintained outside this repository. Do
+not add new external-rival suites or rival-language benchmark sources here. The remaining
+dual-mode rival paths (`bench-bsqlite` with `bench/bsqlite/bench_v2.c`, `bench-blood-test
+--rivals`, `bench-cli-suite` rival comparisons, `bench/compress` rival CLI rows, and the planned
+CLI rival entries in `bench/manifest.json`) are being split out separately while keeping their
+Blood-vs-Blood paths in-tree.
+
 ## Files
 
 - `bench/manifest.json` — schema 1 registry of every benchmark suite (`active` and `planned`), its target path, thread policy, rivals, corpus ID, fairness environment, parity mode, regression gates, and metrics.
+- `bench/verb-matrix.json` - `blood.verb-matrix/1` manifest mapping every CLI verb, subcommand, and terminal flag (including `build` emit kinds, `--dev`/`--release`, `--symbols=lines|full`, `--trap`, `--lto`, `BLOOD_CPU=native`, `test`/`run` release, and `BLOOD_JOBS=8` cases) to an executable `[verb, (subcommand), ...args]` case (with optional allowlisted `env`) or justified exemption; schema-validated by `blood-dev bench-validate` / `blood-dev bench-verb-sweep --validate-only` and pinned to the CLI tables and `parse_args` by `compiler/drive/verb_perf_drift_tests.blood`.
 - `blood-dev bench-run` (`apps/bdev/bench/run/`) — runner that lists, validates, executes active suites, writes a single schema 1 JSON report, and compares reports against a baseline.
 - `blood-dev bench-validate` (`apps/bdev/bench/validate.blood`) — schema and invariant checker for `bench/manifest.json`.
-- `apps/bdev/bench/**/*_tests.blood` - unit and end-to-end tests for the `blood-dev bench-*` commands (`bench-validate`, `bench-run`, `bench-blood-test`, `bench-bsqlite`, `bench-bsqlite-native`, `bench-cli-suite`, `bench-io-uring`, `bench-rebuild`, `bench-scheduler-eval`, and `bench-tui-stack`).
+- `apps/bdev/bench/**/*_tests.blood` - unit and end-to-end tests for the `blood-dev bench-*` commands (`bench-validate`, `bench-run`, `bench-blood-test`, `bench-bsqlite`, `bench-bsqlite-native`, `bench-cli-suite`, `bench-io-uring`, `bench-rebuild`, `bench-tui-stack`, and `bench-verb-sweep`).
 
 ## Usage
 
@@ -50,9 +67,11 @@ blood-dev bench-run --compare baseline.json candidate.json --fail-on-regression
 - `bsqlite`: delegates to `blood-dev bench-bsqlite --rounds <N>` (default `3`, or `--runs` when set) with `--out-dir` isolated to a per-run temporary directory (unless `BENCH_BSQLITE_OUT_DIR` is set), builds `libbsqlite.so` and the C11 harness against `libsqlite3`, and folds its schema 1 JSON and `parity.ok` into `suites[].data`.
 - `compress`: builds and runs the workspace package `bench/compress` (`bench.compress.run.main`), captures its TSV rows, CRC-32 values, retired instructions, and peak RSS into `suites[].data`. Set `COMPRESS_BENCH_CHECK=1` to enable `--check` against `bench/compress/results/<label>.tsv`.
 - `ui` (`blood-pkg`): builds and runs `bench/ui` (`bench.ui.main`) headless and validates its JSON payload.
+- `core-ops` (`blood-pkg`): stages `<repo>/std/` and standalone `bench/core-ops` (`bench.core_ops.main`, outside root `workspace.blood`; `workspace.blood` and `.github/workflows/ci.yml` wiring deferred to a separate post-2027.1.1 PR while `.github/` is frozen for the 2027.1.1 release) into a scratch workspace (rejecting scratch dirs inside either source tree), builds with `BLOOD_STD_STORE=0 --release --offline` into a scratch `--db` (build inside `bench/core-ops/` directly to exercise a compiler's `std-store`), and runs 51 checksum-gated Blood-vs-Blood parity kernels across 17 groups (`Box`, `Vec`/slice/array, `u32`/`u64` checked loops, naive vs `requires` bounds, `Map`, and `str`), emitting raw per-run `blood.core-ops-samples/1` JSON (`std.perf.HwExtended`, exploratory `wall_ns`, and `heap_allocs`/`heap_bytes`/`buffer_copies` deltas) that `bench-run` summarizes into `blood.core-ops/1` (medians, `insns_min`/`insns_max`/`insns_spread_pct`, `full_mux`, and `ratio_vs_base`) via `bdev`'s shared `test_bench_summarize_hw` (`.RequireAll`) and `test_bench_median_u64`. Skipped under `--suite all` when PMU counters are unavailable (explicit `--suite core-ops` fails closed; pass `--no-pmu` standalone to check parity and allocations without PMU); `bench-run --compare` gates `insns_med` (requiring `full_mux: true` and exact canonical decimal `u64` `checksum` equality) against `max_insn_regression_pct`.
 - `blood-test`: delegates to `blood-dev bench-blood-test` (default `--runs 3`) and validates its JSON output.
 - `rebuild` (`rebuild-http-sqlite`): delegates to `blood-dev bench-rebuild` (default `--runs 5`), staging an isolated copy of `bench/everyday/todobackend` (`http` + `sql.sqlite`, excluding `pkg/http/h3` and `pkg/sql/pg`) and checking cache-contract and SHA-256 parity across `cold`, `noop`, `noop_newout`, `edit_main`, `revert_main`, `edit_dep`, and `revert_dep` (plus untimed no-op warmups). `--settle-ms` pauses run before and after the no-op warmups; edit and revert runs start immediately after writing with no settle pause. `bench-run --compare` gates `median_wall_ns` against `max_wall_regression_pct` with a 5 ms noise floor (matching `blood-test`).
-- Opt-in suites outside `workspace.blood` (`1brc`, `jsonbench`, `tasks`, `ingress`, [`io-uring`](io-uring/README.md), `wasm`, `bvr`, [`zoekt`](zoekt/README.md)) and not-yet-wired tool/engine suites remain `status: "planned"` until automated runners are attached.
+- `verb-sweep` (`verb-sweep`): delegates to `blood-dev bench-verb-sweep` (default `--runs 3`, `--jobs 1`), the single schema owner for `blood.verb-matrix/1` (also accepting `--spec` for explicit `blood.verb-sweep-spec/1` case lists and `--validate-only`). Stages isolated `0700` fixtures strictly outside `--repo`, `--monorepo-dir`, and `--monorepo-cache-dir` (`outside`, `offline`, `onefile-{cold,warm}` with `@export("app_add")` and `ffi: Ffi { symbols: ["app_add"] }` for library and `wasm32` builds, `medium-{cold,warm,edit,broken}` using `pkg/toml` without `ffi`, where `*-warm` pre-warms `check --offline` and `medium-broken` expects exit `1`; pass `--warmup 1` to also warm per-verb caches; plus opt-in `monorepo-{warm,ro}` via `--monorepo-dir` paired with `--monorepo-cache-dir`), forwards non-empty ambient `BLOOD_WASM_LD` alongside `BLOOD_CC`, strips ambient `BLOOD_CPU` (pre-AVX2 hosts needing `BLOOD_CPU=generic` should use `--spec`), applies optional per-case `env` overrides restricted to `BLOOD_CPU` and `BLOOD_JOBS` (recorded on each row via `env` and effective `jobs`), runs `[verb, (subcommand), ...args]` verbatim with `BLOOD_OFFLINE=1`, captures `instructions:u`/`cycles:u`/`branch-misses:u` independently per timed run (or `null` under `--no-pmu`), monotonic wall time, untimed `/usr/bin/time` peak RSS, and one shared untimed `--self-profile-json` pass for heap allocations (`alloc.{total_allocs,total_alloc_bytes}`), emit counters (`emit.{compiled,artifact_hit,obj_local_hits,obj_backing_hits,obj_host_hits,obj_host_misses}`, `null` when the probe is skipped or the verb emits no `emit` block; `--self-profile-json` does not yet report an explicit `std-archive` hit/miss reason), and top stages, evaluates tier budgets (`--enforce-budgets` requires `--matrix`, PMU, and `full_mux: true`), and gates `insns_med` (requiring `full_mux: true`) against `max_insn_regression_pct` in `bench-run --compare`. The matrix targets the matching `2027.1.1+` CLI (`--symbols=lines|full`, `--trap`), `wasm32` cases require `wasm-ld` and a WebAssembly-capable `clang` (failing closed if absent), and `staticlib` cases require ELF or arm64 Apple hosts.
+- Opt-in suites outside `workspace.blood` (`tasks`, `ingress`, [`io-uring`](io-uring/README.md), `bvr`) and not-yet-wired tool suites remain `status: "planned"` until automated runners are attached.
 
 ## CLI suite (`blood-dev bench-cli-suite`)
 

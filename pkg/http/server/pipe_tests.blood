@@ -2384,3 +2384,342 @@ test "inline Outcome.Pipe shrinks oversized rx behind a single pipelined byte" {
     }
     }
 }
+
+priv struct ScriptedPipeState {
+    priv enqueued: Vec<(http.ConnId, RequestMeta, u8)> = [],
+    priv next_actions: Vec<PipeAction> = [],
+    priv refill_batches: Vec<Vec<http.ConnId>> = [],
+}
+
+priv layer ScriptedPipeLane(st_mu: std.sync.Shared<std.sync.Mutex<ScriptedPipeState>>): PipeLane {
+    fn is_active() -> bool { true }
+    fn claim_reactor(_reactor_id: u64) -> bool { true }
+    fn release_reactor(_reactor_id: u64, mut _poll: std.sys.Poller) {}
+    fn next_deadline_ns(_reactor_id: u64) -> Option<u64> { .None }
+    fn enqueue(
+        _reactor_id: u64,
+        conn: http.ConnId,
+        meta: RequestMeta,
+        move upstream: http.ClientRequest,
+        _flight: FlightId,
+        _head_only: bool,
+        minor: u8,
+    ) -> bool {
+        http.ClientRequest.zeroize(mut upstream)
+        std.sync.Shared.with_mutex(st_mu) { mut s =>
+            s.enqueued.push((conn, meta, minor))
+        }
+        true
+    }
+    fn cancel(_reactor_id: u64, _conn: http.ConnId) {}
+    fn step(
+        _reactor_id: u64,
+        mut _poll: std.sys.Poller,
+        _ready: [std.sys.PollEvent],
+        _now_ns: u64,
+        mut out: Vec<PipeAction>,
+    ) -> bool {
+        let batch = std.sync.Shared.with_mutex(st_mu) { mut s =>
+            std.mem.take(mut s.next_actions)
+        }
+        for act in move batch {
+            out.push(move act)
+        }
+        false
+    }
+    fn refill(
+        _reactor_id: u64,
+        mut _poll: std.sys.Poller,
+        ready_conns: [http.ConnId],
+        _now_ns: u64,
+        mut _aborts: Vec<http.ConnId>,
+    ) -> bool {
+        let snap: Vec<http.ConnId> = Vec.with_capacity(ready_conns.len())
+        for cid in ready_conns {
+            snap.push(cid)
+        }
+        std.sync.Shared.with_mutex(st_mu) { mut s =>
+            s.refill_batches.push(move snap)
+        }
+        false
+    }
+    fn finish_conn(_reactor_id: u64, mut _poll: std.sys.Poller, _conn: http.ConnId, _abort: bool, _now_ns: u64) {}
+}
+
+priv fn scripted_take_refills(st_mu: std.sync.Shared<std.sync.Mutex<ScriptedPipeState>>) -> Vec<Vec<http.ConnId>> {
+    std.sync.Shared.with_mutex(st_mu) { mut s => std.mem.take(mut s.refill_batches) }
+}
+
+priv fn scripted_push_action(st_mu: std.sync.Shared<std.sync.Mutex<ScriptedPipeState>>, move act: PipeAction) {
+    let slot: Option<PipeAction> = .Some(move act)
+    std.sync.Shared.with_mutex(st_mu) { mut s =>
+        if slot.take() is .Some(a) {
+            s.next_actions.push(move a)
+        }
+    }
+}
+
+priv fn scripted_bytes(text: str) -> Vec<u8> {
+    let raw: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw { out.push(b) }
+    out
+}
+
+priv fn scripted_filled(len: u64, byte: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len { out.push(byte) }
+    out
+}
+
+priv fn scripted_refill_queue_len(session: ExchangeSession) -> u64 {
+    std.sync.Mutex.with(session.state) { st => st.refill_queue.len() }
+}
+
+priv fn scripted_pipes_len(session: ExchangeSession) -> u64 {
+    std.sync.Mutex.with(session.state) { st => st.pipes.len() }
+}
+
+priv fn scripted_open_head(conn: http.ConnId, meta: RequestMeta, minor: u8, move headers: http.ClientHeaders) -> PipeAction {
+    PipeAction.OpenedHead {
+        conn,
+        meta,
+        status: 200,
+        headers,
+        head_only: false,
+        minor,
+        has_body: true,
+    }
+}
+
+priv fn scripted_chunk(conn: http.ConnId, meta: RequestMeta, minor: u8, move chunk: Vec<u8>) -> PipeAction {
+    PipeAction.Chunk { conn, meta, flight: FlightId.new(1), chunk, done: false, minor }
+}
+
+priv fn scripted_final_chunk(conn: http.ConnId, meta: RequestMeta, minor: u8, move chunk: Vec<u8>) -> PipeAction {
+    PipeAction.Chunk { conn, meta, flight: FlightId.new(1), chunk, done: true, minor }
+}
+
+test "PipeLane refill skips already-refilled pipes and refills only dirty ones" {
+    let st_mu = std.sync.Shared.new(std.sync.Mutex.new(ScriptedPipeState {}))
+    defer std.sync.Shared.release_mutex(move st_mu)
+    provide { R2LogMem, std.sys.Poll.Test, SseHub.None, WorkerLane.None, Exchange.PipeKeepAlive, ScriptedPipeLane(st_mu) } {
+        let n = 8u64
+        let (router, session, t, r) = open_exchange_reactor(n, 65_536, http.Config {}, 16)?
+        defer close_exchange_reactor(mut r, mut t, move session)
+
+        wt_turn(mut r, mut t, router, session, RS_LISTENER, std.sys.ReadySet.of(.Readable), 0)?
+        for i in 0..n {
+            // Mix HTTP/1.1 keep-alive and HTTP/1.0 close so both PipeEnd variants are covered.
+            let req = if i % 2 == 0 {
+                "GET /pipe HTTP/1.1\r\nHost: x\r\n\r\n"
+            } else {
+                "GET /pipe HTTP/1.0\r\nHost: x\r\n\r\n"
+            }
+            t.peers[i].inbox.push_str(req)
+            std.sys.test_poll_ready(mut r.poll, 100 + i.to_i32(), std.sys.ReadySet.of(.Readable))?
+        }
+        r.wait(1)?
+        r.dispatch_exchange(mut t, router, session, rs_now(1))?
+
+        let items = std.sync.Shared.with_mutex(st_mu) { s => s.enqueued.clone() }
+        assert items.len() == n
+        // Awaiting upstream headers: no refill should be requested yet.
+        assert scripted_take_refills(st_mu).is_empty()
+        assert scripted_refill_queue_len(session) == 0
+
+        for (conn, meta, minor) in items {
+            scripted_push_action(st_mu, scripted_open_head(conn, meta, minor, http.ClientHeaders.new()))
+        }
+        wt_idle_turn(mut r, mut t, router, session, 2)?
+        let initial = scripted_take_refills(st_mu)
+        assert initial.len() == 1
+        assert initial[0].len() == n
+        assert scripted_refill_queue_len(session) == 0
+
+        // Idle turns do not invoke PipeLane.refill at all.
+        for ms in 3u64..6u64 {
+            wt_idle_turn(mut r, mut t, router, session, ms)?
+            assert scripted_take_refills(st_mu).is_empty()
+        }
+
+        // Only the single pipe receiving a non-final chunk is refilled.
+        let (c3, m3, v3) = items[3]
+        scripted_push_action(st_mu, scripted_chunk(c3, m3, v3, scripted_bytes("data: hi\n\n")))
+        wt_idle_turn(mut r, mut t, router, session, 6)?
+        let one = scripted_take_refills(st_mu)
+        assert one.len() == 1
+        assert one[0].len() == 1
+        assert one[0][0] == c3
+
+        // An empty non-final chunk still clears read_in_flight upstream and must trigger refill.
+        let (c4, m4, v4) = items[4]
+        scripted_push_action(st_mu, scripted_chunk(c4, m4, v4, []))
+        wt_idle_turn(mut r, mut t, router, session, 7)?
+        let empty_refill = scripted_take_refills(st_mu)
+        assert empty_refill.len() == 1
+        assert empty_refill[0].len() == 1
+        assert empty_refill[0][0] == c4
+
+        wt_idle_turn(mut r, mut t, router, session, 8)?
+        assert scripted_take_refills(st_mu).is_empty()
+        assert scripted_refill_queue_len(session) == 0
+    }
+}
+
+test "PipeLane refill holds backpressured pipes until drain and drains partial pending output" {
+    // 1. Backpressure on OpenedHead (large header) and on a single-slice non-final Chunk.
+    let st_mu = std.sync.Shared.new(std.sync.Mutex.new(ScriptedPipeState {}))
+    defer std.sync.Shared.release_mutex(move st_mu)
+    provide { R2LogMem, std.sys.Poll.Test, SseHub.None, WorkerLane.None, Exchange.PipeKeepAlive, ScriptedPipeLane(st_mu) } {
+        let (router, session, t, r) = open_exchange_reactor(1, 0, http.Config {}, 4)?
+        defer close_exchange_reactor(mut r, mut t, move session)
+
+        wt_submit(mut r, mut t, router, session, "GET /pipe HTTP/1.1\r\nHost: x\r\n\r\n")?
+        let (c0, m0, v0) = std.sync.Shared.with_mutex(st_mu) { s => s.enqueued[0] }
+
+        let big_hdrs = http.ClientHeaders.new()
+        let pad = std.text.repeat("p", EXCHANGE_PULL_HIGH_WATER)
+        big_hdrs.append("X-Pad", pad)?
+        scripted_push_action(st_mu, scripted_open_head(c0, m0, v0, move big_hdrs))
+        wt_idle_turn(mut r, mut t, router, session, 2)?
+        assert (r.stream_queued(c0) ?? 0) >= EXCHANGE_PULL_HIGH_WATER
+        assert scripted_take_refills(st_mu).is_empty()
+        assert scripted_refill_queue_len(session) == 1
+
+        // Still blocked on the next idle turn.
+        wt_idle_turn(mut r, mut t, router, session, 3)?
+        assert scripted_take_refills(st_mu).is_empty()
+        assert scripted_refill_queue_len(session) == 1
+
+        // Drain downstream: refill fires once.
+        t.peers[0].room = 1_048_576
+        wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), 4)?
+        let after_head = scripted_take_refills(st_mu)
+        assert after_head.len() == 1
+        assert after_head[0].len() == 1
+        assert after_head[0][0] == c0
+        assert scripted_refill_queue_len(session) == 0
+
+        // Now stall downstream again and deliver a single-slice chunk >= high water (last == true, !can_refill).
+        t.peers[0].room = 0
+        scripted_push_action(st_mu, scripted_chunk(c0, m0, v0, scripted_filled(EXCHANGE_PULL_HIGH_WATER, 'z')))
+        wt_idle_turn(mut r, mut t, router, session, 5)?
+        assert (r.stream_queued(c0) ?? 0) >= EXCHANGE_PULL_HIGH_WATER
+        assert scripted_take_refills(st_mu).is_empty()
+        assert scripted_refill_queue_len(session) == 1
+
+        t.peers[0].room = 1_048_576
+        wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), 6)?
+        let after_chunk = scripted_take_refills(st_mu)
+        assert after_chunk.len() == 1
+        assert after_chunk[0].len() == 1
+        assert after_chunk[0][0] == c0
+        assert scripted_refill_queue_len(session) == 0
+    }
+
+    // 2. Expanded multi-slice pending output (non-final -> refill once; final -> no refill, no queue leak).
+    let st2 = std.sync.Shared.new(std.sync.Mutex.new(ScriptedPipeState {}))
+    defer std.sync.Shared.release_mutex(move st2)
+    let expanded = PIPE_MAX_READ_CHUNK_BYTES * 2 + 128
+    provide { R2LogMem, std.sys.Poll.Test, SseHub.None, WorkerLane.None, ExpandedPipe(expanded), ScriptedPipeLane(st2) } {
+        let (router, session, t, r) = open_exchange_reactor(1, 4096, http.Config {}, 4)?
+        defer close_exchange_reactor(mut r, mut t, move session)
+
+        wt_submit(mut r, mut t, router, session, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")?
+        let (c0, m0, v0) = std.sync.Shared.with_mutex(st2) { s => s.enqueued[0] }
+        scripted_push_action(st2, scripted_open_head(c0, m0, v0, http.ClientHeaders.new()))
+        wt_idle_turn(mut r, mut t, router, session, 2)?
+        assert scripted_take_refills(st2).len() == 1
+
+        // Non-final chunk "a" expands to 3 slices while room is 0 -> stored in pending, no refill yet.
+        t.peers[0].room = 0
+        scripted_push_action(st2, scripted_chunk(c0, m0, v0, scripted_bytes("a")))
+        wt_idle_turn(mut r, mut t, router, session, 3)?
+        assert scripted_take_refills(st2).is_empty()
+        assert scripted_refill_queue_len(session) == 1
+
+        // Give plenty of room: slice 1 flushes on Writable, slice 2 sends and returns .Repoll,
+        // then the next turn sends slice 3 and triggers exactly one refill.
+        t.peers[0].room = 4_194_304
+        wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), 4)?
+        assert r.pending_work
+        assert scripted_take_refills(st2).is_empty()
+        assert scripted_refill_queue_len(session) == 1
+
+        wt_idle_turn(mut r, mut t, router, session, 5)?
+        let after_pending = scripted_take_refills(st2)
+        assert after_pending.len() == 1
+        assert after_pending[0].len() == 1
+        assert after_pending[0][0] == c0
+        assert scripted_refill_queue_len(session) == 0
+
+        // Final chunk "x" expands to 3 slices with finish == true while stalled, then drains cleanly.
+        t.peers[0].room = 0
+        scripted_push_action(st2, scripted_final_chunk(c0, m0, v0, scripted_bytes("x")))
+        wt_idle_turn(mut r, mut t, router, session, 6)?
+        assert scripted_take_refills(st2).is_empty()
+        assert scripted_refill_queue_len(session) == 1
+
+        t.peers[0].room = 4_194_304
+        wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), 7)?
+        wt_idle_turn(mut r, mut t, router, session, 8)?
+        assert scripted_take_refills(st2).is_empty()
+        assert scripted_pipes_len(session) == 0
+        assert scripted_refill_queue_len(session) == 0
+    }
+}
+
+test "PipeLane refill deduplicates same-batch actions and drops aborted or finished pipes" {
+    let st_mu = std.sync.Shared.new(std.sync.Mutex.new(ScriptedPipeState {}))
+    defer std.sync.Shared.release_mutex(move st_mu)
+    provide { R2LogMem, std.sys.Poll.Test, SseHub.None, WorkerLane.None, Exchange.PipeKeepAlive, ScriptedPipeLane(st_mu) } {
+        let (router, session, t, r) = open_exchange_reactor(4, 65_536, http.Config {}, 8)?
+        defer close_exchange_reactor(mut r, mut t, move session)
+
+        wt_turn(mut r, mut t, router, session, RS_LISTENER, std.sys.ReadySet.of(.Readable), 0)?
+        for i in 0u64..4u64 {
+            t.peers[i].inbox.push_str("GET /pipe HTTP/1.1\r\nHost: x\r\n\r\n")
+            std.sys.test_poll_ready(mut r.poll, 100 + i.to_i32(), std.sys.ReadySet.of(.Readable))?
+        }
+        r.wait(1)?
+        r.dispatch_exchange(mut t, router, session, rs_now(1))?
+        let items = std.sync.Shared.with_mutex(st_mu) { s => s.enqueued.clone() }
+        let (c0, m0, v0) = items[0]
+        let (c1, m1, v1) = items[1]
+        let (c2, m2, v2) = items[2]
+        let (c3, m3, v3) = items[3]
+
+        // Same batch: c0 gets head + 2 chunks (dedup to 1), c1 gets head + abort, c2 gets head + final chunk, c3 gets head.
+        scripted_push_action(st_mu, scripted_open_head(c0, m0, v0, http.ClientHeaders.new()))
+        scripted_push_action(st_mu, scripted_chunk(c0, m0, v0, scripted_bytes("one")))
+        scripted_push_action(st_mu, scripted_chunk(c0, m0, v0, scripted_bytes("two")))
+        scripted_push_action(st_mu, scripted_open_head(c1, m1, v1, http.ClientHeaders.new()))
+        scripted_push_action(st_mu, PipeAction.Abort { conn: c1 })
+        scripted_push_action(st_mu, scripted_open_head(c2, m2, v2, http.ClientHeaders.new()))
+        scripted_push_action(st_mu, scripted_final_chunk(c2, m2, v2, scripted_bytes("end")))
+        scripted_push_action(st_mu, scripted_open_head(c3, m3, v3, http.ClientHeaders.new()))
+
+        wt_idle_turn(mut r, mut t, router, session, 2)?
+        let batches = scripted_take_refills(st_mu)
+        assert batches.len() == 1
+        assert batches[0].len() == 2
+        assert batches[0][0] == c0
+        assert batches[0][1] == c3
+        assert scripted_refill_queue_len(session) == 0
+
+        // Queue c0 under backpressure while c3 remains active (so st.pipes stays non-empty),
+        // then abort c0 and confirm the stale queue entry is dropped without calling refill.
+        t.peers[0].room = 0
+        scripted_push_action(st_mu, scripted_chunk(c0, m0, v0, scripted_filled(EXCHANGE_PULL_HIGH_WATER, 'q')))
+        wt_idle_turn(mut r, mut t, router, session, 3)?
+        assert scripted_refill_queue_len(session) == 1
+        assert scripted_take_refills(st_mu).is_empty()
+
+        scripted_push_action(st_mu, PipeAction.Abort { conn: c0 })
+        wt_idle_turn(mut r, mut t, router, session, 4)?
+        assert scripted_take_refills(st_mu).is_empty()
+        assert scripted_pipes_len(session) == 1
+        assert scripted_refill_queue_len(session) == 0
+    }
+}

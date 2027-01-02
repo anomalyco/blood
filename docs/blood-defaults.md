@@ -50,8 +50,9 @@ Three switches find memory bugs (`BLOOD_RT_` prefix):
 | `BLOOD_RT_NOCACHE=1` | System allocator (`leaks`/Instruments; `--asan` implies it on Linux/macOS); 64-bit Linux KDF scratch >=128 KiB may still use `mmap` |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
-Apple apps (incl. simulators, Mac Catalyst) skip these switches; ASan detection stays on,
-and `BLOOD_THREADS` is read only on single-threaded startup.
+Apple apps (incl. simulators, Mac Catalyst) ignore all `BLOOD_RT_*` switches, including
+`BLOOD_RT_LOCKDEP`; ASan detection stays on, and `BLOOD_THREADS` is read only on single-threaded
+startup.
 
 ## CPU
 
@@ -112,7 +113,7 @@ A package you fetch gets nothing until you grant it:
 
 - **Direct dependency:** `Dep { caps: [...] }` is all it gets. Its own manifest can only ask for less.
 - **Transitive dependency:** the root manifest needs a `Grant` naming the chain and source, e.g.
-  `Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }`. Only root grants count. A new chain, source, or
+  `Grant { via: ["http.client", "tls"], source: .Blood, caps: [.Fs] }`. Root grants only. A new chain, source, or
   wider request needs a new grant.
 - **C code:** `allow_ffi: true` on the `Dep` or `Grant`. This runs **trusted native code** with all of
   your program's rights. It isn't a sandbox. `ffi.symbols` lists what the package links, so read it first.

@@ -453,6 +453,8 @@ struct UiMetal {
     CAMetalLayer              *overlay_layer;
     bool                       overlay_dirty;
     bool                       overlay_allocated;
+    // A frame dropped because the overlay drawable was unavailable must arm a retry wake.
+    bool                       overlay_retry;
     id<MTLTexture>             offscreen_tex;
 #ifdef UI_METAL_TEST
     uint32_t                   test_offscreen_w;
@@ -5791,6 +5793,7 @@ void ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null) {
     // Mark a newly attached layer dirty because we cannot clear CAMetalLayer.contents on detach/attach;
     // if the caller reuses a layer and the first frame has no painted overlay primitives, clear it once.
     m->overlay_dirty = (ov != nil);
+    m->overlay_retry = false;
     if (prev && m->overlay_allocated) {
         // Shrink to a valid 1x1 size (CGSizeZero is ignored) so CoreAnimation
         // discards the hidden overlay's cached full-window IOSurface drawables without blocking on
@@ -5811,10 +5814,13 @@ void ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null) {
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (srgb) { ov.colorspace = srgb; CGColorSpaceRelease(srgb); }
         ov.contentsScale = m->scale;
+        // Geometry follows the base layer's drawableSize (updated by ui_metal_resize on every
+        // orientation change) so base and overlay always present same-sized frames.
         ov.drawableSize = m->layer ? m->layer.drawableSize : CGSizeMake(m->width_pt * m->scale, m->height_pt * m->scale);
-        // Valid values are 2 or 3 (1 throws NSInvalidArgumentException). Double buffering cuts
-        // one full-window drawable while the overlay layer is active above sibling views.
-        ov.maximumDrawableCount = 2;
+        // Match the base layer's triple buffering (valid values are 2 or 3; 1 throws): with only two
+        // drawables, acquiring the base and overlay drawables in the same frame can starve the
+        // overlay pool and return nil during scroll/rotation, freezing the overlay on a stale frame.
+        ov.maximumDrawableCount = 3;
     }
 }
 
@@ -6619,7 +6625,8 @@ static void finish_onscreen_drop(UiMetal *m, bool use_offscreen) {
     pthread_mutex_unlock(&m->icon_mu);
     bool has_immediate = m->immediate_wake_needed || had_direct_upload || need_reset ||
                          has_urgent_ready || m->icon_stage_short || m->glyph_stage_short ||
-                         m->glyph_budget_short;
+                         m->glyph_budget_short || m->overlay_retry;
+    m->overlay_retry = false;
     uint64_t rem_ns = m->atlas_overflowed ? atlas_reset_remaining_ns(m) : 0uLL;
     if (m->atlas_overflowed && rem_ns == 0uLL) has_immediate = true;
     if (has_immediate) {
@@ -7382,7 +7389,13 @@ uint64_t ui_metal_render_frame(
                         m->overlay_allocated = true;
                         overlay_tex = ov_drawable.texture;
                     } else {
-                        skip_overlay_on_base = true;
+                        // Never present the base drawable alone (or fall back to drawing overlay
+                        // primitives into the base layer beneath sibling views): that tears the
+                        // frame and leaves the overlay frozen on stale pixels until another redraw.
+                        // Drop the whole frame and arm a retry wake so base and overlay advance together.
+                        m->overlay_retry = true;
+                        if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
+                        return drop_frame(m);
                     }
                 } else {
                     skip_overlay_on_base = true;
@@ -7997,6 +8010,7 @@ void ui_metal_destroy(UiMetal *m) {
     m->overlay_layer = nil;
     m->overlay_dirty = false;
     m->overlay_allocated = false;
+    m->overlay_retry = false;
     m->layer = nil;
     m->offscreen_tex = nil;
     m->atlas_tex = nil;

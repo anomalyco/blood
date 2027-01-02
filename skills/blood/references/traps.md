@@ -58,7 +58,10 @@ initializer failed keeps its declared type, and `[lower] unsupported construct: 
 ## Runtime traps
 
 `blood test` (exit 1) shows a trap as `fail cases=1: blood trap: <code> in <fn> at <file>:<line>`
-(or `(expr N)`; VM: `<code>`; TTY frame: `failed` note). Native binaries exit 101 on traps. Codes:
+(or `(expr N)`; VM: `<code>`; TTY frame: `failed` note). Native binaries exit 101 on traps.
+On Linux/macOS, non-empty backtraces print `base=0x<hex> uuid=<id|none>` before `backtrace:` when
+resolved (image owning `__blood_unwind_write`, or registered exe on macOS dev dylibs; Linux: ELF
+load bias, `pc - base`; macOS: loaded `__TEXT` for `atos -l`). Codes:
 
 - `integer_overflow`: integer `+`, `-`, `*` and unary `-` are checked by default in dev and
   release builds. `@overflow(wrap)` wraps these operations and masks shift counts. Signed
