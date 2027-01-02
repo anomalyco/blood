@@ -6,7 +6,7 @@ import {
   ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, FLAG_POINTER_CAPTURE, SURFACE_VISIBLE, SURFACE_OVERLAY,
   WHEEL_PHASE, WHEEL_PHASE_SHIFT, WHEEL_MOMENTUM_SHIFT, WHEEL_PRECISE,
   CTRL_OVERLAY, ROLE, EV, A11Y, A11Y_FLAG, A11Y_ACT, SURFACE, HEADER, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY,
-  QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
+  QUAD_PLAIN, QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_SOLID, QUAD_ROOT_CLEAR, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
   RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP,
 } from './abi.js'
 import { openWindow } from './window.js'
@@ -6151,7 +6151,13 @@ await withGpuTextureUsage(async () => {
   dv.setUint16(QUAD.border, toHalf(1.5), true)
   const pf = { rect: [10, 20, 80, 24], overlay: true }
   assert.equal(isSuppressedQuad(dv, 0, null, pf), true)
-  dv.setUint32(QUAD.flags, QUAD_OVERLAY | 8 | (2 << QUAD_OVERLAY_BAND_SHIFT), true)
+  dv.setUint32(QUAD.flags, QUAD_OVERLAY | QUAD_PLAIN | (2 << QUAD_OVERLAY_BAND_SHIFT), true)
+  assert.equal(isSuppressedQuad(dv, 0, null, pf), true)
+  dv.setUint32(QUAD.flags, QUAD_OVERLAY | 2 | (2 << QUAD_OVERLAY_BAND_SHIFT), true)
+  assert.equal(isSuppressedQuad(dv, 0, null, pf), false)
+  dv.setUint32(QUAD.flags, QUAD_OVERLAY | QUAD_SOLID | (2 << QUAD_OVERLAY_BAND_SHIFT), true)
+  assert.equal(isSuppressedQuad(dv, 0, null, pf), false)
+  dv.setUint32(QUAD.flags, QUAD_OVERLAY | QUAD_ROOT_CLEAR | (2 << QUAD_OVERLAY_BAND_SHIFT), true)
   assert.equal(isSuppressedQuad(dv, 0, null, pf), false)
 }
 // 42. Web a11y: 2-way focus sync, carried ARIA flags, modal inert/restore, self-contained CSS, and live regions.

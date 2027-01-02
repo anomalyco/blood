@@ -38,9 +38,16 @@ export const STROKE_KIND = Object.freeze({
 })
 
 export const QUAD_OVERLAY = 4
+// 2-bit packed quad tier (bits 3 and 7; bit 1 reserved for per-side borders).
+// QUAD_ROOT_CLEAR (136 = 8 | 128) sets both bits: test (flags & QUAD_TIER_MASK) === QUAD_*,
+// never (flags & QUAD_PLAIN) !== 0.
+export const QUAD_PLAIN = 8
 export const QUAD_FROST = 16
 export const QUAD_CLIP_INDEX = 32
 export const QUAD_FIELD_MARK = 64
+export const QUAD_SOLID = 128
+export const QUAD_ROOT_CLEAR = 136
+export const QUAD_TIER_MASK = 0x88
 export const QUAD_OVERLAY_BAND_SHIFT = 8
 export const QUAD_OVERLAY_BAND_MASK = 0xff00
 export const CAP_ROUND = 1

@@ -15,9 +15,12 @@ const SCALAR_LAYOUT = {
   u64: [8, 8], i64: [8, 8], f64: [8, 8],
 }
 
-function parseBloodConsts(src) {
+function parseBloodConsts(src, { includePriv = false } = {}) {
   const out = new Map()
-  for (const m of src.matchAll(/^pub const ([A-Z0-9_]+)\s*:\s*[a-z0-9_]+\s*=\s*(\d+|0x[0-9a-fA-F]+)(?:[ui]\d+)?\b/gm)) {
+  const re = includePriv
+    ? /^(?:pub|priv) const ([A-Z0-9_]+)\s*:\s*[a-z0-9_]+\s*=\s*(\d+|0x[0-9a-fA-F]+)(?:[ui]\d+)?\b/gm
+    : /^pub const ([A-Z0-9_]+)\s*:\s*[a-z0-9_]+\s*=\s*(\d+|0x[0-9a-fA-F]+)(?:[ui]\d+)?\b/gm
+  for (const m of src.matchAll(re)) {
     out.set(m[1], Number(m[2]))
   }
   return out
@@ -246,6 +249,15 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(strokeOv, abi.QUAD_OVERLAY, 'STROKE_OVERLAY drift')
   assert.equal(abi.QUAD_OVERLAY_BAND_MASK & (abi.CAP_ROUND | abi.QUAD_OVERLAY | abi.CAP_DASH), 0, 'STROKE_BAND_MASK bit collision')
   assert.equal((abi.CAP_ROUND & abi.QUAD_OVERLAY) | (abi.CAP_ROUND & abi.CAP_DASH) | (abi.QUAD_OVERLAY & abi.CAP_DASH), 0, 'stroke cap/overlay bit collision')
+  const gpuAllConsts = parseBloodConsts(gpuAbi, { includePriv: true })
+  assert.equal(abi.QUAD_PLAIN, gpuAllConsts.get('QUAD_PLAIN'), 'QUAD_PLAIN drift')
+  assert.equal(abi.QUAD_SOLID, gpuAllConsts.get('QUAD_SOLID'), 'QUAD_SOLID drift')
+  assert.equal(abi.QUAD_ROOT_CLEAR, gpuAllConsts.get('QUAD_ROOT_CLEAR'), 'QUAD_ROOT_CLEAR drift')
+  assert.equal(abi.QUAD_TIER_MASK, gpuAllConsts.get('QUAD_TIER_MASK'), 'QUAD_TIER_MASK drift')
+  assert.equal(abi.QUAD_ROOT_CLEAR, abi.QUAD_SOLID | abi.QUAD_PLAIN, 'QUAD_ROOT_CLEAR composition')
+  assert.equal(abi.QUAD_TIER_MASK, abi.QUAD_SOLID | abi.QUAD_PLAIN, 'QUAD_TIER_MASK composition')
+  const reservedQuadFlags = gpuConsts.get('QUAD_SQUIRCLE') | 2 | abi.QUAD_OVERLAY | abi.QUAD_FROST | abi.QUAD_CLIP_INDEX | abi.QUAD_FIELD_MARK | abi.QUAD_OVERLAY_BAND_MASK | 0xffff0000
+  assert.equal(abi.QUAD_TIER_MASK & reservedQuadFlags, 0, 'QUAD_TIER_MASK bit collision')
   assert.equal(abi.QUAD_FIELD_MARK & (gpuConsts.get('QUAD_SQUIRCLE') | abi.QUAD_OVERLAY | abi.QUAD_FROST | abi.QUAD_CLIP_INDEX | abi.QUAD_OVERLAY_BAND_MASK | 0xffff0000), 0, 'QUAD_FIELD_MARK bit collision')
   assert.equal(abi.QUAD_OVERLAY_BAND_MASK & (gpuConsts.get('QUAD_SQUIRCLE') | abi.QUAD_OVERLAY | abi.QUAD_FROST | abi.QUAD_CLIP_INDEX | abi.QUAD_FIELD_MARK | 0xffff0000), 0, 'QUAD_OVERLAY_BAND_MASK bit collision')
   assert.equal(abi.RUN_BANDED, 8)

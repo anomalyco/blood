@@ -1,0 +1,396 @@
+/// Zero-allocation in-place quad tiering, root-clear tagging, redundant-fill drop, and
+/// `QUAD_SOLID`-first grouping run at the end of `encode_gpu_traced`.
+namespace ui.engine
+
+/// Maximum backward/intervening quad scan window so every pass stays strictly O(n).
+priv const QUAD_TIER_WINDOW: u64 = 64u64
+/// Conservative anti-aliasing margin in points (covers SDF `aa <= 0.5` and Canvas 2D at >= 1x).
+priv const QUAD_AA_PAD: f32 = 1.0
+/// Upper bound on indexed clip width/height enforced by `clip_coverage` in GPU shaders.
+priv const CLIP_EXTENT_LIMIT: f32 = 1.0e9
+/// Mask isolating `(layer, draw_band)` in `QuadInst.flags`.
+priv const QUAD_LAYER_BAND_MASK: u32 = 0xFF04u32
+/// Inverse of `QUAD_TIER_MASK` for clearing stale tier bits.
+priv const QUAD_TIER_CLEAR_MASK: u32 = 0xFFFF_FF77u32
+
+@derive(Copy)
+priv struct QuadBox {
+    priv x0: f32
+    priv y0: f32
+    priv x1: f32
+    priv y1: f32
+}
+
+@derive(Copy)
+priv struct ResolvedClip {
+    priv rect: [f32; 4]
+    priv unclipped: bool
+    priv rounded: bool
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn finite_arr4(v: [f32; 4]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64])
+        && std.f32.is_finite(v[2u64]) && std.f32.is_finite(v[3u64])
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn unpack_f16x4(v: simd<f16, 4>) -> [f32; 4] {
+    let a = std.simd.f16x4.to_array(v)
+    [a[0u64].to_f32(), a[1u64].to_f32(), a[2u64].to_f32(), a[3u64].to_f32()]
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn same_f16x4_bits(a: simd<f16, 4>, b: simd<f16, 4>) -> bool {
+    let x = std.simd.f16x4.to_array(a)
+    let y = std.simd.f16x4.to_array(b)
+    x[0u64].to_f32().to_bits() == y[0u64].to_f32().to_bits()
+        && x[1u64].to_f32().to_bits() == y[1u64].to_f32().to_bits()
+        && x[2u64].to_f32().to_bits() == y[2u64].to_f32().to_bits()
+        && x[3u64].to_f32().to_bits() == y[3u64].to_f32().to_bits()
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn all_zero4(v: [f32; 4]) -> bool {
+    v[0u64] == 0.0 && v[1u64] == 0.0 && v[2u64] == 0.0 && v[3u64] == 0.0
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn int_aligned(v: f32) -> bool {
+    std.f32.is_finite(v) && v == std.f32.floor(v)
+}
+
+/// True for quads that punch/read the backdrop, use custom materials, or carry card markers.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn backdrop_barrier(q: QuadInst) -> bool {
+    q.kind == QUAD_VIBRANCY || q.kind > QUAD_GRADIENT || (q.flags & QUAD_FROST) != 0u32
+}
+
+/// True for quads that must never be dropped and stop backward occlusion scans.
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn protected_barrier(q: QuadInst) -> bool {
+    backdrop_barrier(q) || (q.flags & QUAD_FIELD_MARK) != 0u32
+}
+
+/// Resolves the clip actually enforced by GPU shaders for `q`, or `.None` when non-finite or
+/// referencing an out-of-bounds `QUAD_CLIP_INDEX` slot.
+@budget(max_heap_allocs: 0)
+priv fn resolve_quad_clip(q: QuadInst, clips: Vec<ClipRect>) -> Option<ResolvedClip> {
+    let inline_c = std.simd.f32x4.to_array(q.clip)
+    if !finite_arr4(inline_c) { return .None }
+    if (q.flags & QUAD_CLIP_INDEX) == 0u32 {
+        return .Some(ResolvedClip {
+            rect: inline_c,
+            unclipped: all_zero4(inline_c),
+            rounded: false,
+        })
+    }
+    let slot = (q.flags >> 16u32).to_u64()
+    if slot >= clips.len() || slot >= MAX_CLIPS { return .None }
+    let cr = clips[slot]
+    let rect = std.simd.f32x4.to_array(cr.rect)
+    let rad = std.simd.f32x4.to_array(cr.radii)
+    if !finite_arr4(rect) || !finite_arr4(rad) { return .None }
+    let unclipped = all_zero4(rect)
+    if !unclipped && (rect[2u64] >= CLIP_EXTENT_LIMIT || rect[3u64] >= CLIP_EXTENT_LIMIT) {
+        return .None
+    }
+    let rounded = rad[0u64] > 0.0 || rad[1u64] > 0.0 || rad[2u64] > 0.0 || rad[3u64] > 0.0
+    .Some(ResolvedClip { rect, unclipped, rounded })
+}
+
+/// Intersects a finite box `[x0, y0, x1, y1]` with `rc`. Returns `.None` if clip sums overflow,
+/// or a zero-area `QuadBox` when the clip hides the box completely.
+@budget(max_heap_allocs: 0)
+priv fn intersect_clip(b: QuadBox, rc: ResolvedClip) -> Option<QuadBox> {
+    if rc.unclipped { return .Some(b) }
+    let cw = rc.rect[2u64]
+    let ch = rc.rect[3u64]
+    if !(cw > 0.0 && ch > 0.0) {
+        return .Some(QuadBox { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+    }
+    let cx0 = rc.rect[0u64]
+    let cy0 = rc.rect[1u64]
+    let cx1 = cx0 + cw
+    let cy1 = cy0 + ch
+    if !std.f32.is_finite(cx1) || !std.f32.is_finite(cy1) { return .None }
+    let x0 = std.num.max<f32>(b.x0, cx0)
+    let y0 = std.num.max<f32>(b.y0, cy0)
+    let x1 = std.num.min<f32>(b.x1, cx1)
+    let y1 = std.num.min<f32>(b.y1, cy1)
+    if !(x1 > x0 && y1 > y0) {
+        .Some(QuadBox { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+    } else {
+        .Some(QuadBox { x0, y0, x1, y1 })
+    }
+}
+
+/// Computes `q`'s finite, positive-area unpadded clipped box when valid.
+@budget(max_heap_allocs: 0)
+priv fn clipped_rect_box(q: QuadInst, clips: Vec<ClipRect>) -> Option<(QuadBox, bool)> {
+    let r = std.simd.f32x4.to_array(q.rect)
+    if !finite_arr4(r) || !(r[2u64] > 0.0 && r[3u64] > 0.0) { return .None }
+    let x1 = r[0u64] + r[2u64]
+    let y1 = r[1u64] + r[3u64]
+    if !std.f32.is_finite(x1) || !std.f32.is_finite(y1) || !(x1 > r[0u64] && y1 > r[1u64]) {
+        return .None
+    }
+    let .Some(rc) = resolve_quad_clip(q, clips) else { return .None }
+    let raw = QuadBox { x0: r[0u64], y0: r[1u64], x1, y1 }
+    let .Some(cb) = intersect_clip(raw, rc) else { return .None }
+    if !(cb.x1 > cb.x0 && cb.y1 > cb.y0) { return .None }
+    .Some((cb, rc.rounded))
+}
+
+/// Conservative clipped painted AABB for `q` (including shadow blur, offset, and spread on
+/// `QUAD_RECT`; callers add `QUAD_AA_PAD` for edge AA). Returns `.None` if any bound is non-finite
+/// or the clip slot is invalid, so callers treat `q` conservatively as overlapping everything.
+@budget(max_heap_allocs: 0)
+priv fn painted_box(q: QuadInst, clips: Vec<ClipRect>) -> Option<QuadBox> {
+    let r = std.simd.f32x4.to_array(q.rect)
+    if !finite_arr4(r) { return .None }
+    if !(r[2u64] > 0.0 && r[3u64] > 0.0) {
+        return .Some(QuadBox { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+    }
+    let rx1 = r[0u64] + r[2u64]
+    let ry1 = r[1u64] + r[3u64]
+    if !std.f32.is_finite(rx1) || !std.f32.is_finite(ry1) { return .None }
+    let pad: f32 = 0.0
+    if q.kind == QUAD_RECT {
+        let sh = unpack_f16x4(q.shadow)
+        if !finite_arr4(sh) { return .None }
+        if sh[3u64] > 0.0 && (sh[0u64] > 0.0 || sh[2u64] > 0.0) {
+            let blur = std.num.max<f32>(sh[0u64], 0.0)
+            let spread = std.num.max<f32>(sh[2u64], 0.0)
+            pad = blur * 2.5 + sh[1u64].abs() + spread + 2.0
+        }
+    }
+    let x0 = r[0u64] - pad
+    let y0 = r[1u64] - pad
+    let x1 = rx1 + pad
+    let y1 = ry1 + pad
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(y0)
+        || !std.f32.is_finite(x1) || !std.f32.is_finite(y1) {
+        return .None
+    }
+    let .Some(rc) = resolve_quad_clip(q, clips) else { return .None }
+    intersect_clip(QuadBox { x0, y0, x1, y1 }, rc)
+}
+
+/// Classifies `q` into `0` (full), `QUAD_PLAIN`, or `QUAD_SOLID` (never `QUAD_ROOT_CLEAR`).
+@budget(max_heap_allocs: 0)
+priv fn classify_quad(q: QuadInst, clips: Vec<ClipRect>) -> u32 {
+    if q.kind != QUAD_RECT { return 0u32 }
+    if (q.flags & (QUAD_FROST | QUAD_FIELD_MARK)) != 0u32 { return 0u32 }
+    let sh = unpack_f16x4(q.shadow)
+    if !finite_arr4(sh) || !(sh[3u64] <= 0.0 && sh[2u64] <= 0.0) { return 0u32 }
+    let rad = unpack_f16x4(q.radii)
+    let brd = unpack_f16x4(q.border)
+    let fill = unpack_f16x4(q.fill)
+    if !finite_arr4(rad) || !finite_arr4(brd) || !finite_arr4(fill) { return 0u32 }
+    let .Some((_, rounded_clip)) = clipped_rect_box(q, clips) else { return 0u32 }
+    let sharp = (q.flags & QUAD_SQUIRCLE) == 0u32
+        && rad[0u64] <= 0.0 && rad[1u64] <= 0.0 && rad[2u64] <= 0.0 && rad[3u64] <= 0.0
+    if sharp && !rounded_clip && brd[0u64] <= 0.0 && fill[3u64] == 1.0 {
+        return QUAD_SOLID
+    }
+    let ink = unpack_f16x4(q.second_ink)
+    if !finite_arr4(ink) { return 0u32 }
+    QUAD_PLAIN
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn edge_covers_lo(c_lo: f32, e_lo: f32, e_solid: bool) -> bool {
+    e_lo - c_lo >= QUAD_AA_PAD || (e_solid && c_lo == e_lo && int_aligned(c_lo))
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn edge_covers_hi(c_hi: f32, e_hi: f32, e_solid: bool) -> bool {
+    c_hi - e_hi >= QUAD_AA_PAD || (e_solid && c_hi == e_hi && int_aligned(c_hi))
+}
+
+/// True when a `QUAD_SOLID` quad with clipped box `cb` completely overwrites `e` with 0-diff-px
+/// across GPU SDF shaders and Canvas 2D (requiring `QUAD_AA_PAD` outside every edge, or an exact
+/// integer-aligned shared edge when `e` is also `QUAD_SOLID`).
+@budget(max_heap_allocs: 0)
+priv fn solid_covers_quad(cb: QuadBox, e: QuadInst, clips: Vec<ClipRect>) -> bool {
+    let .Some(eb) = painted_box(e, clips) else { return false }
+    if !(eb.x1 > eb.x0 && eb.y1 > eb.y0) { return false }
+    let e_solid = (e.flags & QUAD_SOLID) != 0u32
+    edge_covers_lo(cb.x0, eb.x0, e_solid)
+        && edge_covers_lo(cb.y0, eb.y0, e_solid)
+        && edge_covers_hi(cb.x1, eb.x1, e_solid)
+        && edge_covers_hi(cb.y1, eb.y1, e_solid)
+}
+
+/// True when `other`'s conservative painted AABB overlaps `sbox` expanded by `QUAD_AA_PAD`.
+@budget(max_heap_allocs: 0)
+priv fn quad_overlaps_solid(other: QuadInst, clips: Vec<ClipRect>, sbox: QuadBox) -> bool {
+    let .Some(ob) = painted_box(other, clips) else { return true }
+    if !(ob.x1 > ob.x0 && ob.y1 > ob.y0) { return false }
+    sbox.x0 - QUAD_AA_PAD < ob.x1
+        && sbox.x1 + QUAD_AA_PAD > ob.x0
+        && sbox.y0 - QUAD_AA_PAD < ob.y1
+        && sbox.y1 + QUAD_AA_PAD > ob.y0
+}
+
+/// True when `q` (a base-layer, band-0 `QUAD_SOLID` matching `root_fill`) sits on bare clear with
+/// no overlapping kept base-band-0 quad in `1..kept` (bounded to `QUAD_TIER_WINDOW`).
+@budget(max_heap_allocs: 0)
+priv fn matches_bare_clear(
+    quads: Vec<QuadInst>, clips: Vec<ClipRect>, kept: u64, qbox: QuadBox,
+) -> bool {
+    if kept <= 1u64 { return true }
+    if kept - 1u64 > QUAD_TIER_WINDOW { return false }
+    for j in 1u64..kept {
+        let m = quads[j]
+        if (m.flags & QUAD_LAYER_BAND_MASK) != 0u32 { continue }
+        if backdrop_barrier(m) { return false }
+        if quad_overlaps_solid(m, clips, qbox) { return false }
+    }
+    true
+}
+
+/// Drops redundant same-fill-as-clear and wholly-covered earlier quads in place, truncating
+/// `fb.quads`. Each removal shifts at most `QUAD_TIER_WINDOW` entries and each quad is removed at
+/// most once, so total work is strictly O(n).
+@budget(max_heap_allocs: 0)
+priv fn drop_redundant_quads(mut fb: FrameBuffers, has_root_clear: bool) {
+    let n = fb.quads.len()
+    if n <= 1u64 { return }
+    let root_fill = fb.quads[0u64].fill
+    let kept: u64 = 1u64
+    for i in 1u64..n {
+        let q = fb.quads[i]
+        if (q.flags & QUAD_SOLID) == 0u32 {
+            fb.quads[kept] = q
+            kept += 1u64
+            continue
+        }
+        let .Some((qbox, _)) = clipped_rect_box(q, fb.clips) else {
+            fb.quads[kept] = q
+            kept += 1u64
+            continue
+        }
+        let key = q.flags & QUAD_LAYER_BAND_MASK
+        if has_root_clear && key == 0u32 && same_f16x4_bits(q.fill, root_fill)
+            && matches_bare_clear(fb.quads, fb.clips, kept, qbox) {
+            continue
+        }
+        let lo = if kept > QUAD_TIER_WINDOW { kept - QUAD_TIER_WINDOW } else { 0u64 }
+        let floor = if has_root_clear && lo == 0u64 { 1u64 } else { lo }
+        let j = kept
+        while j > floor {
+            j -= 1u64
+            let e = fb.quads[j]
+            if (e.flags & QUAD_LAYER_BAND_MASK) != key { continue }
+            if protected_barrier(e) { break }
+            if solid_covers_quad(qbox, e, fb.clips) {
+                for k in j..(kept - 1u64) {
+                    fb.quads[k] = fb.quads[k + 1u64]
+                }
+                kept -= 1u64
+            }
+        }
+        fb.quads[kept] = q
+        kept += 1u64
+    }
+    fb.quads.truncate(kept)
+}
+
+/// Slides each `QUAD_SOLID` quad left past preceding non-overlapping, non-`SOLID` quads in the
+/// same contiguous `(layer, band)` run (up to `QUAD_TIER_WINDOW` entries), keeping a
+/// `QUAD_ROOT_CLEAR` pinned at index 0. Only moves when the destination joins an earlier
+/// `QUAD_SOLID` run or the start of the `(layer, band)` run, so pipeline-run count never grows.
+@budget(max_heap_allocs: 0)
+priv fn group_solid_first(mut fb: FrameBuffers, has_root_clear: bool) {
+    let n = fb.quads.len()
+    let start = if has_root_clear { 1u64 } else { 0u64 }
+    for i in start..n {
+        let s = fb.quads[i]
+        if (s.flags & QUAD_SOLID) == 0u32 { continue }
+        let .Some((sbox, _)) = clipped_rect_box(s, fb.clips) else { continue }
+        let key = s.flags & QUAD_LAYER_BAND_MASK
+        let lo = if i - start > QUAD_TIER_WINDOW { i - QUAD_TIER_WINDOW } else { start }
+        let dst = i
+        let j = i
+        let joins_run = false
+        while j > lo {
+            j -= 1u64
+            let p = fb.quads[j]
+            if (p.flags & QUAD_LAYER_BAND_MASK) != key {
+                joins_run = true
+                break
+            }
+            if (p.flags & QUAD_SOLID) != 0u32 {
+                joins_run = true
+                break
+            }
+            if backdrop_barrier(p) || quad_overlaps_solid(p, fb.clips, sbox) {
+                break
+            }
+            dst = j
+        }
+        if dst == start { joins_run = true }
+        if dst < i && joins_run {
+            let k = i
+            while k > dst {
+                fb.quads[k] = fb.quads[k - 1u64]
+                k -= 1u64
+            }
+            fb.quads[dst] = s
+        }
+    }
+}
+
+/// Tags `fb.quads` with `QUAD_PLAIN` / `QUAD_SOLID` / `QUAD_ROOT_CLEAR`, drops provably
+/// redundant fills, and groups non-overlapping `QUAD_SOLID` quads first within each
+/// `(layer, band)`. When `fb.live_targets` is non-empty, live-bound quads stay untouched (so
+/// `FrameBuffers.apply_live` keeps matching `expected` and may freely change fill/rect) and
+/// drop/reorder are skipped to keep `LiveTarget.quad` indices valid.
+@budget(max_heap_allocs: 0)
+priv fn optimize_quads(mut fb: FrameBuffers, vw: f32, vh: f32) {
+    let n = fb.quads.len()
+    if n == 0u64 { return }
+    let lt_n = fb.live_targets.len()
+    let lt_cur: u64 = 0u64
+    let root_is_live = false
+    for i in 0u64..n {
+        while lt_cur < lt_n && fb.live_targets[lt_cur].quad.to_u64() < i {
+            lt_cur += 1u64
+        }
+        if lt_cur < lt_n && fb.live_targets[lt_cur].quad.to_u64() == i {
+            if i == 0u64 { root_is_live = true }
+            continue
+        }
+        let q = fb.quads[i]
+        let base_flags = q.flags & QUAD_TIER_CLEAR_MASK
+        let tier = classify_quad(q, fb.clips)
+        fb.quads[i].flags = base_flags | tier
+    }
+    let has_root_clear = false
+    if !root_is_live && std.f32.is_finite(vw) && std.f32.is_finite(vh) && vw > 0.0 && vh > 0.0 {
+        let q0 = fb.quads[0u64]
+        if (q0.flags & QUAD_TIER_MASK) == QUAD_SOLID
+            && (q0.flags & QUAD_LAYER_BAND_MASK) == 0u32 {
+            if clipped_rect_box(q0, fb.clips) is .Some((b0, _)) {
+                if b0.x0 <= 0.0 && b0.y0 <= 0.0 && b0.x1 >= vw && b0.y1 >= vh {
+                    fb.quads[0u64].flags = (q0.flags & QUAD_TIER_CLEAR_MASK) | QUAD_ROOT_CLEAR
+                    has_root_clear = true
+                }
+            }
+        }
+    }
+    if lt_n > 0u64 { return }
+    drop_redundant_quads(mut fb, has_root_clear)
+    group_solid_first(mut fb, has_root_clear)
+}

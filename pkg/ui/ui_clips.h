@@ -24,6 +24,22 @@
 #ifndef UI_FLAG_CLIP_INDEX
 #define UI_FLAG_CLIP_INDEX 32u
 #endif
+// QuadInst.flags 2-bit packed shader tier (bits 3 and 7; bit 1 reserved for per-side borders).
+// Matches priv QUAD_{PLAIN,SOLID,ROOT_CLEAR,TIER_MASK} in pkg/ui/gpu/abi.blood.
+// UI_QUAD_ROOT_CLEAR sets both bits: test (flags & UI_QUAD_TIER_MASK) == UI_QUAD_* (or use the
+// ui_quad_is_* helpers below), never (flags & UI_QUAD_PLAIN) != 0.
+#ifndef UI_QUAD_PLAIN
+#define UI_QUAD_PLAIN 8u
+#endif
+#ifndef UI_QUAD_SOLID
+#define UI_QUAD_SOLID 128u
+#endif
+#ifndef UI_QUAD_ROOT_CLEAR
+#define UI_QUAD_ROOT_CLEAR 136u
+#endif
+#ifndef UI_QUAD_TIER_MASK
+#define UI_QUAD_TIER_MASK 0x88u
+#endif
 // Bits 8..15: ascending 8-bit draw band (0..=255), honored independently on base and overlay layers
 // and ignored by all GPU shaders (matches *_DRAW_BAND_* / MAX_DRAW_BAND in pkg/ui/gpu/abi.blood).
 #ifndef UI_FLAG_DRAW_BAND_SHIFT
@@ -113,6 +129,18 @@ static inline bool inst_clip_ok(uint32_t flags, uint32_t fb_cn) {
 
 static inline uint32_t ui_draw_band(uint32_t flags) {
     return (flags >> UI_FLAG_DRAW_BAND_SHIFT) & UI_MAX_DRAW_BAND;
+}
+
+static inline bool ui_quad_is_solid(uint32_t flags) {
+    return (flags & UI_QUAD_SOLID) != 0u;
+}
+
+static inline bool ui_quad_is_plain(uint32_t flags) {
+    return (flags & UI_QUAD_TIER_MASK) == UI_QUAD_PLAIN;
+}
+
+static inline bool ui_quad_is_root_clear(uint32_t flags) {
+    return (flags & UI_QUAD_TIER_MASK) == UI_QUAD_ROOT_CLEAR;
 }
 
 static inline uint32_t ui_run_band(const TextRun *tr) {
