@@ -37,7 +37,7 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
 
 ## Trust boundary and capabilities
 
-- **`allow_ffi: true`:** `tls_shim.c`, `libssl`, and `libcrypto` run as trusted native code with
+- **`allow_ffi: true`:** `tls_shim.c`, `libanomaly_awslc_ssl`, and `libanomaly_awslc_crypto` run as trusted native code with
   full host process privileges. Blood does not sandbox foreign libraries. Blood code in this
   package uses zero `std.Unsafe`, keeps every `Sys` operation `priv fn`, lists the exact 19
   `blood_tls_*` symbols with no wildcards, and holds opaque `@repr(transparent)` native handles
@@ -45,7 +45,7 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   deferred close, and context teardown).
 - **`caps: [.Fs, .Random]`:** `.Fs` is forwarded solely to satisfy
   `Dep { name: "tls", caps: [.Fs] }` (used by `TrustStore.system()`); `tls.awslc` never requests
-  `std.sys.Fs` and never reads `openssl.cnf` or default CA files. `.Random` declares OpenSSL's
+  `std.sys.Fs` and never reads `openssl.cnf` or default CA files. `.Random` declares AWS-LC's
   OS-seeded DRBG.
 
 ## Behavior and limits
@@ -63,11 +63,11 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
 - **Idle records and queued `KeyUpdate` records:** like `tls.Unaudited`, `Live` rejects more than
   32 consecutive inbound records or post-handshake messages delivering no application data
   (`Rule.UnexpectedMessage` at `Phase.Connected`, reset on non-empty inbound data or non-empty
-  `seal_pair`; shim-enforced rejections send no fatal alert). As tested on OpenSSL 3.0.13, OpenSSL
-  also enforces stricter caps of 4 consecutive warning alerts and 32 consecutive empty inbound
-  records (neither reset by `seal_pair`). Because AWS-LC does not emit `SSL3_RT_INNER_CONTENT_TYPE`, unpadded empty application-data records (17-byte TLS 1.3 ciphertext) report `Data` with 0 bytes, while zero-padded empty application-data records report `Handled` (and still count toward the 32-record idle cap). Because OpenSSL 3.0.13 provides no public API to clear a
-  pending `KeyUpdate` and flushes it before reading another post-handshake handshake record, `Live`
-  flushes each `KeyUpdate(update_not_requested)` reply immediately and bounds the undrained
+  `seal_pair`; shim-enforced rejections send no fatal alert). Because AWS-LC `v5.19.0` does not emit
+  `SSL3_RT_INNER_CONTENT_TYPE`, unpadded empty application-data records (17-byte TLS 1.3 ciphertext)
+  report `Data` with 0 bytes, while zero-padded empty application-data records report `Handled` (and
+  still count toward the 32-record idle cap). `Live` flushes each `KeyUpdate(update_not_requested)`
+  reply immediately and bounds the undrained
   `KeyUpdate` tail of `tx` to 32 records (864 B) rather than coalescing replies to 1 like
   `tls.Unaudited`, retiring the connection with `Rule.UnexpectedMessage` when a peer-requested reply
   would exceed that bound. Explicit `Tls.update_keys` calls (`.NotRequested` and `.Requested`) share
@@ -95,22 +95,53 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   leaf certificate (`SSL_get0_peer_certificates`) with `SHA256` and compares against the 32-byte pin
   with `CRYPTO_memcmp`. Works with self-signed certificates and an empty `TrustStore` (anchors are
   not loaded and intermediates are not walked), and skips `server_name` SAN matching while still
-  sending DNS SNI. Rejects empty chains and mismatches (`CertError.UnknownIssuer` at depth 0, with
-  `unknown_ca` alert) before client `Finished`, and still enforces `TrustStore.is_denied` on the
-  leaf (checked before draining `wbio`, discarding client `Finished` with no alert), `tls.Cert.parse`,
-  leaf usage policy (`CA:TRUE`, `nameConstraints`, `keyUsage`, `extKeyUsage`), validity window at
+  sending DNS SNI. Rejects empty chains (`CertError.BadEncoding` at depth 0) and fingerprint
+  mismatches (`CertError.UnknownIssuer` at depth 0, with `unknown_ca` alert) before client
+  `Finished`, and still enforces `TrustStore.is_denied` on the
+  exact wire-DER leaf (checked before draining `wbio`, discarding client `Finished` with no alert),
+  the shim's certificate policy (X.509 v3, key/signature/curve allowlist, and unhandled critical
+  extensions), the 32-certificate wire-chain cap, leaf usage policy (`CA:TRUE`, `nameConstraints`,
+  `keyUsage`, `extKeyUsage`), validity window at
   `now` (`NotYetValid`, `Expired`), TLS 1.3 `CertificateVerify`, and `Finished`. Reports
   `PeerInfo.chain_len == 1`, `peer_certs() == [leaf]`, and `PeerInfo.unverified_fault == None`.
 - **`TrustStore` deny-set check:** when `roots.has_denied()` is true, `step` checks every
   certificate in `SSL_get0_verified_chain` (leaf through anchor) with `TrustStore.is_denied` before
   draining the outbound BIO. On a match, unsent bytes (including the client `Finished` flight) are
   discarded with no fatal alert sent, the connection is marked failed, and `step` fails with
-  `Error.Cert { fault: .UnknownIssuer, depth }`. OpenSSL does not backtrack to an alternate chain
+  `Error.Cert { fault: .UnknownIssuer, depth }`. AWS-LC does not backtrack to an alternate chain
   when the selected verified chain contains a denied certificate; it fails closed instead.
-- **Peer certificate framing:** every received TLS 1.3 `Certificate` entry (including unused extras)
-  is checked for strict DER outer framing, `signatureAlgorithm` TLVs, and `BIT STRING` unused bits
-  (not full `TBSCertificate` DER). RFC 8879 receive certificate compression is disabled when
-  `SSL_OP_NO_RX_CERTIFICATE_COMPRESSION` is available.
+- **Single certificate parser and policy:** AWS-LC `v5.19.0` is the sole X.509 parser in
+  `tls.awslc` (`live.blood` does not re-parse certificates in Blood). Wire-chain reads
+  (`CHAIN_WIRE`, pinned leaves, and bypassed `peer_certs()`) copy exact wire bytes from
+  `SSL_get0_peer_certificates`, and wire chains are capped at 32 entries (`Rule.ChainTooLarge` at
+  `Phase.Certificate`). Every received wire `CRYPTO_BUFFER` (including unused extras, across all
+  three `VerifyPolicy` modes) is checked for strict DER outer `Certificate` framing with AWS-LC
+  `CBS` (outer `SEQUENCE`, non-empty `TBSCertificate` `SEQUENCE`, `AlgorithmIdentifier` with OID and
+  at most one bounded strict-DER parameter TLV, non-empty primitive `BIT STRING` signature with 0
+  unused bits, and no trailing bytes), and parsed wire certificates are checked for `i2d_X509`
+  byte-equality against their wire bytes (the pinned leaf in `verify_pin_cb`, and every entry of
+  `SSL_get_peer_cert_chain` in `extract_peer_info` for `Strict` and `DangerAcceptInvalidCerts`).
+  Both `verify_record_cb` (including under `DangerAcceptInvalidCerts`) and `verify_pin_cb` enforce
+  positive peer serial numbers of at most 20 DER content octets, non-empty issuer, `notBefore <=
+  notAfter`, subject/critical-SAN rules, X.509 v3, RSA `2048..=8192` bits (divisible by 8, odd `n`,
+  odd `e` in `65537..2^33`, or `3..2^33` on issuing trust anchors), EC P-256/P-384, Ed25519 (absent
+  SPKI parameters), SHA-2/Ed25519 signature algorithms and `AlgorithmIdentifier` parameters (absent
+  for Ed25519 and ECDSA, NULL or absent for PKCS#1, 64-byte Ed25519 signatures, RSA-PSS requiring
+  matching SHA-2 digest, MGF1 hash, salt length, omitted default trailerField, and canonical DER;
+  SHA-1 allowed only on issuing trust anchors), `EXFLAG_INVALID` rejection, and an explicit
+  5-extension critical-extension allowlist (`basicConstraints`, `keyUsage`, `extKeyUsage`,
+  `subjectAltName`, and `nameConstraints`; any other critical extension fails with
+  `CertError.UnknownCriticalExtension`). When `DangerAcceptInvalidCerts` bypasses a verification
+  fault, `extract_peer_info` also enforces certificate policy on every presented wire certificate
+  (including unused extras) before draining client `Finished`, discarding unsent bytes with no fatal
+  alert on unused-extra rejections.
+  Non-minimal encodings deep inside `TBSCertificate` accepted by AWS-LC `d2i_X509` do not have 1:1
+  parity with `tls.Unaudited`, malformed intermediate or extra wire entries rejected earlier by
+  AWS-LC `d2i_X509` report `depth: 0` (entries caught by the `CBS` check report their wire index),
+  and certificate policy rejections during verification emit a fatal alert without sending client
+  `Finished`.
+  RFC 8879 receive certificate compression is disabled when `SSL_OP_NO_RX_CERTIFICATE_COMPRESSION`
+  is available.
 
 ## Verification
 
