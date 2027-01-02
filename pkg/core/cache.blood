@@ -214,13 +214,193 @@ priv fn reads_canonical(reads: [Read]) -> bool {
     true
 }
 
+/// Minimum `reads.len()` that sorts packed 8-byte `(prefix40, idx24)` keys instead of swapping wide
+/// `Read` values directly; slices up to `READ_KEY_STACK` keep the key buffer on the stack.
+priv const READ_KEY_MIN: u64 = 8u64
+priv const READ_KEY_STACK: u64 = 256u64
+priv const READ_IDX_BITS: u64 = 24u64
+priv const READ_IDX_MASK: u64 = (1u64 << 24) - 1u64
+priv const READ_DUP_BIT: u64 = 1u64 << 63
+
+/// First 4 LEB128 bytes of `x` in big-endian order, zero-padded past the terminating byte. Because
+/// LEB128 is prefix-free (only the last byte has bit 7 clear), `leb_prefix4(a) < leb_prefix4(b)`
+/// implies `cmp_varint_u64(a, b) is .Less`, and `leb_prefix4` is injective on `x < (1 << 28)`.
+@inline(always)
+@overflow(wrap)
+priv fn leb_prefix4(x: u64) -> u64 {
+    let b0 = (x & 0x7fu64) | (if x >= (1u64 << 7) { 0x80u64 } else { 0u64 })
+    let b1 = ((x >> 7) & 0x7fu64) | (if x >= (1u64 << 14) { 0x80u64 } else { 0u64 })
+    let b2 = ((x >> 14) & 0x7fu64) | (if x >= (1u64 << 21) { 0x80u64 } else { 0u64 })
+    let b3 = ((x >> 21) & 0x7fu64) | (if x >= (1u64 << 28) { 0x80u64 } else { 0u64 })
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+/// First two distinct `Member` `DefId.hi` values in `reads`, ordered by `cmp_varint_u64` (equal
+/// when fewer than two exist).
+priv fn member_hi_anchors(reads: [Read]) -> (u64, u64) {
+    let have = false
+    let a0: u64 = 0u64
+    for i in 0..reads.len() {
+        if selector_subject_tag(reads[i].selector) != 0u8 { continue }
+        let hi = selector_word0(reads[i].selector)
+        if !have {
+            a0 = hi
+            have = true
+        } else if hi != a0 {
+            return if cmp_varint_u64_ne(hi, a0) is .Less { (hi, a0) } else { (a0, hi) }
+        }
+    }
+    (a0, a0)
+}
+
+/// Order-preserving 40-bit prefix of `cmp_selector_packed`: `prefix(a) < prefix(b)` strictly
+/// implies `cmp_selector_packed(a, b) is .Less`. For `Member` selectors, `a0 <= a1` (in LEB128
+/// order) split `DefId.hi` into five ordered buckets so the two most common writers (such as a
+/// workspace and a mounted library) sort directly by `leb_prefix4(lo)` instead of tying on `hi`.
+@inline(always)
+@overflow(wrap)
+priv fn selector_sort_prefix(s: Selector, a0: u64, a1: u64) -> u64 {
+    let ta = selector_tag(s).to_u64()
+    let sa = selector_subject_tag(s)
+    let head = (ta << 39) | (sa.to_u64() << 36)
+    let w0 = selector_word0(s)
+    if sa != 0u8 { return head | (leb_prefix4(w0) << 4) }
+    let (bucket, word) = if w0 == a0 {
+        (1u64, selector_word1(s))
+    } else if w0 == a1 {
+        (3u64, selector_word1(s))
+    } else if cmp_varint_u64_ne(w0, a0) is .Less {
+        (0u64, w0)
+    } else if a0 != a1 && cmp_varint_u64_ne(w0, a1) is .Less {
+        (2u64, w0)
+    } else {
+        (4u64, w0)
+    }
+    head | (bucket << 33) | (leb_prefix4(word) << 1)
+}
+
+/// Populate `keys[0..reads.len()]` with a `cmp_selector_packed`-sorted permutation of `0..n`,
+/// setting `READ_DUP_BIT` on duplicate-selector positions and failing on contradictory `seen`.
+/// Returns the duplicate count.
+@overflow(wrap)
+priv fn sort_read_keys(reads: [Read], mut keys: [u64]) -> u64 fails { ReadFault } {
+    let n = reads.len()
+    let (a0, a1) = member_hi_anchors(reads)
+    for i in 0..n {
+        keys[i] = (selector_sort_prefix(reads[i].selector, a0, a1) << READ_IDX_BITS) | i
+    }
+    std.slice.sort_unstable(mut keys)
+    let dups: u64 = 0u64
+    let lo: u64 = 0u64
+    while lo < n {
+        let pfx = keys[lo] >> READ_IDX_BITS
+        let hi = lo + 1u64
+        while hi < n && (keys[hi] >> READ_IDX_BITS) == pfx { hi += 1u64 }
+        let span = hi - lo
+        if span == 1u64 {
+            keys[lo] = keys[lo] & READ_IDX_MASK
+        } else if span == 2u64 {
+            let i0 = keys[lo] & READ_IDX_MASK
+            let i1 = keys[lo + 1u64] & READ_IDX_MASK
+            match cmp_selector_packed(reads[i0].selector, reads[i1].selector) {
+                .Less => { keys[lo] = i0; keys[lo + 1u64] = i1 }
+                .Greater => { keys[lo] = i1; keys[lo + 1u64] = i0 }
+                .Equal => {
+                    if reads[i0].seen != reads[i1].seen { fail ReadFault.Inconsistent }
+                    keys[lo] = i0
+                    keys[lo + 1u64] = i1 | READ_DUP_BIT
+                    dups += 1u64
+                }
+            }
+        } else {
+            std.slice.sort_unstable_by(
+                mut keys[lo..hi],
+                |a: u64, b: u64| -> std.Ordering {
+                    cmp_selector_packed(
+                        reads[a & READ_IDX_MASK].selector, reads[b & READ_IDX_MASK].selector,
+                    )
+                },
+            )
+            let prev = keys[lo] & READ_IDX_MASK
+            keys[lo] = prev
+            for k in (lo + 1u64)..hi {
+                let cur = keys[k] & READ_IDX_MASK
+                if selector_eq(reads[prev].selector, reads[cur].selector) {
+                    if reads[prev].seen != reads[cur].seen { fail ReadFault.Inconsistent }
+                    keys[k] = cur | READ_DUP_BIT
+                    dups += 1u64
+                } else {
+                    keys[k] = cur
+                    prev = cur
+                }
+            }
+        }
+        lo = hi
+    }
+    dups
+}
+
+/// Apply the permutation `new[i] = old[keys[i] & READ_IDX_MASK]` in place by following cycles
+/// (at most one move per misplaced `Read`), then drop positions marked `READ_DUP_BIT`.
+@overflow(wrap)
+priv fn apply_read_perm(mut s: [Read], mut keys: [u64], dups: u64) -> u64 {
+    let n = s.len()
+    for i in 0..n {
+        let src = keys[i] & READ_IDX_MASK
+        if src == i { continue }
+        let saved = s[i]
+        let dst = i
+        while src != i {
+            let next = s[src]
+            s[dst] = next
+            keys[dst] = (keys[dst] & READ_DUP_BIT) | dst
+            dst = src
+            src = keys[dst] & READ_IDX_MASK
+        }
+        s[dst] = saved
+        keys[dst] = (keys[dst] & READ_DUP_BIT) | dst
+    }
+    if dups == 0u64 { return n }
+    let write: u64 = 0u64
+    for i in 0..n {
+        if (keys[i] & READ_DUP_BIT) == 0u64 {
+            if write < i {
+                let keep = s[i]
+                s[write] = keep
+            }
+            write += 1u64
+        }
+    }
+    write
+}
+
+priv fn canonicalize_with_keys(mut reads: Vec<Read>, mut keys: [u64]) -> u64 fails { ReadFault } {
+    let n = reads.len()
+    let dups = sort_read_keys(reads.view_of(), mut keys)?
+    let s = reads.slice_mut(0, n)
+    apply_read_perm(mut s, mut keys, dups)
+}
+
 /// Sort by *encoded selector bytes*, not by numeric word order. Equal repetitions
 /// collapse; two different observations of one selector cannot inhabit one pin.
 /// An already canonical list is kept as is. Otherwise any order among equal selectors gives
 /// the same key: equal reads collapse, and two different ones stay adjacent and fail.
 pub fn cache_key(probe: Probe, move reads: Vec<Read>) -> CacheKey fails { ReadFault } {
-    if reads.len() == 0 { fail ReadFault.Inconsistent }
+    let n = reads.len()
+    if n == 0 { fail ReadFault.Inconsistent }
     if reads_canonical(reads.view_of()) { return CacheKey { probe, reads } }
+    if n >= READ_KEY_MIN && n <= READ_IDX_MASK + 1u64 {
+        let kept = if n <= READ_KEY_STACK {
+            let stack: [u64; 256] = [0u64; 256]
+            canonicalize_with_keys(mut reads, mut stack[0..n])?
+        } else {
+            let buf: Vec<u64> = Vec.filled(n, 0u64)
+            let keys = buf.slice_mut(0, n)
+            canonicalize_with_keys(mut reads, mut keys)?
+        }
+        if kept < n { reads.truncate(kept) }
+        return CacheKey { probe, reads }
+    }
     reads.sort_unstable_by(|a: Read, b: Read| -> std.Ordering { cmp_selector_packed(a.selector, b.selector) })
     let write: u64 = 1
     for i in 1..reads.len() {
