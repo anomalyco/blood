@@ -57,7 +57,6 @@ static const double kScrollMaxVelocity = 8000.0;
 @property(nonatomic) BOOL wantsKeyboard, wantsFrame, mirroring, suspended, retry, inFlight;
 @property(nonatomic) BOOL pendingResize, flushingResize, deferResizeFlush;
 @property(nonatomic) BloodIosLayoutMode layoutMode;
-@property(nonatomic) BOOL opaqueSurface;
 @property(nonatomic) BOOL hasSentEnv, pendingEnv, hasSentInsets, pendingInsets;
 @property(nonatomic) BOOL flushingMeta, hasDeferredPosts;
 @property(nonatomic) uint32_t lastEnvFlags;
@@ -535,7 +534,7 @@ uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, cons
     bool offscreen = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
     bool sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0uLL) && [NSThread isMainThread];
     // Extend a solid root behind the safe area, using the same linear sRGB as Metal.
-    if (!offscreen && s.opaqueSurface && nq && q[0].fill[3] == 1 &&
+    if (!offscreen && nq && q[0].fill[3] == 1 &&
         s.size.width > 0 && s.size.height > 0 &&
         q[0].rect[2] >= s.size.width && q[0].rect[3] >= s.size.height) {
         CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
@@ -548,8 +547,7 @@ uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, cons
     uint64_t dropped = ui_metal_dropped_frames(s.renderer);
     uint64_t us = ui_metal_render_frame(s.renderer, q, (uint32_t)nq, tri, (uint32_t)nt, icons, (uint32_t)ni,
         runs, (uint32_t)nr, bytes, nb, lines, (uint32_t)nl, images, (uint32_t)nm, clips, (uint32_t)nc,
-        0, (sync_tx ? UI_METAL_FRAME_SYNC : 0u) | (offscreen ? UI_METAL_FRAME_OFFSCREEN : 0u) |
-           ((!offscreen && s.opaqueSurface) ? UI_METAL_FRAME_ALLOW_OPAQUE : 0u));
+        0, (sync_tx ? UI_METAL_FRAME_SYNC : 0u) | (offscreen ? UI_METAL_FRAME_OFFSCREEN : 0u));
     if (sync_tx) ui_metal_trace_sync_tx(s.renderer, 8u, false, 0uLL);
     s.retry = ui_metal_dropped_frames(s.renderer) != dropped;
     return us;
@@ -851,7 +849,6 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _callbacks = defaultCallbacks();
-    _opaqueSurface = YES;
     // Only the system input session lives here. Blood paints the entire field.
     _input = [[UITextField alloc] initWithFrame:CGRectZero];
     _input.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -1848,7 +1845,6 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     BloodIosCallbacks _callbacks;
     BOOL _hasCallbacks;
     BloodIosLayoutMode _layoutMode;
-    __weak BloodSurface *_surface;
 }
 - (instancetype)initWithSnapshotURL:(NSURL *)url {
     return [self initWithSnapshotURL:url callbacks:NULL layoutMode:BloodIosLayoutModeSafeArea];
@@ -1865,7 +1861,6 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         _layoutMode = (layoutMode == BloodIosLayoutModeEdgeToEdge)
             ? BloodIosLayoutModeEdgeToEdge
             : BloodIosLayoutModeSafeArea;
-        _opaqueSurface = YES;
         if (callbacks) {
             _callbacks = *callbacks;
             _hasCallbacks = YES;
@@ -1879,9 +1874,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     surface.snapshotURL = _url;
     if (_hasCallbacks) surface.callbacks = _callbacks;
     surface.layoutMode = _layoutMode;
-    surface.opaqueSurface = _opaqueSurface;
     surface.translatesAutoresizingMaskIntoConstraints = NO;
-    _surface = surface;
     [self.view addSubview:surface];
     switch (_layoutMode) {
     case BloodIosLayoutModeEdgeToEdge:
@@ -1902,15 +1895,6 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         ]];
         break;
     }
-    }
-}
-- (void)setOpaqueSurface:(BOOL)opaqueSurface {
-    _opaqueSurface = opaqueSurface;
-    BloodSurface *surface = _surface;
-    if (!surface) return;
-    surface.opaqueSurface = opaqueSurface;
-    if (!opaqueSurface && surface.layer.opaque) {
-        surface.layer.opaque = NO;
     }
 }
 - (void)didReceiveMemoryWarning {

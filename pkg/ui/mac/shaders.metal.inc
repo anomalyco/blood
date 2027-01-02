@@ -26,16 +26,16 @@ struct QuadVOut {
     uint   iid       [[flat]];
 };
 
-// Dual-source output for quad_vibrancy_fs and custom materials: index(0) is premultiplied color,
-// index(1).a is the destination attenuation factor (out = color + dst * (1 - mask.a)).
-// QUAD_VIBRANCY sets mask.a = fill_cov * clip_cov so it punches a true anti-aliased alpha hole
-// even over opaque background quads; regular quads use 1-source premultiplied quad_fs.
+// Dual-source output for quad_fs: index(0) is premultiplied color, index(1).a is the
+// destination attenuation factor (out = color + dst * (1 - mask.a)). Regular quads set
+// mask.a = color.a (standard premul source-over); QUAD_VIBRANCY sets mask.a = fill_cov
+// so it punches a true anti-aliased alpha hole even over opaque background quads.
 struct QuadFOut {
     float4 color [[color(0), index(0)]];
     float4 mask  [[color(0), index(1)]];
 };
 
-__attribute__((unused)) static inline QuadFOut quad_over(float4 c) {
+static inline QuadFOut quad_over(float4 c) {
     return QuadFOut { c, float4(0.0f, 0.0f, 0.0f, c.a) };
 }
 
@@ -235,6 +235,44 @@ static inline float snap_edge_px(float edge, float vp, float px, float s, bool e
     return i;
 }
 
+// Intersects [x0, x1] x [y0, y1] with q's active indexed or inline clip rect expanded by cpad
+// (zero for quad_solid_vs, conservative pixel margin for quad_vs). Rejects empty or NaN bounds
+// before max/min so fast_fmax/fast_fmin cannot turn NaN q.rect into the clip rect. For inline
+// clips with extent >= 1e9 or non-finite origin, quad_vs (strict_inline == false) leaves bounds
+// unclamped to match clip_reject; quad_solid_vs passes strict_inline == true.
+static inline bool clamp_quad_to_clip(
+    uint flags,
+    float4 inline_clip,
+    device const ClipRect *clips,
+    float2 cpad,
+    bool strict_inline,
+    thread float &x0,
+    thread float &y0,
+    thread float &x1,
+    thread float &y1
+) {
+    if (!(x1 > x0 && y1 > y0)) return false;
+    bool indexed = (flags & 32u) != 0u;
+    float4 c = inline_clip;
+    if (indexed) {
+        uint cslot = flags >> 16u;
+        if (cslot >= 16384u) return false;
+        c = clips[cslot].rect;
+    }
+    if (!any(c != 0.0f)) return true;
+    if (!(c.z > 0.0f && c.w > 0.0f)) return false;
+    if (!(c.z < 1e9f && c.w < 1e9f && isfinite(c.x) && isfinite(c.y))) {
+        return !indexed && !strict_inline;
+    }
+    float cx0 = c.x - cpad.x, cy0 = c.y - cpad.y;
+    float cx1 = c.x + c.z + cpad.x, cy1 = c.y + c.w + cpad.y;
+    if (isfinite(cx0) && isfinite(cx1)) { x0 = max(x0, cx0); x1 = min(x1, cx1); }
+    else if (strict_inline) return false;
+    if (isfinite(cy0) && isfinite(cy1)) { y0 = max(y0, cy0); y1 = min(y1, cy1); }
+    else if (strict_inline) return false;
+    return x1 > x0 && y1 > y0;
+}
+
 struct QuadSolidVOut {
     float4 pos  [[position]];
     half4  fill [[flat]];
@@ -259,37 +297,8 @@ vertex QuadSolidVOut quad_solid_vs(
     float y0 = q.rect.y;
     float x1 = q.rect.x + q.rect.z;
     float y1 = q.rect.y + q.rect.w;
-    bool hidden = !(q.rect.z > 0.0f && q.rect.w > 0.0f && x1 > x0 && y1 > y0);
-    if (!hidden && (q.flags & 32u) != 0u) {
-        uint cslot = q.flags >> 16u;
-        if (cslot >= 16384u) {
-            hidden = true;
-        } else {
-            float4 c = clips[cslot].rect;
-            if (any(c != 0.0f)) {
-                if (!(c.z > 0.0f && c.w > 0.0f && c.z < 1e9f && c.w < 1e9f &&
-                      isfinite(c.x) && isfinite(c.y))) {
-                    hidden = true;
-                } else {
-                    x0 = max(x0, c.x);
-                    y0 = max(y0, c.y);
-                    x1 = min(x1, c.x + c.z);
-                    y1 = min(y1, c.y + c.w);
-                }
-            }
-        }
-    } else if (!hidden && any(q.clip != 0.0f)) {
-        float4 c = q.clip;
-        if (!(c.z > 0.0f && c.w > 0.0f)) {
-            hidden = true;
-        } else {
-            x0 = max(x0, c.x);
-            y0 = max(y0, c.y);
-            x1 = min(x1, c.x + c.z);
-            y1 = min(y1, c.y + c.w);
-        }
-    }
-    if (hidden || !(x1 > x0 && y1 > y0)) {
+    if (!(q.rect.z > 0.0f && q.rect.w > 0.0f) ||
+        !clamp_quad_to_clip(q.flags, q.clip, clips, float2(0.0f), true, x0, y0, x1, y1)) {
         out.pos = float4(-2.0f, -2.0f, 0.0f, 1.0f);
         return out;
     }
@@ -344,40 +353,9 @@ vertex QuadVOut quad_vs(
     float2 vp = max(u.viewport_pt, float2(1.0f));
     float2 px = max(target_px, float2(1.0f));
     float2 cpad = max(float2(1.5f / max(u.scale, 1.0f)), (1.5f * vp) / px) + 0.5f;
-    bool hidden = false;
-    if ((q.flags & 32u) != 0u) {
-        uint cslot = q.flags >> 16u;
-        if (cslot >= 16384u) {
-            hidden = true;
-        } else {
-            float4 c = clips[cslot].rect;
-            if (any(c != 0.0f)) {
-                if (!(c.z > 0.0f && c.w > 0.0f && c.z < 1e9f && c.w < 1e9f &&
-                      isfinite(c.x) && isfinite(c.y))) {
-                    hidden = true;
-                } else {
-                    float cx0 = c.x - cpad.x, cy0 = c.y - cpad.y;
-                    float cx1 = c.x + c.z + cpad.x, cy1 = c.y + c.w + cpad.y;
-                    if (isfinite(cx0) && isfinite(cx1)) { x0 = max(x0, cx0); x1 = min(x1, cx1); }
-                    if (isfinite(cy0) && isfinite(cy1)) { y0 = max(y0, cy0); y1 = min(y1, cy1); }
-                }
-            }
-        }
-    } else if (any(q.clip != 0.0f)) {
-        float4 c = q.clip;
-        if (!(c.z > 0.0f && c.w > 0.0f)) {
-            hidden = true;
-        } else if (c.z < 1e9f && c.w < 1e9f && isfinite(c.x) && isfinite(c.y)) {
-            float cx0 = c.x - cpad.x, cy0 = c.y - cpad.y;
-            float cx1 = c.x + c.z + cpad.x, cy1 = c.y + c.w + cpad.y;
-            if (isfinite(cx0) && isfinite(cx1)) { x0 = max(x0, cx0); x1 = min(x1, cx1); }
-            if (isfinite(cy0) && isfinite(cy1)) { y0 = max(y0, cy0); y1 = min(y1, cy1); }
-        }
-    }
-
     QuadVOut out;
     out.iid = iid;
-    if (hidden || !(x1 > x0 && y1 > y0)) {
+    if (!clamp_quad_to_clip(q.flags, q.clip, clips, cpad, false, x0, y0, x1, y1)) {
         out.pos = float4(-2.0f, -2.0f, 0.0f, 1.0f);
         out.pt = float2(0.0f);
         return out;
@@ -393,45 +371,7 @@ vertex QuadVOut quad_vs(
     return out;
 }
 
-// Dual-source vibrancy hole (QUAD_VIBRANCY, kind 1): punches alpha (or replaces with optional
-// translucent tint) via mask = fill_cov * clip_cov so NSVisualEffectView shines through even over
-// earlier opaque quads.
-fragment QuadFOut quad_vibrancy_fs(
-    QuadVOut in                    [[stage_in]],
-    device const QuadInst *quads   [[buffer(0)]],
-    constant FrameUniforms &u      [[buffer(1)]],
-    device const ClipRect *clips   [[buffer(2)]],
-    constant float2 &target_px     [[buffer(4)]]
-) {
-    device const QuadInst &q = quads[in.iid];
-    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
-    float aa = 0.5f / max(u.scale, 1.0f);
-    float clip_cov = 1.0f;
-    if ((q.flags & 32u) != 0u) {
-        uint cslot = q.flags >> 16u;
-        if (cslot >= 16384u) discard_fragment();
-        clip_cov = clip_coverage(clips[cslot], pt, aa);
-        if (clip_cov <= 0.0005f) discard_fragment();
-    } else if (clip_reject(q.clip, pt)) {
-        discard_fragment();
-    }
-    float2 center = q.rect.xy + q.rect.zw * 0.5f;
-    float2 half_sz = q.rect.zw * 0.5f;
-    float2 p = pt - center;
-    float rad = quad_corner_radius(p, q.radii);
-    float max_rad = max(max(float(q.radii.x), float(q.radii.y)), max(float(q.radii.z), float(q.radii.w)));
-    bool squircle = (q.flags & 1u) != 0u;
-    float d = sdf_rrect(p, half_sz, rad, squircle);
-    float fill_cov = (max_rad <= 0.01f)
-        ? ((pt.x >= q.rect.x && pt.x < q.rect.x + q.rect.z &&
-            pt.y >= q.rect.y && pt.y < q.rect.y + q.rect.w) ? 1.0f : 0.0f)
-        : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
-    float vc = fill_cov * clip_cov;
-    if (vc <= 0.0005f) discard_fragment();
-    return QuadFOut { float4(q.fill) * vc, float4(0.0f, 0.0f, 0.0f, vc) };
-}
-
-fragment float4 quad_fs(
+fragment QuadFOut quad_fs(
     QuadVOut in                    [[stage_in]],
     device const QuadInst *quads   [[buffer(0)]],
     constant FrameUniforms &u      [[buffer(1)]],
@@ -469,8 +409,13 @@ fragment float4 quad_fs(
             pt.y >= q.rect.y && pt.y < q.rect.y + q.rect.w) ? 1.0f : 0.0f)
         : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
 
-    // QUAD_VIBRANCY (kind 1) is dispatched through PIPE_VIBRANCY (quad_vibrancy_fs).
-    if (q.kind == 1u) discard_fragment();
+    // Vibrancy hole: punch alpha (or replace with optional translucent tint) via dual-source
+    // mask = fill_cov so NSVisualEffectView shines through even over earlier opaque quads.
+    if (q.kind == 1u) {
+        float vc = fill_cov * clip_cov;
+        if (vc <= 0.0005f) discard_fragment();
+        return QuadFOut { float4(q.fill) * vc, float4(0.0f, 0.0f, 0.0f, vc) };
+    }
 
     // Radial Gaussian glow (kind 4): rect = center/half-extents, fill = peak premul linear sRGB, shadow.x = sigma.
     if (q.kind == 4u) {
@@ -485,7 +430,7 @@ fragment float4 quad_fs(
         float4 out_col = float4(q.fill) * (fall * clip_cov);
         if (out_col.a <= 0.0005f) discard_fragment();
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
-        return out_col;
+        return quad_over(out_col);
     }
 
     // Glass (kind 2 a surface, kind 3 a pill). border: rim width, glow spread, glow strength;
@@ -554,7 +499,7 @@ fragment float4 quad_fs(
         out_col *= clip_cov;
         if (out_col.a <= 0.0005f) discard_fragment();
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
-        return out_col;
+        return quad_over(out_col);
     }
 
     // Rounded 2-stop linear gradient (kind 5): fill -> second_ink, shadow.x > 0.5 vertical,
@@ -577,7 +522,7 @@ fragment float4 quad_fs(
         out_col *= clip_cov;
         if (out_col.a <= 0.0005f) discard_fragment();
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
-        return out_col;
+        return quad_over(out_col);
     }
 
     // 1. Wallace analytical Gaussian box shadow (exterior only; box covers its own shadow).
@@ -611,7 +556,7 @@ fragment float4 quad_fs(
     if (has_shadow) {
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
     }
-    return out_col;
+    return quad_over(out_col);
 }
 
 static inline float cross2(float2 a, float2 b) { return a.x * b.y - a.y * b.x; }

@@ -320,7 +320,6 @@ extern uint64_t ui_metal_test_instance_grows(UiMetal *);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern bool ui_metal_test_last_root_clear_hoisted(UiMetal *);
 extern uint32_t ui_metal_test_last_solid_draws(UiMetal *);
-extern uint32_t ui_metal_test_last_vibrancy_draws(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
 extern uint64_t ui_metal_test_frame_builds(UiMetal *);
 extern uint64_t ui_metal_test_label_builds(UiMetal *);
@@ -369,7 +368,7 @@ static void signal_reload(void *ctx) {
 // Verifies PIPE_SOLID + QUAD_ROOT_CLEAR hoist + quad_vs clip clamp match untiered quad_fs
 // with 0 differing pixels at 1x, 1.5x, 2x, and 3x (including odd viewports, fractional edges,
 // hairlines, sub-pixel rects, large finite coords, inline and indexed clips, and mid-resize
-// target_px mismatch), plus PIPE_VIBRANCY alpha-hole punch, frost, and CAMetalLayer.opaque.
+// target_px mismatch), plus dual-source vibrancy alpha-hole punch, lazy PIPE_SOLID, and frost parity.
 static QuadInst sharp_quad(float x, float y, float w, float h, float r, float g, float b) {
     QuadInst q = quad(x, y, w, h, r, g, b);
     q.radii = (blood_f16x4){ 0, 0, 0, 0 };
@@ -475,22 +474,40 @@ static bool verify_quad_tiers(void) {
         ui_metal_destroy(m);
     }
 
-    // Mid-resize drift (root smaller than viewport), sidebar, and vibrancy guards.
+    // Lazy PIPE_SOLID, mid-resize drift, target growth, sidebar, vibrancy, frost parity, and NaN.
     {
         UiMetal *m = ui_metal_create(NULL, 64u, 64u, 1.0f, true);
         if (!m) return false;
         QuadInst qs[2];
+        // Root-clear-only frame hoists without eagerly compiling PIPE_SOLID (only PIPE_QUAD = 1).
+        qs[0] = sharp_quad(0.0f, 0.0f, 64.0f, 64.0f, 0.1f, 0.2f, 0.3f);
+        qs[0].flags = UI_QUAD_ROOT_CLEAR;
+        bool lazy_ok = ui_metal_render_frame(m, qs, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0 &&
+            ui_metal_test_last_root_clear_hoisted(m) &&
+            ui_metal_test_last_solid_draws(m) == 0u &&
+            ui_metal_test_pipeline_count(m) == 1u;
+
+        // Root smaller than viewport does not hoist and compiles PIPE_SOLID on demand.
         qs[0] = sharp_quad(0.0f, 0.0f, 60.0f, 64.0f, 0.1f, 0.2f, 0.3f);
         qs[0].flags = UI_QUAD_ROOT_CLEAR;
         bool drift_ok = ui_metal_render_frame(m, qs, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
             NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0 &&
             !ui_metal_test_last_root_clear_hoisted(m) &&
-            ui_metal_test_last_solid_draws(m) == 1u;
+            ui_metal_test_last_solid_draws(m) == 1u &&
+            ui_metal_test_pipeline_count(m) == 2u;
 
-        // Full root + vibrancy hole: must NOT hoist clear, must route hole through PIPE_VIBRANCY
-        // and punch alpha == 0 over the opaque root while leaving surrounding alpha == 255.
+        // Target larger than ceil(viewport * scale) skips root-clear hoist during mid-resize.
         qs[0] = sharp_quad(0.0f, 0.0f, 64.0f, 64.0f, 0.2f, 0.3f, 0.4f);
         qs[0].flags = UI_QUAD_ROOT_CLEAR;
+        ui_metal_test_set_offscreen_size(m, 72u, 64u);
+        bool grow_ok = ui_metal_render_frame(m, qs, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0 &&
+            !ui_metal_test_last_root_clear_hoisted(m);
+        ui_metal_test_set_offscreen_size(m, 64u, 64u);
+
+        // Full root + vibrancy hole: must NOT hoist clear; dual-source quad_fs punches alpha == 0
+        // over the opaque root while leaving surrounding alpha == 255.
         qs[1] = sharp_quad(16.0f, 16.0f, 32.0f, 32.0f, 0.0f, 0.0f, 0.0f);
         qs[1].kind = 1u;
         qs[1].fill = (blood_f16x4){ 0.0f, 0.0f, 0.0f, 0.0f };
@@ -498,7 +515,6 @@ static bool verify_quad_tiers(void) {
         bool vib_ok = ui_metal_render_frame(m, qs, 2u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
             NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0 &&
             !ui_metal_test_last_root_clear_hoisted(m) &&
-            ui_metal_test_last_vibrancy_draws(m) == 1u &&
             ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px) &&
             px[32][32][3] == 0u && px[4][4][3] == 255u;
 
@@ -507,53 +523,51 @@ static bool verify_quad_tiers(void) {
             NULL, 0, NULL, 0, NULL, 0, 16.0f, UI_METAL_FRAME_OFFSCREEN) > 0 &&
             !ui_metal_test_last_root_clear_hoisted(m);
 
-        // Frosted overlay quad over hoisted root clear still renders cleanly.
+        // Frosted overlay quad over hoisted root clear matches untiered with 0 differing pixels.
         qs[1] = sharp_quad(8.0f, 8.0f, 48.0f, 48.0f, 0.1f, 0.1f, 0.1f);
         qs[1].fill = (blood_f16x4){ 0.05f, 0.05f, 0.05f, 0.25f };
         qs[1].border = (blood_f16x4){ 0.0f, 0.0f, 0.0f, 0.8f };
         qs[1].flags = UI_FLAG_OVERLAY | 16u;
-        bool frost_ok = ui_metal_render_frame(m, qs, 2u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+        uint8_t f_base[64][64][4] = {0};
+        uint8_t f_fast[64][64][4] = {0};
+        qs[0].flags = 0u;
+        bool frost_base = ui_metal_render_frame(m, qs, 2u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
             NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0 &&
-            ui_metal_test_last_root_clear_hoisted(m);
-
-        printf("quad_tier_guards: drift=%d vibrancy=%d sidebar=%d frost=%d\n",
-               drift_ok ? 1 : 0, vib_ok ? 1 : 0, side_ok ? 1 : 0, frost_ok ? 1 : 0);
-        ok = ok && drift_ok && vib_ok && side_ok && frost_ok;
-        ui_metal_destroy(m);
-    }
-
-    // CAMetalLayer.opaque toggles YES only when UI_METAL_FRAME_ALLOW_OPAQUE and frame is opaque,
-    // and cleanly toggles back to NO when vibrancy, sidebar, frost, or opt-out occurs.
-    {
-        CAMetalLayer *layer = [CAMetalLayer layer];
-        UiMetal *m = ui_metal_create((__bridge void *)layer, 64u, 64u, 1.0f, false);
-        if (!m) return false;
-        bool init_no = !layer.opaque;
-        QuadInst qs[2];
-        qs[0] = sharp_quad(0.0f, 0.0f, 64.0f, 64.0f, 0.1f, 0.1f, 0.1f);
+            !ui_metal_test_last_root_clear_hoisted(m) &&
+            ui_metal_read_pixels(m, &f_base[0][0][0], sizeof(f_base)) == sizeof(f_base);
         qs[0].flags = UI_QUAD_ROOT_CLEAR;
-        qs[1] = sharp_quad(8.0f, 8.0f, 16.0f, 16.0f, 0.0f, 0.0f, 0.0f);
-        qs[1].kind = 1u;
-        qs[1].fill = (blood_f16x4){ 0.0f, 0.0f, 0.0f, 0.0f };
-        (void)ui_metal_render_frame(m, qs, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
-            NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_ALLOW_OPAQUE);
-        bool on_yes = layer.opaque == YES;
-        (void)ui_metal_render_frame(m, qs, 2u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
-            NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_ALLOW_OPAQUE);
-        bool vib_no = layer.opaque == NO;
-        (void)ui_metal_render_frame(m, qs, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
-            NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_ALLOW_OPAQUE);
-        bool back_yes = layer.opaque == YES;
-        (void)ui_metal_render_frame(m, qs, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
-            NULL, 0, NULL, 0, NULL, 0, 12.0f, UI_METAL_FRAME_ALLOW_OPAQUE);
-        bool side_no = layer.opaque == NO;
-        (void)ui_metal_render_frame(m, qs, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
-            NULL, 0, NULL, 0, NULL, 0, 0.0f, 0u);
-        bool optout_no = layer.opaque == NO;
-        printf("quad_tier_opaque: init_no=%d on_yes=%d vib_no=%d back_yes=%d side_no=%d optout_no=%d\n",
-               init_no ? 1 : 0, on_yes ? 1 : 0, vib_no ? 1 : 0,
-               back_yes ? 1 : 0, side_no ? 1 : 0, optout_no ? 1 : 0);
-        ok = ok && init_no && on_yes && vib_no && back_yes && side_no && optout_no;
+        bool frost_ok = frost_base &&
+            ui_metal_render_frame(m, qs, 2u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0 &&
+            ui_metal_test_last_root_clear_hoisted(m) &&
+            ui_metal_read_pixels(m, &f_fast[0][0][0], sizeof(f_fast)) == sizeof(f_fast) &&
+            memcmp(f_base, f_fast, sizeof(f_base)) == 0;
+
+        // Malformed raw QUAD_SOLID with alpha < 1 falls back to PIPE_QUAD; NaN rect is dropped.
+        qs[1] = sharp_quad(0.0f, 0.0f, 16.0f, 16.0f, 1.0f, 0.0f, 0.0f);
+        qs[1].fill = (blood_f16x4){ 0.5f, 0.0f, 0.0f, 0.5f };
+        qs[1].flags = UI_QUAD_SOLID;
+        bool raw_alpha_ok = ui_metal_render_frame(m, qs, 2u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+            NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0 &&
+            ui_metal_test_last_solid_draws(m) == 0u;
+
+        qs[1] = sharp_quad(NAN, 0.0f, 32.0f, 32.0f, 1.0f, 0.0f, 0.0f);
+        qs[1].clip = (blood_f32x4){ 8.0f, 8.0f, 32.0f, 32.0f };
+        qs[1].flags = UI_QUAD_SOLID;
+        uint8_t n_base[64][64][4] = {0};
+        uint8_t n_nan[64][64][4] = {0};
+        bool nan_ok = ui_metal_render_frame(m, qs, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0 &&
+            ui_metal_read_pixels(m, &n_base[0][0][0], sizeof(n_base)) == sizeof(n_base) &&
+            ui_metal_render_frame(m, qs, 2u, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                NULL, 0, NULL, 0, NULL, 0, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0 &&
+            ui_metal_read_pixels(m, &n_nan[0][0][0], sizeof(n_nan)) == sizeof(n_nan) &&
+            memcmp(n_base, n_nan, sizeof(n_base)) == 0;
+
+        printf("quad_tier_guards: lazy=%d drift=%d grow=%d vibrancy=%d sidebar=%d frost=%d raw_alpha=%d nan=%d\n",
+               lazy_ok ? 1 : 0, drift_ok ? 1 : 0, grow_ok ? 1 : 0, vib_ok ? 1 : 0,
+               side_ok ? 1 : 0, frost_ok ? 1 : 0, raw_alpha_ok ? 1 : 0, nan_ok ? 1 : 0);
+        ok = ok && lazy_ok && drift_ok && grow_ok && vib_ok && side_ok && frost_ok && raw_alpha_ok && nan_ok;
         ui_metal_destroy(m);
     }
     return ok;
@@ -602,11 +616,11 @@ static bool verify_shader_startup(void) {
     // Replaying the last submission with the source-compiled shader must match
     // the embedded library. Then an actual edit must change the replay.
     ok = ok && ui_metal_reload_shaders_from_source(m, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, sizeof(diag)) &&
-        ui_metal_test_pipeline_count(m) == 11 &&
+        ui_metal_test_pipeline_count(m) == 10 &&
         ui_metal_read_pixels(m, &after[0][0][0], sizeof(after)) == sizeof(after) &&
         memcmp(before, after, sizeof(before)) == 0;
     NSString *green = [NSString stringWithFormat:@"#define quad_fs old_quad_fs\n%s\n#undef quad_fs\n"
-        "fragment float4 quad_fs(QuadVOut in [[stage_in]]) { return float4(0, 1, 0, 1); }\n",
+        "fragment QuadFOut quad_fs(QuadVOut in [[stage_in]]) { return quad_over(float4(0, 1, 0, 1)); }\n",
         ui_shaders_msl];
     __attribute__((objc_precise_lifetime)) dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     ui_metal_set_shader_ready_cb(m, signal_reload, (__bridge void *)ready);

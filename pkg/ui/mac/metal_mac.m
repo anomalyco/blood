@@ -323,12 +323,11 @@ typedef struct {
     bool            has_mono_glyphs;
     bool            has_color_glyphs;
     bool            has_solid_quads;
+    bool            q0_is_root_clear;
     bool            has_vibrancy_quads;
     bool            has_sidebar;
     bool            has_card_marker;
     bool            has_material_quad;
-    bool            allow_root_clear;
-    uint32_t        fb_cn;
     uint32_t        frost_n;
     FrostUniforms   frost[MAX_FROSTED];
     uint32_t        frost_quad[MAX_FROSTED];
@@ -336,7 +335,7 @@ typedef struct {
 } UiLastFrame;
 
 typedef enum {
-    PIPE_QUAD, PIPE_SOLID, PIPE_VIBRANCY, PIPE_TRI, PIPE_GLYPH, PIPE_GLYPH_COLOR, PIPE_ICON, PIPE_STROKE, PIPE_IMAGE, PIPE_BLUR, PIPE_FROST, PIPE_COUNT
+    PIPE_QUAD, PIPE_SOLID, PIPE_TRI, PIPE_GLYPH, PIPE_GLYPH_COLOR, PIPE_ICON, PIPE_STROKE, PIPE_IMAGE, PIPE_BLUR, PIPE_FROST, PIPE_COUNT
 } UiPipeline;
 
 // One retained snapshot per encode: a frame never mixes a reloaded shader with an old one.
@@ -541,7 +540,6 @@ struct UiMetal {
     uint64_t                   test_now_ns;
     bool                       test_last_root_clear_hoisted;
     uint32_t                   test_last_solid_draws;
-    uint32_t                   test_last_vibrancy_draws;
 #endif
     id<MTLTexture>             icon_atlas_tex;
     id<MTLTexture>             icon_atlas_prev; // Pending staged growth copy source until commit.
@@ -2440,7 +2438,6 @@ uint64_t ui_metal_test_instance_grows(UiMetal *m) { return m->instance_grows; }
 bool ui_metal_test_used_metallib(UiMetal *m) { return m->used_metallib; }
 bool ui_metal_test_last_root_clear_hoisted(UiMetal *m) { return m ? m->test_last_root_clear_hoisted : false; }
 uint32_t ui_metal_test_last_solid_draws(UiMetal *m) { return m ? m->test_last_solid_draws : 0u; }
-uint32_t ui_metal_test_last_vibrancy_draws(UiMetal *m) { return m ? m->test_last_vibrancy_draws : 0u; }
 uint32_t ui_metal_test_pipeline_count(UiMetal *m) {
     uint32_t count = 0;
     pthread_mutex_lock(&m->pso_mu);
@@ -5746,7 +5743,6 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
     static NSString *const names[PIPE_COUNT][2] = {
         [PIPE_QUAD]        = { @"quad_vs", @"quad_fs" },
         [PIPE_SOLID]       = { @"quad_solid_vs", @"quad_solid_fs" },
-        [PIPE_VIBRANCY]    = { @"quad_vs", @"quad_vibrancy_fs" },
         [PIPE_TRI]         = { @"tri_vs", @"tri_fs" },
         [PIPE_GLYPH]       = { @"glyph_vs", @"glyph_fs" },
         [PIPE_GLYPH_COLOR] = { @"glyph_vs", @"color_glyph_fs" },
@@ -5769,7 +5765,7 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
     if (pass != PIPE_BLUR && pass != PIPE_SOLID) {
         // Premultiplied source-over except for the dual-source mask of vibrancy
         // quads (punch a hole) and the alpha of a frosted composite.
-        MTLBlendFactor dst = pass == PIPE_VIBRANCY ? MTLBlendFactorOneMinusSource1Alpha : MTLBlendFactorOneMinusSourceAlpha;
+        MTLBlendFactor dst = pass == PIPE_QUAD ? MTLBlendFactorOneMinusSource1Alpha : MTLBlendFactorOneMinusSourceAlpha;
         color.blendingEnabled = YES;
         color.sourceRGBBlendFactor = MTLBlendFactorOne;
         color.sourceAlphaBlendFactor = pass == PIPE_FROST ? MTLBlendFactorSource1Alpha : MTLBlendFactorOne;
@@ -5839,10 +5835,9 @@ static bool build_ui_pipelines(id<MTLDevice> dev, const char *src, size_t len,
     return true;
 }
 
-static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMetalPipelines *out) {
+static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, bool need_solid, UiMetalPipelines *out) {
     const bool needed[PIPE_COUNT] = {
-        [PIPE_SOLID] = f->has_solid_quads,
-        [PIPE_VIBRANCY] = f->has_vibrancy_quads,
+        [PIPE_SOLID] = need_solid,
         [PIPE_TRI] = f->base_t_count || f->ov_t_count,
         [PIPE_GLYPH] = f->has_mono_glyphs,
         [PIPE_GLYPH_COLOR] = f->has_color_glyphs,
@@ -6049,9 +6044,10 @@ static inline id<MTLRenderPipelineState> quad_pso_for(
         uint32_t slot = quad_material_slot(q->kind);
         if (slot > 0u && mats->state[slot - 1u]) return mats->state[slot - 1u];
     }
-    if (q->kind == 1u && psos->state[PIPE_VIBRANCY]) return psos->state[PIPE_VIBRANCY];
-    if (q->kind == 0u && ui_quad_is_solid_or_clear(q->flags) && psos->state[PIPE_SOLID]) {
-        return psos->state[PIPE_SOLID];
+    if (q->kind == 0u && ui_quad_is_solid_or_clear(q->flags) &&
+        (q->flags & QUAD_FROST) == 0u && psos->state[PIPE_SOLID]) {
+        float fa = (float)q->fill[3];
+        if (isfinite(fa) && fa >= 1.0f) return psos->state[PIPE_SOLID];
     }
     return psos->state[PIPE_QUAD];
 }
@@ -6096,10 +6092,7 @@ static void draw_quads_range(
             bound = pso;
         }
 #ifdef UI_METAL_TEST
-        if (m) {
-            if (pso == psos->state[PIPE_SOLID]) m->test_last_solid_draws++;
-            else if (pso == psos->state[PIPE_VIBRANCY]) m->test_last_vibrancy_draws++;
-        }
+        if (m && pso == psos->state[PIPE_SOLID]) m->test_last_solid_draws++;
 #endif
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:run_end - run_start baseInstance:run_start];
         run_start = run_end;
@@ -6578,60 +6571,41 @@ static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture
     [enc setFragmentBytes:px length:sizeof(px) atIndex:4];
 }
 
-// Encoded non-stretch card marker QuadInst.kind (matches ui.ROT_CARD_KIND in gpu/encode.blood).
-#define UI_QUAD_ROT_CARD_KIND 0x524f5400u
+// Encoded card marker QuadInst.kind values (match pkg/ui/gpu/encode.blood).
+#define UI_QUAD_ROT_CARD_KIND     0x524f5400u
+#define UI_QUAD_STRETCH_CARD_KIND 0x53545200u
 
-// Verifies q is a base-layer band-0 QUAD_ROOT_CLEAR whose opaque sharp rect and active clip
-// fully cover [0, vp_w] x [0, vp_h], guarding against mid-resize drift or invalid raw input.
-static bool quad_covers_root_clear(const QuadInst *q, const ClipRect *clips, uint32_t fb_cn,
-                                   float vp_w, float vp_h, MTLClearColor *out_color) {
-    if (!q || !(vp_w > 0.0f && vp_h > 0.0f) || !isfinite(vp_w) || !isfinite(vp_h)) return false;
+// Checks a QUAD_ROOT_CLEAR quad for finite opaque fill and [0, need_w] x [0, need_h] coverage
+// after its inline clip, guarding against mid-resize drift. Shape eligibility (sharp, borderless,
+// shadowless) is stamped once by encode_gpu.
+static bool quad_covers_root_clear(const QuadInst *q, float need_w, float need_h,
+                                   MTLClearColor *out_color) {
+    if (!q || !(need_w > 0.0f && need_h > 0.0f) || !isfinite(need_w) || !isfinite(need_h)) {
+        return false;
+    }
     if (q->kind != 0u || !ui_quad_is_root_clear(q->flags)) return false;
-    if ((q->flags & (UI_FLAG_OVERLAY | UI_FLAG_DRAW_BAND_MASK | QUAD_FROST | 1u | 64u)) != 0u) {
+    if ((q->flags & (UI_FLAG_OVERLAY | UI_FLAG_DRAW_BAND_MASK | UI_FLAG_CLIP_INDEX | QUAD_FROST)) != 0u) {
         return false;
     }
     float fr = (float)q->fill[0], fg = (float)q->fill[1];
     float fb = (float)q->fill[2], fa = (float)q->fill[3];
-    if (!isfinite(fr) || !isfinite(fg) || !isfinite(fb) || fa != 1.0f) return false;
-    if (!((float)q->radii[0] <= 0.0f && (float)q->radii[1] <= 0.0f &&
-          (float)q->radii[2] <= 0.0f && (float)q->radii[3] <= 0.0f)) return false;
-    if (!((float)q->border[0] <= 0.0f && (float)q->shadow[2] <= 0.0f &&
-          (float)q->shadow[3] <= 0.0f)) return false;
-    float x0 = q->rect[0], y0 = q->rect[1], rw = q->rect[2], rh = q->rect[3];
-    if (!isfinite(x0) || !isfinite(y0) || !(rw > 0.0f && rh > 0.0f)) return false;
-    float x1 = x0 + rw, y1 = y0 + rh;
-    if (!isfinite(x1) || !isfinite(y1)) return false;
-    if ((q->flags & UI_FLAG_CLIP_INDEX) != 0u) {
-        uint32_t slot = q->flags >> 16u;
-        if (!clips || slot >= fb_cn || slot >= MAX_CLIPS) return false;
-        const ClipRect *cr = &clips[slot];
-        if (cr->rect[0] != 0.0f || cr->rect[1] != 0.0f ||
-            cr->rect[2] != 0.0f || cr->rect[3] != 0.0f) {
-            if (!(cr->rect[2] > 0.0f && cr->rect[3] > 0.0f &&
-                  cr->rect[2] < 1e9f && cr->rect[3] < 1e9f) ||
-                !isfinite(cr->rect[0]) || !isfinite(cr->rect[1])) return false;
-            if (!(cr->radii[0] <= 0.0f && cr->radii[1] <= 0.0f &&
-                  cr->radii[2] <= 0.0f && cr->radii[3] <= 0.0f)) return false;
-            float cx1 = cr->rect[0] + cr->rect[2], cy1 = cr->rect[1] + cr->rect[3];
-            if (!isfinite(cx1) || !isfinite(cy1)) return false;
-            if (cr->rect[0] > x0) x0 = cr->rect[0];
-            if (cr->rect[1] > y0) y0 = cr->rect[1];
-            if (cx1 < x1) x1 = cx1;
-            if (cy1 < y1) y1 = cy1;
-        }
-    } else if (q->clip[0] != 0.0f || q->clip[1] != 0.0f ||
-               q->clip[2] != 0.0f || q->clip[3] != 0.0f) {
+    if (!isfinite(fr) || !isfinite(fg) || !isfinite(fb) || !isfinite(fa) || fa < 1.0f) {
+        return false;
+    }
+    float x0 = q->rect[0], y0 = q->rect[1], x1 = x0 + q->rect[2], y1 = y0 + q->rect[3];
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) return false;
+    if (q->clip[0] != 0.0f || q->clip[1] != 0.0f || q->clip[2] != 0.0f || q->clip[3] != 0.0f) {
         if (!(q->clip[2] > 0.0f && q->clip[3] > 0.0f &&
               q->clip[2] < 1e9f && q->clip[3] < 1e9f) ||
             !isfinite(q->clip[0]) || !isfinite(q->clip[1])) return false;
         float cx1 = q->clip[0] + q->clip[2], cy1 = q->clip[1] + q->clip[3];
         if (!isfinite(cx1) || !isfinite(cy1)) return false;
-        if (q->clip[0] > x0) x0 = q->clip[0];
-        if (q->clip[1] > y0) y0 = q->clip[1];
-        if (cx1 < x1) x1 = cx1;
-        if (cy1 < y1) y1 = cy1;
+        x0 = fmaxf(x0, q->clip[0]);
+        y0 = fmaxf(y0, q->clip[1]);
+        x1 = fminf(x1, cx1);
+        y1 = fminf(y1, cy1);
     }
-    if (!(x0 <= 0.0f && y0 <= 0.0f && x1 >= vp_w && y1 >= vp_h)) return false;
+    if (!(x0 <= 0.0f && y0 <= 0.0f && x1 >= need_w && y1 >= need_h)) return false;
     if (out_color) *out_color = MTLClearColorMake((double)fr, (double)fg, (double)fb, 1.0);
     return true;
 }
@@ -6654,7 +6628,32 @@ static bool encode_frame_passes(
     bool split_overlay = overlay_tex != nil;
     // Skip cross-view blur when the overlay renders into its own transparent layer above sibling NSViews.
     bool frost = !split_overlay && !skip_overlay && f->frost_n && !target_tex.framebufferOnly;
-    if (!frame_pipelines(m, f, frost, &psos)) return false;
+    // Decide root-clear hoisting before frame_pipelines so a root-clear-only frame does not
+    // compile PIPE_SOLID. Layer opacity stays NO, so hoisting only replaces qdst[0] with an
+    // identical MTLLoadActionClear across the full target_tex.
+    MTLClearColor clear_col = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    uint32_t base_q_start = 0u;
+    uint32_t base_q_count = f->base_q_end;
+    bool hoisted = false;
+    if (f->q0_is_root_clear && !f->has_vibrancy_quads && !f->has_sidebar &&
+        !f->has_card_marker && !post_pass_on && f->base_q_end > 0u &&
+        target_tex.width > 0u && target_tex.height > 0u) {
+        const QuadInst *qdst = m->slots[ri].quads.items;
+        float s = fmaxf(u.scale, 1e-4f);
+        float need_w = fmaxf(fmaxf(u.viewport_pt[0], 1.0f), (float)m->width_pt);
+        float need_h = fmaxf(fmaxf(u.viewport_pt[1], 1.0f), (float)m->height_pt);
+        // Allow fractional-scale rounding (e.g. 137 * 1.5 = 205.5 -> 206 px), while rejecting
+        // a larger mid-resize target_tex whose extra pixels are not covered by qdst[0].
+        if ((float)target_tex.width > ceilf(need_w * s)) need_w = (float)target_tex.width / s;
+        if ((float)target_tex.height > ceilf(need_h * s)) need_h = (float)target_tex.height / s;
+        if (qdst && quad_covers_root_clear(&qdst[0], need_w, need_h, &clear_col)) {
+            base_q_start = 1u;
+            base_q_count = f->base_q_end - 1u;
+            hoisted = true;
+        }
+    }
+    bool need_solid = f->has_solid_quads || (!hoisted && f->q0_is_root_clear);
+    if (!frame_pipelines(m, f, frost, need_solid, &psos)) return false;
     if (m->pso_mu_init) {
         pthread_mutex_lock(&m->pso_mu);
         mats = m->materials;
@@ -6665,33 +6664,13 @@ static bool encode_frame_passes(
     rpd.colorAttachments[0].texture = target_tex;
     rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-    MTLClearColor clear_col = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-    uint32_t base_q_start = 0u;
-    uint32_t base_q_count = f->base_q_end;
-    bool hoisted = false;
-    if (f->allow_root_clear && !f->has_vibrancy_quads && !f->has_sidebar &&
-        !f->has_card_marker && !post_pass_on && f->base_q_end > 0u &&
-        target_tex.width > 0u && target_tex.height > 0u) {
-        const QuadInst *qdst = m->slots[ri].quads.items;
-        const ClipRect *cdst = m->slots[ri].clips.items;
-        float need_w = fmaxf(u.viewport_pt[0], (float)m->width_pt);
-        float need_h = fmaxf(u.viewport_pt[1], (float)m->height_pt);
-        if (qdst && quad_covers_root_clear(&qdst[0], cdst, f->fb_cn, need_w, need_h, &clear_col)) {
-            base_q_start = 1u;
-            base_q_count = f->base_q_end - 1u;
-            hoisted = true;
-        }
-    }
     // Clear to alpha=0 unless a verified full-viewport opaque root quad is hoisted.
     rpd.colorAttachments[0].clearColor = clear_col;
 #ifdef UI_METAL_TEST
     m->test_last_root_clear_hoisted = hoisted;
     m->test_last_solid_draws = 0u;
-    m->test_last_vibrancy_draws = 0u;
-#else
-    (void)hoisted;
 #endif
-    bool multi_quad_pso = f->has_solid_quads || f->has_vibrancy_quads || f->has_material_quad;
+    bool multi_quad_pso = need_solid || f->has_material_quad;
 
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
     if (!enc) return false;
@@ -7117,7 +7096,6 @@ uint64_t ui_metal_render_frame(
     bool sync_transaction = (flags & UI_METAL_FRAME_SYNC) != 0u;
     bool offscreen_only = (flags & UI_METAL_FRAME_OFFSCREEN) != 0u;
     bool no_glyph_budget = (flags & UI_METAL_FRAME_NO_GLYPH_BUDGET) != 0u;
-    bool allow_opaque = (flags & UI_METAL_FRAME_ALLOW_OPAQUE) != 0u;
     if (!m) return 0;
     // Without a queue and its permits every frame would wait forever for a signal nothing sends.
     if (!m->queue || !m->inflight) return 0;
@@ -7272,16 +7250,22 @@ uint64_t ui_metal_render_frame(
         qn = ov_q_start + ov_q_count;
         bool has_sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
         bool has_solid_quads = false;
+        bool q0_is_root_clear = false;
         bool has_vibrancy_quads = false;
         bool has_card_marker = false;
         bool has_material_quad = false;
         for (uint32_t i = 0u; i < qn; i++) {
             uint32_t qk = qdst[i].kind;
             if (qk == 0u) {
-                if (ui_quad_is_solid_or_clear(qdst[i].flags)) has_solid_quads = true;
+                uint32_t qf = qdst[i].flags;
+                if (ui_quad_is_solid(qf) || (i > 0u && ui_quad_is_root_clear(qf))) {
+                    has_solid_quads = true;
+                } else if (i == 0u && ui_quad_is_root_clear(qf)) {
+                    q0_is_root_clear = true;
+                }
             } else if (qk == 1u) {
                 has_vibrancy_quads = true;
-            } else if (qk == UI_QUAD_ROT_CARD_KIND) {
+            } else if (qk == UI_QUAD_ROT_CARD_KIND || qk == UI_QUAD_STRETCH_CARD_KIND) {
                 has_card_marker = true;
             } else if (quad_material_slot(qk) > 0u) {
                 has_material_quad = true;
@@ -7609,15 +7593,6 @@ uint64_t ui_metal_render_frame(
             }
             target_tex = m->offscreen_tex;
         } else {
-            if ([NSThread isMainThread]) {
-                bool root_ok = allow_opaque && !has_vibrancy_quads && !has_sidebar &&
-                    !has_card_marker && !has_material_quad && !post_pass_on &&
-                    !m->overlay_layer && frost_n == 0u && base_q_end > 0u && qdst &&
-                    quad_covers_root_clear(&qdst[0], cdst, fb_cn,
-                                           (float)m->width_pt, (float)m->height_pt, NULL);
-                BOOL want_opaque = root_ok ? YES : NO;
-                if (m->layer.opaque != want_opaque) m->layer.opaque = want_opaque;
-            }
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
             drawable = [m->layer nextDrawable];
             if (!drawable) {
@@ -7764,12 +7739,11 @@ uint64_t ui_metal_render_frame(
             .has_mono_glyphs = has_mono_glyphs,
             .has_color_glyphs = has_color_glyphs,
             .has_solid_quads = has_solid_quads,
+            .q0_is_root_clear = q0_is_root_clear,
             .has_vibrancy_quads = has_vibrancy_quads,
             .has_sidebar = has_sidebar,
             .has_card_marker = has_card_marker,
             .has_material_quad = has_material_quad,
-            .allow_root_clear = use_offscreen || allow_opaque,
-            .fb_cn = fb_cn,
             .frost_n = frost_n,
             .uniforms = u,
         };
