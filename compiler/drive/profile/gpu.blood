@@ -1,0 +1,1606 @@
+/// GPU runtime and static profiling: trace parsers, deterministic summaries, exporters, external
+/// profiler adapters, and zero-device PTX/SASS inspection. Parsing and rendering are pure; host
+/// effects are confined to process runners and disassembly.
+namespace blood.drive
+
+@derive(Eq, Copy, Show)
+pub enum GpuProfBackend { Auto, Events, Nsys, Ncu }
+
+pub fn parse_gpu_prof_backend(s: str) -> Option<GpuProfBackend> {
+    match s.trim() {
+        "auto" => .Some(.Auto)
+        "events" => .Some(.Events)
+        "nsys" => .Some(.Nsys)
+        "ncu" => .Some(.Ncu)
+        _ => .None
+    }
+}
+
+@derive(std.Eq, Copy, std.Show, std.Json)
+pub enum GpuTraceKind { Kernel, Memcpy, Graph }
+
+pub struct GpuTraceEvent {
+    pub kind: GpuTraceKind
+    pub name: str
+    pub device: u32 = 0u32
+    pub stream: u64 = 0u64
+    pub start_ns: u64 = 0u64
+    pub duration_ns: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub nodes: u64 = 0u64
+    pub grid: [u32; 3] = [0u32, 0u32, 0u32]
+    pub block: [u32; 3] = [0u32, 0u32, 0u32]
+    pub smem_bytes: u64 = 0u64
+    pub regs: u32 = 0u32
+}
+
+priv enum GpuProfError {
+    Spawn { tool: str }
+    Failed { message: str }
+    Io { message: str }
+    Invalid { message: str }
+}
+
+priv fn GpuProfError.message(e: GpuProfError) -> str {
+    match e {
+        .Spawn { tool } => "cannot spawn GPU tool '$tool'"
+        .Failed { message } | .Io { message } | .Invalid { message } => message.clone()
+    }
+}
+
+priv struct GpuDisasm {
+    text: str
+    tool: str
+    has_source: bool
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GpuTraceMeta {
+    pub backend: str = ""
+    pub device: str = ""
+    pub arch: str = ""
+    pub uuid: str = ""
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GpuKernelSummary {
+    pub name: str
+    pub kind: GpuTraceKind = .Kernel
+    pub count: u64 = 0u64
+    pub total_ns: u64 = 0u64
+    pub pct: f64 = 0.0
+    pub min_ns: u64 = 0u64
+    pub p50_ns: u64 = 0u64
+    pub p95_ns: u64 = 0u64
+    pub max_ns: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub bw_gbs: f64 = 0.0
+    pub grid: str = ""
+    pub block: str = ""
+    pub smem_bytes: u64 = 0u64
+    pub regs: u32 = 0u32
+    pub device: u32 = 0u32
+    pub stream: u64 = 0u64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct NcuKernelRow {
+    pub id: u64 = 0u64
+    pub name: str
+    pub device: str = ""
+    pub context: str = ""
+    pub stream: str = ""
+    pub compute_throughput_pct: f64 = 0.0
+    pub memory_throughput_pct: f64 = 0.0
+    pub dram_throughput_pct: f64 = 0.0
+    pub duration_ns: u64 = 0u64
+    pub achieved_occupancy_pct: f64 = 0.0
+    pub theoretical_occupancy_pct: f64 = 0.0
+    pub regs: u32 = 0u32
+    pub grid: str = ""
+    pub block: str = ""
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GpuRuntimeReport {
+    pub meta: GpuTraceMeta
+    pub kernels: Vec<GpuKernelSummary> = []
+    pub total_ns: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub event_count: u64 = 0u64
+    pub ncu: Vec<NcuKernelRow> = []
+}
+
+priv fn gpu_trace_kind_name(kind: GpuTraceKind) -> str {
+    match kind {
+        .Kernel => "kernel"
+        .Memcpy => "memcpy"
+        .Graph => "graph"
+    }
+}
+
+priv fn gpu_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    (try std.text.find_from(s, needle, from)).ok()
+}
+
+priv fn gpu_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len() == 0u64 { return .None }
+    let r: Option<u64> = try std.num.parse_u64(t)
+    r
+}
+
+priv fn gpu_u32(s: str) -> Option<u32> {
+    let t = s.trim()
+    if t.len() == 0u64 { return .None }
+    let r: Option<u32> = try std.num.parse_u32(t)
+    r
+}
+
+priv fn gpu_f64(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.len() == 0u64 { return .None }
+    let r: Option<f64> = try std.num.parse_f64(t)
+    match r {
+        .Some(v) if v.is_finite() => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn gpu_triple(s: str) -> Option<[u32; 3]> {
+    let f = s.split(",")
+    if f.len() != 3u64 { return .None }
+    let x = gpu_u32(f[0u64]) ?? return .None
+    let y = gpu_u32(f[1u64]) ?? return .None
+    let z = gpu_u32(f[2u64]) ?? return .None
+    .Some([x, y, z])
+}
+
+priv fn gpu_triple_text(v: [u32; 3]) -> str {
+    if v[0u64] == 0u32 && v[1u64] == 0u32 && v[2u64] == 0u32 { return "" }
+    "${v[0u64]},${v[1u64]},${v[2u64]}"
+}
+
+priv fn gpu_header_value(line: str, key: str) -> str {
+    let marker = " $key="
+    let found = gpu_find_from(line, marker, 10u64) ?? return ""
+    let start = found + marker.len()
+    let end = line.len()
+    for next in [" backend=", " device=", " arch=", " uuid="] {
+        if gpu_find_from(line, next, start) is .Some(i) && i < end { end = i }
+    }
+    line[start..end].clone()
+}
+
+priv fn gpu_header_valid(line: str) -> bool {
+    line.starts_with("# BLDTRACE1 ")
+        && gpu_find_from(line, " backend=", 10u64) is .Some(_)
+        && gpu_find_from(line, " device=", 10u64) is .Some(_)
+        && gpu_find_from(line, " arch=", 10u64) is .Some(_)
+        && gpu_find_from(line, " uuid=", 10u64) is .Some(_)
+}
+
+/// Parses BLDTRACE1 TSV. Malformed records are ignored; the last valid header supplies metadata.
+pub fn parse_gpu_trace(text: str) -> (GpuTraceMeta, Vec<GpuTraceEvent>) {
+    let meta = GpuTraceMeta {}
+    let events: Vec<GpuTraceEvent> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.len() == 0u64 { continue }
+        if gpu_header_valid(line) {
+            meta.backend = gpu_header_value(line, "backend")
+            meta.device = gpu_header_value(line, "device")
+            meta.arch = gpu_header_value(line, "arch")
+            meta.uuid = gpu_header_value(line, "uuid")
+            continue
+        }
+        let f = line.split("\t")
+        if f.len() == 0u64 { continue }
+        match f[0u64] {
+            "K" => {
+                if f.len() < 10u64 { continue }
+                let device = gpu_u32(f[2u64]) ?? continue
+                let stream = gpu_u64(f[3u64]) ?? continue
+                let start_ns = gpu_u64(f[4u64]) ?? continue
+                let duration_ns = gpu_u64(f[5u64]) ?? continue
+                let grid = gpu_triple(f[6u64]) ?? continue
+                let block = gpu_triple(f[7u64]) ?? continue
+                let smem_bytes = gpu_u64(f[8u64]) ?? continue
+                let regs = gpu_u32(f[9u64]) ?? continue
+                events.push(GpuTraceEvent {
+                    kind: .Kernel, name: f[1u64].clone(), device, stream, start_ns, duration_ns,
+                    grid, block, smem_bytes, regs,
+                })
+            }
+            "M" => {
+                if f.len() < 7u64 { continue }
+                let device = gpu_u32(f[2u64]) ?? continue
+                let stream = gpu_u64(f[3u64]) ?? continue
+                let start_ns = gpu_u64(f[4u64]) ?? continue
+                let duration_ns = gpu_u64(f[5u64]) ?? continue
+                let bytes = gpu_u64(f[6u64]) ?? continue
+                events.push(GpuTraceEvent {
+                    kind: .Memcpy, name: f[1u64].clone(), device, stream, start_ns, duration_ns, bytes,
+                })
+            }
+            "G" => {
+                if f.len() < 7u64 { continue }
+                let device = gpu_u32(f[2u64]) ?? continue
+                let stream = gpu_u64(f[3u64]) ?? continue
+                let start_ns = gpu_u64(f[4u64]) ?? continue
+                let duration_ns = gpu_u64(f[5u64]) ?? continue
+                let nodes = gpu_u64(f[6u64]) ?? continue
+                events.push(GpuTraceEvent {
+                    kind: .Graph, name: f[1u64].clone(), device, stream, start_ns, duration_ns, nodes,
+                })
+            }
+            _ => ()
+        }
+    }
+    (meta, events)
+}
+
+priv fn gpu_span_ok(at: u64, len: u64, cap: u64) -> bool {
+    at <= cap && len <= cap - at
+}
+
+priv fn gpu_summary_key(kind: GpuTraceKind, name: str) -> str {
+    "${gpu_trace_kind_name(kind)}\n$name"
+}
+
+priv fn gpu_sort_summaries(mut rows: Vec<GpuKernelSummary>) {
+    rows.sort_by(|a: GpuKernelSummary, b: GpuKernelSummary| -> Ordering {
+        b.total_ns.cmp(a.total_ns).then(a.name.cmp(b.name)).then(gpu_trace_kind_name(a.kind).cmp(gpu_trace_kind_name(b.kind)))
+    })
+}
+
+priv fn gpu_percentile(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.len() == 0u64 { return 0u64 }
+    let rank = (sorted.len() * pct + 99u64) / 100u64
+    sorted[if rank == 0u64 { 0u64 } else { rank - 1u64 }]
+}
+
+priv fn gpu_finalize_summaries(mut rows: Vec<GpuKernelSummary>, mut durations: Vec<Vec<u64>>, total_ns: u64) {
+    for i in 0..rows.len() {
+        if i < durations.len() && durations[i].len() > 0u64 {
+            durations[i].sort()
+            rows[i].min_ns = durations[i][0u64]
+            rows[i].p50_ns = gpu_percentile(durations[i], 50u64)
+            rows[i].p95_ns = gpu_percentile(durations[i], 95u64)
+            rows[i].max_ns = durations[i][durations[i].len() - 1u64]
+        }
+        rows[i].pct = if total_ns > 0u64 { rows[i].total_ns.to_f64() * 100.0 / total_ns.to_f64() } else { 0.0 }
+        rows[i].bw_gbs = if rows[i].total_ns > 0u64 { rows[i].total_bytes.to_f64() / rows[i].total_ns.to_f64() } else { 0.0 }
+    }
+    gpu_sort_summaries(mut rows)
+}
+
+pub fn summarize_gpu_trace(meta: GpuTraceMeta, events: [GpuTraceEvent], filter: str) -> GpuRuntimeReport {
+    let rows: Vec<GpuKernelSummary> = []
+    let durations: Vec<Vec<u64>> = []
+    let by_key = Map.new<str, u64>()
+    let total_ns = 0u64
+    let total_bytes = 0u64
+    let event_count = 0u64
+    for e in events {
+        if filter != "" && !e.name.contains(filter) { continue }
+        event_count += 1u64
+        total_ns = std.u64.saturating_add(total_ns, e.duration_ns)
+        total_bytes = std.u64.saturating_add(total_bytes, e.bytes)
+        let key = gpu_summary_key(e.kind, e.name)
+        if by_key.lookup(key) is .Some(i) {
+            durations[i].push(e.duration_ns)
+            rows[i].count += 1u64
+            rows[i].total_ns = std.u64.saturating_add(rows[i].total_ns, e.duration_ns)
+            rows[i].total_bytes = std.u64.saturating_add(rows[i].total_bytes, e.bytes)
+            if e.smem_bytes > rows[i].smem_bytes { rows[i].smem_bytes = e.smem_bytes }
+            if e.regs > rows[i].regs { rows[i].regs = e.regs }
+        } else {
+            let idx = rows.len()
+            by_key.insert(key, idx)
+            durations.push([e.duration_ns])
+            rows.push(GpuKernelSummary {
+                name: e.name.clone(), kind: e.kind, count: 1u64, total_ns: e.duration_ns,
+                total_bytes: e.bytes, grid: gpu_triple_text(e.grid), block: gpu_triple_text(e.block),
+                smem_bytes: e.smem_bytes, regs: e.regs, device: e.device, stream: e.stream,
+            })
+        }
+    }
+    gpu_finalize_summaries(mut rows, mut durations, total_ns)
+    GpuRuntimeReport { meta: meta.clone(), kernels: rows, total_ns, total_bytes, event_count }
+}
+
+priv fn gpu_sat_i64(v: u64) -> i64 { if v > std.i64.MAX.to_u64() { std.i64.MAX } else { v.to_i64() } }
+
+priv fn gpu_trace_elapsed_ns(events: [GpuTraceEvent]) -> u64 {
+    let first = true
+    let start = 0u64
+    let end = 0u64
+    for e in events {
+        if first || e.start_ns < start { start = e.start_ns }
+        let event_end = std.u64.saturating_add(e.start_ns, e.duration_ns)
+        if first || event_end > end { end = event_end }
+        first = false
+    }
+    if end >= start { end - start } else { 0u64 }
+}
+
+priv fn gpu_pprof_groups(report: GpuRuntimeReport, events: [GpuTraceEvent]) -> Vec<GpuKernelSummary> {
+    let allowed = Set.new<str>()
+    for k in report.kernels { let _ = allowed.insert(gpu_summary_key(k.kind, k.name)) }
+    let rows: Vec<GpuKernelSummary> = []
+    let by_group = Map.new<str, u64>()
+    for e in events {
+        if !allowed.contains(gpu_summary_key(e.kind, e.name)) { continue }
+        let grid = gpu_triple_text(e.grid)
+        let block = gpu_triple_text(e.block)
+        let gkey = "${gpu_trace_kind_name(e.kind)}\n${e.device}\n${e.stream}\n$grid\n$block\n${e.smem_bytes}\n${e.regs}\n${e.name}"
+        if by_group.lookup(gkey) is .Some(i) {
+            rows[i].count += 1u64
+            rows[i].total_ns = std.u64.saturating_add(rows[i].total_ns, e.duration_ns)
+            rows[i].total_bytes = std.u64.saturating_add(rows[i].total_bytes, e.bytes)
+        } else {
+            by_group.insert(gkey, rows.len())
+            rows.push(GpuKernelSummary {
+                name: e.name.clone(), kind: e.kind, count: 1u64, total_ns: e.duration_ns,
+                total_bytes: e.bytes, grid, block, smem_bytes: e.smem_bytes, regs: e.regs,
+                device: e.device, stream: e.stream,
+            })
+        }
+    }
+    if rows.len() == 0u64 {
+        return report.kernels.clone()
+    }
+    rows.sort_by(|a: GpuKernelSummary, b: GpuKernelSummary| -> Ordering {
+        b.total_ns.cmp(a.total_ns)
+            .then(a.name.cmp(b.name))
+            .then(gpu_trace_kind_name(a.kind).cmp(gpu_trace_kind_name(b.kind)))
+            .then(a.device.cmp(b.device))
+            .then(a.stream.cmp(b.stream))
+            .then(a.grid.cmp(b.grid))
+            .then(a.block.cmp(b.block))
+            .then(a.smem_bytes.cmp(b.smem_bytes))
+            .then(a.regs.cmp(b.regs))
+    })
+    rows
+}
+
+pub fn gpu_trace_to_pprof(report: GpuRuntimeReport, events: [GpuTraceEvent]) -> blood.drive_core.PprofProfile {
+    let groups = gpu_pprof_groups(report, events)
+    let multi_device = if groups.len() <= 1u64 {
+        false
+    } else {
+        let first_dev = groups[0u64].device
+        for i in 1u64..groups.len() {
+            if groups[i].device != first_dev { break true }
+        } else { false }
+    }
+    let samples: Vec<blood.drive_core.PprofSample> = []
+    for row in groups {
+        let dev_label = if report.meta.device == "" {
+            "${row.device}"
+        } else if multi_device {
+            "${report.meta.device}#${row.device}"
+        } else {
+            report.meta.device.clone()
+        }
+        let labels: Vec<blood.drive_core.PprofLabel> = [
+            blood.drive_core.PprofLabel { key: "device", str_val: dev_label },
+            blood.drive_core.PprofLabel { key: "stream", num: gpu_sat_i64(row.stream) },
+            blood.drive_core.PprofLabel { key: "grid", str_val: row.grid.clone() },
+            blood.drive_core.PprofLabel { key: "block", str_val: row.block.clone() },
+            blood.drive_core.PprofLabel { key: "smem_bytes", num: gpu_sat_i64(row.smem_bytes) },
+            blood.drive_core.PprofLabel { key: "regs", num: row.regs.to_i64() },
+            blood.drive_core.PprofLabel { key: "backend", str_val: report.meta.backend.clone() },
+        ]
+        samples.push(blood.drive_core.PprofSample {
+            frames_leaf_first: [
+                blood.drive_core.PprofFrame { name: "[gpu] ${row.name}" },
+                blood.drive_core.PprofFrame { name: "[gpu:${gpu_trace_kind_name(row.kind)}] ${report.meta.arch}" },
+            ],
+            values: [gpu_sat_i64(row.count), gpu_sat_i64(row.total_ns), gpu_sat_i64(row.total_bytes)],
+            labels,
+        })
+    }
+    blood.drive_core.PprofProfile {
+        sample_types: [
+            blood.drive_core.PprofValueType { kind: "launches", unit: "count" },
+            blood.drive_core.PprofValueType { kind: "gpu_time", unit: "nanoseconds" },
+            blood.drive_core.PprofValueType { kind: "gpu_bytes", unit: "bytes" },
+        ],
+        samples,
+        duration_nanos: gpu_sat_i64(gpu_trace_elapsed_ns(events)),
+        default_sample_type: "gpu_time",
+    }
+}
+
+pub fn gpu_trace_to_folded(report: GpuRuntimeReport) -> str {
+    let out = ""
+    for row in report.kernels {
+        out.push("[gpu:${gpu_trace_kind_name(row.kind)}] ${report.meta.arch};[gpu] ${row.name} ${row.total_ns}\n")
+    }
+    out
+}
+
+priv fn gpu_us3(ns: u64) -> str {
+    let whole = ns / 1000u64
+    let frac = ns % 1000u64
+    let tail = if frac < 10u64 { "00$frac" } else if frac < 100u64 { "0$frac" } else { "$frac" }
+    "$whole.$tail"
+}
+
+priv fn gpu_perfetto_meta(name: str, pid: u64, tid: u64, process: bool) -> str {
+    let key = if process { "process_name" } else { "thread_name" }
+    "{\"name\":\"$key\",\"ph\":\"M\",\"pid\":$pid,\"tid\":$tid,\"args\":{\"name\":${std.json.encode<str>(name)}}}"
+}
+
+pub fn gpu_trace_to_perfetto_json(meta: GpuTraceMeta, events: [GpuTraceEvent]) -> str {
+    let origin = 0u64
+    let first = true
+    for e in events {
+        if first || e.start_ns < origin { origin = e.start_ns }
+        first = false
+    }
+    let chunks: Vec<str> = []
+    let seen_pids = Set.new<u64>()
+    let seen_tids = Set.new<str>()
+    for e in events {
+        let pid = e.device.to_u64()
+        let tid = e.stream
+        if seen_pids.insert(pid) {
+            let process_name = if meta.device != "" { meta.device } else { "GPU ${e.device}" }
+            chunks.push(gpu_perfetto_meta(process_name, pid, 0u64, true))
+        }
+        if seen_tids.insert("$pid:$tid") {
+            chunks.push(gpu_perfetto_meta("stream ${e.stream}", pid, tid, false))
+        }
+        let args: Vec<str> = [
+            "\"kind\":${std.json.encode<str>(gpu_trace_kind_name(e.kind))}",
+            "\"backend\":${std.json.encode<str>(meta.backend)}",
+            "\"device\":${std.json.encode<str>(meta.device)}",
+            "\"arch\":${std.json.encode<str>(meta.arch)}",
+            "\"uuid\":${std.json.encode<str>(meta.uuid)}",
+            "\"device_ordinal\":${e.device}",
+            "\"stream\":${e.stream}",
+            "\"bytes\":${e.bytes}",
+            "\"grid\":${std.json.encode<str>(gpu_triple_text(e.grid))}",
+            "\"block\":${std.json.encode<str>(gpu_triple_text(e.block))}",
+            "\"smem_bytes\":${e.smem_bytes}",
+            "\"regs\":${e.regs}",
+        ]
+        let start = if e.start_ns >= origin { e.start_ns - origin } else { 0u64 }
+        chunks.push("{\"name\":${std.json.encode<str>(e.name)},\"cat\":\"gpu\",\"ph\":\"X\",\"ts\":${gpu_us3(start)},\"dur\":${gpu_us3(e.duration_ns)},\"pid\":$pid,\"tid\":$tid,\"args\":{${std.text.join(args, ",")}}}")
+    }
+    "{\"traceEvents\":[${std.text.join(chunks, ",")}],\"displayTimeUnit\":\"ns\"}"
+}
+
+priv fn gpu_csv_index(header: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..header.len() { if header[i].trim() == name { return .Some(i) } }
+    .None
+}
+
+priv fn gpu_csv_header(records: Vec<Vec<str>>, first: str, second: str) -> Option<u64> {
+    for i in 0..records.len() {
+        if gpu_csv_index(records[i], first) is .Some(_) && gpu_csv_index(records[i], second) is .Some(_) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn gpu_clean_number(raw: str) -> str {
+    let t = raw.trim()
+    let end = if t.len() > 0u64 && t.byte(t.len() - 1u64) == '%' { t.len() - 1u64 } else { t.len() }
+    let out = ""
+    for i in 0..end {
+        let b = t.byte(i)
+        if b != ',' && b < 128u8 { out.push_byte(b) }
+    }
+    out.trim()
+}
+
+priv fn gpu_csv_u64(raw: str) -> Option<u64> {
+    let clean = gpu_clean_number(raw)
+    if clean == "" { return .None }
+    if gpu_u64(clean) is .Some(v) { return .Some(v) }
+    let v = gpu_f64(clean) ?? return .None
+    // std.u64.MAX.to_f64() rounds up to 2^64, so >= rejects unrepresentable values.
+    if v < 0.0 || v >= std.u64.MAX.to_f64() { return .None }
+    .Some(v.to_u64())
+}
+
+priv fn gpu_csv_f64(raw: str) -> Option<f64> { gpu_f64(gpu_clean_number(raw)) }
+
+priv fn gpu_nsys_rows(csv: str, kind: GpuTraceKind) -> Vec<GpuKernelSummary> {
+    let records = blood.emit.nvptx_csv_rows(csv)
+    let out: Vec<GpuKernelSummary> = []
+    if records.len() < 2u64 { return out }
+    let header_at = gpu_csv_header(records, "Name", "Total Time (ns)") ?? return out
+    let h = records[header_at].clone()
+    let name_i = gpu_csv_index(h, "Name") ?? return out
+    let total_i = gpu_csv_index(h, "Total Time (ns)") ?? return out
+    let count_i: Option<u64> = if gpu_csv_index(h, "Instances") is .Some(i) { Option.Some(i) } else { gpu_csv_index(h, "Operations") }
+    let pct_i = gpu_csv_index(h, "Time (%)")
+    let min_i = gpu_csv_index(h, "Min (ns)")
+    let med_i = gpu_csv_index(h, "Med (ns)")
+    let max_i = gpu_csv_index(h, "Max (ns)")
+    for r in records[(header_at + 1u64)..] {
+        if name_i >= r.len() || total_i >= r.len() || r[name_i].starts_with("==PROF==") { continue }
+        let total_ns = gpu_csv_u64(r[total_i]) ?? continue
+        let count = if count_i is .Some(i) && i < r.len() { gpu_csv_u64(r[i]) ?? 0u64 } else { 0u64 }
+        let min_ns = if min_i is .Some(i) && i < r.len() { gpu_csv_u64(r[i]) ?? 0u64 } else { 0u64 }
+        let p50_ns = if med_i is .Some(i) && i < r.len() { gpu_csv_u64(r[i]) ?? 0u64 } else { 0u64 }
+        let max_ns = if max_i is .Some(i) && i < r.len() { gpu_csv_u64(r[i]) ?? total_ns } else { total_ns }
+        // nsys summary CSVs do not report p95; leave p95_ns at 0 rather than fabricating max_ns.
+        out.push(GpuKernelSummary {
+            name: r[name_i].clone(), kind, count, total_ns, min_ns, p50_ns, p95_ns: 0u64, max_ns,
+            pct: if pct_i is .Some(i) && i < r.len() { gpu_csv_f64(r[i]) ?? 0.0 } else { 0.0 },
+        })
+    }
+    out
+}
+
+pub fn parse_nsys_kern_csv(csv: str) -> Vec<GpuKernelSummary> { gpu_nsys_rows(csv, .Kernel) }
+pub fn parse_nsys_mem_csv(csv: str) -> Vec<GpuKernelSummary> { gpu_nsys_rows(csv, .Memcpy) }
+
+priv fn gpu_ncu_duration(value: str, unit: str) -> u64 {
+    let v = gpu_csv_f64(value) ?? 0.0
+    let scale: f64 = match unit.trim() {
+        "nsecond" | "ns" | "nanosecond" => 1.0
+        "usecond" | "us" | "microsecond" => 1000.0
+        "msecond" | "ms" | "millisecond" => 1_000_000.0
+        "second" | "s" => 1_000_000_000.0
+        _ => 1.0
+    }
+    let scaled = v * scale
+    if scaled <= 0.0 { 0u64 } else if scaled >= std.u64.MAX.to_f64() { std.u64.MAX } else { scaled.to_u64() }
+}
+
+priv fn gpu_ncu_apply(mut row: NcuKernelRow, metric: str, value: str, unit: str) {
+    match metric.trim() {
+        "Compute (SM) Throughput" => row.compute_throughput_pct = gpu_csv_f64(value) ?? 0.0
+        "Memory Throughput" => row.memory_throughput_pct = gpu_csv_f64(value) ?? 0.0
+        "DRAM Throughput" => row.dram_throughput_pct = gpu_csv_f64(value) ?? 0.0
+        "Duration" => row.duration_ns = gpu_ncu_duration(value, unit)
+        "Achieved Occupancy" => row.achieved_occupancy_pct = gpu_csv_f64(value) ?? 0.0
+        "Theoretical Occupancy" => row.theoretical_occupancy_pct = gpu_csv_f64(value) ?? 0.0
+        "Registers Per Thread" => {
+            let regs = gpu_csv_u64(value) ?? 0u64
+            row.regs = if regs > std.u32.MAX.to_u64() { std.u32.MAX } else { regs.to_u32() }
+        }
+        "Grid Size" => row.grid = value.clone()
+        "Block Size" => row.block = value.clone()
+        _ => ()
+    }
+}
+
+pub fn parse_ncu_csv(csv: str) -> Vec<NcuKernelRow> {
+    let records = blood.emit.nvptx_csv_rows(csv)
+    let out: Vec<NcuKernelRow> = []
+    if records.len() < 2u64 { return out }
+    let header_at = gpu_csv_header(records, "Kernel Name", "Metric Name") ?? gpu_csv_header(records, "Kernel Name", "Duration") ?? return out
+    let h = records[header_at].clone()
+    let name_i = gpu_csv_index(h, "Kernel Name") ?? return out
+    let id_i = gpu_csv_index(h, "ID")
+    let device_i = gpu_csv_index(h, "Device Name")
+    let context_i = gpu_csv_index(h, "Context")
+    let stream_i = gpu_csv_index(h, "Stream")
+    let grid_i = gpu_csv_index(h, "Grid Size")
+    let block_i = gpu_csv_index(h, "Block Size")
+    let metric_i = gpu_csv_index(h, "Metric Name")
+    let value_i = gpu_csv_index(h, "Metric Value")
+    let unit_i = gpu_csv_index(h, "Metric Unit")
+    let by_key = Map.new<str, u64>()
+    for r in records[(header_at + 1u64)..] {
+        if name_i >= r.len() || r[0u64].starts_with("==PROF==") { continue }
+        let id = if id_i is .Some(i) && i < r.len() { gpu_csv_u64(r[i]) ?? 0u64 } else { 0u64 }
+        let key = "$id\n${r[name_i]}"
+        let ri = if by_key.lookup(key) is .Some(i) {
+            i
+        } else {
+            let idx = out.len()
+            by_key.insert(key, idx)
+            out.push(NcuKernelRow {
+                id, name: r[name_i].clone(),
+                device: if device_i is .Some(i) && i < r.len() { r[i].clone() } else { "" },
+                context: if context_i is .Some(i) && i < r.len() { r[i].clone() } else { "" },
+                stream: if stream_i is .Some(i) && i < r.len() { r[i].clone() } else { "" },
+                grid: if grid_i is .Some(i) && i < r.len() { r[i].clone() } else { "" },
+                block: if block_i is .Some(i) && i < r.len() { r[i].clone() } else { "" },
+            })
+            idx
+        }
+        if metric_i is .Some(mi) && value_i is .Some(vi) && mi < r.len() && vi < r.len() {
+            let unit = if unit_i is .Some(ui) && ui < r.len() { r[ui].clone() } else { "" }
+            gpu_ncu_apply(mut out[ri], r[mi], r[vi], unit)
+        } else {
+            for hi in 0..h.len() {
+                if hi < r.len() { gpu_ncu_apply(mut out[ri], h[hi], r[hi], "") }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_cubin_text_sizes(data: [u8]) -> Map<str, u64> {
+    let out = Map.new<str, u64>()
+    if data.len() < 64u64 { return out }
+    if data[0u64] != 0x7fu8 || data[1u64] != 'E' || data[2u64] != 'L' || data[3u64] != 'F' { return out }
+    if data[4u64] != 2u8 || data[5u64] != 1u8 { return out }
+    if std.bytes.load_u16_le(data, 18u64) != 190u16 { return out }
+    let shoff = std.bytes.load_u64_le(data, 40u64)
+    let shentsize = std.bytes.load_u16_le(data, 58u64).to_u64()
+    let shnum = std.bytes.load_u16_le(data, 60u64).to_u64()
+    let shstrndx = std.bytes.load_u16_le(data, 62u64).to_u64()
+    if shentsize < 64u64 || shnum == 0u64 || shstrndx >= shnum { return out }
+    if shstrndx > (std.u64.MAX - shoff) / shentsize { return out }
+    let strsh = shoff + shstrndx * shentsize
+    if !gpu_span_ok(strsh, 64u64, data.len()) { return out }
+    let str_off = std.bytes.load_u64_le(data, strsh + 24u64)
+    let str_size = std.bytes.load_u64_le(data, strsh + 32u64)
+    if !gpu_span_ok(str_off, str_size, data.len()) { return out }
+    for i in 0..shnum {
+        if i > (std.u64.MAX - shoff) / shentsize { return out }
+        let sh = shoff + i * shentsize
+        if !gpu_span_ok(sh, 64u64, data.len()) { return out }
+        let name_off = std.bytes.load_u32_le(data, sh).to_u64()
+        let size = std.bytes.load_u64_le(data, sh + 32u64)
+        if name_off >= str_size { continue }
+        let start = str_off + name_off
+        let end_limit = str_off + str_size
+        let end = start
+        while end < end_limit && data[end] != 0u8 { end += 1u64 }
+        if end >= end_limit { continue }
+        let decoded: Option<str> = try std.text.from_utf8_slice(data[start..end])
+        if decoded is .Some(name) && name.starts_with(".text.") && name.len() > 6u64 {
+            out.insert(name[6u64..].clone(), size)
+        }
+    }
+    out
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GpuPtxAudit {
+    pub f64_ops: u64 = 0u64
+    pub func_calls: u64 = 0u64
+    pub traps: u64 = 0u64
+    pub mbar_init: u64 = 0u64
+    pub mbar_inval: u64 = 0u64
+    pub tmem_alloc: u64 = 0u64
+    pub tmem_dealloc: u64 = 0u64
+    pub mma_sync: u64 = 0u64
+    pub tcgen05_mma: u64 = 0u64
+    pub cp_async: u64 = 0u64
+    pub ld_global: u64 = 0u64
+    pub st_global: u64 = 0u64
+    pub ld_shared: u64 = 0u64
+    pub st_shared: u64 = 0u64
+    pub barriers: u64 = 0u64
+}
+
+priv fn gpu_strip_ptx_comment(line: str) -> str {
+    match gpu_find_from(line, "//", 0u64) {
+        .Some(i) => line[0u64..i].clone()
+        .None => line.clone()
+    }
+}
+
+priv fn gpu_opcode(line: str) -> str {
+    let t = gpu_strip_ptx_comment(line).trim()
+    if t == "" || t.starts_with(".") { return "" }
+    let words = t.split_whitespace()
+    let wi = 0u64
+    // Skip leading PTX labels (for example `call_loop:`) and guard predicates (`@%p1`).
+    while wi < words.len() && words[wi].ends_with(":") { wi += 1u64 }
+    if wi < words.len() && words[wi].starts_with("@") { wi += 1u64 }
+    if wi >= words.len() { return "" }
+    let op = words[wi]
+    if op.starts_with(".") { return "" }
+    let end = if gpu_find_from(op, ";", 0u64) is .Some(i) { i } else { op.len() }
+    op[0u64..end].clone()
+}
+
+pub fn audit_ptx(ptx: str) -> GpuPtxAudit {
+    let out = GpuPtxAudit {}
+    for line in ptx.split("\n") {
+        let op = gpu_opcode(line)
+        if op == "" { continue }
+        if op.contains(".f64") { out.f64_ops += 1u64 }
+        if op == "call" || op.starts_with("call.") { out.func_calls += 1u64 }
+        if op == "trap" { out.traps += 1u64 }
+        if op.starts_with("mbarrier.init") { out.mbar_init += 1u64 }
+        if op.starts_with("mbarrier.inval") { out.mbar_inval += 1u64 }
+        if op.contains("tcgen05.alloc") || op.contains("tmem.alloc") { out.tmem_alloc += 1u64 }
+        if op.contains("tcgen05.dealloc") || op.contains("tmem.dealloc") { out.tmem_dealloc += 1u64 }
+        if op.starts_with("mma.sync") { out.mma_sync += 1u64 }
+        if op.starts_with("tcgen05.mma") { out.tcgen05_mma += 1u64 }
+        if op.starts_with("cp.async") { out.cp_async += 1u64 }
+        if op.starts_with("ld") && op.contains(".global") { out.ld_global += 1u64 }
+        if op.starts_with("st") && op.contains(".global") { out.st_global += 1u64 }
+        if op.starts_with("ld") && op.contains(".shared") { out.ld_shared += 1u64 }
+        if op.starts_with("st") && op.contains(".shared") { out.st_shared += 1u64 }
+        if op.starts_with("bar.") || op.starts_with("barrier.") { out.barriers += 1u64 }
+    }
+    out
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GpuSassAudit {
+    pub total_insns: u64 = 0u64
+    pub ldl: u64 = 0u64
+    pub stl: u64 = 0u64
+    pub ldg: u64 = 0u64
+    pub stg: u64 = 0u64
+    pub lds: u64 = 0u64
+    pub sts: u64 = 0u64
+    pub ldsm: u64 = 0u64
+    pub ffma: u64 = 0u64
+    pub hmma: u64 = 0u64
+    pub utchmma: u64 = 0u64
+    pub utcqmma: u64 = 0u64
+    pub utcomma: u64 = 0u64
+    pub bar: u64 = 0u64
+    pub shfl: u64 = 0u64
+    pub mufu: u64 = 0u64
+    pub calls: u64 = 0u64
+    pub traps: u64 = 0u64
+}
+
+priv fn gpu_sass_opcode(line: str) -> str {
+    let t = line.trim()
+    if t == "" || t.starts_with("//") || !t.contains(";") { return "" }
+    let body = if gpu_find_from(t, "*/", 0u64) is .Some(i) { t[(i + 2u64)..].trim() } else { t.clone() }
+    let words = body.split_whitespace()
+    if words.len() == 0u64 { return "" }
+    let wi = if words[0u64].starts_with("@") && words.len() > 1u64 { 1u64 } else { 0u64 }
+    let op = words[wi]
+    let end = if gpu_find_from(op, ";", 0u64) is .Some(i) { i } else { op.len() }
+    op[0u64..end].clone()
+}
+
+pub fn audit_sass(sass: str) -> GpuSassAudit {
+    let out = GpuSassAudit {}
+    for line in sass.split("\n") {
+        let op = gpu_sass_opcode(line)
+        if op == "" { continue }
+        out.total_insns += 1u64
+        if op.starts_with("LDSM") { out.ldsm += 1u64 }
+        else if op.starts_with("LDL") { out.ldl += 1u64 }
+        else if op.starts_with("LDG") { out.ldg += 1u64 }
+        else if op.starts_with("LDS") { out.lds += 1u64 }
+        if op.starts_with("STL") { out.stl += 1u64 }
+        else if op.starts_with("STG") { out.stg += 1u64 }
+        else if op.starts_with("STS") { out.sts += 1u64 }
+        if op.starts_with("FFMA") { out.ffma += 1u64 }
+        if op.starts_with("HMMA") { out.hmma += 1u64 }
+        if op.starts_with("UTCHMMA") { out.utchmma += 1u64 }
+        else if op.starts_with("UTCQMMA") { out.utcqmma += 1u64 }
+        else if op.starts_with("UTCOMMA") { out.utcomma += 1u64 }
+        if op.starts_with("BAR") { out.bar += 1u64 }
+        if op.starts_with("SHFL") { out.shfl += 1u64 }
+        if op.starts_with("MUFU") { out.mufu += 1u64 }
+        if op.starts_with("CALL") { out.calls += 1u64 }
+        if op.starts_with("TRAP") || op.starts_with("BPT") { out.traps += 1u64 }
+    }
+    out
+}
+
+priv fn gpu_is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+priv fn gpu_find_ptx_kw(code: str, kw: str) -> Option<u64> {
+    let from = 0u64
+    while from < code.len() {
+        let at = gpu_find_from(code, kw, from) ?? return .None
+        let before_ok = at == 0u64 || gpu_is_ws(code.byte(at - 1u64))
+        let after = at + kw.len()
+        let after_ok = after < code.len() && gpu_is_ws(code.byte(after))
+        if before_ok && after_ok { return .Some(at) }
+        from = at + 1u64
+    }
+    .None
+}
+
+priv fn gpu_ptx_decl_name(line: str) -> str {
+    let code = gpu_strip_ptx_comment(line)
+    let entry = gpu_find_ptx_kw(code, ".entry")
+    let func = gpu_find_ptx_kw(code, ".func")
+    let (start, marker_len, is_func): (u64, u64, bool) = match (entry, func) {
+        (.Some(e), .Some(f)) if f < e => (f, 5u64, true)
+        (.Some(e), _) => (e, 6u64, false)
+        (.None, .Some(f)) => (f, 5u64, true)
+        (.None, .None) => return ""
+    }
+    let rest = code[(start + marker_len)..].trim()
+    // Skip optional return-parameter list: `.func (.param .b32 retval) foo(...)`.
+    if is_func && rest.starts_with("(") {
+        let close = gpu_find_from(rest, ")", 1u64) ?? return ""
+        rest = rest[(close + 1u64)..].trim()
+    }
+    let end = 0u64
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == '(' || b == '{' || b == ';' || gpu_is_ws(b) { break }
+        end += 1u64
+    }
+    rest[0u64..end].clone()
+}
+
+/// Splits PTX into a map from function/entry name to its full definition body in one pass.
+/// Forward declarations (terminated by `;` before `{`) and braces inside `//` comments are ignored.
+priv fn gpu_split_ptx_fns(ptx: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let cur_name = ""
+    let cur_body = ""
+    let seen_brace = false
+    let depth = 0i64
+    for line in ptx.split("\n") {
+        if cur_name == "" {
+            let decl = gpu_ptx_decl_name(line)
+            if decl == "" { continue }
+            cur_name = decl
+            cur_body = ""
+            seen_brace = false
+            depth = 0i64
+        }
+        cur_body.push(line)
+        cur_body.push("\n")
+        let code = gpu_strip_ptx_comment(line)
+        let saw_semi = false
+        for i in 0..code.len() {
+            match code.byte(i) {
+                '{' => { depth += 1i64; seen_brace = true }
+                '}' => depth -= 1i64
+                ';' => { if !seen_brace { saw_semi = true } }
+                _ => ()
+            }
+        }
+        if !seen_brace && saw_semi {
+            // Forward declaration; discard so a subsequent definition with a body is kept.
+            cur_name = ""
+            cur_body = ""
+        } else if seen_brace && depth <= 0i64 {
+            out.insert(cur_name.clone(), cur_body.clone())
+            cur_name = ""
+            cur_body = ""
+        }
+    }
+    out
+}
+
+pub fn extract_ptx_fn(ptx: str, name: str) -> str {
+    if name == "" { return ptx.clone() }
+    gpu_split_ptx_fns(ptx).get_cloned(name) ?? ""
+}
+
+/// Splits `cuobjdump` / `nvdisasm` SASS output into per-function bodies in one pass.
+priv fn gpu_split_sass_fns(sass: str) -> (Map<str, str>, bool) {
+    let out = Map.new<str, str>()
+    let cur_name = ""
+    let cur_body = ""
+    let found_header = false
+    for line in sass.split("\n") {
+        let t = line.trim()
+        if t.starts_with("Function :") {
+            found_header = true
+            if cur_name != "" { out.insert(cur_name.clone(), cur_body.clone()) }
+            cur_name = t[10u64..].trim().clone()
+            cur_body = ""
+        } else if t.starts_with(".section") && !t.starts_with(".sectioninfo") {
+            let rest = t[8u64..].trim()
+            if cur_name != "" { out.insert(cur_name.clone(), cur_body.clone()) }
+            cur_body = ""
+            if rest.starts_with(".text.") {
+                found_header = true
+                let after = rest[6u64..].clone()
+                cur_name = after.split(",")[0].trim().clone()
+            } else {
+                cur_name = ""
+            }
+        } else if cur_name != "" && t.starts_with("//-----") {
+            out.insert(cur_name.clone(), cur_body.clone())
+            cur_name = ""
+            cur_body = ""
+        }
+        if cur_name != "" { cur_body.push(line); cur_body.push("\n") }
+    }
+    if cur_name != "" { out.insert(cur_name, cur_body) }
+    (out, found_header)
+}
+
+pub fn extract_sass_fn(sass: str, name: str) -> str {
+    if name == "" { return sass.clone() }
+    let (fns, found_header) = gpu_split_sass_fns(sass)
+    if fns.get_cloned(name) is .Some(body) { return body }
+    if !found_header && sass.contains(name) { return sass.clone() }
+    ""
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GpuStaticKernelRow {
+    pub name: str
+    pub cubin_bytes: u64 = 0u64
+    pub regs: u32 = 0u32
+    pub smem_bytes: u64 = 0u64
+    pub stack_bytes: u64 = 0u64
+    pub spill_stores: u64 = 0u64
+    pub spill_loads: u64 = 0u64
+    pub barriers: u32 = 0u32
+    pub ptx: GpuPtxAudit = GpuPtxAudit {}
+    pub sass: GpuSassAudit = GpuSassAudit {}
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GpuStaticReport {
+    pub pkg: str
+    pub arch: str
+    pub kernels: Vec<GpuStaticKernelRow> = []
+    pub ptx: GpuPtxAudit = GpuPtxAudit {}
+    pub sass: GpuSassAudit = GpuSassAudit {}
+}
+
+priv fn gpu_name_add(mut names: Vec<str>, mut seen: Set<str>, name: str) {
+    if name != "" && seen.insert(name.clone()) { names.push(name.clone()) }
+}
+
+priv fn build_gpu_static_report(entry: blood.emit.GpuImageEntry, report: blood.emit.NvptxReport, sass_text: str, filter: str) -> GpuStaticReport {
+    let sizes = parse_cubin_text_sizes(entry.data.view_of())
+    let ptx_text = report.ptx_text
+    let ptx_fns = gpu_split_ptx_fns(ptx_text)
+    let (sass_fns, sass_has_headers) = gpu_split_sass_fns(sass_text)
+    let stats_by_name = Map.new<str, u64>()
+    let names: Vec<str> = []
+    let seen = Set.new<str>()
+    for i in 0..report.stats.len() {
+        let s = report.stats[i]
+        stats_by_name.insert(s.name.clone(), i)
+        gpu_name_add(mut names, mut seen, s.name)
+    }
+    for n in sizes.keys() { gpu_name_add(mut names, mut seen, n) }
+    for n in ptx_fns.keys() { gpu_name_add(mut names, mut seen, n) }
+    for n in sass_fns.keys() { gpu_name_add(mut names, mut seen, n) }
+    names.sort()
+    let rows: Vec<GpuStaticKernelRow> = []
+    for name in names {
+        if filter != "" && !name.contains(filter) { continue }
+        let ptx_body = ptx_fns.get_cloned(name) ?? ""
+        let sass_audit = match sass_fns.get_cloned(name) {
+            .Some(body) => audit_sass(body)
+            .None => if !sass_has_headers && sass_text.contains(name) { audit_sass(sass_text) } else { GpuSassAudit {} }
+        }
+        let row = GpuStaticKernelRow {
+            name: name.clone(),
+            cubin_bytes: sizes.lookup(name) ?? 0u64,
+            ptx: audit_ptx(ptx_body),
+            sass: sass_audit,
+        }
+        if stats_by_name.lookup(name) is .Some(si) {
+            let s = report.stats[si]
+            row.regs = s.regs
+            row.smem_bytes = s.smem_bytes
+            row.stack_bytes = s.stack_bytes
+            row.spill_stores = s.spill_stores
+            row.spill_loads = s.spill_loads
+            row.barriers = s.barriers
+        }
+        rows.push(row)
+    }
+    GpuStaticReport {
+        pkg: entry.pkg.clone(), arch: entry.arch.clone(), kernels: rows,
+        ptx: audit_ptx(ptx_text), sass: audit_sass(sass_text),
+    }
+}
+
+pub fn render_gpu_static_text(report: GpuStaticReport) -> str {
+    let out = "GPU static profile: ${report.pkg} ${report.arch}\n"
+    out.push("kernel  cubin_bytes  regs  smem_bytes  stack_bytes  spills(store/load)  ptx_f64  sass_insns\n")
+    for r in report.kernels {
+        out.push("${r.name}  ${r.cubin_bytes}  ${r.regs}  ${r.smem_bytes}  ${r.stack_bytes}  ${r.spill_stores}/${r.spill_loads}  ${r.ptx.f64_ops}  ${r.sass.total_insns}\n")
+    }
+    out
+}
+
+pub fn render_gpu_runtime_text(report: GpuRuntimeReport) -> str {
+    let out = "GPU runtime profile: ${report.meta.device} ${report.meta.arch} backend=${report.meta.backend} uuid=${report.meta.uuid}\n"
+    out.push("kind  name  count  total_ns  pct  min_ns  p50_ns  p95_ns  max_ns  bytes  GB/s  grid  block  smem  regs\n")
+    for r in report.kernels {
+        out.push("${gpu_trace_kind_name(r.kind)}  ${r.name}  ${r.count}  ${r.total_ns}  ${std.text.fmt_f64_fixed(r.pct, 2u64)}%  ${r.min_ns}  ${r.p50_ns}  ${r.p95_ns}  ${r.max_ns}  ${r.total_bytes}  ${std.text.fmt_f64_fixed(r.bw_gbs, 3u64)}  ${r.grid}  ${r.block}  ${r.smem_bytes}  ${r.regs}\n")
+    }
+    out
+}
+
+priv fn gpu_env_with(overrides: Vec<str>) -> Vec<str> needs { std.os.Libc } {
+    let base = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let out: Vec<str> = []
+    for kv in base {
+        let keep = true
+        for replacement in overrides {
+            if gpu_find_from(replacement, "=", 0u64) is .Some(eq) {
+                let key = replacement[0u64..eq]
+                if kv.starts_with("$key=") { keep = false }
+            }
+        }
+        if keep { out.push(kv.clone()) }
+    }
+    for replacement in overrides { out.push(replacement.clone()) }
+    out
+}
+
+priv fn gpu_spawn_tool(candidates: [str], args: [str], label: str, work_dir: str = "", overrides: Vec<str> = []) -> Result<std.sys.Output, GpuProfError> needs { std.os.Libc } {
+    let env: Option<Vec<str>> = if overrides.len() == 0u64 { .None } else { .Some(gpu_env_with(overrides)) }
+    if blood.emit.nvptx_try_tool(candidates, args, work_dir, env) is .Some((_, out)) {
+        return .Ok(out)
+    }
+    let tool = if candidates.len() == 0u64 { label.clone() } else { candidates[candidates.len() - 1u64].clone() }
+    .Err(.Spawn { tool })
+}
+
+priv fn gpu_output_ok(out: std.sys.Output) -> bool { blood.drive_core.exit_code(out.status) == 0u32 }
+
+priv fn gpu_output_error(tool: str, out: std.sys.Output) -> GpuProfError {
+    let code = blood.drive_core.exit_code(out.status)
+    let detail = if out.stderr.trim() != "" { out.stderr.trim() } else { out.stdout.trim() }
+    .Failed { message: "$tool exited with status $code: $detail" }
+}
+
+priv fn gpu_read_text(path: str) -> Result<str, GpuProfError> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err(.Io { message: "cannot read $path: ${kind.message()}" })
+        std.Malformed { at } => .Err(.Io { message: "cannot decode $path as UTF-8 at byte $at" })
+    }
+}
+
+priv fn gpu_ncu_summaries(rows: [NcuKernelRow]) -> Vec<GpuKernelSummary> {
+    let out: Vec<GpuKernelSummary> = []
+    let durations: Vec<Vec<u64>> = []
+    let by_key = Map.new<str, u64>()
+    let total_ns = 0u64
+    for r in rows {
+        total_ns = std.u64.saturating_add(total_ns, r.duration_ns)
+        let key = gpu_summary_key(.Kernel, r.name)
+        if by_key.lookup(key) is .Some(i) {
+            durations[i].push(r.duration_ns)
+            out[i].count += 1u64
+            out[i].total_ns = std.u64.saturating_add(out[i].total_ns, r.duration_ns)
+            if r.regs > out[i].regs { out[i].regs = r.regs }
+        } else {
+            by_key.insert(key, out.len())
+            durations.push([r.duration_ns])
+            out.push(GpuKernelSummary { name: r.name.clone(), count: 1u64, total_ns: r.duration_ns, grid: r.grid.clone(), block: r.block.clone(), regs: r.regs })
+        }
+    }
+    gpu_finalize_summaries(mut out, mut durations, total_ns)
+    out
+}
+
+priv fn gpu_report_from_summaries(meta: GpuTraceMeta, move kernels: Vec<GpuKernelSummary>, filter: str) -> GpuRuntimeReport {
+    let total_ns = 0u64
+    let total_bytes = 0u64
+    let event_count = 0u64
+    let kept: Vec<GpuKernelSummary> = []
+    for k in move kernels {
+        if filter != "" && !k.name.contains(filter) { continue }
+        total_ns = std.u64.saturating_add(total_ns, k.total_ns)
+        total_bytes = std.u64.saturating_add(total_bytes, k.total_bytes)
+        event_count = std.u64.saturating_add(event_count, k.count)
+        kept.push(k)
+    }
+    for i in 0..kept.len() {
+        kept[i].pct = if total_ns > 0u64 { kept[i].total_ns.to_f64() * 100.0 / total_ns.to_f64() } else { 0.0 }
+    }
+    gpu_sort_summaries(mut kept)
+    GpuRuntimeReport { meta: meta.clone(), kernels: kept, total_ns, total_bytes, event_count }
+}
+
+priv fn gpu_child_exit_ok(out: std.sys.Output, allow_exit: [u8]) -> bool {
+    let code = blood.drive_core.exit_code(out.status)
+    if code == 0u32 { return true }
+    if code <= 255u32 {
+        for ok in allow_exit { if ok.to_u32() == code { return true } }
+    }
+    false
+}
+
+priv fn gpu_profile_exec(bin: str, args: [str], backend: GpuProfBackend, work_dir: str, filter: str, allow_exit: [u8] = []) -> Result<(GpuRuntimeReport, Vec<GpuTraceEvent>, GpuTraceMeta), GpuProfError> needs { std.os.Libc, std.sys.Fs } {
+    if work_dir.trim() == "" {
+        return .Err(.Invalid { message: "GPU profiling requires a non-empty work directory" })
+    }
+    let argv: Vec<str> = [a.clone() for a in args]
+    let safe_bin = blood.drive_core.safe_arg_path(bin)
+    match backend {
+        .Auto | .Events => {
+            let trace_path = blood.drive_core.path_join_sep(work_dir, "blood-gpu-trace.tsv")
+            std.os.unlink_quiet(trace_path)
+            let run = match gpu_spawn_tool([bin.clone()], argv.view_of(), bin, "", ["BLOOD_GPU_TRACE=$trace_path"]) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if !gpu_child_exit_ok(run, allow_exit) { return .Err(gpu_output_error(bin, run)) }
+            let text = match gpu_read_text(trace_path) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let (meta, events) = parse_gpu_trace(text)
+            let report = summarize_gpu_trace(meta, events.view_of(), filter)
+            .Ok((report, events, meta))
+        }
+        .Nsys => {
+            let tool = blood.emit.nvptx_find_cuda_tool("nsys")
+            let report_base = blood.drive_core.path_join_sep(work_dir, "blood-gpu-nsys")
+            let safe_base = blood.drive_core.safe_arg_path(report_base)
+            let profile_args: Vec<str> = ["profile", "--force-overwrite=true", "--trace=cuda,nvtx", "-o", safe_base, safe_bin]
+            for a in argv { profile_args.push(a.clone()) }
+            let profiled = match gpu_spawn_tool(tool.view_of(), profile_args.view_of(), "nsys") {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if !gpu_output_ok(profiled) { return .Err(gpu_output_error("nsys profile", profiled)) }
+            let report_file = "$report_base.nsys-rep"
+            let safe_report = blood.drive_core.safe_arg_path(report_file)
+            let stats_dir = if prof_bin_is_abs(work_dir) { work_dir } else { "" }
+            let kern_args: Vec<str> = ["stats", "--force-export=true", "-r", "cuda_gpu_kern_sum", "-f", "csv", safe_report.clone()]
+            let kern_out = match gpu_spawn_tool(tool.view_of(), kern_args.view_of(), "nsys", stats_dir) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if !gpu_output_ok(kern_out) { return .Err(gpu_output_error("nsys stats", kern_out)) }
+            let mem_args: Vec<str> = ["stats", "--force-export=true", "-r", "cuda_gpu_mem_time_sum", "-f", "csv", safe_report]
+            let mem_out = match gpu_spawn_tool(tool.view_of(), mem_args.view_of(), "nsys", stats_dir) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if !gpu_output_ok(mem_out) { return .Err(gpu_output_error("nsys stats", mem_out)) }
+            let summaries = parse_nsys_kern_csv(kern_out.stdout)
+            for s in parse_nsys_mem_csv(mem_out.stdout) { summaries.push(s.clone()) }
+            let meta = GpuTraceMeta { backend: "nsys" }
+            let report = gpu_report_from_summaries(meta, move summaries, filter)
+            .Ok((report, [], meta))
+        }
+        .Ncu => {
+            let tool = blood.emit.nvptx_find_cuda_tool("ncu")
+            let ncu_args: Vec<str> = ["--csv", "--set", "basic", safe_bin]
+            for a in argv { ncu_args.push(a.clone()) }
+            let ran = match gpu_spawn_tool(tool.view_of(), ncu_args.view_of(), "ncu") {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if !gpu_output_ok(ran) { return .Err(gpu_output_error("ncu", ran)) }
+            let rows = parse_ncu_csv(ran.stdout)
+            let summaries = gpu_ncu_summaries(rows.view_of())
+            let meta = GpuTraceMeta { backend: "ncu" }
+            let report = gpu_report_from_summaries(meta, move summaries, filter)
+            report.ncu = [r.clone() for r in rows if filter == "" || r.name.contains(filter)]
+            .Ok((report, [], meta))
+        }
+    }
+}
+
+priv fn gpu_disasm_cubin(cubin_path: str, with_lines: bool) -> Result<GpuDisasm, GpuProfError> needs { std.os.Libc } {
+    let safe_cubin = blood.drive_core.safe_arg_path(cubin_path)
+    if with_lines {
+        let nvdisasm = blood.emit.nvptx_find_cuda_tool("nvdisasm")
+        let args: [str; 3] = ["-c", "-gi", safe_cubin.clone()]
+        match gpu_spawn_tool(nvdisasm.view_of(), args, "nvdisasm") {
+            .Ok(out) => {
+                if gpu_output_ok(out) {
+                    return .Ok(GpuDisasm { text: out.stdout.clone(), tool: "ptx+nvdisasm", has_source: true })
+                }
+                return .Err(gpu_output_error("nvdisasm", out))
+            }
+            .Err(_) => ()
+        }
+    }
+    let cuobjdump = blood.emit.nvptx_find_cuda_tool("cuobjdump")
+    let args: [str; 2] = ["--dump-sass", safe_cubin]
+    let ran = match gpu_spawn_tool(cuobjdump.view_of(), args, "cuobjdump") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if gpu_output_ok(ran) {
+        .Ok(GpuDisasm { text: ran.stdout.clone(), tool: "ptx+cuobjdump", has_source: false })
+    } else {
+        .Err(gpu_output_error("cuobjdump", ran))
+    }
+}
+
+priv fn gpu_record_valid_at(raw: [u8], base: u64, limit: u64) -> bool {
+    if base > limit || limit - base < 16u64 { return false }
+    if raw[base] != 'B' || raw[base + 1u64] != 'L' || raw[base + 2u64] != 'D' || raw[base + 3u64] != 'G'
+        || raw[base + 4u64] != 'P' || raw[base + 5u64] != 'U' || raw[base + 6u64] != '0' || raw[base + 7u64] != '1'
+    {
+        return false
+    }
+    let count = std.bytes.load_u32_le(raw, base + 8u64).to_u64()
+    let total = std.bytes.load_u32_le(raw, base + 12u64).to_u64()
+    let avail = limit - base
+    if count == 0u64 || total < 16u64 || total > 0x7fff_ffffu64 || total > avail || (total & 15u64) != 0u64 { return false }
+    if count > (total - 16u64) / 24u64 { return false }
+    let table_end = 16u64 + count * 24u64
+    for i in 0..count {
+        let ent = base + 16u64 + i * 24u64
+        let pkg_off = std.bytes.load_u32_le(raw, ent).to_u64()
+        let pkg_len = std.bytes.load_u32_le(raw, ent + 4u64).to_u64()
+        let arch_off = std.bytes.load_u32_le(raw, ent + 8u64).to_u64()
+        let arch_len = std.bytes.load_u32_le(raw, ent + 12u64).to_u64()
+        let data_off = std.bytes.load_u32_le(raw, ent + 16u64).to_u64()
+        let data_len = std.bytes.load_u32_le(raw, ent + 20u64).to_u64()
+        if pkg_len == 0u64 || pkg_off < table_end || !gpu_span_ok(pkg_off, pkg_len + 1u64, total) { return false }
+        if raw[base + pkg_off + pkg_len] != 0u8 { return false }
+        if arch_len == 0u64 || arch_off < table_end || !gpu_span_ok(arch_off, arch_len + 1u64, total) { return false }
+        if raw[base + arch_off + arch_len] != 0u8 { return false }
+        if data_len < 4u64 || data_off < table_end || (data_off & 15u64) != 0u64 { return false }
+        if !gpu_span_ok(data_off, data_len + 1u64, total) || raw[base + data_off + data_len] != 0u8 { return false }
+        let d = base + data_off
+        if raw[d] != 0x7fu8 || raw[d + 1u64] != 'E' || raw[d + 2u64] != 'L' || raw[d + 3u64] != 'F' { return false }
+    }
+    true
+}
+
+priv fn gpu_range_has_record(raw: [u8], off: u64, size: u64) -> bool {
+    if !gpu_span_ok(off, size, raw.len()) || size < 16u64 { return false }
+    let limit = off + size
+    // `BLDGPU01` tables are emitted 16-byte aligned in `.rodata`.
+    let rem = off & 15u64
+    let i = if rem == 0u64 { off } else { off + (16u64 - rem) }
+    while i + 16u64 <= limit {
+        if gpu_record_valid_at(raw, i, limit) { return true }
+        i += 16u64
+    }
+    false
+}
+
+/// Whether an already-built ELF64 little-endian host executable contains a structurally valid
+/// `BLDGPU01` embedded-cubin record inside an allocated `SHT_PROGBITS` section (or a `PT_LOAD`
+/// segment when section headers are stripped).
+pub fn prof_binary_has_gpu_images(raw: [u8]) -> bool {
+    if raw.len() < 64u64 { return false }
+    if raw[0u64] != 0x7fu8 || raw[1u64] != 'E' || raw[2u64] != 'L' || raw[3u64] != 'F' { return false }
+    if raw[4u64] != 2u8 || raw[5u64] != 1u8 { return false }
+    let shoff = std.bytes.load_u64_le(raw, 40u64)
+    let shentsize = std.bytes.load_u16_le(raw, 58u64).to_u64()
+    let shnum = std.bytes.load_u16_le(raw, 60u64).to_u64()
+    if shnum > 0u64 {
+        if shentsize < 64u64 { return false }
+        for i in 0..shnum {
+            if i > (std.u64.MAX - shoff) / shentsize { return false }
+            let sh = shoff + i * shentsize
+            if !gpu_span_ok(sh, 64u64, raw.len()) { return false }
+            let sh_type = std.bytes.load_u32_le(raw, sh + 4u64)
+            let sh_flags = std.bytes.load_u64_le(raw, sh + 8u64)
+            // SHT_PROGBITS (1) with SHF_ALLOC (2).
+            if sh_type != 1u32 || (sh_flags & 2u64) == 0u64 { continue }
+            let off = std.bytes.load_u64_le(raw, sh + 24u64)
+            let size = std.bytes.load_u64_le(raw, sh + 32u64)
+            if gpu_range_has_record(raw, off, size) { return true }
+        }
+        return false
+    }
+    let phoff = std.bytes.load_u64_le(raw, 32u64)
+    let phentsize = std.bytes.load_u16_le(raw, 54u64).to_u64()
+    let phnum = std.bytes.load_u16_le(raw, 56u64).to_u64()
+    if phentsize < 56u64 || phnum == 0u64 { return false }
+    for i in 0..phnum {
+        if i > (std.u64.MAX - phoff) / phentsize { return false }
+        let ph = phoff + i * phentsize
+        if !gpu_span_ok(ph, 56u64, raw.len()) { return false }
+        if std.bytes.load_u32_le(raw, ph) != 1u32 { continue }
+        let off = std.bytes.load_u64_le(raw, ph + 8u64)
+        let filesz = std.bytes.load_u64_le(raw, ph + 32u64)
+        if gpu_range_has_record(raw, off, filesz) { return true }
+    }
+    false
+}
+
+/// Converts untruncated Brendan-Gregg folded CPU stacks (`root;...;leaf count`) into a
+/// `perftools.profiles.Profile`, preserving every frame and exact sample weight. When `freq_hz`
+/// is zero (or exceeds 1 GHz so `period_ns == 0`), only `samples` (`count`) is emitted so raw
+/// counts are never mislabeled as nanoseconds.
+pub fn folded_stacks_to_pprof(folded_text: str, sp: ProfileSamples) -> blood.drive_core.PprofProfile {
+    let period_ns: i64 = if sp.freq_hz > 0u64 { (1_000_000_000u64 / sp.freq_hz).to_i64() } else { 0i64 }
+    let has_period = period_ns > 0i64
+    let samples: Vec<blood.drive_core.PprofSample> = []
+    for raw_line in folded_text.split("\n") {
+        let line = raw_line.trim()
+        if line == "" { continue }
+        let .Some(sp_at) = (try std.text.rfind(line, " ")).ok() else { continue }
+        let stack_s = line[0u64..sp_at].clone()
+        let count_s = line[(sp_at + 1u64)..line.len()].clone()
+        let count = std.num.parse_u64(count_s) ?? continue
+        if count == 0u64 { continue }
+        let parts = stack_s.split(";")
+        let frames: Vec<blood.drive_core.PprofFrame> = Vec.with_capacity(parts.len())
+        let k = parts.len()
+        while k > 0u64 {
+            k -= 1u64
+            let nm = parts[k].clone()
+            if nm != "" { frames.push(blood.drive_core.PprofFrame { name: nm }) }
+        }
+        if frames.len() == 0u64 { continue }
+        let cnt = gpu_sat_i64(count)
+        let values: Vec<i64> = if has_period {
+            let cpu_ns = if cnt <= std.i64.MAX / period_ns { cnt * period_ns } else { std.i64.MAX }
+            [cnt, cpu_ns]
+        } else {
+            [cnt]
+        }
+        samples.push(blood.drive_core.PprofSample { frames_leaf_first: frames, values })
+    }
+    let sample_types: Vec<blood.drive_core.PprofValueType> = if has_period {
+        [
+            blood.drive_core.PprofValueType { kind: "samples", unit: "count" },
+            blood.drive_core.PprofValueType { kind: "cpu", unit: "nanoseconds" },
+        ]
+    } else {
+        [blood.drive_core.PprofValueType { kind: "samples", unit: "count" }]
+    }
+    blood.drive_core.PprofProfile {
+        sample_types,
+        samples,
+        period_type: if has_period { .Some(blood.drive_core.PprofValueType { kind: "cpu", unit: "nanoseconds" }) } else { .None },
+        period: period_ns,
+        default_sample_type: if has_period { "cpu" } else { "samples" },
+        comments: ["event=${sp.event}", "freq_hz=${sp.freq_hz}"],
+    }
+}
+
+/// Rejects pairwise collisions among `--pprof`, `--gpu-trace`, `--folded`, and `--save` (plus an
+/// optional input file path such as a standalone `.blood` script) before running or writing.
+priv fn prof_check_output_aliases(req: ProfileRequest, input_path: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let cwd = (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok() ?? ""
+    let outs: Vec<(str, str)> = []
+    if req.pprof is Option.Some(p) { outs.push(("--pprof", p.clone())) }
+    if req.gpu_trace is Option.Some(p) { outs.push(("--gpu-trace", p.clone())) }
+    if req.mode is ProfileMode.Sample { folded: Option.Some(p), .. } { outs.push(("--folded", p.clone())) }
+    if req.save is Option.Some(p) && profile_resolve_receipt_path(p) == p { outs.push(("--save", p.clone())) }
+    if input_path != "" {
+        let abs_in = if !prof_bin_is_abs(input_path) && cwd != "" { cli_join_rel_in(flavor, cwd, input_path) } else { input_path.clone() }
+        if prof_bin_stat_follow(abs_in) is .Ok(in_st) {
+            for (flag, raw) in outs {
+                if prof_bin_path_aliases(abs_in, in_st, cwd, raw) {
+                    return .Some(prof_k2_error("invalid_request", "$flag cannot overwrite the input file '$input_path'", fmt))
+                }
+            }
+        }
+    }
+    for i in 0..outs.len() {
+        let (fa, ra) = outs[i]
+        let aa = if !prof_bin_is_abs(ra) && cwd != "" { cli_join_rel_in(flavor, cwd, ra) } else { ra.clone() }
+        let na = std.path.normalize_in(flavor, aa)
+        let sta = prof_bin_stat_follow(aa)
+        for j in (i + 1u64)..outs.len() {
+            let (fb, rb) = outs[j]
+            let ab = if !prof_bin_is_abs(rb) && cwd != "" { cli_join_rel_in(flavor, cwd, rb) } else { rb.clone() }
+            let nb = std.path.normalize_in(flavor, ab)
+            let same = ra == rb || aa == ab || na == nb || match sta {
+                .Ok(sa) => prof_bin_path_aliases(aa, sa, cwd, rb)
+                .Err(_) => false
+            }
+            if same {
+                return .Some(prof_k2_error("invalid_request", "$fa and $fb cannot point to the same output path", fmt))
+            }
+        }
+    }
+    .None
+}
+
+priv fn gpu_write_file_atomic(path: str, bytes: [u8]) -> Result<(), GpuProfError> needs { std.os.Libc } {
+    try {
+        std.fs_ops.ensure_parent(path)?
+        std.fs_ops.write_atomic(path, bytes)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(.Io { message: "cannot write '$path' (errno $code)" })
+    }
+}
+
+priv fn gpu_write_pprof(path: str, p: blood.drive_core.PprofProfile) -> Result<(), GpuProfError> needs { std.os.Libc } {
+    try {
+        std.fs_ops.ensure_parent(path)?
+        blood.drive_core.write_pprof_gzip(path, p)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(.Io { message: "cannot write pprof '$path' (errno $code)" })
+        blood.drive_core.PprofError.SampleValueCount { sample, got, want } =>
+            .Err(.Invalid { message: "cannot encode pprof '$path': sample $sample has $got values, expected $want" })
+    }
+}
+
+/// Whether any embedded GPU image contains a kernel whose name matches `filter`.
+priv fn gpu_has_matching_kernel(embedded: GpuEmbedResult, filter: str) -> bool {
+    let n = if embedded.entries.len() < embedded.reports.len() { embedded.entries.len() } else { embedded.reports.len() }
+    for i in 0..n {
+        for k in embedded.reports[i].kernels {
+            if k.contains(filter) { return true }
+        }
+    }
+    false
+}
+
+/// Builds static GPU reports (ptxas stats, ELF `.text.*` sizes, PTX and SASS audits) for every
+/// embedded `(pkg, arch)` image.
+priv fn gpu_build_static_reports(embedded: GpuEmbedResult, scratch: str, filter: str, with_lines: bool) -> Vec<GpuStaticReport> needs { std.os.Libc } {
+    let out: Vec<GpuStaticReport> = []
+    let n = if embedded.entries.len() < embedded.reports.len() { embedded.entries.len() } else { embedded.reports.len() }
+    for i in 0..n {
+        let e = embedded.entries[i]
+        let r = embedded.reports[i]
+        let cubin_path = blood.drive_core.path_join_sep(scratch, "gpu-static-$i.cubin")
+        let sass_text = match (try std.fs_ops.write_atomic(cubin_path, e.data.view_of())) {
+            .Ok(_) => match gpu_disasm_cubin(cubin_path, with_lines) {
+                .Ok(d) => d.text
+                .Err(_) => ""
+            }
+            .Err(_) => ""
+        }
+        std.os.unlink_quiet(cubin_path)
+        let rep = build_gpu_static_report(e, r, sass_text, filter)
+        if filter == "" || rep.kernels.len() > 0u64 {
+            out.push(rep)
+        }
+    }
+    out
+}
+
+/// Renders PTX + SASS disassembly when `blood profile --asm --fn SUBSTR` matches an embedded GPU
+/// kernel; returns `.None` so host disassembly runs when no kernel name matches.
+priv fn gpu_render_asm_report(
+    embedded: GpuEmbedResult,
+    scratch: str,
+    filter: str,
+    with_lines: bool,
+    target: ProfReportTarget,
+    entry: str,
+    fmt: blood.diag.RenderFormat,
+    limit: u64 = 0u64,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    let fns: Vec<ProfileAsmFn> = []
+    let n = if embedded.entries.len() < embedded.reports.len() { embedded.entries.len() } else { embedded.reports.len() }
+    let tool = "ptx"
+    let has_source = false
+    for i in 0..n {
+        let e = embedded.entries[i]
+        let r = embedded.reports[i]
+        let matched: Vec<str> = [k.clone() for k in r.kernels if k.contains(filter)]
+        if matched.len() == 0u64 { continue }
+        let cubin_path = blood.drive_core.path_join_sep(scratch, "gpu-asm-$i.cubin")
+        let sass_all = match (try std.fs_ops.write_atomic(cubin_path, e.data.view_of())) {
+            .Ok(_) => match gpu_disasm_cubin(cubin_path, with_lines) {
+                .Ok(d) => { tool = d.tool; has_source = d.has_source; d.text }
+                .Err(_) => ""
+            }
+            .Err(_) => ""
+        }
+        std.os.unlink_quiet(cubin_path)
+        let sizes = parse_cubin_text_sizes(e.data.view_of())
+        for k in matched {
+            let body = "// --- PTX (${e.pkg} ${e.arch}: $k) ---\n"
+            let ptx_fn = extract_ptx_fn(r.ptx_text, k)
+            if ptx_fn != "" { body.push(ptx_fn) } else { body.push(r.ptx_text) }
+            if sass_all != "" {
+                let sass_fn = extract_sass_fn(sass_all, k)
+                body.push("\n// --- SASS (${e.pkg} ${e.arch}: $k) ---\n")
+                if sass_fn != "" { body.push(sass_fn) } else { body.push(sass_all) }
+            }
+            let sz = sizes.lookup(k) ?? 0u64
+            fns.push(ProfileAsmFn {
+                fn_name: "${e.pkg}.$k [${e.arch}]",
+                sym: k.clone(),
+                file: e.pkg.clone(),
+                size_bytes: sz,
+                text: body,
+            })
+        }
+    }
+    if fns.len() == 0u64 { return .None }
+    let count = fns.len()
+    let keep = prof_cap_limit(count, limit)
+    let shown: Vec<ProfileAsmFn> = [fns[i].clone() for i in 0..keep]
+    let asm_rep = ProfileAsm {
+        filter: filter.clone(),
+        tool,
+        has_source,
+        total_matches: count,
+        truncated: count - keep,
+        fns: shown.clone(),
+    }
+    fns = move shown
+    if fmt is blood.diag.RenderFormat.Json {
+        let pt = ProfileTarget {
+            entry: entry.clone(), def_hash: target.def_hash.clone(), head: target.head.clone(),
+            cpu: target.cpu.clone(), triple: target.triple.clone(), emit_hash: target.emit_hash.clone(),
+            cc_digest: target.cc_ver.clone(), std_store: "default", std_store_ok: true,
+            build_mode: "asm", objects_scanned: 0u64, objdump: .Some(asm_rep.tool.clone()), checksum: .None,
+        }
+        let rep = ProfileReport {
+            schema: PROFILE_SCHEMA_V1, ok: true, exit_code: 0u8, target: pt,
+            summary: .None, hot: [], findings: [], saved: .None, compare: .None,
+            asm: .Some(asm_rep),
+        }
+        return .Some(blood.diag.Rendered.json(rep, 0u8))
+    }
+    let out = "profile $entry  mode=asm  gpu_matches=$count  tool=${asm_rep.tool}\n"
+    for f in fns {
+        out.push("\n=== ${f.fn_name} (${f.size_bytes} B) ===\n")
+        out.push(f.text)
+        if !f.text.ends_with("\n") { out.push("\n") }
+    }
+    .Some(blood.diag.Rendered { text: out, code: 0u8 })
+}
+
+/// Shared GPU runtime capture and `--pprof` / `--gpu-trace` / `--folded` export used by both
+/// `exec_profile_v2` and `profile_bin_standalone`.
+priv fn prof_gpu_collect_runtime(
+    req: ProfileRequest,
+    bin: str,
+    rdir: str,
+    has_gpu_images: bool,
+    samples_opt: Option<ProfileSamples>,
+    mut notes: Vec<str>,
+    fmt: blood.diag.RenderFormat,
+    cpu_folded_path: str = "",
+) -> Result<(Option<GpuRuntimeReport>, Option<str>, Option<str>), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    let gpu_sampler = prof_req_gpu_sampler(req.mode)
+    let explicit_cpu_sample = (req.mode is ProfileMode.Sample { .. }) && gpu_sampler is Option.None
+    let explicit_gpu = gpu_sampler is Option.Some || req.gpu_trace is Option.Some
+    let backend = gpu_sampler ?? GpuProfBackend.Auto
+    let want_gpu = explicit_gpu || (has_gpu_images && std.os.linux())
+    let gpu_opt: Option<GpuRuntimeReport> = .None
+    let pprof_out: Option<str> = .None
+    let trace_out: Option<str> = .None
+    if want_gpu {
+        match gpu_profile_exec(bin, req.args.view_of(), backend, rdir, req.filter, req.allow_exit.view_of()) {
+            .Ok((grep, gevents, gmeta)) => {
+                if req.pprof is Option.Some(pp) && !explicit_cpu_sample {
+                    let prof = gpu_trace_to_pprof(grep, gevents.view_of())
+                    if gpu_write_pprof(pp, prof) is .Err(err) {
+                        return .Err(prof_k2_error("io_error", err.message(), fmt))
+                    }
+                    pprof_out = .Some(pp.clone())
+                }
+                if req.gpu_trace is Option.Some(gt) {
+                    let json = gpu_trace_to_perfetto_json(gmeta, gevents.view_of())
+                    let bytes = std.bytes.of_str(json)
+                    if gpu_write_file_atomic(gt, bytes.view_of()) is .Err(err) {
+                        return .Err(prof_k2_error("io_error", err.message(), fmt))
+                    }
+                    trace_out = .Some(gt.clone())
+                }
+                if gpu_sampler is Option.Some && req.mode is ProfileMode.Sample { folded: Option.Some(fp), .. } {
+                    let folded = gpu_trace_to_folded(grep)
+                    let bytes = std.bytes.of_str(folded)
+                    if gpu_write_file_atomic(fp, bytes.view_of()) is .Err(err) {
+                        return .Err(prof_k2_error("io_error", err.message(), fmt))
+                    }
+                }
+                gpu_opt = .Some(grep)
+            }
+            .Err(err) => {
+                let why = err.message()
+                if explicit_gpu {
+                    return .Err(prof_k2_error("gpu_profile_failed", why, fmt))
+                }
+                notes.push("GPU trace skipped: $why")
+            }
+        }
+    }
+    if req.pprof is Option.Some(pp) && pprof_out is Option.None {
+        if samples_opt is Option.Some(sp) {
+            let folded_src = if cpu_folded_path != "" {
+                cpu_folded_path.clone()
+            } else {
+                sp.folded.clone() ?? ""
+            }
+            let folded_text = if folded_src != "" {
+                match gpu_read_text(folded_src) {
+                    .Ok(t) => t
+                    .Err(err) => return .Err(prof_k2_error("io_error", "cannot read CPU folded stacks for --pprof: ${err.message()}", fmt))
+                }
+            } else { "" }
+            if gpu_write_pprof(pp, folded_stacks_to_pprof(folded_text, sp)) is .Err(err) {
+                return .Err(prof_k2_error("io_error", err.message(), fmt))
+            }
+            pprof_out = .Some(pp.clone())
+        } else {
+            return .Err(prof_k2_error("invalid_request", "--pprof requires --sample (or a run that emits GPU trace events)", fmt))
+        }
+    }
+    .Ok((gpu_opt, pprof_out, trace_out))
+}

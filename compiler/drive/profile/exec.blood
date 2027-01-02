@@ -109,6 +109,67 @@ priv fn prof_k2_emit(move prog: blood.query.ClosedBundle, cc_path: str, dir: str
     }
 }
 
+/// Whether `req` names a `.blood` source file as its profile entry (outside `--prove`,
+/// `--profdata`, `--bin`, and `--cdylib`).
+priv fn profile_is_script_entry(req: ProfileRequest) -> bool {
+    req.bin is Option.None
+        && !req.cdylib
+        && !(req.mode is ProfileMode.Prove { .. } | ProfileMode.Profdata { .. })
+        && blood.host.has_blood_source_ext(req.entry)
+}
+
+/// Stages a standalone `.blood` file into an ephemeral package (without implicit FFI or GPU
+/// authority; GPU code requires an explicit `package.blood`) and profiles it via
+/// `exec_profile_v2`.
+priv fn profile_script_standalone(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    req: ProfileRequest,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let raw = match run_read_script_with_cap(req.entry, RUN_SCRIPT_MAX_BYTES) {
+        .Ok(v) => v
+        .Err(err) => return err
+    }
+    let scratch = try { blood.drive_core.scratch_work_dir("blood-profile-script")? } catch {
+        blood.drive_core.IoFailed { path, code } => return qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
+    }
+    defer { run_remove_tree_quiet(scratch) }
+    let ws_dir = blood.drive_core.path_join_sep(scratch, "ws")
+    let db_dir = blood.drive_core.path_join_sep(scratch, "db")
+    let ns = run_script_namespace(raw.view_of())
+    let entry = "$ns.main"
+    let manifest = "Package {\n    name: \"script\"\n    version: \"0.1.0\"\n    entry: \"$entry\"\n}\n"
+    let stage_err: Option<blood.diag.Rendered> = provide { std.sys.SystemFs } {
+        try {
+            std.sys.Fs.make_dir_all(ws_dir)?
+            std.sys.Fs.write(blood.drive_core.path_join_sep(ws_dir, "package.blood"), std.bytes.of_str(manifest))?
+            std.sys.Fs.write(blood.drive_core.path_join_sep(ws_dir, RUN_SCRIPT_STAGED_FILE), raw)?
+            Option<blood.diag.Rendered>.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some(prof_k2_error("io_error", "cannot write '$path': ${kind.message()}", inv.format))
+        }
+    }
+    if stage_err is Option.Some(err) { return err }
+    let staged_req = ProfileRequest { entry, ..req.clone() }
+    // Writable only for the ephemeral scratch db; exec_profile_v2 emits with host_cache: .None,
+    // and std loading preserves the caller's read_only_store so a frozen std store stays frozen.
+    let std_inv = CliInvocation { db: db_dir.clone(), cmd: Command.Profile { req: staged_req.clone() }, ..inv.clone() }
+    let staged_inv = CliInvocation { db: db_dir, read_only_store: false, cmd: Command.Profile { req: staged_req }, ..inv.clone() }
+    try {
+        let lib = qv2_load_std(mut disk, std_inv, ws_dir, identity.image)?
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            exec_profile_v2(staged_inv, ws_dir, mut lib, identity, mut prof)?
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
+        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
+        blood.drive_core.Corrupt { what, at } => qv2_b2b_host_fault("corrupt $what at $at", inv.format)
+        std.os.Errno { code } => qv2_b2b_host_fault(blood.drive_core.io_code_text("", code), inv.format)
+    }
+}
+
 pub fn dispatch_profile_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
     if inv.cmd is Command.Profile { req } && req.bin is Option.Some {
         return provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
@@ -127,6 +188,40 @@ pub fn dispatch_profile_v2(inv: CliInvocation, identity: blood.emit.BinaryIdenti
         }
     }
     let disk = blood.drive_core.system_disk()
+    if inv.cmd is Command.Profile { req } && profile_is_script_entry(req) {
+        let alias_err = provide { std.sys.SystemFs } { prof_check_output_aliases(req, req.entry, inv.format) }
+        if alias_err is Option.Some(err) { return err }
+        let .Some((package_dir, pkg_entry)) = run_enclosing_package_target(mut disk, req.entry) else {
+            return profile_script_standalone(mut disk, inv, req, identity, mut prof)
+        }
+        let ws_root = query_v2_cwd_root_from(mut disk, package_dir) ?? package_dir
+        let access: blood.host.CacheAccess = if inv.read_only_store { .ReadOnly } else { .ReadWrite }
+        let opened_db = cli_resolve_invocation_db_leased(mut disk, inv, access, .Require, .EmitStderr, .Some(ws_root.clone()))
+        let (resolved, store_lease) = match move opened_db {
+            .Ok(pair) => move pair
+            .Err(refusal) => return refusal
+        }
+        defer release_cli_store_lease(move store_lease)
+        let rewritten = ProfileRequest { entry: pkg_entry, ..req.clone() }
+        let pkg_inv = CliInvocation { db: resolved.db, cmd: Command.Profile { req: rewritten }, ..inv.clone() }
+        return try {
+            let root = if pkg_inv.db_explicit {
+                query_v2_resolve_root_from(mut disk, pkg_inv.cmd, pkg_inv.db, pkg_inv.branch, true, query_v2_db_label(pkg_inv), ws_root)?.0
+            } else {
+                ws_root
+            }
+            let lib = qv2_load_std(mut disk, pkg_inv, root, identity.image)?
+            provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+                exec_profile_v2(pkg_inv, root, mut lib, identity, mut prof)?
+            }
+        } catch {
+            CheckoutRootMismatch { text, .. } => cli_usage_refusal(text, inv.format)
+            blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
+            blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
+            blood.drive_core.Corrupt { what, at } => qv2_b2b_host_fault("corrupt $what at $at", inv.format)
+            std.os.Errno { code } => qv2_b2b_host_fault(blood.drive_core.io_code_text("", code), inv.format)
+        }
+    }
     try {
         let (lib, root) = qv2_library(mut disk, inv, identity.image, mut prof)?
         provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
@@ -537,6 +632,7 @@ priv fn prof_preflight_linux_sampler(
 ) -> Option<blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
     if !(std.os.target() is .Linux) || !(req.mode is .Sample) { return .None }
     let smode = sampler_mode(req.mode)
+    if prof_is_gpu_sampler(smode) { return .None }
     let has_perf = smode != "sigprof" && blood.drive_core.find_host_tool("perf", .LinuxPerf) is .Some(_)
     let need_libprof = smode == "sigprof" || (!has_perf && sigprof_fallback_allowed(smode, sigprof_unsupported(req.mode)))
     let has_libprof = need_libprof && psamp_find_libprof(search_root) is .Some(_)
