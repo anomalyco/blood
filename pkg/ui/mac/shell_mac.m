@@ -955,6 +955,9 @@ static void apply_glass(MacShell *s) {
     }
     if (s->vibrancy) s->vibrancy.hidden = want || s->side_w <= 0.0f;
     if (s->content_bg) s->content_bg.hidden = want;
+    if ((want || radius > 0.0) && s->metal_view.layer && s->metal_view.layer.opaque) {
+        s->metal_view.layer.opaque = NO;
+    }
     if (s->is_panel || ap_changed) [s->window invalidateShadow];
 }
 
@@ -4512,9 +4515,14 @@ uint64_t blood_ui_present_frame(
         s->sync_next_present = false;
     }
 
+    bool allow_opaque = !offscreen_only && !s->headless && !s->is_panel && !s->is_overlay &&
+                        !s->glass_was_active && !(side_w > 0.0f) &&
+                        !(isfinite(s->glass.corner_radius) && s->glass.corner_radius > 0.0f) &&
+                        on_main && s->window != nil && s->window.isOpaque && s->window.alphaValue >= 1.0;
     uint32_t frame_flags = (sync_tx ? UI_METAL_FRAME_SYNC : 0u) |
                            (offscreen_only ? UI_METAL_FRAME_OFFSCREEN : 0u) |
-                           (modal_cb ? UI_METAL_FRAME_NO_GLYPH_BUDGET : 0u);
+                           (modal_cb ? UI_METAL_FRAME_NO_GLYPH_BUDGET : 0u) |
+                           (allow_opaque ? UI_METAL_FRAME_ALLOW_OPAQUE : 0u);
 #ifdef UI_METAL_TEST
     tl_test_last_present_flags = frame_flags;
     tl_test_last_present_sync_tx = sync_tx;

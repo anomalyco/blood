@@ -38,6 +38,10 @@ typedef NS_ENUM(NSInteger, BloodIosLayoutMode) {
 /// adding the two values.
 @interface BloodViewController : UIViewController
 @property(nonatomic, readonly) BloodIosLayoutMode layoutMode;
+/// Whether the Metal surface layer may be marked opaque when the frame carries an
+/// opaque full-viewport root (defaults to `YES`). Set to `NO` for translucent
+/// sheets or overlays composited above a glass backdrop.
+@property(nonatomic) BOOL opaqueSurface;
 - (instancetype)initWithSnapshotURL:(NSURL *)url;
 - (instancetype)initWithCallbacks:(const BloodIosCallbacks *)callbacks
                        layoutMode:(BloodIosLayoutMode)layoutMode;

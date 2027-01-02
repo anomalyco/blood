@@ -45,7 +45,7 @@ void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
     "BloodUiWindowDidFailToExitFullScreenNotification"
 
 // Custom per-material Metal fragment pipeline slots (1..UI_MAX_MATERIALS), selected when
-// QuadInst.kind == UI_QUAD_MATERIAL_BASE + slot (reusing quad_vs and quad_fs's dual-source
+// QuadInst.kind == UI_QUAD_MATERIAL_BASE + slot (reusing quad_vs and quad_vibrancy_fs's dual-source
 // QuadFOut blend contract; pass msl_src == NULL / msl_len == 0 to clear). Returns slot or 0.
 #define UI_QUAD_MATERIAL_BASE 64u
 #define UI_MAX_MATERIALS      8u
@@ -94,6 +94,10 @@ uint64_t ui_metal_gpu_fence(UiMetal *m, uint64_t token);
 #define UI_METAL_FRAME_SYNC            (1u << 0)
 #define UI_METAL_FRAME_OFFSCREEN       (1u << 1)
 #define UI_METAL_FRAME_NO_GLYPH_BUDGET (1u << 2)
+// UI_METAL_FRAME_ALLOW_OPAQUE lets metal_mac.m hoist QUAD_ROOT_CLEAR onscreen and mark
+// CAMetalLayer.opaque = YES when the frame itself has no vibrancy, sidebar, frost, card marker,
+// custom material, split overlay, or post-pass.
+#define UI_METAL_FRAME_ALLOW_OPAQUE    (1u << 3)
 // The full frame: clip slots 0..clip_count are the frame's clips, the ones StrokeInst.meta[0] and
 // TriInst.meta[0] name; shaped text and icon clips take the slots after them.
 uint64_t ui_metal_render_frame(

@@ -26,16 +26,16 @@ struct QuadVOut {
     uint   iid       [[flat]];
 };
 
-// Dual-source output for quad_fs: index(0) is premultiplied color, index(1).a is the
-// destination attenuation factor (out = color + dst * (1 - mask.a)). Regular quads set
-// mask.a = color.a (standard premul source-over); QUAD_VIBRANCY sets mask.a = fill_cov
-// so it punches a true anti-aliased alpha hole even over opaque background quads.
+// Dual-source output for quad_vibrancy_fs and custom materials: index(0) is premultiplied color,
+// index(1).a is the destination attenuation factor (out = color + dst * (1 - mask.a)).
+// QUAD_VIBRANCY sets mask.a = fill_cov * clip_cov so it punches a true anti-aliased alpha hole
+// even over opaque background quads; regular quads use 1-source premultiplied quad_fs.
 struct QuadFOut {
     float4 color [[color(0), index(0)]];
     float4 mask  [[color(0), index(1)]];
 };
 
-static inline QuadFOut quad_over(float4 c) {
+__attribute__((unused)) static inline QuadFOut quad_over(float4 c) {
     return QuadFOut { c, float4(0.0f, 0.0f, 0.0f, c.a) };
 }
 
@@ -211,11 +211,121 @@ static inline float3 ign_dither_srgb(float2 pixel_pos, float4 premul) {
     return max(premul.rgb + d * slope * premul.a, float3(0.0f));
 }
 
+// 1D counterpart of frag_pt used by quad_solid_vs to locate exact half-open pixel boundaries.
+static inline float frag_pt_1d(float pos, float vp, float px, float s, bool eq) {
+    return eq ? (pos / s) : ((pos * vp) / px);
+}
+
+// Smallest integer pixel index i in [0, px] whose center (i + 0.5) satisfies frag_pt_1d >= edge.
+// Emitting vertices on exact integer pixel boundaries keeps every pixel center 0.5 px away from
+// the edge, matching quad_fs's half-open [x0, x1) test with zero rasterizer tie-breaking drift.
+static inline float snap_edge_px(float edge, float vp, float px, float s, bool eq) {
+    if (!(edge > 0.0f)) return 0.0f;
+    if (frag_pt_1d(px - 0.5f, vp, px, s, eq) < edge) return px;
+    float est = eq ? (edge * s) : ((edge * px) / vp);
+    float i = clamp(floor(clamp(est, -2.0f, px + 2.0f) + 0.5f), 0.0f, px);
+    for (int k = 0; k < 4; ++k) {
+        if (i > 0.0f && frag_pt_1d(i - 0.5f, vp, px, s, eq) >= edge) i -= 1.0f;
+        else break;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (i < px && frag_pt_1d(i + 0.5f, vp, px, s, eq) < edge) i += 1.0f;
+        else break;
+    }
+    return i;
+}
+
+struct QuadSolidVOut {
+    float4 pos  [[position]];
+    half4  fill [[flat]];
+};
+
+// Fast path for QUAD_SOLID (and unhoisted QUAD_ROOT_CLEAR): opaque, sharp, borderless, shadowless
+// QUAD_RECT with a non-rounded clip. Clamps to the active clip, snaps to exact frag_pt pixel
+// boundaries, and emits degenerate offscreen vertices when empty so quad_solid_fs needs neither
+// blending nor discard_fragment().
+vertex QuadSolidVOut quad_solid_vs(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    device const QuadInst *quads [[buffer(0)]],
+    constant FrameUniforms &u    [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]],
+    constant float2 &target_px   [[buffer(3)]]
+) {
+    device const QuadInst &q = quads[iid];
+    QuadSolidVOut out;
+    out.fill = q.fill;
+    float x0 = q.rect.x;
+    float y0 = q.rect.y;
+    float x1 = q.rect.x + q.rect.z;
+    float y1 = q.rect.y + q.rect.w;
+    bool hidden = !(q.rect.z > 0.0f && q.rect.w > 0.0f && x1 > x0 && y1 > y0);
+    if (!hidden && (q.flags & 32u) != 0u) {
+        uint cslot = q.flags >> 16u;
+        if (cslot >= 16384u) {
+            hidden = true;
+        } else {
+            float4 c = clips[cslot].rect;
+            if (any(c != 0.0f)) {
+                if (!(c.z > 0.0f && c.w > 0.0f && c.z < 1e9f && c.w < 1e9f &&
+                      isfinite(c.x) && isfinite(c.y))) {
+                    hidden = true;
+                } else {
+                    x0 = max(x0, c.x);
+                    y0 = max(y0, c.y);
+                    x1 = min(x1, c.x + c.z);
+                    y1 = min(y1, c.y + c.w);
+                }
+            }
+        }
+    } else if (!hidden && any(q.clip != 0.0f)) {
+        float4 c = q.clip;
+        if (!(c.z > 0.0f && c.w > 0.0f)) {
+            hidden = true;
+        } else {
+            x0 = max(x0, c.x);
+            y0 = max(y0, c.y);
+            x1 = min(x1, c.x + c.z);
+            y1 = min(y1, c.y + c.w);
+        }
+    }
+    if (hidden || !(x1 > x0 && y1 > y0)) {
+        out.pos = float4(-2.0f, -2.0f, 0.0f, 1.0f);
+        return out;
+    }
+    float s = max(u.scale, 1e-4f);
+    float2 vp = max(u.viewport_pt, float2(1.0f));
+    float2 px = max(target_px, float2(1.0f));
+    bool eqx = (px.x == vp.x * s);
+    bool eqy = (px.y == vp.y * s);
+    float ix0 = snap_edge_px(x0, vp.x, px.x, s, eqx);
+    float ix1 = snap_edge_px(x1, vp.x, px.x, s, eqx);
+    float iy0 = snap_edge_px(y0, vp.y, px.y, s, eqy);
+    float iy1 = snap_edge_px(y1, vp.y, px.y, s, eqy);
+    if (!(ix1 > ix0 && iy1 > iy0)) {
+        out.pos = float4(-2.0f, -2.0f, 0.0f, 1.0f);
+        return out;
+    }
+    float2 corners[6] = {
+        float2(ix0, iy0), float2(ix1, iy0), float2(ix0, iy1),
+        float2(ix1, iy0), float2(ix1, iy1), float2(ix0, iy1)
+    };
+    float2 cp = corners[vid];
+    out.pos = float4((cp.x / px.x) * 2.0f - 1.0f, 1.0f - (cp.y / px.y) * 2.0f, 0.0f, 1.0f);
+    return out;
+}
+
+fragment float4 quad_solid_fs(QuadSolidVOut in [[stage_in]]) {
+    return float4(in.fill);
+}
+
 vertex QuadVOut quad_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
     device const QuadInst *quads [[buffer(0)]],
-    constant FrameUniforms &u    [[buffer(1)]]
+    constant FrameUniforms &u    [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]],
+    constant float2 &target_px   [[buffer(3)]]
 ) {
     device const QuadInst &q = quads[iid];
     float blur = float(q.shadow.x);
@@ -228,20 +338,100 @@ vertex QuadVOut quad_vs(
     float x1 = q.rect.x + q.rect.z + pad;
     float y1 = q.rect.y + q.rect.w + pad;
 
+    // Clamp padded bounds to the active clip rect plus a conservative pixel margin so clipped
+    // offscreen quads and wide shadow halos skip fragment shading without trimming any pixel
+    // accepted by frag_pt (including mid-resize targets where target_px != viewport_pt * scale).
+    float2 vp = max(u.viewport_pt, float2(1.0f));
+    float2 px = max(target_px, float2(1.0f));
+    float2 cpad = max(float2(1.5f / max(u.scale, 1.0f)), (1.5f * vp) / px) + 0.5f;
+    bool hidden = false;
+    if ((q.flags & 32u) != 0u) {
+        uint cslot = q.flags >> 16u;
+        if (cslot >= 16384u) {
+            hidden = true;
+        } else {
+            float4 c = clips[cslot].rect;
+            if (any(c != 0.0f)) {
+                if (!(c.z > 0.0f && c.w > 0.0f && c.z < 1e9f && c.w < 1e9f &&
+                      isfinite(c.x) && isfinite(c.y))) {
+                    hidden = true;
+                } else {
+                    float cx0 = c.x - cpad.x, cy0 = c.y - cpad.y;
+                    float cx1 = c.x + c.z + cpad.x, cy1 = c.y + c.w + cpad.y;
+                    if (isfinite(cx0) && isfinite(cx1)) { x0 = max(x0, cx0); x1 = min(x1, cx1); }
+                    if (isfinite(cy0) && isfinite(cy1)) { y0 = max(y0, cy0); y1 = min(y1, cy1); }
+                }
+            }
+        }
+    } else if (any(q.clip != 0.0f)) {
+        float4 c = q.clip;
+        if (!(c.z > 0.0f && c.w > 0.0f)) {
+            hidden = true;
+        } else if (c.z < 1e9f && c.w < 1e9f && isfinite(c.x) && isfinite(c.y)) {
+            float cx0 = c.x - cpad.x, cy0 = c.y - cpad.y;
+            float cx1 = c.x + c.z + cpad.x, cy1 = c.y + c.w + cpad.y;
+            if (isfinite(cx0) && isfinite(cx1)) { x0 = max(x0, cx0); x1 = min(x1, cx1); }
+            if (isfinite(cy0) && isfinite(cy1)) { y0 = max(y0, cy0); y1 = min(y1, cy1); }
+        }
+    }
+
+    QuadVOut out;
+    out.iid = iid;
+    if (hidden || !(x1 > x0 && y1 > y0)) {
+        out.pos = float4(-2.0f, -2.0f, 0.0f, 1.0f);
+        out.pt = float2(0.0f);
+        return out;
+    }
     float2 corners[6] = {
         float2(x0, y0), float2(x1, y0), float2(x0, y1),
         float2(x1, y0), float2(x1, y1), float2(x0, y1)
     };
     float2 pt = corners[vid];
     float2 ndc = to_ndc_pt(pt, u.viewport_pt);
-    QuadVOut out;
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.pt = pt;
-    out.iid = iid;
     return out;
 }
 
-fragment QuadFOut quad_fs(
+// Dual-source vibrancy hole (QUAD_VIBRANCY, kind 1): punches alpha (or replaces with optional
+// translucent tint) via mask = fill_cov * clip_cov so NSVisualEffectView shines through even over
+// earlier opaque quads.
+fragment QuadFOut quad_vibrancy_fs(
+    QuadVOut in                    [[stage_in]],
+    device const QuadInst *quads   [[buffer(0)]],
+    constant FrameUniforms &u      [[buffer(1)]],
+    device const ClipRect *clips   [[buffer(2)]],
+    constant float2 &target_px     [[buffer(4)]]
+) {
+    device const QuadInst &q = quads[in.iid];
+    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    float aa = 0.5f / max(u.scale, 1.0f);
+    float clip_cov = 1.0f;
+    if ((q.flags & 32u) != 0u) {
+        uint cslot = q.flags >> 16u;
+        if (cslot >= 16384u) discard_fragment();
+        clip_cov = clip_coverage(clips[cslot], pt, aa);
+        if (clip_cov <= 0.0005f) discard_fragment();
+    } else if (clip_reject(q.clip, pt)) {
+        discard_fragment();
+    }
+    float2 center = q.rect.xy + q.rect.zw * 0.5f;
+    float2 half_sz = q.rect.zw * 0.5f;
+    float2 p = pt - center;
+    float rad = quad_corner_radius(p, q.radii);
+    float max_rad = max(max(float(q.radii.x), float(q.radii.y)), max(float(q.radii.z), float(q.radii.w)));
+    bool squircle = (q.flags & 1u) != 0u;
+    float d = sdf_rrect(p, half_sz, rad, squircle);
+    float fill_cov = (max_rad <= 0.01f)
+        ? ((pt.x >= q.rect.x && pt.x < q.rect.x + q.rect.z &&
+            pt.y >= q.rect.y && pt.y < q.rect.y + q.rect.w) ? 1.0f : 0.0f)
+        : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
+    float vc = fill_cov * clip_cov;
+    if (vc <= 0.0005f) discard_fragment();
+    return QuadFOut { float4(q.fill) * vc, float4(0.0f, 0.0f, 0.0f, vc) };
+}
+
+fragment float4 quad_fs(
     QuadVOut in                    [[stage_in]],
     device const QuadInst *quads   [[buffer(0)]],
     constant FrameUniforms &u      [[buffer(1)]],
@@ -279,13 +469,8 @@ fragment QuadFOut quad_fs(
             pt.y >= q.rect.y && pt.y < q.rect.y + q.rect.w) ? 1.0f : 0.0f)
         : clamp(0.5f - d / (2.0f * aa), 0.0f, 1.0f);
 
-    // Vibrancy hole: punch alpha (or replace with optional translucent tint) via dual-source
-    // mask = fill_cov so NSVisualEffectView shines through even over earlier opaque quads.
-    if (q.kind == 1u) {
-        float vc = fill_cov * clip_cov;
-        if (vc <= 0.0005f) discard_fragment();
-        return QuadFOut { float4(q.fill) * vc, float4(0.0f, 0.0f, 0.0f, vc) };
-    }
+    // QUAD_VIBRANCY (kind 1) is dispatched through PIPE_VIBRANCY (quad_vibrancy_fs).
+    if (q.kind == 1u) discard_fragment();
 
     // Radial Gaussian glow (kind 4): rect = center/half-extents, fill = peak premul linear sRGB, shadow.x = sigma.
     if (q.kind == 4u) {
@@ -300,7 +485,7 @@ fragment QuadFOut quad_fs(
         float4 out_col = float4(q.fill) * (fall * clip_cov);
         if (out_col.a <= 0.0005f) discard_fragment();
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
-        return quad_over(out_col);
+        return out_col;
     }
 
     // Glass (kind 2 a surface, kind 3 a pill). border: rim width, glow spread, glow strength;
@@ -369,7 +554,7 @@ fragment QuadFOut quad_fs(
         out_col *= clip_cov;
         if (out_col.a <= 0.0005f) discard_fragment();
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
-        return quad_over(out_col);
+        return out_col;
     }
 
     // Rounded 2-stop linear gradient (kind 5): fill -> second_ink, shadow.x > 0.5 vertical,
@@ -392,7 +577,7 @@ fragment QuadFOut quad_fs(
         out_col *= clip_cov;
         if (out_col.a <= 0.0005f) discard_fragment();
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
-        return quad_over(out_col);
+        return out_col;
     }
 
     // 1. Wallace analytical Gaussian box shadow (exterior only; box covers its own shadow).
@@ -426,7 +611,7 @@ fragment QuadFOut quad_fs(
     if (has_shadow) {
         out_col.rgb = ign_dither_srgb(in.pos.xy, out_col);
     }
-    return quad_over(out_col);
+    return out_col;
 }
 
 static inline float cross2(float2 a, float2 b) { return a.x * b.y - a.y * b.x; }
