@@ -171,8 +171,8 @@ typedef struct MacShell {
     // CADisplayLink instance on macOS 14.0+ (typed as id for pre-14 deployment-target safety).
     id                 display_link;
     bool               link_running;
-    // Off-main set_display_link_active latch drained on main in blood_ui_poll_impl:
-    // 0 = none, 1 = inactive, 2 = active.
+    // Off-main set_display_link_active latch drained on main via dispatch_async and
+    // poll_flush_pending_shells: 0 = none, 1 = inactive, 2 = active.
     atomic_uint_fast8_t pending_display_link;
     bool               in_live_resize;
     bool               in_set_frame_size;
@@ -1051,13 +1051,9 @@ static void on_shader_ready(void *ctx) {
     if (!s->headless) post_wakeup_event();
 }
 
-static void set_display_link_active(MacShell *s, bool active) {
-    if (!s || s->headless) return;
-    if (![NSThread isMainThread]) {
-        atomic_store_explicit(&s->pending_display_link, active ? 2u : 1u, memory_order_release);
-        return;
-    }
-    atomic_store_explicit(&s->pending_display_link, 0u, memory_order_relaxed);
+// Main thread only; never writes s->pending_display_link so drain loops cannot clobber a
+// concurrent off-main update.
+static void apply_display_link_active_main(MacShell *s, bool active) {
     if (!s->display_link) {
         if (!active || !s->window || !s->delegate) return;
         if (@available(macOS 14.0, *)) {
@@ -1090,6 +1086,35 @@ static void set_display_link_active(MacShell *s, bool active) {
             dl.paused = YES;
         }
     }
+}
+
+static void drain_pending_display_link(MacShell *s) {
+    if (!s || s->headless || !s->window || ui_shell_core_is_closing(&s->core)) return;
+    uint_fast8_t req = 0u;
+    while ((req = atomic_exchange_explicit(&s->pending_display_link, 0u, memory_order_acq_rel)) != 0u) {
+        apply_display_link_active_main(s, req == 2u);
+    }
+}
+
+static void set_display_link_active(MacShell *s, bool active) {
+    if (!s || s->headless) return;
+    if (![NSThread isMainThread]) {
+        uint_fast8_t prev = atomic_exchange_explicit(
+            &s->pending_display_link, active ? 2u : 1u, memory_order_acq_rel);
+        if (prev == 0u) {
+            uint64_t h = s->handle;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    BORROW_SHELL(ds, h);
+                    if (ds && !ds->headless) drain_pending_display_link(ds);
+                }
+            });
+        }
+        return;
+    }
+    atomic_store_explicit(&s->pending_display_link, 0u, memory_order_release);
+    apply_display_link_active_main(s, active);
+    drain_pending_display_link(s);
 }
 
 // A borderless panel takes key when allowsKey is YES (default), or stays non-key when NO
@@ -2914,10 +2939,22 @@ static bool shell_order_front_no_activate(MacShell *s) {
     return want_activate;
 }
 
+static bool main_menu_is_initial(void) {
+    NSMenu *cur = NSApp ? NSApp.mainMenu : nil;
+    return cur == g_initial_main_menu &&
+        (cur ? cur.numberOfItems : 0) == g_initial_main_menu_items;
+}
+
+static void snapshot_initial_main_menu(void) {
+    g_initial_main_menu = NSApp ? NSApp.mainMenu : nil;
+    g_initial_main_menu_items = g_initial_main_menu ? g_initial_main_menu.numberOfItems : 0;
+}
+
 static void shell_activate_after_flush(void) {
     capture_launch_prev_pid_once();
-    ensure_native_menus();
+    bool resnap = !g_menus_built && main_menu_is_initial();
     [NSApp activateIgnoringOtherApps:YES];
+    if (resnap && !g_menus_built) snapshot_initial_main_menu();
 }
 
 // Flushes a deferred hidden presentsWithTransaction drawable on the main thread's implicit
@@ -2947,10 +2984,8 @@ static void shell_flush_deferred_show(MacShell *s) {
     s->deferred_initial_show = false;
     @autoreleasepool {
         bool want_activate = shell_order_front_no_activate(s);
-        if (s->pre_show_pending_flush && !(s->in_live_resize || s->in_set_frame_size)) {
-            shell_flush_pre_show(s);
-        }
-        if (want_activate && ui_shell_core_is_visible(&s->core)) {
+        if (want_activate && ui_shell_core_is_visible(&s->core) &&
+            !ui_shell_core_is_closing(&s->core)) {
             shell_activate_after_flush();
         }
     }
@@ -2961,7 +2996,7 @@ static void shell_flush_deferred_show(MacShell *s) {
 // Leaves the singleton NSApp delegate intact for any other open or future windows.
 static void detach_appkit(MacShell *s) {
     s->deferred_initial_show = false;
-    atomic_store_explicit(&s->pending_display_link, 0u, memory_order_relaxed);
+    atomic_store_explicit(&s->pending_display_link, 0u, memory_order_release);
     if (s->display_link) {
         if (@available(macOS 14.0, *)) {
             CADisplayLink *dl = (CADisplayLink *)s->display_link;
@@ -3283,12 +3318,15 @@ static void on_menu_modal_runloop_entry(
     (void)observer;
     (void)activity;
     (void)info;
+    capture_launch_prev_pid_once();
     ensure_native_menus();
 }
 
-// Builds the main menu bar once on the first activation, poll, wait, modal/tracking run-loop
-// entry, alert, or menu key lookup so menu construction stays off the open-to-first-frame path.
-// One-shot and preserves any post-init caller edit, replacement, or clearing of NSApp.mainMenu.
+// Builds the main menu bar once on the first poll, wait, modal/tracking run-loop entry, alert, or
+// menu key lookup so menu construction stays off the open-to-first-frame and activation path.
+// One-shot; skips overwriting when NSApp.mainMenu was replaced, changed item count, or cleared to
+// nil from a non-nil initial snapshot (in-place 1-for-1 edits keeping numberOfItems equal are not
+// detected).
 static void ensure_native_menus(void) {
     if (g_menus_built || !g_app_inited || !NSApp || !g_app_delegate) return;
     if (![NSThread isMainThread]) return;
@@ -3298,15 +3336,11 @@ static void ensure_native_menus(void) {
         CFRelease(g_menu_modal_obs);
         g_menu_modal_obs = NULL;
     }
-    NSMenu *init_menu = g_initial_main_menu;
-    NSInteger init_items = g_initial_main_menu_items;
-    g_initial_main_menu = nil;
-    g_initial_main_menu_items = 0;
     @autoreleasepool {
-        if (NSApp.mainMenu != init_menu ||
-            (NSApp.mainMenu != nil && NSApp.mainMenu.numberOfItems != init_items)) {
-            return;
-        }
+        bool untouched = main_menu_is_initial();
+        g_initial_main_menu = nil;
+        g_initial_main_menu_items = 0;
+        if (!untouched) return;
         NSString *name = g_app_name ? g_app_name : resolve_app_name([NSBundle mainBundle]);
         build_native_menus(g_app_delegate, name);
         // Register any standard titled window already ordered front or miniaturized before setWindowsMenu:.
@@ -3337,8 +3371,7 @@ static void ensure_app_initialized(void) {
     [NSApp setDelegate:g_app_delegate];
     g_app_name = [resolve_app_name(bundle) copy];
     [NSApp finishLaunching];
-    g_initial_main_menu = NSApp.mainMenu;
-    g_initial_main_menu_items = g_initial_main_menu ? g_initial_main_menu.numberOfItems : 0;
+    snapshot_initial_main_menu();
     if (!g_menus_built && !g_menu_modal_obs) {
         CFRunLoopObserverRef obs = CFRunLoopObserverCreate(
             kCFAllocatorDefault, kCFRunLoopEntry, false, 0, on_menu_modal_runloop_entry, NULL);
@@ -3657,15 +3690,23 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             shell_clear_pointer_latch(s);
             set_display_link_active(s, false);
             [s->window orderOut:nil];
-            if (s->pre_show_pending_flush) shell_flush_pre_show(s);
+            if (s->pre_show_pending_flush && !(s->in_live_resize || s->in_set_frame_size)) {
+                shell_flush_pre_show(s);
+            }
         } else if (s->pre_show_pending_flush && [NSThread isMainThread]) {
             [CATransaction setDisableActions:YES];
             bool want_activate = shell_order_front_no_activate(s);
-            shell_flush_pre_show(s);
-            if (want_activate && ui_shell_core_is_visible(&s->core)) shell_activate_after_flush();
+            if (!(s->in_live_resize || s->in_set_frame_size)) shell_flush_pre_show(s);
+            if (want_activate && ui_shell_core_is_visible(&s->core) &&
+                !ui_shell_core_is_closing(&s->core)) {
+                shell_activate_after_flush();
+            }
         } else {
             bool want_activate = shell_order_front_no_activate(s);
-            if (want_activate && ui_shell_core_is_visible(&s->core)) shell_activate_after_flush();
+            if (want_activate && ui_shell_core_is_visible(&s->core) &&
+                !ui_shell_core_is_closing(&s->core)) {
+                shell_activate_after_flush();
+            }
         }
     }
     return 1;
@@ -4031,6 +4072,9 @@ static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt) {
 typedef struct PollFlushBatch {
     uint64_t self_handle;
     bool     include_sibling_shows;
+    bool     any_resizing;
+    uint64_t dl[UI_MAX_WINDOWS];
+    uint32_t dl_n;
     uint64_t pre_show[UI_MAX_WINDOWS];
     uint32_t pre_show_n;
     uint64_t deferred_show[UI_MAX_WINDOWS];
@@ -4041,6 +4085,11 @@ static bool visit_collect_poll_flushes(void *ptr, void *ctx) {
     MacShell *cand = (MacShell *)ptr;
     PollFlushBatch *b = (PollFlushBatch *)ctx;
     if (cand->headless) return false;
+    if (cand->in_live_resize || cand->in_set_frame_size) b->any_resizing = true;
+    if (atomic_load_explicit(&cand->pending_display_link, memory_order_acquire) != 0u &&
+        b->dl_n < UI_MAX_WINDOWS) {
+        b->dl[b->dl_n++] = cand->handle;
+    }
     if (cand->pre_show_pending_flush && b->pre_show_n < UI_MAX_WINDOWS) {
         b->pre_show[b->pre_show_n++] = cand->handle;
     }
@@ -4052,9 +4101,9 @@ static bool visit_collect_poll_flushes(void *ptr, void *ctx) {
     return false;
 }
 
-// Drains pending hidden presents (sharing one [CATransaction flush]) and deferred initial reveals
-// across live non-headless shells before blood_ui_poll_impl checks inboxes or enters AppKit.
-// Never invokes AppKit while holding g_shells.mu. Main thread only.
+// Drains pending display-link latches, hidden presents (sharing one [CATransaction flush]), and
+// deferred initial reveals across live non-headless shells before blood_ui_poll_impl checks inboxes
+// or enters AppKit. Never invokes AppKit while holding g_shells.mu. Main thread only.
 static void poll_flush_pending_shells(uint64_t self_handle, bool include_sibling_shows) {
     PollFlushBatch batch = {
         .self_handle = self_handle,
@@ -4062,7 +4111,12 @@ static void poll_flush_pending_shells(uint64_t self_handle, bool include_sibling
     };
     (void)ui_host_table_for_each(&g_shells, visit_collect_poll_flushes, &batch);
 
-    if (batch.pre_show_n > 0u) {
+    for (uint32_t i = 0u; i < batch.dl_n; i++) {
+        BORROW_SHELL(ds, batch.dl[i]);
+        if (ds && !ds->headless) drain_pending_display_link(ds);
+    }
+
+    if (batch.pre_show_n > 0u && !batch.any_resizing) {
         MacShell *flushed[UI_MAX_WINDOWS] = { 0 };
         uint32_t reasons[UI_MAX_WINDOWS] = { 0 };
         bool traced[UI_MAX_WINDOWS] = { 0 };
@@ -4133,8 +4187,6 @@ static uint64_t blood_ui_poll_impl(
     }
 
     if ([NSThread isMainThread]) {
-        uint_fast8_t dl_req = atomic_exchange_explicit(&s->pending_display_link, 0u, memory_order_acq_rel);
-        if (dl_req != 0u) set_display_link_active(s, dl_req == 2u);
         poll_flush_pending_shells(host, wait_ms > 0uLL);
     }
     flush_fd_overflow(host, s);
@@ -4850,7 +4902,10 @@ uint64_t blood_ui_present_frame(
                 }
                 sync_flushed = true;
             }
-            if (want_activate) shell_activate_after_flush();
+            if (want_activate && ui_shell_core_is_visible(&s->core) &&
+                !ui_shell_core_is_closing(&s->core)) {
+                shell_activate_after_flush();
+            }
             if (s->shadow_dirty && !any_active && !s->in_live_resize && s->window) {
                 s->shadow_dirty = false;
                 [s->window invalidateShadow];
@@ -5128,9 +5183,11 @@ uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) {
         NSApplicationActivationPolicy policy = visible != 0
             ? NSApplicationActivationPolicyRegular
             : NSApplicationActivationPolicyAccessory;
+        bool resnap = [NSThread isMainThread] && !g_menus_built && main_menu_is_initial();
         s->changing_policy = true;
         ok = [NSApp setActivationPolicy:policy];
         s->changing_policy = false;
+        if (resnap && !g_menus_built) snapshot_initial_main_menu();
     }
     return ok ? 1u : 0u;
 }
@@ -5690,7 +5747,9 @@ uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) {
         shell_clear_pointer_latch(s);
         set_display_link_active(s, false);
         [s->window orderOut:nil];
-        if (s->pre_show_pending_flush) shell_flush_pre_show(s);
+        if (s->pre_show_pending_flush && !(s->in_live_resize || s->in_set_frame_size)) {
+            shell_flush_pre_show(s);
+        }
         NSRunningApplication *target = target_pid > 0
             ? [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid]
             : nil;
@@ -6260,6 +6319,7 @@ uint64_t blood_ui_show_alert(
         }
         NSWindow *sheet = alert.window;
 
+        ensure_native_menus();
         bool aborted = false;
         bool wake_cancel = false;
         {
@@ -6300,7 +6360,6 @@ uint64_t blood_ui_show_alert(
             return 0uLL;
         }
 
-        ensure_native_menus();
         [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse resp) {
             bool wake = false;
             __attribute__((objc_precise_lifetime)) NSAlert *drop_alert = nil;
