@@ -1037,7 +1037,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         if (_pendingA11yActive) {
             _pendingA11yActive = NO;
             if (![self send:UI_EV_A11Y_ACTIVE mods:0 a:1 b:0 text:nil]) {
-                if (!_suspended && !lastTrapCode(&_callbacks)) _pendingA11yActive = YES;
+                if (!lastTrapCode(&_callbacks)) _pendingA11yActive = YES;
                 break;
             }
             continue;
@@ -1088,12 +1088,12 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     _a11yActive = YES;
     if (!_sentA11yInit) return;
     if (NSThread.isMainThread && !_inFlight && !_suspended && _renderer && _handle &&
-        _callbacks.event && !lastTrapCode(&_callbacks)) {
+        self.window && hasSurfaceSize(_size) && _callbacks.event && !lastTrapCode(&_callbacks)) {
         if ([self send:UI_EV_A11Y_ACTIVE mods:0 a:1 b:0 text:nil]) return;
     }
-    if (!_suspended && !lastTrapCode(&_callbacks)) {
+    if (!lastTrapCode(&_callbacks)) {
         _pendingA11yActive = YES;
-        if (NSThread.isMainThread) [self updateLinkPaused];
+        if (NSThread.isMainThread && !_suspended) [self updateLinkPaused];
     }
 }
 
@@ -1208,6 +1208,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     _size = CGSizeZero;
     _suspended = NO;
     [self updateLinkFrameRate];
+    if (!_a11yActive && bloodIosAtActive()) [self activateAccessibility];
     _pendingEnv = YES;
     if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
     [self updateLinkPaused];
@@ -1317,7 +1318,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     if (_renderer && !changed) {
         _flushingResize = wasFlushing;
         if (!wasFlushing && !_suspended && !lastTrapCode(&_callbacks) &&
-            (_pendingEnv || _pendingInsets)) {
+            (_pendingA11yActive || _pendingEnv || _pendingInsets)) {
             [self flushPendingEnvAndInsets];
         } else {
             [self updateLinkPaused];
@@ -1353,7 +1354,8 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         _pendingResize = NO;
     }
     if (!wasFlushing) {
-        if (!_suspended && !lastTrapCode(&_callbacks) && (_pendingEnv || _pendingInsets)) {
+        if (!_suspended && !lastTrapCode(&_callbacks) &&
+            (_pendingA11yActive || _pendingEnv || _pendingInsets)) {
             [self flushPendingEnvAndInsets];
         }
         [self updateLinkPaused];
