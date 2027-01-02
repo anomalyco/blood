@@ -1,0 +1,2183 @@
+/// Volatile, in-memory Orleans-style virtual actors ([[Grain]], [[GrainContext]], [[Silo]],
+/// [[Silo.Live]], [[Silo.Handle]], and multi-core [[Silo.Sharded]]).
+///
+/// Honest boundary: [[Silo]] is a single-process, in-memory activation cache with **volatile**
+/// timers (cancelled on passivation/eviction; no built-in durable reminders or distributed
+/// placement). Pair `step_with` / `serve_with` with caller-supplied persistence callbacks to load
+/// and save grain snapshots.
+///
+/// Key guarantees:
+/// - **Lazy single activation** per logical key `K` (HashDoS-safe `std.BTreeMap<K, u64>`).
+/// - **Honest [[GrainContext]]**: exposes `key`, `tell_key` (grain-to-grain messaging),
+///   `deactivate_on_idle`, `delay_deactivation`, bounded `notify`, `stash`, and volatile timers —
+///   omitting ephemeral `Id`-based `link_local`/`monitor_local` at compile time.
+/// - **Idle-only LRU (`O(1)` hot path)**: only genuinely idle grains (activated, empty mailbox, empty
+///   replay, empty stash, not queued ready) reside in the LRU list, spliced in place via
+///   `std.SlotMap.update` (zero `SlotMap`/`Map` remove-reinsert churn, zero busy-grain scans). On
+///   the cold path where a turn dispatches zero messages and zero signals (e.g. a suppressed
+///   `ReceiveTimeout` probe), reinsertion scans the idle list in `O(N)` to preserve
+///   `last_active_ns` order.
+/// - **Activate-before-evict**: a new key's `activate` must succeed before a healthy idle victim is
+///   evicted (at most `max_active + 1` transiently during `activate`), preventing failing keys from
+///   thrashing hot grains.
+/// - **Ordered persistence**: pending deactivations always flush through `on_deactivate` before any
+///   `on_activate` runs, so an evicted grain's snapshot is saved before reloading the same key.
+/// - **Bounded `Silo.Live` ingress** (`ingress_capacity`) with a separate priority control channel
+///   so `shutdown` and `deactivate` never stall behind a `tell` backlog, plus seeded hashing on
+///   [[Silo.Sharded]].
+namespace actor
+
+/// Why a virtual actor ([[Grain]]) was deactivated.
+@derive(Eq, Show)
+pub enum Silo.DeactivateReason {
+    /// Quiet for at least `Silo.Config.idle_timeout` (and past any `delay_deactivation`).
+    Idle,
+    /// Evicted as the least-recently-used idle grain to satisfy `Silo.Config.max_active`.
+    Evicted,
+    /// Explicit `deactivate(key)`, `deactivate_on_idle()`, or `Outcome.Stop`.
+    Requested,
+    /// The grain returned `Outcome.Fail` or an abnormal `ExitReason`.
+    Failed { message: str },
+    /// The enclosing [[Silo]] shut down (or the grain stopped with `ExitReason.Shutdown`).
+    Shutdown,
+}
+
+@inline
+priv fn exit_to_deactivate(r: ExitReason) -> Silo.DeactivateReason {
+    match r {
+        .Normal => .Requested
+        .Shutdown => .Shutdown
+        .Killed => .Failed { message: "killed" }
+        .Failed { message } => .Failed { message: message.clone() }
+        .LinkedExit { from, message } => .Failed { message: "linked ${from.raw()}: $message" }
+    }
+}
+
+/// Configuration for [[Silo]] and [[Silo.Live]].
+///
+/// On [[Silo.open_sharded]], `max_active` and `ingress_capacity` apply **per shard**.
+@derive(Eq, Show)
+pub struct Silo.Config {
+    /// Maximum simultaneously active grains (per shard on `open_sharded`), or `.None` for
+    /// unbounded (`.Some(0)` is rejected).
+    pub max_active: Option<u64> = .None,
+    /// Idle passivation timeout, or `.None` to keep grains active until evicted/deactivated.
+    pub idle_timeout: Option<std.time.Duration> = .None,
+    /// Per-grain mailbox settings.
+    pub mailbox: MailboxConfig = MailboxConfig {},
+    /// Maximum events dispatched to one grain per turn (`>= 1`).
+    pub throughput: u64 = 16,
+    /// Bounded command-channel capacity for [[Silo.Live]] (`>= 1`, per shard on `open_sharded`).
+    pub ingress_capacity: u64 = 1024,
+}
+
+/// Counters for a [[Silo]] (64 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct Silo.Stats {
+    pub activations: u64 = 0,
+    pub activation_failures: u64 = 0,
+    pub deactivations: u64 = 0,
+    pub evictions: u64 = 0,
+    pub idle_passivations: u64 = 0,
+    pub messages: u64 = 0,
+    pub signals: u64 = 0,
+    /// Messages declined due to grain-mailbox/silo saturation, `DropOldest`/`DropNewest`, or
+    /// teardown.
+    pub dropped: u64 = 0,
+}
+
+@derive(Copy)
+priv struct KeySend<K, M> {
+    priv key: K,
+    priv msg: M,
+}
+
+/// Narrow, honest execution context for [[Grain]] activations (Orleans `IGrainContext`).
+pub struct GrainContext<K, M> {
+    priv key: K,
+    priv inner: Context<M>,
+    priv key_outbox: Vec<KeySend<K, M>>,
+    priv deactivate_when_idle: bool,
+    priv delay_until_ns: u64,
+}
+
+/// Borrows this grain's logical key in place.
+@inline
+pub fn GrainContext.key_view<K, M: ?Discard>(c: GrainContext<K, M>) -> view K from { c } { c.key }
+
+/// Monotonic timestamp (nanoseconds) for the current turn (virtual in pure [[Silo]]).
+@inline
+pub fn GrainContext.now_ns<K, M: ?Discard>(c: GrainContext<K, M>) -> u64 { c.inner.now_ns }
+
+/// Current lifecycle [[Status]].
+@inline
+pub fn GrainContext.status<K, M: ?Discard>(c: GrainContext<K, M>) -> Status { c.inner.status }
+
+/// Requests immediate deactivation after the current handler returns (`DeactivateReason.Requested`).
+@inline
+pub fn GrainContext.stop<K, M: ?Discard>(mut c: GrainContext<K, M>) { c.inner.stop() }
+
+/// Requests immediate deactivation with an explicit [[ExitReason]].
+@inline
+pub fn GrainContext.stop_with<K, M: ?Discard>(mut c: GrainContext<K, M>, move reason: ExitReason) {
+    c.inner.stop_with(move reason)
+}
+
+/// Requests immediate abnormal deactivation (`ExitReason.Killed`).
+@inline
+pub fn GrainContext.terminate<K, M: ?Discard>(mut c: GrainContext<K, M>) { c.inner.terminate() }
+
+/// Marks this grain to deactivate once its queued mailbox, replay lane, and stash are empty
+/// (Orleans `DeactivateOnIdle` — never drops queued work).
+@inline
+pub fn GrainContext.deactivate_on_idle<K, M: ?Discard>(mut c: GrainContext<K, M>) {
+    c.deactivate_when_idle = true
+}
+
+/// Extends idle passivation so this grain is not idle-collected before `now_ns + duration`
+/// (Orleans `DelayDeactivation`; does not prevent explicit deactivation or shutdown).
+@inline
+pub fn GrainContext.delay_deactivation<K, M: ?Discard>(mut c: GrainContext<K, M>, duration: std.time.Duration) {
+    let target = c.inner.now_ns.saturating_add(duration_clamp_ns(duration))
+    if target > c.delay_until_ns { c.delay_until_ns = target }
+}
+
+/// Sets or clears the idle receive timeout for this activation.
+@inline
+pub fn GrainContext.set_receive_timeout<K, M: ?Discard>(
+    mut c: GrainContext<K, M>,
+    timeout: Option<std.time.Duration>,
+) {
+    c.inner.set_receive_timeout(timeout)
+}
+
+/// Enqueues `msg` to this grain's own mailbox, bounded by `MailboxConfig.capacity`.
+@inline
+pub fn GrainContext.notify<K, M: ?Discard + Storable + std.Portable + Message>(
+    mut c: GrainContext<K, M>,
+    move msg: M,
+) -> Result<(), SendError<M>> {
+    c.inner.notify(move msg)
+}
+
+/// Sends `msg` non-blockingly to logical grain `key` in the same [[Silo]] (or to `key`'s owning
+/// shard when opened with [[Silo.open_sharded]]) when this turn finishes, activating `key` lazily
+/// if needed. Declined and counted in `Silo.Stats.dropped` if full or shutting down.
+@inline
+pub fn GrainContext.tell_key<K: std.Clone, M: ?Discard>(mut c: GrainContext<K, M>, key: K, move msg: M) {
+    c.key_outbox.push(KeySend<K, M> { key: key.clone(), msg: move msg })
+}
+
+/// Schedules a volatile one-shot message to this activation (cancelled on deactivation). When due,
+/// delivery applies the silo's [[MailboxConfig]] capacity and [[Overflow]] policy (declining and
+/// counting in `Silo.Stats.dropped` if rejected or dropped).
+@inline
+pub fn GrainContext.notify_later<K, M: ?Discard>(
+    mut c: GrainContext<K, M>,
+    delay: std.time.Duration,
+    move msg: M,
+) -> TimerId {
+    c.inner.notify_later(delay, move msg)
+}
+
+/// Schedules a volatile one-shot `Signal.Timer { id, tag }` (cancelled on deactivation).
+@inline
+pub fn GrainContext.schedule_once<K, M: ?Discard>(
+    mut c: GrainContext<K, M>,
+    delay: std.time.Duration,
+    tag: u64,
+) -> TimerId {
+    c.inner.schedule_once(delay, tag)
+}
+
+/// Schedules a volatile repeating `Signal.Timer { id, tag }` (cancelled on deactivation).
+@inline
+pub fn GrainContext.schedule_interval<K, M: ?Discard>(
+    mut c: GrainContext<K, M>,
+    period: std.time.Duration,
+    tag: u64,
+) -> TimerId {
+    c.inner.schedule_interval(period, tag)
+}
+
+/// Cancels a timer scheduled by this activation (suppressing already-queued ticks).
+@inline
+pub fn GrainContext.cancel_timer<K, M: ?Discard>(mut c: GrainContext<K, M>, id: TimerId) {
+    c.inner.cancel_timer(id)
+}
+
+/// Stashes `msg` in this activation's bounded [[Stash]]. Grains with a non-empty stash are treated
+/// as busy and are not evicted or idle-passivated.
+@inline
+pub fn GrainContext.stash<K, M: ?Discard + Storable + Message>(
+    mut c: GrainContext<K, M>,
+    move msg: M,
+) -> Result<(), M> {
+    c.inner.stash(move msg)
+}
+
+/// Moves the oldest stashed message into the replay lane.
+@inline
+pub fn GrainContext.unstash_one<K, M: ?Discard + Storable + Message>(mut c: GrainContext<K, M>) -> bool {
+    c.inner.unstash_one()
+}
+
+/// Moves all stashed messages into the replay lane in FIFO order.
+@inline
+pub fn GrainContext.unstash_all<K, M: ?Discard + Storable + Message>(mut c: GrainContext<K, M>) -> u64 {
+    c.inner.unstash_all()
+}
+
+/// Number of currently stashed messages.
+@inline
+pub fn GrainContext.stash_len<K, M: ?Discard>(c: GrainContext<K, M>) -> u64 { c.inner.stash_len() }
+
+/// Maximum stash capacity.
+@inline
+pub fn GrainContext.stash_capacity<K, M: ?Discard>(c: GrainContext<K, M>) -> u64 { c.inner.stash_capacity() }
+
+/// Pure virtual-actor contract (for effectful persistence with `needs`, use [[Silo.step_with]] or
+/// [[Silo.Live.serve_with]]).
+pub trait Grain<K, M: ?Discard> {
+    /// Lazily constructs grain state for `key` on its first message; failing increments
+    /// `Silo.Stats.activation_failures` and retires the entry without evicting idle grains.
+    fn activate(key: K, mut context: GrainContext<K, M>) -> Self fails { Error }
+    /// Handles one user message for `key`.
+    fn handle(mut state: Self, key: K, move msg: M, mut context: GrainContext<K, M>) -> Outcome
+    /// Handles one system signal (timer or receive timeout) for `key`.
+    fn on_signal(mut _state: Self, _key: K, move _signal: Signal, mut _context: GrainContext<K, M>) -> Outcome {
+        .Continue
+    }
+    /// Consumes `state` when the grain is passivated, evicted, stopped, failed, or shut down.
+    fn deactivate(move state: Self, key: K, reason: Silo.DeactivateReason)
+}
+
+priv struct GrainEntry<K, S, M> {
+    priv id: Id,
+    priv key: K,
+    /// `.None` while awaiting initial lazy activation or checked out for a turn.
+    priv state: Option<S>,
+    priv activated: bool,
+    priv frame: ActorFrame<M>,
+    priv last_active_ns: u64,
+    priv keep_until_ns: u64,
+    priv deactivate_when_idle: bool,
+    priv queued_ready: bool,
+    priv in_lru: bool,
+    /// `true` while an already-due timer for this idle grain is deferred in `s.timers` behind a
+    /// pending activation's `max_active` victim reservation; shields it from [[Silo.collect_idle]]
+    /// so timer-before-passivation ordering holds if the pending activation fails.
+    priv has_deferred_timer: bool,
+    priv lru_prev: Option<Id>,
+    priv lru_next: Option<Id>,
+}
+
+/// Pure, deterministic, single-threaded virtual-actor host (`needs {}`).
+pub struct Silo<K, S, M> {
+    priv max_active: Option<u64>,
+    priv idle_timeout_ns: Option<u64>,
+    priv mailbox: MailboxConfig,
+    priv throughput: u64,
+    priv seq: u64,
+    priv now_ns: u64,
+    priv by_key: std.BTreeMap<K, u64>,
+    priv by_id: Map<u64, u64>,
+    priv entries: std.SlotMap<GrainEntry<K, S, M>>,
+    /// Doubly-linked list containing ONLY genuinely idle activated grains (head = MRU, tail = LRU).
+    priv lru_head: Option<Id>,
+    priv lru_tail: Option<Id>,
+    priv idle_len: u64,
+    priv active_count: u64,
+    priv ready: std.VecDeque<Id>,
+    priv stale_ready: u64,
+    priv timers: TimerTable<M>,
+    priv pending_deact: Vec<(K, S, Silo.DeactivateReason)>,
+    priv stats: Silo.Stats,
+    priv draining: bool,
+}
+
+/// Maximum consecutive ready turns [[Silo.Live]] skips pulling `rx` while all `max_active` slots
+/// are busy, so a continuously self-notifying grain cannot starve ingress.
+priv const SILO_MAX_PACE_TURNS: u32 = 16
+
+priv fn silo_validate_config(config: Silo.Config) -> Option<u64> fails { Error } {
+    if config.max_active is .Some(0) { fail .InvalidConfig }
+    if config.throughput == 0 { fail .InvalidConfig }
+    if config.ingress_capacity == 0 { fail .InvalidConfig }
+    validate_mailbox_config(config.mailbox)?
+    match config.idle_timeout {
+        .Some(d) => .Some(duration_to_ns(d)?)
+        .None => .None
+    }
+}
+
+/// Creates a validated [[Silo]] starting at virtual time `0`.
+pub fn Silo.new<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    config: Silo.Config = Silo.Config {},
+) -> Silo<K, S, M> fails { Error } {
+    let idle_ns = silo_validate_config(config)?
+    silo_new_raw<K, S, M>(config.max_active, idle_ns, config.mailbox, config.throughput)
+}
+
+priv fn silo_new_raw<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    max_active: Option<u64>,
+    idle_timeout_ns: Option<u64>,
+    mailbox: MailboxConfig,
+    throughput: u64,
+) -> Silo<K, S, M> {
+    Silo<K, S, M> {
+        max_active,
+        idle_timeout_ns,
+        mailbox,
+        throughput,
+        seq: 0,
+        now_ns: 0,
+        by_key: std.BTreeMap.new<K, u64>(),
+        by_id: Map.new<u64, u64>(),
+        entries: std.SlotMap.new<GrainEntry<K, S, M>>(),
+        lru_head: .None,
+        lru_tail: .None,
+        idle_len: 0,
+        active_count: 0,
+        ready: std.VecDeque.new<Id>(),
+        stale_ready: 0,
+        timers: timer_table_new<M>(),
+        pending_deact: Vec.new<(K, S, Silo.DeactivateReason)>(),
+        stats: Silo.Stats {},
+        draining: false,
+    }
+}
+
+@inline
+priv fn silo_key_of<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    s: Silo<K, S, M>,
+    id: Id,
+) -> Option<std.SlotMap.Key<GrainEntry<K, S, M>>> {
+    let .Some(raw) = s.by_id.get_cloned(id.raw()) else { return .None }
+    std.SlotMap.Key.from_raw<GrainEntry<K, S, M>>(raw)
+}
+
+@inline
+priv fn silo_set_next<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut s: Silo<K, S, M>,
+    id: Id,
+    next: Option<Id>,
+) {
+    let .Some(k) = silo_key_of(s, id) else { return }
+    let _ = (try s.entries.update(k) { e => e.lru_next = next }).is_ok()
+}
+
+@inline
+priv fn silo_set_prev<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut s: Silo<K, S, M>,
+    id: Id,
+    prev: Option<Id>,
+) {
+    let .Some(k) = silo_key_of(s, id) else { return }
+    let _ = (try s.entries.update(k) { e => e.lru_prev = prev }).is_ok()
+}
+
+/// Unlinks `id` from the idle-only LRU list in strict O(1) via `SlotMap.update`.
+priv fn silo_lru_unlink<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut s: Silo<K, S, M>,
+    id: Id,
+) {
+    let .Some(k) = silo_key_of(s, id) else { return }
+    let was_in = false
+    let prev: Option<Id> = .None
+    let next: Option<Id> = .None
+    let _ = (try s.entries.update(k) { e =>
+        if !e.in_lru { return }
+        was_in = true
+        prev = e.lru_prev
+        next = e.lru_next
+        e.in_lru = false
+        e.has_deferred_timer = false
+        e.lru_prev = .None
+        e.lru_next = .None
+    }).is_ok()
+    if !was_in { return }
+    match prev {
+        .Some(p) => silo_set_next(mut s, p, next)
+        .None => s.lru_head = next
+    }
+    match next {
+        .Some(n) => silo_set_prev(mut s, n, prev)
+        .None => s.lru_tail = prev
+    }
+    if s.idle_len > 0 { s.idle_len -= 1 }
+}
+
+/// Inserts an idle grain at the MRU head in strict O(1) via `SlotMap.update`.
+priv fn silo_lru_push_front<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut s: Silo<K, S, M>,
+    id: Id,
+) {
+    let .Some(k) = silo_key_of(s, id) else { return }
+    let old_head = s.lru_head
+    let added = false
+    let _ = (try s.entries.update(k) { e =>
+        if e.in_lru { return }
+        e.in_lru = true
+        e.lru_prev = .None
+        e.lru_next = old_head
+        added = true
+    }).is_ok()
+    if !added { return }
+    match old_head {
+        .Some(h) => silo_set_prev(mut s, h, .Some(id))
+        .None => s.lru_tail = .Some(id)
+    }
+    s.lru_head = .Some(id)
+    s.idle_len += 1
+}
+
+/// Inserts an idle grain while preserving descending `last_active_ns` order (`lru_head` newest,
+/// `lru_tail` oldest). Used only on the cold path when a turn dispatched zero user messages and
+/// zero signals (e.g. a suppressed `RecvTimeout` probe) so `last_active_ns` did not advance.
+priv fn silo_lru_insert_by_time<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut s: Silo<K, S, M>,
+    id: Id,
+    ts: u64,
+) {
+    let .Some(k) = silo_key_of(s, id) else { return }
+    let already = match s.entries.get_view(k) { .Some(e) => e.in_lru, .None => true }
+    if already { return }
+    let prev_id: Option<Id> = .None
+    let cur = s.lru_head
+    while cur is .Some(cid) {
+        let .Some(ck) = silo_key_of(s, cid) else { break }
+        let .Some(ce) = s.entries.get_view(ck) else { break }
+        if ce.last_active_ns <= ts { break }
+        prev_id = .Some(cid)
+        cur = ce.lru_next
+    }
+    let added = false
+    let _ = (try s.entries.update(k) { e =>
+        if e.in_lru { return }
+        e.in_lru = true
+        e.lru_prev = prev_id
+        e.lru_next = cur
+        added = true
+    }).is_ok()
+    if !added { return }
+    match prev_id {
+        .Some(p) => silo_set_next(mut s, p, .Some(id))
+        .None => s.lru_head = .Some(id)
+    }
+    match cur {
+        .Some(n) => silo_set_prev(mut s, n, .Some(id))
+        .None => s.lru_tail = .Some(id)
+    }
+    s.idle_len += 1
+}
+
+priv fn silo_compact_ready<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(mut s: Silo<K, S, M>) {
+    if s.stale_ready <= s.entries.len().saturating_add(64) { return }
+    let n = s.ready.len()
+    for _ in 0..n {
+        let .Some(id) = s.ready.pop_front() else { break }
+        if s.by_id.contains(id.raw()) {
+            s.ready.push_back(id)
+        }
+    }
+    s.stale_ready = 0
+}
+
+priv fn silo_retire_id<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+    id: Id,
+    reason: Silo.DeactivateReason,
+) {
+    silo_lru_unlink(mut s, id)
+    let .Some(raw) = s.by_id.remove(id.raw()) else { return }
+    let .Some(k) = std.SlotMap.Key.from_raw<GrainEntry<K, S, M>>(raw) else { return }
+    let .Some(entry) = s.entries.remove(k) else { return }
+    let GrainEntry { key, state, activated, frame, queued_ready, .. } = move entry
+    let _ = s.by_key.remove(key)
+    if queued_ready {
+        s.stale_ready = s.stale_ready.saturating_add(1)
+        silo_compact_ready(mut s)
+    }
+    let (owned_timers, declined) = frame_close(move frame)
+    if owned_timers.len() > 0 {
+        let dec = Vec.new<M>()
+        timer_table_cancel_owner_raw(mut s.timers, id, owned_timers.view_of(), mut dec)
+        let _ = decline_vec(move dec)
+    }
+    s.stats.dropped = s.stats.dropped.saturating_add(declined)
+    if activated && s.active_count > 0 { s.active_count -= 1 }
+    match move state {
+        .Some(st) => {
+            s.stats.deactivations = s.stats.deactivations.saturating_add(1)
+            if reason is .Evicted { s.stats.evictions = s.stats.evictions.saturating_add(1) }
+            if reason is .Idle { s.stats.idle_passivations = s.stats.idle_passivations.saturating_add(1) }
+            s.pending_deact.push((move key, move st, reason.clone()))
+        }
+        .None => {}
+    }
+}
+
+/// Evicts LRU idle grains until `active_count <= max_active` (called only **after** a new grain's
+/// `activate` succeeds, so failing activations never evict healthy victims).
+priv fn silo_evict_excess_idle<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+) {
+    let .Some(limit) = s.max_active else { return }
+    while s.active_count > limit {
+        let .Some(victim) = s.lru_tail else { break }
+        silo_retire_id(mut s, victim, .Evicted)
+    }
+}
+
+/// Outcome of [[silo_admit]]. `DroppedNewest` returns `item` un-declined so [[Silo.Live]] can
+/// publish `SILO_REJ_FULL` before `Message.decline` wakes a waiting [[Silo.Handle.ask]].
+@derive(Copy)
+priv enum SiloAdmit<M> {
+    Queued(Id),
+    DroppedNewest { id: Id, item: M },
+    Err(SendError<M>),
+}
+
+priv fn silo_admit<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+    key: K,
+    move msg: M,
+) -> SiloAdmit<M> {
+    if s.by_key.get_cloned(key) is .Some(raw) {
+        if Id.from_raw(raw) is .Some(id) {
+            if silo_key_of(s, id) is .Some(k) {
+                // Do not wake an idle victim whose slot is already reserved by a pending-activation
+                // key, or `busy` (and then `active_count`) would exceed `max_active`.
+                if s.max_active is .Some(limit) {
+                    let was_idle = match s.entries.get_view(k) { .Some(e) => e.in_lru, .None => false }
+                    if was_idle && s.entries.len().saturating_sub(s.idle_len) >= limit {
+                        return .Err(.Full { item: move msg })
+                    }
+                }
+                let hold: Option<M> = .Some(move msg)
+                let out: Option<EnqueueResult<M>> = .None
+                let schedule = false
+                let accepted = false
+                let now = s.now_ns
+                let _ = (try s.entries.update(k) { e =>
+                    let .Some(m) = std.mem.take(mut hold) else { return }
+                    let res = mailbox_push_user(mut e.frame.mailbox, move m)
+                    if res is .Accepted || res is .DroppedOldest {
+                        accepted = true
+                        e.last_active_ns = now
+                        if !e.queued_ready {
+                            e.queued_ready = true
+                            schedule = true
+                        }
+                    }
+                    let prev = std.mem.replace(mut out, .Some(move res))
+                    match move prev { .Some(r) => enqueue_result_decline(move r), .None => {} }
+                }).is_ok()
+                if accepted {
+                    // Grain is now busy; remove from idle-only LRU (rejected Full never touches LRU).
+                    silo_lru_unlink(mut s, id)
+                }
+                if schedule { s.ready.push_back(id) }
+                return match move out {
+                    .Some(res) => {
+                        match move hold { .Some(m) => Message.decline(move m), .None => {} }
+                        match move res {
+                            .Accepted => .Queued(id)
+                            .DroppedOldest { evicted } => {
+                                Message.decline(move evicted)
+                                s.stats.dropped = s.stats.dropped.saturating_add(1)
+                                .Queued(id)
+                            }
+                            .DroppedNewest { item } => {
+                                s.stats.dropped = s.stats.dropped.saturating_add(1)
+                                .DroppedNewest { id, item: move item }
+                            }
+                            .Full { item } => .Err(.Full { item: move item })
+                            .Closed { item } => .Err(.Closed { item: move item })
+                        }
+                    }
+                    .None => match move hold {
+                        .Some(m) => .Err(.Closed { item: move m })
+                        .None => .Queued(id)
+                    }
+                }
+            }
+        }
+    }
+
+    // New key: verify there is room (counting evictable idle grains, without evicting yet so a
+    // failing `activate` never displaces a healthy victim).
+    if s.max_active is .Some(limit) {
+        let busy = if s.entries.len() > s.idle_len { s.entries.len() - s.idle_len } else { 0 }
+        if busy >= limit {
+            return .Err(.Full { item: move msg })
+        }
+    }
+    let id = id_from_nz(next_local_nonzero(mut s.seq))
+    let frame = frame_new<M>(id, s.mailbox, .Local)
+    frame.allow_stopping_hook = false
+    frame.started = true
+    frame.status = .Running
+    if s.draining { frame.drain_mode = DRAIN_SHUTDOWN }
+    match move mailbox_push_user(mut frame.mailbox, move msg) {
+        .Accepted => {}
+        .DroppedOldest { evicted } => {
+            Message.decline(move evicted)
+            s.stats.dropped = s.stats.dropped.saturating_add(1)
+        }
+        .DroppedNewest { item } => {
+            s.stats.dropped = s.stats.dropped.saturating_add(1)
+            let _ = frame_close(move frame)
+            return .DroppedNewest { id, item: move item }
+        }
+        .Full { item } => {
+            let _ = frame_close(move frame)
+            return .Err(.Full { item: move item })
+        }
+        .Closed { item } => {
+            let _ = frame_close(move frame)
+            return .Err(.Closed { item: move item })
+        }
+    }
+    let entry = GrainEntry<K, S, M> {
+        id,
+        key: key.clone(),
+        state: .None,
+        activated: false,
+        frame: move frame,
+        last_active_ns: s.now_ns,
+        keep_until_ns: 0,
+        deactivate_when_idle: false,
+        queued_ready: true,
+        in_lru: false,
+        has_deferred_timer: false,
+        lru_prev: .None,
+        lru_next: .None,
+    }
+    let sk = s.entries.insert(move entry)
+    s.by_id.insert(id.raw(), sk.raw())
+    s.by_key.insert(key.clone(), id.raw())
+    s.ready.push_back(id)
+    .Queued(id)
+}
+
+/// Enqueues `msg` non-blockingly for logical `key`, reserving a lazy activation slot without
+/// evicting any idle victim until `activate` succeeds. Use with [[Silo.step_with]] for effectful
+/// grains, or [[Silo.tell]] for pure [[Grain]]s.
+pub fn Silo.enqueue<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+    key: K,
+    move msg: M,
+) -> Result<Id, SendError<M>> {
+    match move silo_admit(mut s, key, move msg) {
+        .Queued(id) => .Ok(id)
+        .DroppedNewest { id, item } => {
+            Message.decline(move item)
+            .Ok(id)
+        }
+        .Err(e) => .Err(move e)
+    }
+}
+
+/// Sends `msg` non-blockingly to pure [[Grain]] `key` (flushing any already-staged deactivations).
+pub fn Silo.tell<K: std.Ord + std.Clone + Storable, G: ?Discard + Storable + Grain<K, M>, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, G, M>,
+    key: K,
+    move msg: M,
+) -> Result<Id, SendError<M>> {
+    let res = s.enqueue(key, move msg)
+    silo_flush_pure(mut s)
+    res
+}
+
+/// Enqueues a typed request for `key` and returns its [[Pending]] handle (step `s` before polling).
+@inline
+pub fn Silo.request<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message, R: ?Discard + Storable + std.Portable + Message>(
+    mut s: Silo<K, S, M>,
+    key: K,
+    build: (move Reply<R>) -> M,
+) -> Pending<R> fails { Error } {
+    let (reply, pending) = Reply.pair<R>()
+    let msg = build(move reply)
+    match move silo_admit(mut s, key, move msg) {
+        .Queued(_) => move pending
+        .DroppedNewest { item, .. } => {
+            Message.decline(move item)
+            Pending.cancel(move pending)
+            fail .Full
+        }
+        .Err(err) => {
+            let kind = err.kind()
+            Message.decline(SendError.into_inner(move err))
+            Pending.cancel(move pending)
+            fail kind
+        }
+    }
+}
+
+/// Requests Orleans-style `DeactivateOnIdle` for `key`: retires immediately if currently idle
+/// (no queued mailbox/replay/stash work), otherwise marks it to deactivate once drained without
+/// dropping queued messages. Returns `false` if `key` is not present.
+pub fn Silo.request_deactivate<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+    key: K,
+) -> bool {
+    let .Some(raw) = s.by_key.get_cloned(key) else { return false }
+    let .Some(id) = Id.from_raw(raw) else { return false }
+    let .Some(k) = silo_key_of(s, id) else { return false }
+    let retire_now = false
+    let _ = (try s.entries.update(k) { e =>
+        let idle = e.activated && !e.queued_ready && !mailbox_has_work(e.frame.mailbox) && e.frame.stash.is_empty()
+        if idle {
+            retire_now = true
+        } else {
+            e.deactivate_when_idle = true
+        }
+    }).is_ok()
+    if retire_now {
+        silo_retire_id(mut s, id, .Requested)
+    }
+    true
+}
+
+/// Requests `DeactivateOnIdle` for pure [[Grain]] `key` and flushes immediate deactivations.
+pub fn Silo.deactivate<K: std.Ord + std.Clone + Storable, G: ?Discard + Storable + Grain<K, M>, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, G, M>,
+    key: K,
+) -> bool {
+    let ok = s.request_deactivate(key)
+    silo_flush_pure(mut s)
+    ok
+}
+
+@inline
+priv fn grain_idle_due(last_active_ns: u64, keep_until_ns: u64, timeout_ns: u64) -> u64 {
+    let base = last_active_ns.saturating_add(timeout_ns)
+    if keep_until_ns > base { keep_until_ns } else { base }
+}
+
+/// Passivates idle grains whose `idle_timeout` (and any `delay_deactivation`) has elapsed at
+/// `s.now_ns`, returning how many were staged for deactivation.
+pub fn Silo.collect_idle<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+) -> u64 {
+    let .Some(timeout_ns) = s.idle_timeout_ns else { return 0 }
+    let now = s.now_ns
+    let victims: Vec<Id> = []
+    let cur = s.lru_tail
+    while cur is .Some(id) {
+        let .Some(k) = silo_key_of(s, id) else { break }
+        let .Some(e) = s.entries.get_view(k) else { break }
+        let prev = e.lru_prev
+        let base = e.last_active_ns.saturating_add(timeout_ns)
+        if base > now {
+            // LRU list is ordered by `last_active_ns`, so every node closer to head is also newer.
+            break
+        }
+        if !e.has_deferred_timer && grain_idle_due(e.last_active_ns, e.keep_until_ns, timeout_ns) <= now {
+            victims.push(id)
+        }
+        cur = prev
+    }
+    let count = victims.len()
+    for id in victims {
+        silo_retire_id(mut s, id, .Idle)
+    }
+    count
+}
+
+priv fn silo_push_signal<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut s: Silo<K, S, M>,
+    target: Id,
+    move sig: ControlSignal,
+) {
+    let .Some(k) = silo_key_of(s, target) else { return }
+    let hold: Option<ControlSignal> = .Some(move sig)
+    let schedule = false
+    let _ = (try s.entries.update(k) { e =>
+        let .Some(sg) = std.mem.take(mut hold) else { return }
+        mailbox_push_signal(mut e.frame.mailbox, move sg)
+        if !e.queued_ready {
+            e.queued_ready = true
+            schedule = true
+        }
+    }).is_ok()
+    silo_lru_unlink(mut s, target)
+    if schedule { s.ready.push_back(target) }
+}
+
+/// Whether an already-admitted pending-activation key requires one of the remaining idle grains as
+/// its eviction victim under `max_active`. When true, [[Silo.advance_to]] leaves due timers queued
+/// until the pending key steps (either activating and evicting the victim, or failing and freeing
+/// the reservation), preventing a continuously re-armed zero-delay timer from starving it.
+@inline
+priv fn silo_pending_needs_idle_victim<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    s: Silo<K, S, M>,
+) -> bool {
+    let .Some(limit) = s.max_active else { return false }
+    s.idle_len > 0
+        && s.entries.len() > s.active_count
+        && s.entries.len().saturating_sub(s.idle_len) >= limit
+}
+
+/// Advances the virtual clock monotonically to `target_ns`, fires due grain timers, and runs
+/// [[Silo.collect_idle]]. Returns the number of timers fired. When a pending-activation key holds
+/// the last idle-victim reservation under `max_active`, due timers targeting idle grains stay
+/// queued (and those grains are shielded from [[Silo.collect_idle]]) until that pending key is
+/// stepped so a re-arming timer cannot starve it; timers on already-busy grains still fire
+/// immediately.
+pub fn Silo.advance_to<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+    target_ns: u64,
+) -> u64 {
+    if target_ns > s.now_ns { s.now_ns = target_ns }
+    let now = s.now_ns
+    let fired: u64 = 0
+    let deferred = Vec.new<(u64, FiredTimer<M>)>()
+    loop {
+        let orig_due = timer_table_next(s.timers) ?? now
+        match move timer_table_pop_due(mut s.timers, now) {
+            .None => break
+            .Some(ft) => {
+                let FiredTimer { id, owner, kind } = move ft
+                let .Some(k) = silo_key_of(s, owner) else {
+                    if kind is .OnceMessage { s.stats.dropped = s.stats.dropped.saturating_add(1) }
+                    timer_kind_decline(move kind)
+                    continue
+                }
+                if silo_pending_needs_idle_victim(s) {
+                    let (owner_idle, still_owned) = match s.entries.get_view(k) {
+                        .Some(e) => (e.in_lru, frame_timer_contains(e.frame, id.raw()))
+                        .None => (false, false)
+                    }
+                    if owner_idle {
+                        if !still_owned {
+                            timer_kind_decline(move kind)
+                        } else {
+                            let _ = (try s.entries.update(k) { e => e.has_deferred_timer = true }).is_ok()
+                            deferred.push((orig_due, FiredTimer { id, owner, kind: move kind }))
+                        }
+                        continue
+                    }
+                }
+                match move kind {
+                    .OnceMessage { msg } => {
+                        let hold: Option<M> = .Some(move msg)
+                        let drop_hold: Option<M> = .None
+                        let delivered = false
+                        let dropped = false
+                        let schedule = false
+                        let _ = (try s.entries.update(k) { e =>
+                            e.has_deferred_timer = false
+                            if !frame_timer_remove(mut e.frame, id.raw()) { return }
+                            let .Some(m) = std.mem.take(mut hold) else { return }
+                            match move mailbox_push_user(mut e.frame.mailbox, move m) {
+                                .Accepted => {
+                                    delivered = true
+                                    e.last_active_ns = now
+                                    if !e.queued_ready {
+                                        e.queued_ready = true
+                                        schedule = true
+                                    }
+                                }
+                                .DroppedOldest { evicted } => {
+                                    delivered = true
+                                    dropped = true
+                                    e.last_active_ns = now
+                                    if !e.queued_ready {
+                                        e.queued_ready = true
+                                        schedule = true
+                                    }
+                                    let prev = std.mem.replace(mut drop_hold, .Some(move evicted))
+                                    match move prev { .Some(x) => Message.decline(move x), .None => {} }
+                                }
+                                .DroppedNewest { item } | .Full { item } | .Closed { item } => {
+                                    dropped = true
+                                    let prev = std.mem.replace(mut drop_hold, .Some(move item))
+                                    match move prev { .Some(x) => Message.decline(move x), .None => {} }
+                                }
+                            }
+                        }).is_ok()
+                        match move hold { .Some(m) => Message.decline(move m), .None => {} }
+                        match move drop_hold { .Some(m) => Message.decline(move m), .None => {} }
+                        if dropped { s.stats.dropped = s.stats.dropped.saturating_add(1) }
+                        if delivered {
+                            fired += 1
+                            silo_lru_unlink(mut s, owner)
+                            if schedule { s.ready.push_back(owner) }
+                        }
+                    }
+                    .OnceTick { tag } => {
+                        fired += 1
+                        silo_push_signal(mut s, owner, .TimerTick { id, tag, repeating: false })
+                    }
+                    .IntervalTick { tag, .. } => {
+                        fired += 1
+                        silo_push_signal(mut s, owner, .TimerTick { id, tag, repeating: true })
+                    }
+                    .ReceiveTimeout { gen } => {
+                        fired += 1
+                        silo_push_signal(mut s, owner, .RecvTimeout { id, gen })
+                    }
+                }
+            }
+        }
+    }
+    let dec = Vec.new<M>()
+    for pair in move deferred {
+        let (due, ft) = move pair
+        let FiredTimer { id, owner, kind } = move ft
+        if kind is .IntervalTick {
+            // `timer_table_pop_due` already rescheduled `id` past `now`; restore its deferred due.
+            let _ = timer_table_cancel(mut s.timers, id, .Some(owner), mut dec)
+        }
+        let _ = timer_table_insert(mut s.timers, id, owner, due, move kind, mut dec)
+    }
+    let _ = decline_vec(move dec)
+    let _ = s.collect_idle()
+    fired
+}
+
+/// Advances the virtual clock by `delay` (saturating at `std.u64.MAX`).
+pub fn Silo.advance_by<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+    delay: std.time.Duration,
+) -> u64 {
+    let target = s.now_ns.saturating_add(duration_clamp_ns(delay))
+    s.advance_to(target)
+}
+
+/// Earliest upcoming timer or idle-passivation deadline (nanoseconds), if any.
+pub fn Silo.next_deadline<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    s: Silo<K, S, M>,
+) -> Option<u64> {
+    let best = timer_table_next(s.timers)
+    if s.idle_timeout_ns is .Some(timeout_ns) {
+        let cur = s.lru_tail
+        while cur is .Some(id) {
+            let .Some(k) = silo_key_of(s, id) else { break }
+            let .Some(e) = s.entries.get_view(k) else { break }
+            let base = e.last_active_ns.saturating_add(timeout_ns)
+            let due = grain_idle_due(e.last_active_ns, e.keep_until_ns, timeout_ns)
+            best = match best {
+                .None => .Some(due)
+                .Some(b) => .Some(if due < b { due } else { b })
+            }
+            // If this entry wasn't extended by `delay_deactivation`, no newer entry can be earlier.
+            if due == base { break }
+            cur = e.lru_prev
+        }
+    }
+    best
+}
+
+/// Whether `key` currently has an activated grain in `s` (returns `false` while an enqueued key is
+/// still pending its first `activate` call).
+pub fn Silo.is_active<K: std.Ord + Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    s: Silo<K, S, M>,
+    key: K,
+) -> bool {
+    let .Some(raw) = s.by_key.get_cloned(key) else { return false }
+    let .Some(id) = Id.from_raw(raw) else { return false }
+    let .Some(k) = silo_key_of(s, id) else { return false }
+    match s.entries.get_view(k) {
+        .Some(e) => e.activated
+        .None => false
+    }
+}
+
+/// Number of currently activated grains in `s`.
+@inline
+pub fn Silo.len<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(s: Silo<K, S, M>) -> u64 {
+    s.active_count
+}
+
+/// Current virtual clock (nanoseconds).
+@inline
+pub fn Silo.now_ns<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(s: Silo<K, S, M>) -> u64 {
+    s.now_ns
+}
+
+/// Snapshot of silo counters.
+@inline
+pub fn Silo.stats<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(s: Silo<K, S, M>) -> Silo.Stats {
+    s.stats
+}
+
+/// Borrows `key`'s active grain state in place (does not require `mut s` or touch LRU).
+@inline
+pub fn Silo.inspect<K: std.Ord + Storable, S: ?Discard + Storable, M: ?Discard + Storable, R: Storable>(
+    s: Silo<K, S, M>,
+    key: K,
+    f: (view S) -> R,
+) -> Option<R> {
+    let .Some(raw) = s.by_key.get_cloned(key) else { return .None }
+    let .Some(id) = Id.from_raw(raw) else { return .None }
+    let .Some(k) = silo_key_of(s, id) else { return .None }
+    match s.entries.get_view(k) {
+        .Some(e) => match e.state {
+            .Some(st) => .Some(f(st))
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Drains staged `(key, state, reason)` deactivations in FIFO order.
+pub fn Silo.take_deactivations<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut s: Silo<K, S, M>,
+) -> Vec<(K, S, Silo.DeactivateReason)> {
+    std.mem.replace(mut s.pending_deact, Vec.new<(K, S, Silo.DeactivateReason)>())
+}
+
+priv fn silo_flush_pure<K: Storable, G: ?Discard + Storable + Grain<K, M>, M: ?Discard + Storable>(
+    mut s: Silo<K, G, M>,
+) {
+    if s.pending_deact.len() == 0 { return }
+    let batch = s.take_deactivations()
+    for triple in move batch {
+        let (k, st, r) = move triple
+        Grain.deactivate(move st, k, r)
+    }
+}
+
+priv struct SiloCheckout<K, S, M> {
+    priv id: Id,
+    priv sk: std.SlotMap.Key<GrainEntry<K, S, M>>,
+    priv key: K,
+    priv state: Option<S>,
+    priv frame: ActorFrame<M>,
+    priv deactivate_when_idle: bool,
+    priv keep_until_ns: u64,
+}
+
+@inline
+priv fn silo_entry_key_cloned<K: std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    e: GrainEntry<K, S, M>,
+) -> K {
+    e.key.clone()
+}
+
+priv fn silo_checkout_next<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+) -> Option<SiloCheckout<K, S, M>> {
+    let defer_budget = s.ready.len()
+    loop {
+        let .Some(id) = s.ready.pop_front() else { return .None }
+        if defer_budget > 0 { defer_budget -= 1 }
+        let .Some(sk) = silo_key_of(s, id) else {
+            if s.stale_ready > 0 { s.stale_ready -= 1 }
+            continue
+        }
+        // If a timer woke the last idle victim while this pending key waited, run already-activated
+        // ready grains first so `active_count` never exceeds `max_active`. If no activated grain is
+        // ready (e.g. all active grains hold stashed work), retire the unactivated entry cleanly.
+        if s.max_active is .Some(limit) && s.active_count >= limit && s.idle_len == 0 {
+            let is_act = match s.entries.get_view(sk) { .Some(e) => e.activated, .None => true }
+            if !is_act {
+                if defer_budget > 0 {
+                    s.ready.push_back(id)
+                    continue
+                }
+                let _ = (try s.entries.update(sk) { e => e.queued_ready = false }).is_ok()
+                silo_retire_id(mut s, id, .Evicted)
+                continue
+            }
+        }
+        silo_lru_unlink(mut s, id)
+        let key_opt: Option<K> = .None
+        let _ = (try s.entries.update(sk) { e =>
+            let _ = std.mem.replace(mut key_opt, .Some(silo_entry_key_cloned(e)))
+        }).is_ok()
+        let .Some(key) = key_opt else { continue }
+        let st_out: Option<S> = .None
+        let fr_out = frame_new<M>(id, s.mailbox, .Local)
+        let dwi = false
+        let ku: u64 = 0
+        let _ = (try s.entries.update(sk) { e =>
+            e.queued_ready = false
+            std.mem.swap(mut e.state, mut st_out)
+            std.mem.swap(mut e.frame, mut fr_out)
+            dwi = e.deactivate_when_idle
+            ku = e.keep_until_ns
+        }).is_ok()
+        return .Some(SiloCheckout<K, S, M> {
+            id, sk, key, state: move st_out, frame: move fr_out,
+            deactivate_when_idle: dwi, keep_until_ns: ku,
+        })
+    }
+}
+
+priv fn silo_flush_key_outbox<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+    move outbox: Vec<KeySend<K, M>>,
+) {
+    for ks in move outbox {
+        let KeySend { key, msg } = move ks
+        match move s.enqueue(key, move msg) {
+            .Ok(_) => {}
+            .Err(err) => {
+                Message.decline(SendError.into_inner(move err))
+                s.stats.dropped = s.stats.dropped.saturating_add(1)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SiloTurnSummary {
+    priv newly_activated: bool,
+    priv deactivate_when_idle: bool,
+    priv keep_until_ns: u64,
+    priv msgs: u64,
+    priv sigs: u64,
+    priv declined: u64,
+}
+
+/// Shared commit path for both [[Silo.step_with]] and [[Silo.Live.serve_with]] (zero drift).
+priv fn silo_commit_turn<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut s: Silo<K, S, M>,
+    id: Id,
+    sk: std.SlotMap.Key<GrainEntry<K, S, M>>,
+    key: K,
+    move state_opt: Option<S>,
+    move frame: ActorFrame<M>,
+    stop_reason: Option<Silo.DeactivateReason>,
+    summary: SiloTurnSummary,
+    move timer_ops: Vec<TimerOp<M>>,
+) {
+    let SiloTurnSummary {
+        newly_activated, deactivate_when_idle, keep_until_ns, msgs, sigs, declined: declined_in_turn,
+    } = summary
+    s.stats.messages = s.stats.messages.saturating_add(msgs)
+    s.stats.signals = s.stats.signals.saturating_add(sigs)
+    s.stats.dropped = s.stats.dropped.saturating_add(declined_in_turn)
+    if newly_activated {
+        s.active_count += 1
+        s.stats.activations = s.stats.activations.saturating_add(1)
+    }
+
+    let is_idle_now = !mailbox_has_work(frame.mailbox) && frame.stash.is_empty()
+    let final_stop: Option<Silo.DeactivateReason> = match stop_reason {
+        .Some(r) => .Some(r.clone())
+        .None => if deactivate_when_idle && is_idle_now { .Some(.Requested) } else { .None }
+    }
+
+    match final_stop {
+        .Some(why) => {
+            let cancel_ids: Vec<u64> = []
+            timer_ops_decline_collect_cancels(move timer_ops, mut cancel_ids)
+            if cancel_ids.len() > 0 {
+                let dec = Vec.new<M>()
+                timer_table_cancel_owner_raw(mut s.timers, id, cancel_ids.view_of(), mut dec)
+                let _ = decline_vec(move dec)
+            }
+            // Re-install frame/state and retire via the single canonical `silo_retire_id`.
+            let st_hold = move state_opt
+            let fr_hold = move frame
+            let _ = (try s.entries.update(sk) { e =>
+                if newly_activated { e.activated = true }
+                std.mem.swap(mut e.state, mut st_hold)
+                std.mem.swap(mut e.frame, mut fr_hold)
+            }).is_ok()
+            let _ = frame_close(move fr_hold)
+            match move st_hold {
+                .Some(extra) => s.pending_deact.push((key.clone(), move extra, why.clone()))
+                .None => {}
+            }
+            silo_retire_id(mut s, id, why)
+        }
+        .None => {
+            if frame.recv_timeout_dirty || timer_ops.len() > 0 {
+                frame_sync_receive_timeout(mut frame, mut s.seq, mut timer_ops)
+                let dec = Vec.new<M>()
+                let _ = apply_timer_ops(mut s.timers, id, move timer_ops, mut dec)
+                let _ = decline_vec(move dec)
+            } else {
+                timer_ops_decline(move timer_ops)
+            }
+            let has_work = mailbox_has_work(frame.mailbox)
+            let idle = !has_work && frame.stash.is_empty()
+            let now = s.now_ns
+            let touched = msgs > 0 || sigs > 0 || newly_activated
+            let entry_last_ns = now
+            let st_hold = move state_opt
+            let fr_hold = move frame
+            let schedule = false
+            let _ = (try s.entries.update(sk) { e =>
+                if newly_activated { e.activated = true }
+                std.mem.swap(mut e.state, mut st_hold)
+                std.mem.swap(mut e.frame, mut fr_hold)
+                if touched { e.last_active_ns = now } else { entry_last_ns = e.last_active_ns }
+                if keep_until_ns > e.keep_until_ns { e.keep_until_ns = keep_until_ns }
+                e.deactivate_when_idle = deactivate_when_idle
+                if has_work && !e.queued_ready {
+                    e.queued_ready = true
+                    schedule = true
+                }
+            }).is_ok()
+            let _ = frame_close(move fr_hold)
+            match move st_hold {
+                .Some(extra) => s.pending_deact.push((key.clone(), move extra, .Shutdown))
+                .None => {}
+            }
+            // Evict any excess *older* idle victim BEFORE inserting `id` into the LRU (so with
+            // `max_active == 1`, the old victim is evicted, not the newly activated grain), and
+            // re-check afterward in case `id` itself is the only newly idle grain above `limit`.
+            silo_evict_excess_idle(mut s)
+            if schedule {
+                s.ready.push_back(id)
+            } else if idle {
+                if touched {
+                    silo_lru_push_front(mut s, id)
+                } else {
+                    silo_lru_insert_by_time(mut s, id, entry_last_ns)
+                }
+                silo_evict_excess_idle(mut s)
+            }
+        }
+    }
+}
+
+@inline
+priv fn silo_step_with_outbox<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut s: Silo<K, S, M>,
+    mut out_keys: Vec<KeySend<K, M>>,
+    on_activate: (K, mut GrainContext<K, M>) -> Result<S, Error>,
+    on_event: (mut S, K, move Event<M>, mut GrainContext<K, M>) -> Outcome,
+    on_deactivate: (move S, K, Silo.DeactivateReason) -> (),
+) -> bool {
+    let flushed_any = false
+    if s.pending_deact.len() > 0 {
+        let batch = s.take_deactivations()
+        for triple in move batch {
+            let (k, st, r) = move triple
+            on_deactivate(move st, k, r)
+        }
+        flushed_any = true
+    }
+    let .Some(co) = silo_checkout_next(mut s) else { return flushed_any }
+    let SiloCheckout { id, sk, key, state: init_state, frame, deactivate_when_idle, keep_until_ns } = move co
+    let now_ns = s.now_ns
+    let budget = s.throughput
+    let inner_ctx = frame_open_context(mut frame, now_ns, s.seq, .None)
+    let gctx = GrainContext<K, M> {
+        key: key.clone(),
+        inner: move inner_ctx,
+        key_outbox: Vec.new<KeySend<K, M>>(),
+        deactivate_when_idle,
+        delay_until_ns: keep_until_ns,
+    }
+    let timer_ops = Vec.new<TimerOp<M>>()
+    let unused_out = outbox_new<M>()
+    let unused_links: Vec<LinkOp> = []
+    let newly_activated = false
+    let stop_reason: Option<Silo.DeactivateReason> = .None
+    let declined: u64 = 0
+
+    let cur_state: Option<S> = match move init_state {
+        .Some(st) => .Some(move st)
+        .None => {
+            frame_prep_context(frame, mut gctx.inner, now_ns, frame.mailbox.user.len)
+            match move on_activate(key.clone(), mut gctx) {
+                .Err(err) => {
+                    s.stats.activation_failures = s.stats.activation_failures.saturating_add(1)
+                    stop_reason = .Some(.Failed { message: "$err" })
+                    .None
+                }
+                .Ok(st) => {
+                    newly_activated = true
+                    let delta = frame_apply_step(
+                        mut frame, mut gctx.inner, false, .Continue, now_ns,
+                        mut unused_out, mut timer_ops, mut unused_links,
+                    )
+                    declined += delta.declined
+                    if delta.stopped is .Some(r) {
+                        stop_reason = .Some(exit_to_deactivate(r))
+                    }
+                    .Some(move st)
+                }
+            }
+        }
+    }
+
+    let msgs: u64 = 0
+    let sigs: u64 = 0
+    let final_state: Option<S> = match move cur_state {
+        .None => .None
+        .Some(st) => {
+            if stop_reason is .None {
+                let steps: u64 = 0
+                while steps < budget {
+                    let fstep = frame_next_step(mut frame, gctx.inner.self_cell, now_ns, false)
+                    match move fstep {
+                        .Idle | .NeedExternalUser => break
+                        .Done(r) => {
+                            if r is .Shutdown && s.draining && !frame.mailbox.closed {
+                                // Keep the activation idle until `Silo.Live` finishes draining `rx`
+                                // so a trailing packet for the same key reuses it instead of
+                                // deactivating and re-activating; `shutdown_with` retires it last.
+                                frame.status = .Running
+                                break
+                            }
+                            stop_reason = .Some(exit_to_deactivate(r))
+                            break
+                        }
+                        .Dispatch(fd) => {
+                            let FrameDispatch { event, is_user, is_signal, is_stopping, .. } = move fd
+                            steps += 1
+                            if is_user { msgs += 1 }
+                            if is_signal { sigs += 1 }
+                            frame_prep_context(frame, mut gctx.inner, now_ns, frame.mailbox.user.len)
+                            let outcome = on_event(mut st, key.clone(), move event, mut gctx)
+                            let delta = frame_apply_step(
+                                mut frame, mut gctx.inner, is_stopping, outcome, now_ns,
+                                mut unused_out, mut timer_ops, mut unused_links,
+                            )
+                            declined += delta.declined
+                            if delta.stopped is .Some(r) {
+                                stop_reason = .Some(exit_to_deactivate(r))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            .Some(move st)
+        }
+    }
+    let _ = outbox_decline(move unused_out)
+    let GrainContext { inner, key_outbox, deactivate_when_idle: dwi, delay_until_ns: ku, .. } = move gctx
+    s.seq = frame_close_context(mut frame, move inner)
+    silo_commit_turn(
+        mut s, id, sk, key, move final_state, move frame, stop_reason,
+        SiloTurnSummary { newly_activated, deactivate_when_idle: dwi, keep_until_ns: ku, msgs, sigs, declined },
+        move timer_ops,
+    )
+    for ks in move key_outbox { out_keys.push(move ks) }
+    true
+}
+
+/// Flushes any staged deactivations (always before activation) and executes one ready grain turn
+/// (up to `throughput` events) using inline effectful callbacks. Returns `true` if work ran.
+@inline
+pub fn Silo.step_with<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut s: Silo<K, S, M>,
+    on_activate: (K, mut GrainContext<K, M>) -> Result<S, Error>,
+    on_event: (mut S, K, move Event<M>, mut GrainContext<K, M>) -> Outcome,
+    on_deactivate: (move S, K, Silo.DeactivateReason) -> (),
+) -> bool {
+    let out_keys = Vec.new<KeySend<K, M>>()
+    let ran = silo_step_with_outbox(mut s, mut out_keys, on_activate, on_event, on_deactivate)
+    if out_keys.len() > 0 {
+        silo_flush_key_outbox(mut s, move out_keys)
+    } else {
+        for ks in move out_keys { let KeySend { msg, .. } = move ks; Message.decline(move msg) }
+    }
+    ran
+}
+
+/// Runs one turn of a pure [[Grain]] silo and flushes any resulting deactivations.
+pub fn Silo.step<K: std.Ord + std.Clone + Storable, G: ?Discard + Storable + Grain<K, M>, M: ?Discard + Storable + std.Portable + Message>(
+    mut s: Silo<K, G, M>,
+) -> bool {
+    let ran = Silo.step_with(
+        mut s,
+        { k, mut ctx => try Grain.activate<G>(k, mut ctx) },
+        { mut st, k, move ev, mut ctx => match move ev {
+            .Message(m) => Grain.handle(mut st, k, move m, mut ctx)
+            .Signal(sig) => Grain.on_signal(mut st, k, move sig, mut ctx)
+            .Started | .Restarting => .Continue
+            .Stopping => .Stop
+        } },
+        { move st, k, r => Grain.deactivate(move st, k, r) },
+    )
+    silo_flush_pure(mut s)
+    ran
+}
+
+/// Runs until no ready grains or pending deactivations remain (bounded by `max_turns`).
+pub fn Silo.run_until_idle<K: std.Ord + std.Clone + Storable, G: ?Discard + Storable + Grain<K, M>, M: ?Discard + Storable + std.Portable + Message>(
+    mut s: Silo<K, G, M>,
+    max_turns: u64 = 1_000_000,
+) -> u64 {
+    let ran: u64 = 0
+    while ran < max_turns && s.step() {
+        ran += 1
+    }
+    ran
+}
+
+/// Discrete-event simulation loop advancing virtual time up to `now + duration`.
+pub fn Silo.run_for<K: std.Ord + std.Clone + Storable, G: ?Discard + Storable + Grain<K, M>, M: ?Discard + Storable + std.Portable + Message>(
+    mut s: Silo<K, G, M>,
+    duration: std.time.Duration,
+    max_turns: u64 = 1_000_000,
+) -> u64 {
+    let end_ns = s.now_ns.saturating_add(duration_clamp_ns(duration))
+    let ran: u64 = 0
+    loop {
+        while ran < max_turns && s.step() { ran += 1 }
+        if ran >= max_turns { break }
+        match s.next_deadline() {
+            .Some(due) if due <= end_ns => {
+                let _ = s.advance_to(due)
+                silo_flush_pure(mut s)
+                if s.ready.is_empty() && s.pending_deact.len() == 0 {
+                    if s.next_deadline() is .Some(nd) && nd <= s.now_ns { break }
+                }
+            }
+            .Some | .None => {
+                if s.now_ns < end_ns {
+                    let _ = s.advance_to(end_ns)
+                    silo_flush_pure(mut s)
+                    if !s.ready.is_empty() { continue }
+                }
+                break
+            }
+        }
+    }
+    ran
+}
+
+priv fn silo_dismantle<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    move s: Silo<K, S, M>,
+) -> (Silo.Stats, Vec<(K, S, Silo.DeactivateReason)>) {
+    // Retire remaining grains in deterministic sorted key order.
+    let keys = s.by_key.keys_cloned()
+    for k in keys {
+        if s.by_key.get_cloned(k) is .Some(raw) {
+            if Id.from_raw(raw) is .Some(id) {
+                silo_retire_id(mut s, id, .Shutdown)
+            }
+        }
+    }
+    let Silo { entries, timers, pending_deact, stats, .. } = move s
+    timer_table_close(move timers)
+    let rem = std.SlotMap.into_values(move entries)
+    for e in move rem {
+        let GrainEntry { key, state, frame, .. } = move e
+        let (_, dec) = frame_close(move frame)
+        stats.dropped = stats.dropped.saturating_add(dec)
+        match move state {
+            .Some(st) => {
+                stats.deactivations = stats.deactivations.saturating_add(1)
+                pending_deact.push((move key, move st, .Shutdown))
+            }
+            .None => {}
+        }
+    }
+    (stats, move pending_deact)
+}
+
+/// Consumes `s`, deactivating all pending and active grains in deterministic sorted key order.
+@inline
+pub fn Silo.shutdown_with<K: std.Ord + std.Clone + Storable, S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    move s: Silo<K, S, M>,
+    on_deactivate: (move S, K, Silo.DeactivateReason) -> (),
+) -> Silo.Stats {
+    let (stats, batch) = silo_dismantle(move s)
+    for triple in move batch {
+        let (k, st, r) = move triple
+        on_deactivate(move st, k, r)
+    }
+    stats
+}
+
+/// Consumes a pure [[Grain]] silo, deactivating all active grains in sorted key order.
+pub fn Silo.shutdown<K: std.Ord + std.Clone + Storable, G: ?Discard + Storable + Grain<K, M>, M: ?Discard + Storable + Message>(
+    move s: Silo<K, G, M>,
+) -> Silo.Stats {
+    Silo.shutdown_with(move s) { move st, k, r => Grain.deactivate(move st, k, r) }
+}
+
+// ---------------------------------------------------------------------------
+// Silo.Handle, Silo.Live (bounded ingress + separate priority control lane)
+// ---------------------------------------------------------------------------
+
+priv const SILO_REJ_NONE: u8 = 0
+priv const SILO_REJ_FULL: u8 = 1
+priv const SILO_REJ_CLOSED: u8 = 2
+
+priv struct SiloSend<K, M> {
+    priv key: K,
+    priv msg: M,
+    /// Optional rejection tag set by `Silo.Live` so `ask` reports `Error.Full` instead of `NoReply`
+    /// when a bounded grain mailbox or `max_active` rejects a queued command.
+    priv reject: Option<Shared<Atomic<u8>>>,
+}
+
+@derive(Copy)
+priv enum SiloControl<K> {
+    Wake,
+    Deactivate { key: K },
+    Shutdown,
+}
+
+priv struct SiloShared {
+    priv closed: Atomic<bool>,
+    /// Coalesced wake flag (`true` = server is parked or checking; at most 1 `Wake` in `ctrl`).
+    priv parked: Atomic<bool>,
+}
+
+@inline
+priv fn silo_shared_release(move s: Shared<SiloShared>) {
+    Shared.release_with(move s) { move inner =>
+        let SiloShared { closed, parked } = move inner
+        let _ = Atomic.into_inner(move closed)
+        let _ = Atomic.into_inner(move parked)
+    }
+}
+
+@inline
+priv fn silo_send_release_reject(move rej: Option<Shared<Atomic<u8>>>) {
+    match move rej {
+        .Some(a) => Shared.release_atomic(move a)
+        .None => {}
+    }
+}
+
+/// Shareable, must-consume handle to a running [[Silo.Live]] (no `S` parameter, so `!Portable`
+/// grains work across `fork`).
+pub struct Silo.Handle<K, M> {
+    priv tx: std.sync.Sink<SiloSend<K, M>>,
+    priv ctrl: std.sync.Sink<SiloControl<K>>,
+    priv shared: Shared<SiloShared>,
+}
+
+@inline
+priv fn silo_notify<K: Storable + std.Portable>(ctrl: std.sync.Sink<SiloControl<K>>, shared: Shared<SiloShared>) {
+    let wake = Shared.with(shared) { sh =>
+        std.sync.fence(.SeqCst)
+        if !sh.parked.load(.Acquire) { return false }
+        let (_, won) = sh.parked.compare_exchange(true, false, .AcqRel, .Acquire)
+        won
+    }
+    if wake { let _ = ctrl.try_send(.Wake) }
+}
+
+/// Returns another owned handle to the same [[Silo.Live]].
+pub fn Silo.Handle.share<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    h: Silo.Handle<K, M>,
+) -> Silo.Handle<K, M> {
+    Silo.Handle<K, M> { tx: h.tx.share(), ctrl: h.ctrl.share(), shared: h.shared.share() }
+}
+
+/// Releases this handle without shutting down the silo.
+pub fn Silo.Handle.release<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    move h: Silo.Handle<K, M>,
+) {
+    let Silo.Handle { tx, ctrl, shared } = move h
+    std.sync.Sink.release(move tx)
+    std.sync.Sink.release(move ctrl)
+    silo_shared_release(move shared)
+}
+
+/// Whether `shutdown` has been requested.
+@inline
+pub fn Silo.Handle.is_closed<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    h: Silo.Handle<K, M>,
+) -> bool {
+    Shared.with(h.shared) { sh => sh.closed.load(.Acquire) }
+}
+
+priv fn silo_handle_push<K: std.Clone + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    h: Silo.Handle<K, M>,
+    key: K,
+    move msg: M,
+    move reject: Option<Shared<Atomic<u8>>>,
+) -> Result<(), SendError<M>> {
+    if h.is_closed() {
+        silo_send_release_reject(move reject)
+        return .Err(.Closed { item: move msg })
+    }
+    let pkt = SiloSend<K, M> { key: key.clone(), msg: move msg, reject: move reject }
+    match move h.tx.try_send(move pkt) {
+        .Ok(_) => {
+            silo_notify(h.ctrl, h.shared)
+            .Ok(())
+        }
+        .Err(err) => match move err {
+            .Full { item } => {
+                let SiloSend { msg: m, reject: r, .. } = move item
+                silo_send_release_reject(move r)
+                .Err(.Full { item: move m })
+            }
+            .Closed { item } => {
+                let SiloSend { msg: m, reject: r, .. } = move item
+                silo_send_release_reject(move r)
+                .Err(.Closed { item: move m })
+            }
+        }
+    }
+}
+
+/// Non-blockingly submits `msg` for `key` to the silo's bounded ingress channel
+/// (`Silo.Config.ingress_capacity`).
+///
+/// Contract: `Ok(())` means the command entered the bounded ingress queue; if the target grain's
+/// mailbox or `max_active` later rejects it, the message is declined and counted in
+/// `Silo.Stats.dropped`. Use [[Silo.Handle.ask]] when you need the downstream `Error.Full` result.
+pub fn Silo.Handle.tell<K: std.Clone + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    h: Silo.Handle<K, M>,
+    key: K,
+    move msg: M,
+) -> Result<(), SendError<M>> {
+    silo_handle_push(h, key, move msg, .None)
+}
+
+/// Non-blockingly submits a typed request for `key` and returns its [[Pending]] handle.
+@inline
+pub fn Silo.Handle.request<K: std.Clone + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message, R: ?Discard + Storable + std.Portable + Message>(
+    h: Silo.Handle<K, M>,
+    key: K,
+    build: (move Reply<R>) -> M,
+) -> Pending<R> fails { Error } {
+    let (reply, pending) = Reply.pair<R>()
+    let msg = build(move reply)
+    match move silo_handle_push(h, key, move msg, .None) {
+        .Ok(_) => move pending
+        .Err(err) => {
+            let kind = err.kind()
+            Message.decline(SendError.into_inner(move err))
+            Pending.cancel(move pending)
+            fail kind
+        }
+    }
+}
+
+/// Sends a request to `key` and waits up to `timeout` for its reply. Reports `Error.Full` both when
+/// the bounded ingress channel is full and when the target grain mailbox or `max_active` rejects it.
+/// Never call from inside an effectful [[Silo.Live.serve_with]] callback targeting the same live
+/// runner: the runner cannot process `key` while blocked and the call will stall until `timeout`.
+@inline
+pub fn Silo.Handle.ask<K: std.Clone + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message, R: ?Discard + Storable + std.Portable + Message>(
+    h: Silo.Handle<K, M>,
+    key: K,
+    timeout: std.time.Duration,
+    build: (move Reply<R>) -> M,
+) -> R needs { std.sys.Clock } fails { Error } {
+    let budget_ns = duration_clamp_ns(timeout)
+    let _ = std.sys.Clock.now()
+    let (reply, pending) = Reply.pair<R>()
+    let msg = build(move reply)
+    let rej = Shared.new_atomic<u8>(SILO_REJ_NONE)
+    match move silo_handle_push(h, key, move msg, .Some(rej.share())) {
+        .Ok(_) => {
+            let res = try pending_wait_ns(move pending, .Some(budget_ns))
+            let code = Shared.with(rej) { a => a.load(.Acquire) }
+            Shared.release_atomic(move rej)
+            match move res {
+                .Ok(v) => move v
+                .Err(e) => {
+                    if e is .NoReply && code == SILO_REJ_FULL { fail .Full }
+                    if e is .NoReply && code == SILO_REJ_CLOSED { fail .Closed }
+                    fail e
+                }
+            }
+        }
+        .Err(err) => {
+            let kind = err.kind()
+            Shared.release_atomic(move rej)
+            Message.decline(SendError.into_inner(move err))
+            Pending.cancel(move pending)
+            fail kind
+        }
+    }
+}
+
+/// Requests `DeactivateOnIdle` for `key` over the priority control channel.
+pub fn Silo.Handle.deactivate<K: std.Clone + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    h: Silo.Handle<K, M>,
+    key: K,
+) {
+    if h.is_closed() { return }
+    let _ = h.ctrl.try_send(.Deactivate { key: key.clone() })
+}
+
+/// Immediately closes the bounded ingress channel (so concurrent `tell`s get `Err(.Closed)`) and
+/// asks the silo to drain accepted commands and deactivate all grains (idempotent).
+pub fn Silo.Handle.shutdown<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    h: Silo.Handle<K, M>,
+) {
+    let was = Shared.with(h.shared) { sh => sh.closed.swap(true, .AcqRel) }
+    h.tx.close()
+    if !was { let _ = h.ctrl.try_send(.Shutdown) }
+}
+
+priv struct SiloShardRouter<K, M> {
+    priv self_idx: u64,
+    priv hash_seed: u64,
+    priv handles: Vec<Silo.Handle<K, M>>,
+}
+
+@inline
+priv fn silo_shard_index(key_hash: u64, hash_seed: u64, count: u64) -> u64 {
+    std.hash.mix64(key_hash ^ hash_seed) % count
+}
+
+priv fn silo_shard_router_release<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    move r: SiloShardRouter<K, M>,
+) {
+    let SiloShardRouter { handles, .. } = move r
+    for h in move handles { Silo.Handle.release(move h) }
+}
+
+priv struct SiloLiveChan<K, M> {
+    priv max_active: Option<u64>,
+    priv idle_timeout_ns: Option<u64>,
+    priv mailbox: MailboxConfig,
+    priv throughput: u64,
+    priv rx: std.sync.Channel<SiloSend<K, M>>,
+    priv ctrl: std.sync.Channel<SiloControl<K>>,
+    priv shared: Shared<SiloShared>,
+    priv router: Option<SiloShardRouter<K, M>>,
+}
+
+/// Live runner for a [[Silo]] (borrowable across `fork`, release with `defer live.close()`).
+pub struct Silo.Live<K, M> {
+    priv slot: Mutex<Option<SiloLiveChan<K, M>>>,
+}
+
+/// Opens a matched `(Silo.Handle<K, M>, Silo.Live<K, M>)` pair with bounded ingress.
+pub fn Silo.open<K: std.Ord + std.Hash + std.Clone + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    config: Silo.Config = Silo.Config {},
+) -> (Silo.Handle<K, M>, Silo.Live<K, M>) fails { Error } {
+    let idle_ns = silo_validate_config(config)?
+    let rx = std.sync.Channel.new<SiloSend<K, M>>(config.ingress_capacity)
+    let ctrl = std.sync.Channel.unbounded<SiloControl<K>>()
+    let shared = Shared.new(SiloShared {
+        closed: Atomic.new<bool>(false),
+        parked: Atomic.new<bool>(false),
+    })
+    let handle = Silo.Handle<K, M> { tx: rx.sink(), ctrl: ctrl.sink(), shared: shared.share() }
+    let chan = SiloLiveChan<K, M> {
+        max_active: config.max_active,
+        idle_timeout_ns: idle_ns,
+        mailbox: config.mailbox,
+        throughput: config.throughput,
+        rx: move rx,
+        ctrl: move ctrl,
+        shared: move shared,
+        router: .None,
+    }
+    (move handle, Silo.Live<K, M> { slot: Mutex.new(.Some(move chan)) })
+}
+
+priv fn silo_live_chan_close<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    move ch: SiloLiveChan<K, M>,
+) {
+    let SiloLiveChan { rx, ctrl, shared, router, .. } = move ch
+    Shared.with(shared) { sh => sh.closed.store(true, .Release) }
+    rx.close()
+    ctrl.close()
+    let rem = std.sync.Channel.into_vec(move rx)
+    for pkt in move rem {
+        let SiloSend { msg, reject, .. } = move pkt
+        if reject is .Some(a) { Shared.with(a) { x => x.store(SILO_REJ_CLOSED, .Release) } }
+        silo_send_release_reject(move reject)
+        Message.decline(move msg)
+    }
+    std.sync.Channel.release(move ctrl)
+    silo_shared_release(move shared)
+    match move router {
+        .Some(rt) => silo_shard_router_release(move rt)
+        .None => {}
+    }
+}
+
+priv fn silo_begin_drain<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut s: Silo<K, S, M>,
+) {
+    if s.draining { return }
+    s.draining = true
+    let raws: Vec<u64> = Vec.with_capacity(s.entries.len())
+    for k in s.entries.keys_view() { raws.push(k.raw()) }
+    for raw in raws {
+        if std.SlotMap.Key.from_raw<GrainEntry<K, S, M>>(raw) is .Some(k) {
+            // Set `drain_mode` (blocking `notify` and `stash`) while leaving `mailbox.closed`
+            // false until `rx` finishes draining already-accepted ingress packets.
+            let _ = (try s.entries.update(k) { e => e.frame.drain_mode = DRAIN_SHUTDOWN }).is_ok()
+        }
+    }
+}
+
+priv fn silo_close_mailboxes<K: Storable, S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut s: Silo<K, S, M>,
+) {
+    let raws: Vec<u64> = Vec.with_capacity(s.entries.len())
+    for k in s.entries.keys_view() { raws.push(k.raw()) }
+    for raw in raws {
+        if std.SlotMap.Key.from_raw<GrainEntry<K, S, M>>(raw) is .Some(k) {
+            let _ = (try s.entries.update(k) { e => mailbox_close(mut e.frame.mailbox) }).is_ok()
+        }
+    }
+}
+
+priv fn silo_live_flush_key_outbox<K: std.Ord + std.Hash + std.Clone + Storable + std.Portable, S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut silo: Silo<K, S, M>,
+    router: Option<SiloShardRouter<K, M>>,
+    draining: bool,
+    move outbox: Vec<KeySend<K, M>>,
+) {
+    for ks in move outbox {
+        let KeySend { key, msg } = move ks
+        let remote_idx: Option<u64> = match router {
+            .Some(rt) => {
+                let idx = silo_shard_index(key.hash(), rt.hash_seed, rt.handles.len())
+                if idx != rt.self_idx { .Some(idx) } else { .None }
+            }
+            .None => .None
+        }
+        if remote_idx is .Some(idx) {
+            match router {
+                .Some(rt) => match move rt.handles[idx].tell(key, move msg) {
+                    .Ok(_) => {}
+                    .Err(err) => {
+                        Message.decline(SendError.into_inner(move err))
+                        silo.stats.dropped = silo.stats.dropped.saturating_add(1)
+                    }
+                }
+                .None => {
+                    Message.decline(move msg)
+                    silo.stats.dropped = silo.stats.dropped.saturating_add(1)
+                }
+            }
+        } else if draining {
+            Message.decline(move msg)
+            silo.stats.dropped = silo.stats.dropped.saturating_add(1)
+        } else {
+            match move silo.enqueue(key, move msg) {
+                .Ok(_) => {}
+                .Err(err) => {
+                    Message.decline(SendError.into_inner(move err))
+                    silo.stats.dropped = silo.stats.dropped.saturating_add(1)
+                }
+            }
+        }
+    }
+}
+
+/// Consumes `live`, declining any un-served commands if `serve` was never called.
+pub fn Silo.Live.close<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    move live: Silo.Live<K, M>,
+) {
+    let Silo.Live { slot } = move live
+    match move Mutex.into_inner(move slot) {
+        .Some(ch) => silo_live_chan_close(move ch)
+        .None => {}
+    }
+}
+
+priv fn silo_live_apply_send<K: std.Ord + std.Clone + Storable + std.Portable, S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut silo: Silo<K, S, M>,
+    move pkt: SiloSend<K, M>,
+) {
+    let SiloSend { key, msg, reject } = move pkt
+    match move silo_admit(mut silo, key, move msg) {
+        .Queued(_) => {
+            silo_send_release_reject(move reject)
+        }
+        .DroppedNewest { item, .. } => {
+            // Publish `SILO_REJ_FULL` strictly before `Message.decline` wakes a waiting `ask`.
+            if reject is .Some(a) { Shared.with(a) { x => x.store(SILO_REJ_FULL, .Release) } }
+            silo_send_release_reject(move reject)
+            Message.decline(move item)
+        }
+        .Err(err) => {
+            let code = if err.kind() is .Full { SILO_REJ_FULL } else { SILO_REJ_CLOSED }
+            if reject is .Some(a) { Shared.with(a) { x => x.store(code, .Release) } }
+            silo_send_release_reject(move reject)
+            silo.stats.dropped = silo.stats.dropped.saturating_add(1)
+            Message.decline(SendError.into_inner(move err))
+        }
+    }
+}
+
+priv fn silo_live_apply_ctrl<K: std.Ord + std.Clone + Storable + std.Portable, S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut silo: Silo<K, S, M>,
+    rx: std.sync.Channel<SiloSend<K, M>>,
+    mut draining: bool,
+    move ev: SiloControl<K>,
+) {
+    match move ev {
+        .Wake => {}
+        .Deactivate { key } => { let _ = silo.request_deactivate(key) }
+        .Shutdown => {
+            draining = true
+            rx.close()
+            silo_begin_drain(mut silo)
+        }
+    }
+}
+
+/// Serves `live` on the calling thread using inline effectful callbacks (supporting `!Portable`
+/// grain state `S` and arbitrary ambient `needs`). Do not call [[Silo.Handle.ask]] or
+/// [[Silo.Sharded.ask]] targeting this same shard from inside a callback, or it will block the
+/// runner until `timeout`.
+@inline
+pub fn Silo.Live.serve_with<K: std.Ord + std.Hash + std.Clone + Storable + std.Portable, S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    live: Silo.Live<K, M>,
+    on_activate: (K, mut GrainContext<K, M>) -> Result<S, Error>,
+    on_event: (mut S, K, move Event<M>, mut GrainContext<K, M>) -> Outcome,
+    on_deactivate: (move S, K, Silo.DeactivateReason) -> (),
+) -> Silo.Stats needs { std.sys.Clock } {
+    let claimed: Option<SiloLiveChan<K, M>> = live.slot.with { opt => std.mem.take(mut opt) }
+    let .Some(ch) = claimed else { return Silo.Stats {} }
+    let silo = silo_new_raw<K, S, M>(ch.max_active, ch.idle_timeout_ns, ch.mailbox, ch.throughput)
+    let draining = false
+    let rx_empty_closed = false
+    let mailboxes_closed = false
+    let paced_turns: u32 = 0
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        let now_ns = std.sys.Clock.now()
+        // 1. Always drain priority control commands first (never blocked behind `rx`).
+        for _ in 0..256 {
+            match ch.ctrl.try_recv() {
+                .Ok(ev) => silo_live_apply_ctrl(mut silo, ch.rx, mut draining, move ev)
+                .Err(_) => break
+            }
+        }
+        // 2. Advance clock, fire timers, collect idle grains (skip while draining so repeating
+        //    timers cannot keep shutdown spinning forever, while still advancing `now_ns`).
+        if !draining {
+            let _ = silo.advance_to(now_ns)
+        } else if now_ns > silo.now_ns {
+            silo.now_ns = now_ns
+        }
+        // 3. Pull bounded batch of sends (pace when all `max_active` slots are busy so ready
+        //    grains can finish and turn idle instead of needlessly rejecting bursts, capped at
+        //    `SILO_MAX_PACE_TURNS` while open so a self-notifying grain cannot starve ingress).
+        for pull_i in 0..64u64 {
+            let saturated = match silo.max_active {
+                .Some(limit) => silo.entries.len().saturating_sub(silo.idle_len) >= limit && !silo.ready.is_empty()
+                .None => false
+            }
+            if saturated {
+                if draining {
+                    break
+                } else if pull_i == 0 && paced_turns >= SILO_MAX_PACE_TURNS {
+                    paced_turns = 0
+                } else {
+                    if pull_i == 0 { paced_turns = paced_turns.saturating_add(1) }
+                    break
+                }
+            } else if pull_i == 0 {
+                paced_turns = 0
+            }
+            match move ch.rx.try_recv() {
+                .Ok(pkt) => silo_live_apply_send(mut silo, move pkt)
+                .Err(e) => {
+                    if e is .Closed { rx_empty_closed = true }
+                    break
+                }
+            }
+        }
+        if draining && rx_empty_closed && !mailboxes_closed {
+            mailboxes_closed = true
+            silo_close_mailboxes(mut silo)
+        }
+        // 4. Execute one grain turn (sharing `silo_step_with_outbox` with `Silo.step_with`), then
+        //    route `GrainContext.tell_key` through the shard router when sharded.
+        let out_keys = Vec.new<KeySend<K, M>>()
+        let ran = silo_step_with_outbox(mut silo, mut out_keys, on_activate, on_event, on_deactivate)
+        silo_live_flush_key_outbox(mut silo, ch.router, draining, move out_keys)
+        if ran {
+            continue
+        }
+        if draining && (rx_empty_closed || ch.rx.len() == 0) {
+            break
+        }
+        if ch.rx.len() > 0 || ch.ctrl.len() > 0 { continue }
+        // 5. Dekker park on `ctrl` with coalesced `parked` flag.
+        Shared.with(ch.shared) { sh => sh.parked.store(true, .SeqCst) }
+        if ch.rx.len() > 0 || ch.ctrl.len() > 0 {
+            Shared.with(ch.shared) { sh => sh.parked.store(false, .Release) }
+            continue
+        }
+        match silo.next_deadline() {
+            .Some(due_ns) => {
+                let cur = std.sys.Clock.now()
+                if due_ns <= cur {
+                    Shared.with(ch.shared) { sh => sh.parked.store(false, .Release) }
+                    continue
+                }
+                match ch.ctrl.recv_timeout(due_ns - cur) {
+                    .Ok(ev) => silo_live_apply_ctrl(mut silo, ch.rx, mut draining, move ev)
+                    .Err(e) => {
+                        if e is .Closed { draining = true; ch.rx.close(); silo_begin_drain(mut silo) }
+                    }
+                }
+            }
+            .None => {
+                let ev_opt: Option<SiloControl<K>> = try { .Some(ch.ctrl.recv()?) } catch { std.sync.ChannelClosed => .None }
+                match ev_opt {
+                    .Some(ev) => silo_live_apply_ctrl(mut silo, ch.rx, mut draining, move ev)
+                    .None => { draining = true; ch.rx.close(); silo_begin_drain(mut silo) }
+                }
+            }
+        }
+        Shared.with(ch.shared) { sh => sh.parked.store(false, .Release) }
+    }
+    let stats = Silo.shutdown_with(move silo, on_deactivate)
+    silo_live_chan_close(move ch)
+    stats
+}
+
+/// Serves a pure [[Grain]] [[Silo.Live]] on the calling thread.
+pub fn Silo.Live.serve<K: std.Ord + std.Hash + std.Clone + Storable + std.Portable, G: ?Discard + Storable + Grain<K, M>, M: ?Discard + Storable + std.Portable + Message>(
+    live: Silo.Live<K, M>,
+) -> Silo.Stats needs { std.sys.Clock } {
+    Silo.Live.serve_with(
+        live,
+        { k, mut ctx => try Grain.activate<G>(k, mut ctx) },
+        { mut st, k, move ev, mut ctx => match move ev {
+            .Message(m) => Grain.handle(mut st, k, move m, mut ctx)
+            .Signal(sig) => Grain.on_signal(mut st, k, move sig, mut ctx)
+            .Started | .Restarting => .Continue
+            .Stopping => .Stop
+        } },
+        { move st, k, r => Grain.deactivate(move st, k, r) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Silo.Sharded (multi-core seeded-hash partitioning)
+// ---------------------------------------------------------------------------
+
+/// Multi-core handle routing keys across `N` independent [[Silo.Live]] shards using seeded hashing
+/// (`std.hash.mix64(key.hash() ^ seed) % N`). Pass a secret `seed` for untrusted keys to prevent
+/// offline shard-skew (HashDoS). `Silo.Config.max_active` and `ingress_capacity` apply per shard.
+pub struct Silo.Sharded<K, M> {
+    priv handles: Vec<Silo.Handle<K, M>>,
+    priv hash_seed: u64,
+}
+
+/// Opens `shards` (`1..=MAX_SHARDS`) independent [[Silo.Live]] shards and a shared [[Silo.Sharded]]
+/// router handle.
+pub fn Silo.open_sharded<K: std.Ord + std.Hash + std.Clone + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    shards: u64,
+    config: Silo.Config = Silo.Config {},
+    seed: u64 = 1,
+) -> (Silo.Sharded<K, M>, Vec<Silo.Live<K, M>>) fails { Error } {
+    if shards == 0 || shards > MAX_SHARDS { fail .InvalidConfig }
+    let _ = silo_validate_config(config)?
+    let handles = Vec.with_capacity<Silo.Handle<K, M>>(shards)
+    let lives = Vec.with_capacity<Silo.Live<K, M>>(shards)
+    for _ in 0..shards {
+        match try Silo.open<K, M>(config) {
+            .Ok(pair) => {
+                let (h, l) = move pair
+                handles.push(move h)
+                lives.push(move l)
+            }
+            .Err(e) => {
+                for h in move handles { Silo.Handle.release(move h) }
+                Silo.close_sharded(move lives)
+                fail e
+            }
+        }
+    }
+    let hash_seed = std.hash.mix64(seed)
+    if shards > 1 {
+        for i in 0..shards {
+            let peers = Vec.with_capacity<Silo.Handle<K, M>>(shards)
+            for j in 0..shards { peers.push(handles[j].share()) }
+            let rt_hold: Option<SiloShardRouter<K, M>> = .Some(SiloShardRouter<K, M> {
+                self_idx: i,
+                hash_seed,
+                handles: move peers,
+            })
+            lives[i].slot.with { opt =>
+                match move std.mem.take(mut opt) {
+                    .Some(ch) => {
+                        let prev_rt = std.mem.replace(mut ch.router, std.mem.take(mut rt_hold))
+                        match move prev_rt { .Some(r) => silo_shard_router_release(move r), .None => {} }
+                        let prev_ch = std.mem.replace(mut opt, .Some(move ch))
+                        match move prev_ch { .Some(c) => silo_live_chan_close(move c), .None => {} }
+                    }
+                    .None => {}
+                }
+            }
+            match move rt_hold { .Some(r) => silo_shard_router_release(move r), .None => {} }
+        }
+    }
+    (Silo.Sharded<K, M> { handles: move handles, hash_seed }, move lives)
+}
+
+/// Closes every [[Silo.Live]] returned by [[Silo.open_sharded]].
+pub fn Silo.close_sharded<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    move lives: Vec<Silo.Live<K, M>>,
+) {
+    for l in move lives { Silo.Live.close(move l) }
+}
+
+/// Number of shards.
+@inline
+pub fn Silo.Sharded.shards<K, M: ?Discard>(s: Silo.Sharded<K, M>) -> u64 { s.handles.len() }
+
+@inline
+priv fn silo_shard_of<K: std.Hash, M: ?Discard>(s: Silo.Sharded<K, M>, key: K) -> u64 {
+    silo_shard_index(key.hash(), s.hash_seed, s.handles.len())
+}
+
+/// Returns another owned handle to the same [[Silo.Sharded]].
+pub fn Silo.Sharded.share<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    s: Silo.Sharded<K, M>,
+) -> Silo.Sharded<K, M> {
+    let out = Vec.with_capacity<Silo.Handle<K, M>>(s.handles.len())
+    for i in 0..s.handles.len() { out.push(s.handles[i].share()) }
+    Silo.Sharded<K, M> { handles: move out, hash_seed: s.hash_seed }
+}
+
+/// Releases this handle without shutting down the shards.
+pub fn Silo.Sharded.release<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    move s: Silo.Sharded<K, M>,
+) {
+    let Silo.Sharded { handles, .. } = move s
+    for h in move handles { Silo.Handle.release(move h) }
+}
+
+/// Non-blockingly submits `msg` to `key`'s owning shard.
+@inline
+pub fn Silo.Sharded.tell<K: std.Hash + std.Clone + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    s: Silo.Sharded<K, M>,
+    key: K,
+    move msg: M,
+) -> Result<(), SendError<M>> {
+    let idx = silo_shard_of(s, key)
+    s.handles[idx].tell(key, move msg)
+}
+
+/// Sends a request to `key`'s owning shard and waits up to `timeout` for its reply.
+/// Never call from inside an effectful [[Silo.Live.serve_with]] callback for a `key` hosted on the
+/// same shard (or across a cycle of shards), or it will block until `timeout`.
+@inline
+pub fn Silo.Sharded.ask<K: std.Hash + std.Clone + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message, R: ?Discard + Storable + std.Portable + Message>(
+    s: Silo.Sharded<K, M>,
+    key: K,
+    timeout: std.time.Duration,
+    build: (move Reply<R>) -> M,
+) -> R needs { std.sys.Clock } fails { Error } {
+    let idx = silo_shard_of(s, key)
+    s.handles[idx].ask<K, M, R>(key, timeout, build)?
+}
+
+/// Requests `DeactivateOnIdle` for `key` on its owning shard.
+@inline
+pub fn Silo.Sharded.deactivate<K: std.Hash + std.Clone + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    s: Silo.Sharded<K, M>,
+    key: K,
+) {
+    let idx = silo_shard_of(s, key)
+    s.handles[idx].deactivate(key)
+}
+
+/// Gracefully shuts down every shard (idempotent).
+pub fn Silo.Sharded.shutdown<K: Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    s: Silo.Sharded<K, M>,
+) {
+    for i in 0..s.handles.len() { s.handles[i].shutdown() }
+}

@@ -1,0 +1,1165 @@
+/// Erlang/OTP and Pekko Typed supervision: pure, deterministic [[Supervisor]] state machine,
+/// reusable [[RestartTracker]] backed by `pkg/schedule` backoff (with automatic healthy-uptime
+/// reset), and non-blocking live heterogeneous [[Supervisor.Group]] with a strict per-child
+/// single-incarnation gate.
+///
+/// Honest boundary: in-process supervision handles typed failures (`Outcome.Fail`,
+/// `ExitReason.Failed`), `kill`, `LinkedExit`, and normal/shutdown exits. Blood runtime traps
+/// (integer overflow, bounds checks, failed assertions) abort the process with exit 101 and are
+/// not caught here. Because `Cell.kill()` is cooperative, a child wedged inside a blocking
+/// syscall or infinite loop cannot be forcibly preempted; [[Supervisor.Group]] **never** starts a
+/// replacement while the previous incarnation is still alive.
+namespace actor
+
+/// How a [[Supervisor]] reacts to a child exit that warrants a restart.
+@derive(Copy, Eq, Hash, Show)
+pub enum Supervisor.Strategy {
+    /// Restart only the exited child.
+    OneForOne,
+    /// Stop all other running children (reverse start order), then restart them in start order.
+    OneForAll,
+    /// Stop running children started after the exited child (reverse order), then restart from
+    /// the exited child onward in start order.
+    RestForOne,
+}
+
+/// When an individual child should be restarted after exiting.
+@derive(Copy, Eq, Hash, Show)
+pub enum Supervisor.Restart {
+    /// Always restart (unless the supervisor itself is shutting down).
+    Permanent,
+    /// Restart only on abnormal exits (`ExitReason.is_abnormal()`).
+    Transient,
+    /// Never restart; remove the child on exit.
+    Temporary,
+}
+
+/// Whether `mode` restarts a child that exited with `reason`.
+@inline
+pub fn Supervisor.Restart.should_restart(mode: Supervisor.Restart, reason: ExitReason) -> bool {
+    match mode {
+        .Permanent => true
+        .Transient => reason.is_abnormal()
+        .Temporary => false
+    }
+}
+
+/// Single-actor restart policy (used by `Inbox.run_supervised` and `Inbox.run_restarting`).
+pub struct RestartPolicy {
+    pub restart: Supervisor.Restart = .Transient,
+    /// Maximum restarts allowed within `window`; the `(max_restarts + 1)`-th exhausts the policy.
+    pub max_restarts: u64 = 3,
+    /// Sliding restart-intensity window (must be non-negative).
+    pub window: std.time.Duration = std.time.Duration { ns: 5_000_000_000 },
+    /// Optional composable backoff schedule from `pkg/schedule` (exponential, jittered, capped).
+    pub backoff: Option<schedule.Schedule> = .None,
+    /// Reset the backoff driver after this much failure-free time (`.None` resets once `window`
+    /// has completely drained).
+    pub reset_backoff_after: Option<std.time.Duration> = .None,
+    /// Deterministic entropy seed when `backoff` uses jitter.
+    pub seed: u64 = 1,
+}
+
+/// Sliding-window restart-intensity counter paired with an optional `pkg/schedule` backoff driver.
+pub struct RestartTracker {
+    priv max_restarts: u64,
+    priv window_ns: u64,
+    priv reset_after_ns: Option<u64>,
+    priv last_now_ns: u64,
+    priv last_record_ns: Option<u64>,
+    priv stamps: std.VecDeque<u64>,
+    priv driver: Option<schedule.Driver>,
+    priv rng: std.rand.Rng,
+    priv total: u64,
+    priv exhausted: bool,
+}
+
+/// Creates a validated [[RestartTracker]], failing `Error.InvalidConfig` on negative durations.
+pub fn RestartTracker.new(
+    max_restarts: u64,
+    window: std.time.Duration,
+    move backoff: Option<schedule.Schedule>,
+    seed: u64 = 1,
+    reset_backoff_after: Option<std.time.Duration> = .None,
+) -> RestartTracker fails { Error } {
+    let window_ns = duration_to_ns(window)?
+    let reset_after_ns: Option<u64> = match reset_backoff_after {
+        .Some(d) => .Some(duration_to_ns(d)?)
+        .None => .None
+    }
+    let driver: Option<schedule.Driver> = match move backoff {
+        .Some(s) => .Some(schedule.Driver.new(move s))
+        .None => .None
+    }
+    RestartTracker {
+        max_restarts,
+        window_ns,
+        reset_after_ns,
+        last_now_ns: 0,
+        last_record_ns: .None,
+        stamps: std.VecDeque.new<u64>(),
+        driver,
+        rng: std.rand.seeded(seed),
+        total: 0,
+        exhausted: false,
+    }
+}
+
+/// Creates a [[RestartTracker]] from a [[RestartPolicy]].
+pub fn RestartTracker.from_policy(policy: RestartPolicy) -> RestartTracker fails { Error } {
+    RestartTracker.new(
+        policy.max_restarts,
+        policy.window,
+        policy.backoff.clone(),
+        policy.seed,
+        policy.reset_backoff_after,
+    )?
+}
+
+priv fn tracker_prune(mut t: RestartTracker, now_ns: u64) {
+    loop {
+        let expired = match t.stamps.front() {
+            .Some(ts) => now_ns > ts && now_ns - ts > t.window_ns
+            .None => false
+        }
+        if !expired { break }
+        let _ = t.stamps.pop_front()
+    }
+}
+
+/// Records a restart attempt at `now_ns` (clamped monotonically if a clock regresses).
+/// Automatically resets the backoff driver after healthy uptime. Returns `.Some(delay_ns)` when
+/// allowed, or `.None` once the sliding-window budget or backoff schedule is exhausted.
+pub fn RestartTracker.record(mut t: RestartTracker, now_ns: u64) -> Option<u64> {
+    if t.exhausted { return .None }
+    let mono = if now_ns < t.last_now_ns { t.last_now_ns } else { now_ns }
+    t.last_now_ns = mono
+    tracker_prune(mut t, mono)
+    let should_reset_backoff = match t.last_record_ns {
+        .None => false
+        .Some(prev) => match t.reset_after_ns {
+            .Some(rns) => mono >= prev && mono - prev >= rns
+            .None => t.stamps.is_empty() && mono > prev && mono - prev > t.window_ns
+        }
+    }
+    if t.stamps.len() >= t.max_restarts {
+        t.exhausted = true
+        return .None
+    }
+    let delay_ns: u64 = match std.mem.take(mut t.driver) {
+        .None => 0
+        .Some(drv) => {
+            if should_reset_backoff { drv.reset_at(mono) }
+            let word = t.rng.next()
+            let step = drv.step(mono, word, .None)
+            t.driver = .Some(move drv)
+            match step {
+                .Continue { delay_ns: d, .. } => d
+                .Done => {
+                    t.exhausted = true
+                    return .None
+                }
+            }
+        }
+    }
+    t.stamps.push_back(mono)
+    t.last_record_ns = .Some(mono)
+    t.total = t.total.saturating_add(1)
+    .Some(delay_ns)
+}
+
+/// Clears the window, resets the backoff driver at `now_ns`, and clears `exhausted`.
+pub fn RestartTracker.reset(mut t: RestartTracker, now_ns: u64) {
+    t.stamps.clear()
+    t.exhausted = false
+    t.last_now_ns = now_ns
+    t.last_record_ns = .None
+    match std.mem.take(mut t.driver) {
+        .Some(drv) => {
+            drv.reset_at(now_ns)
+            t.driver = .Some(move drv)
+        }
+        .None => {}
+    }
+}
+
+/// Total restarts approved since creation.
+@inline
+pub fn RestartTracker.total(t: RestartTracker) -> u64 { t.total }
+
+/// Restarts still inside the sliding window at `now_ns`.
+pub fn RestartTracker.in_window(t: RestartTracker, now_ns: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..t.stamps.len() {
+        if t.stamps.get(i) is .Some(ts) {
+            if !(now_ns > ts && now_ns - ts > t.window_ns) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Whether the tracker has been exhausted.
+@inline
+pub fn RestartTracker.is_exhausted(t: RestartTracker) -> bool { t.exhausted }
+
+/// Configuration for [[Supervisor]] and [[Supervisor.Group]].
+pub struct Supervisor.Config {
+    pub strategy: Supervisor.Strategy = .OneForOne,
+    /// Maximum restarts allowed within `window` across the supervisor.
+    pub max_restarts: u64 = 3,
+    /// Sliding restart-intensity window (must be non-negative).
+    pub window: std.time.Duration = std.time.Duration { ns: 5_000_000_000 },
+    /// Optional composable backoff schedule from `pkg/schedule` (instantiated per child).
+    pub backoff: Option<schedule.Schedule> = .None,
+    /// Reset a child's backoff driver after running healthy for this long (`.None` uses `window`).
+    pub reset_backoff_after: Option<std.time.Duration> = .None,
+    /// How long [[Supervisor.Group]] waits after `cell.kill()` before declaring a child stuck and
+    /// escalating with `ExitReason.Failed`. `.None` quarantines the stuck slot without escalating
+    /// (keeping healthy `OneForOne` siblings running). A replacement is **never** started while
+    /// the old incarnation is still alive.
+    pub kill_timeout: Option<std.time.Duration> = .Some(std.time.Duration { ns: 5_000_000_000 }),
+    /// Deterministic entropy seed when `backoff` uses jitter.
+    pub seed: u64 = 1,
+    /// When `true`, [[Supervisor.Group]] returns `.Normal` once no running, stopping, or pending
+    /// child remains.
+    pub stop_when_empty: bool = false,
+}
+
+/// One ordered step emitted by [[Supervisor]].
+@derive(Eq, Show)
+pub enum Supervisor.Action {
+    /// Stop `actor` (gracefully, escalating to `kill` after `timeout` when given).
+    Stop { child: ChildId, actor: Id, timeout: Option<std.time.Duration> },
+    /// Start `child` at or after monotonic `at_ns` (`attempt` is 0 on initial start).
+    Start { child: ChildId, at_ns: u64, attempt: u64 },
+    /// Drop a `Temporary` child that will not be restarted.
+    Remove { child: ChildId },
+    /// Restart budget exhausted; escalate `reason` to the parent supervisor or caller.
+    Escalate { child: ChildId, reason: ExitReason },
+}
+
+/// Ordered action plan returned by [[Supervisor.on_exit]] and [[Supervisor.on_start_failed]].
+@derive(Eq, Show)
+pub struct Supervisor.Decision {
+    pub actions: Vec<Supervisor.Action>,
+    pub exhausted: bool,
+}
+
+/// Snapshot of one child slot (OTP `supervisor:which_children`).
+@derive(Eq, Show)
+pub struct Supervisor.ChildInfo {
+    pub id: ChildId,
+    pub name: str,
+    pub restart: Supervisor.Restart,
+    pub actor: Option<Id>,
+    pub restarts: u64,
+    pub pending_restart: bool,
+}
+
+@derive(Copy, Eq)
+priv enum ChildPhase {
+    Idle,
+    PendingInitial,
+    Running,
+    PendingRestart,
+}
+
+priv struct ChildEntry {
+    priv id: ChildId,
+    priv name: str,
+    priv restart: Supervisor.Restart,
+    priv shutdown_timeout: Option<std.time.Duration>,
+    priv actor: Option<Id>,
+    priv phase: ChildPhase,
+    priv restarts: u64,
+    priv started_at_ns: Option<u64>,
+    priv backoff: Option<schedule.Driver>,
+    priv stopped_this_pass: bool,
+    priv remove_me: bool,
+}
+
+/// Pure, deterministic, sans-I/O OTP supervisor state machine (`needs {}`).
+///
+/// Tracks supervisor-wide restart intensity plus an independent per-child `pkg/schedule` backoff
+/// driver, and distinguishes `PendingInitial` from `PendingRestart` so `OneForAll` / `RestForOne`
+/// never bumps or duplicates innocent not-yet-started siblings.
+pub struct Supervisor {
+    priv strategy: Supervisor.Strategy,
+    priv stop_when_empty: bool,
+    priv kill_timeout_ns: Option<u64>,
+    priv reset_backoff_ns: u64,
+    priv backoff_template: Option<schedule.Schedule>,
+    priv rng: std.rand.Rng,
+    priv tracker: RestartTracker,
+    priv children: Vec<ChildEntry>,
+    priv next_child: u64,
+    priv shutting_down: bool,
+}
+
+/// Creates a new [[Supervisor]], failing `Error.InvalidConfig` on negative durations.
+pub fn Supervisor.new(config: Supervisor.Config = Supervisor.Config {}) -> Supervisor fails { Error } {
+    let window_ns = duration_to_ns(config.window)?
+    let reset_backoff_ns = match config.reset_backoff_after {
+        .Some(d) => duration_to_ns(d)?
+        .None => window_ns
+    }
+    let kill_timeout_ns: Option<u64> = match config.kill_timeout {
+        .Some(d) => .Some(duration_to_ns(d)?)
+        .None => .None
+    }
+    // Intensity tracker has no shared backoff driver; each child owns its own driver.
+    let tracker = RestartTracker.new(config.max_restarts, config.window, .None, config.seed)?
+    Supervisor {
+        strategy: config.strategy,
+        stop_when_empty: config.stop_when_empty,
+        kill_timeout_ns,
+        reset_backoff_ns,
+        backoff_template: config.backoff.clone(),
+        rng: std.rand.seeded(config.seed),
+        tracker,
+        children: [],
+        next_child: 0,
+        shutting_down: false,
+    }
+}
+
+/// Appends a child specification in start order, returning its [[ChildId]].
+///
+/// Defaults `shutdown_timeout` to 5 seconds (matching OTP's `5000` ms worker default); pass
+/// `.None` explicitly for unbounded graceful shutdown (e.g. a nested supervisor).
+pub fn Supervisor.insert_child(
+    mut s: Supervisor,
+    name: str,
+    restart: Supervisor.Restart = .Permanent,
+    shutdown_timeout: Option<std.time.Duration> = .Some(std.time.Duration { ns: 5_000_000_000 }),
+) -> ChildId {
+    let id = child_id_from_nz(next_local_nonzero(mut s.next_child))
+    let drv: Option<schedule.Driver> = match s.backoff_template {
+        .Some(tmpl) => .Some(schedule.Driver.new(tmpl.clone()))
+        .None => .None
+    }
+    s.children.push(ChildEntry {
+        id,
+        name: name.clone(),
+        restart,
+        shutdown_timeout,
+        actor: .None,
+        phase: .Idle,
+        restarts: 0,
+        started_at_ns: .None,
+        backoff: drv,
+        stopped_this_pass: false,
+        remove_me: false,
+    })
+    id
+}
+
+priv fn sup_find_child(s: Supervisor, child: ChildId) -> Option<u64> {
+    for i in 0..s.children.len() {
+        if s.children[i].id == child { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sup_find_actor(s: Supervisor, actor: Id) -> Option<u64> {
+    for i in 0..s.children.len() {
+        if s.children[i].actor is .Some(cur) && cur == actor { return .Some(i) }
+    }
+    .None
+}
+
+/// Records that `child` is now running as `actor` at `now_ns`. Returns `false` if `child` is
+/// unknown, the supervisor is already shutting down, or `child` is already running.
+pub fn Supervisor.mark_started(mut s: Supervisor, child: ChildId, actor: Id, now_ns: u64 = 0) -> bool {
+    if s.shutting_down { return false }
+    let .Some(idx) = sup_find_child(s, child) else { return false }
+    if s.children[idx].phase is .Running || s.children[idx].actor is .Some { return false }
+    s.children[idx].actor = .Some(actor)
+    s.children[idx].phase = .Running
+    s.children[idx].started_at_ns = .Some(now_ns)
+    true
+}
+
+/// Removes `child` from the supervisor, returning its currently running actor [[Id]] if any.
+pub fn Supervisor.remove_child(mut s: Supervisor, child: ChildId) -> Option<Id> {
+    let .Some(idx) = sup_find_child(s, child) else { return .None }
+    let entry = s.children.remove(idx) catch { NotFound => return .None }
+    entry.actor
+}
+
+/// Number of registered child slots.
+@inline
+pub fn Supervisor.len(s: Supervisor) -> u64 { s.children.len() }
+
+/// Number of children currently running.
+pub fn Supervisor.running_count(s: Supervisor) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.children.len() {
+        if s.children[i].actor is .Some { n += 1 }
+    }
+    n
+}
+
+/// Total restarts approved by this supervisor.
+@inline
+pub fn Supervisor.restart_count(s: Supervisor) -> u64 { s.tracker.total() }
+
+/// Whether the restart budget has been exhausted.
+@inline
+pub fn Supervisor.is_exhausted(s: Supervisor) -> bool { s.tracker.is_exhausted() }
+
+/// Returns the live actor [[Id]] currently bound to `child`, if any.
+pub fn Supervisor.child_actor(s: Supervisor, child: ChildId) -> Option<Id> {
+    let .Some(idx) = sup_find_child(s, child) else { return .None }
+    s.children[idx].actor
+}
+
+/// Returns a snapshot of all registered children in start order.
+pub fn Supervisor.which_children(s: Supervisor) -> Vec<Supervisor.ChildInfo> {
+    let out: Vec<Supervisor.ChildInfo> = Vec.with_capacity(s.children.len())
+    for i in 0..s.children.len() {
+        let c = s.children[i]
+        out.push(Supervisor.ChildInfo {
+            id: c.id,
+            name: c.name.clone(),
+            restart: c.restart,
+            actor: c.actor,
+            restarts: c.restarts,
+            pending_restart: c.phase is .PendingRestart,
+        })
+    }
+    out
+}
+
+/// Returns the initial forward-order `Start` actions for every `Idle` child.
+pub fn Supervisor.start_plan(mut s: Supervisor, now_ns: u64) -> Vec<Supervisor.Action> {
+    let actions: Vec<Supervisor.Action> = []
+    if s.shutting_down { return actions }
+    for i in 0..s.children.len() {
+        if s.children[i].phase is .Idle && s.children[i].actor is .None {
+            s.children[i].phase = .PendingInitial
+            actions.push(.Start { child: s.children[i].id, at_ns: now_ns, attempt: s.children[i].restarts })
+        }
+    }
+    actions
+}
+
+/// Marks the supervisor as shutting down and returns `Stop` actions in reverse start order.
+pub fn Supervisor.shutdown_plan(mut s: Supervisor) -> Vec<Supervisor.Action> {
+    s.shutting_down = true
+    let actions: Vec<Supervisor.Action> = []
+    let i = s.children.len()
+    while i > 0 {
+        i -= 1
+        s.children[i].phase = .Idle
+        s.children[i].started_at_ns = .None
+        if s.children[i].actor is .Some(aid) {
+            s.children[i].actor = .None
+            actions.push(.Stop {
+                child: s.children[i].id,
+                actor: aid,
+                timeout: s.children[i].shutdown_timeout,
+            })
+        }
+    }
+    actions
+}
+
+priv fn sup_step_child_backoff(mut s: Supervisor, idx: u64, prev_started_ns: Option<u64>, now_ns: u64) -> Option<u64> {
+    let healthy_reset = match prev_started_ns {
+        .Some(st) => now_ns >= st && now_ns - st >= s.reset_backoff_ns && s.reset_backoff_ns > 0
+        .None => false
+    }
+    match std.mem.take(mut s.children[idx].backoff) {
+        .None => .Some(0)
+        .Some(drv) => {
+            if healthy_reset { drv.reset_at(now_ns) }
+            let word = s.rng.next()
+            let step = drv.step(now_ns, word, .None)
+            s.children[idx].backoff = .Some(move drv)
+            match step {
+                .Continue { delay_ns, .. } => .Some(delay_ns)
+                .Done => .None
+            }
+        }
+    }
+}
+
+priv fn sup_plan_restart(mut s: Supervisor, idx: u64, reason: ExitReason, now_ns: u64) -> Supervisor.Decision {
+    let cid = s.children[idx].id
+    let mode = s.children[idx].restart
+    let prev_started = std.mem.take(mut s.children[idx].started_at_ns)
+    s.children[idx].actor = .None
+    s.children[idx].phase = .Idle
+    if s.shutting_down {
+        return Supervisor.Decision { actions: [], exhausted: s.tracker.is_exhausted() }
+    }
+    if !mode.should_restart(reason) {
+        if mode is .Temporary {
+            let _ = s.children.remove(idx) catch { NotFound => return Supervisor.Decision { actions: [], exhausted: false } }
+            return Supervisor.Decision { actions: [.Remove { child: cid }], exhausted: false }
+        }
+        return Supervisor.Decision { actions: [], exhausted: false }
+    }
+    if s.tracker.record(now_ns) is .None {
+        let actions = s.shutdown_plan()
+        actions.push(.Escalate { child: cid, reason: reason.clone() })
+        return Supervisor.Decision { actions, exhausted: true }
+    }
+    let .Some(delay_ns) = sup_step_child_backoff(mut s, idx, prev_started, now_ns) else {
+        s.tracker.exhausted = true
+        let actions = s.shutdown_plan()
+        actions.push(.Escalate { child: cid, reason: reason.clone() })
+        return Supervisor.Decision { actions, exhausted: true }
+    }
+    let at_ns = now_ns.saturating_add(delay_ns)
+    let (lo, hi) = match s.strategy {
+        .OneForOne => (idx, idx + 1)
+        .OneForAll => (0u64, s.children.len())
+        .RestForOne => (idx, s.children.len())
+    }
+    let actions: Vec<Supervisor.Action> = []
+    // Stop only currently-running affected siblings in reverse start order.
+    let j = hi
+    while j > lo {
+        j -= 1
+        s.children[j].stopped_this_pass = false
+        if j == idx { continue }
+        if s.children[j].actor is .Some(aid) {
+            s.children[j].actor = .None
+            s.children[j].started_at_ns = .None
+            actions.push(.Stop {
+                child: s.children[j].id,
+                actor: aid,
+                timeout: s.children[j].shutdown_timeout,
+            })
+            if s.children[j].restart is .Temporary {
+                s.children[j].phase = .Idle
+                s.children[j].remove_me = true
+                actions.push(.Remove { child: s.children[j].id })
+            } else {
+                s.children[j].phase = .PendingRestart
+                s.children[j].stopped_this_pass = true
+            }
+        }
+    }
+    // Schedule starts in forward start order ONLY for `idx` and siblings actually stopped above
+    // (never duplicating or bumping `PendingInitial`, already-`PendingRestart`, or `Idle` siblings).
+    for k in lo..hi {
+        if s.children[k].remove_me { continue }
+        if k == idx || s.children[k].stopped_this_pass {
+            s.children[k].stopped_this_pass = false
+            s.children[k].restarts = s.children[k].restarts.saturating_add(1)
+            s.children[k].phase = .PendingRestart
+            actions.push(.Start {
+                child: s.children[k].id,
+                at_ns,
+                attempt: s.children[k].restarts,
+            })
+        }
+    }
+    s.children.retain { c => !c.remove_me }
+    Supervisor.Decision { actions, exhausted: false }
+}
+
+/// Computes the ordered [[Supervisor.Decision]] for `actor` exiting with `reason` at `now_ns`.
+/// Stale exits from previously replaced or supervisor-stopped actors yield an empty decision.
+pub fn Supervisor.on_exit(mut s: Supervisor, actor: Id, reason: ExitReason, now_ns: u64) -> Supervisor.Decision {
+    let .Some(idx) = sup_find_actor(s, actor) else {
+        return Supervisor.Decision { actions: [], exhausted: s.tracker.is_exhausted() }
+    }
+    sup_plan_restart(mut s, idx, reason, now_ns)
+}
+
+/// Computes the ordered [[Supervisor.Decision]] when starting `child` itself failed. Ignored
+/// (returns an empty decision) if `child` is unknown, the supervisor is shutting down, or `child`
+/// is not currently awaiting a start (`PendingInitial` / `PendingRestart`).
+pub fn Supervisor.on_start_failed(mut s: Supervisor, child: ChildId, reason: ExitReason, now_ns: u64) -> Supervisor.Decision {
+    if s.shutting_down {
+        return Supervisor.Decision { actions: [], exhausted: s.tracker.is_exhausted() }
+    }
+    let .Some(idx) = sup_find_child(s, child) else {
+        return Supervisor.Decision { actions: [], exhausted: s.tracker.is_exhausted() }
+    }
+    let pending = s.children[idx].phase is .PendingInitial || s.children[idx].phase is .PendingRestart
+    if !pending || s.children[idx].actor is .Some {
+        return Supervisor.Decision { actions: [], exhausted: s.tracker.is_exhausted() }
+    }
+    sup_plan_restart(mut s, idx, reason, now_ns)
+}
+
+// ---------------------------------------------------------------------------
+// Live non-blocking Supervisor.Handle & Supervisor.Group
+// ---------------------------------------------------------------------------
+
+/// Shareable, must-consume control handle for a running [[Supervisor.Group]].
+///
+/// `shutdown()` wakes the supervisor via a unique sentinel [[Id]] **without** closing the child
+/// `ExitNotice` channel, so the supervisor still receives every child's exit confirmation during
+/// shutdown.
+pub struct Supervisor.Handle {
+    priv tx: std.sync.Sink<ExitNotice>,
+    priv wake_id: Id,
+    priv closed: Shared<Atomic<bool>>,
+    priv stuck: Shared<Atomic<u64>>,
+}
+
+/// Returns another owned handle to the same [[Supervisor.Group]].
+pub fn Supervisor.Handle.share(h: Supervisor.Handle) -> Supervisor.Handle {
+    Supervisor.Handle {
+        tx: h.tx.share(),
+        wake_id: h.wake_id,
+        closed: h.closed.share(),
+        stuck: h.stuck.share(),
+    }
+}
+
+/// Requests an ordered, reverse-start-order, non-blocking shutdown (idempotent).
+pub fn Supervisor.Handle.shutdown(h: Supervisor.Handle) {
+    let was = Shared.with(h.closed) { flag => flag.swap(true, .AcqRel) }
+    if !was {
+        let _ = h.tx.try_send(ExitNotice { actor: h.wake_id, reason: .Shutdown })
+    }
+}
+
+/// Whether `shutdown` has been requested.
+pub fn Supervisor.Handle.is_closed(h: Supervisor.Handle) -> bool {
+    Shared.with(h.closed) { flag => flag.load(.Acquire) }
+}
+
+/// Number of child slots currently quarantined as stuck after `cell.kill()`.
+pub fn Supervisor.Handle.stuck_count(h: Supervisor.Handle) -> u64 {
+    Shared.with(h.stuck) { n => n.load(.Acquire) }
+}
+
+/// Releases this handle without shutting down the supervisor.
+pub fn Supervisor.Handle.release(move h: Supervisor.Handle) {
+    let Supervisor.Handle { tx, closed, stuck, .. } = move h
+    std.sync.Sink.release(move tx)
+    Shared.release_atomic(move closed)
+    Shared.release_atomic(move stuck)
+}
+
+priv struct LiveChildCell {
+    priv child: ChildId,
+    priv actor: Id,
+    priv watch_id: WatchId,
+    priv cell: Cell,
+}
+
+@derive(Copy, Eq)
+priv enum StopPhase {
+    /// Waiting for graceful `cell.shutdown()` up to `deadline_ns`.
+    Graceful,
+    /// `cell.kill()` sent; waiting up to `deadline_ns` (or quarantined when `kill_timeout` is `.None`).
+    Killing,
+    /// Quarantined after `kill_timeout` (or `kill_timeout == .None` post-graceful-timeout).
+    Stuck,
+}
+
+priv struct StoppingChild {
+    priv child: ChildId,
+    priv actor: Id,
+    priv watch_id: WatchId,
+    priv cell: Cell,
+    priv phase: StopPhase,
+    priv deadline_ns: Option<u64>,
+}
+
+@derive(Copy, Eq)
+priv struct QueuedStop {
+    priv child: ChildId,
+    priv timeout: Option<std.time.Duration>,
+}
+
+@derive(Copy, Eq)
+priv struct PendingStart {
+    priv at_ns: u64,
+    priv seq: u64,
+    priv child: ChildId,
+    priv attempt: u64,
+}
+
+@inline priv fn LiveChildCell.child_id(c: LiveChildCell) -> ChildId { c.child }
+@inline priv fn LiveChildCell.actor_id(c: LiveChildCell) -> Id { c.actor }
+@inline priv fn StoppingChild.child_id(c: StoppingChild) -> ChildId { c.child }
+@inline priv fn StoppingChild.actor_id(c: StoppingChild) -> Id { c.actor }
+@inline priv fn StoppingChild.stop_phase(c: StoppingChild) -> StopPhase { c.phase }
+@inline priv fn StoppingChild.stop_deadline(c: StoppingChild) -> Option<u64> { c.deadline_ns }
+@inline priv fn StoppingChild.is_stopped(c: StoppingChild) -> bool { !c.cell.is_alive() }
+
+priv struct SupGroupState {
+    priv sup: Supervisor,
+    priv wake_id: Id,
+    priv exits: std.sync.Channel<ExitNotice>,
+    priv exit_tx: std.sync.Sink<ExitNotice>,
+    priv closed: Shared<Atomic<bool>>,
+    priv stuck: Shared<Atomic<u64>>,
+    priv cells: Vec<LiveChildCell>,
+    priv stopping: Vec<StoppingChild>,
+    /// Reverse-order staged stop queue so `c2` finishes stopping before `c1` is sent `shutdown()`.
+    priv stop_queue: std.VecDeque<QueuedStop>,
+    /// Keyed by `ChildId.raw()` for O(1) insert/replace/remove (no O(N^2) `retain`).
+    priv pending: Map<u64, PendingStart>,
+    priv seq: u64,
+    priv terminal_reason: Option<ExitReason>,
+}
+
+/// Live, heterogeneous, non-blocking OTP supervisor driving arbitrary [[Cell]]s (from [[Inbox]],
+/// [[SyncArbiter]], [[Pool]], or [[Arbiter.Live]]).
+///
+/// `Portable + Shareable` and must-consume: borrow directly in `fork { group.run_with { ... } }`
+/// and release with `defer group.close()`.
+pub struct Supervisor.Group {
+    priv slot: Mutex<Option<SupGroupState>>,
+}
+
+/// Creates a matched `(Supervisor.Handle, Supervisor.Group)` pair.
+pub fn Supervisor.Group.open(
+    config: Supervisor.Config = Supervisor.Config {},
+) -> (Supervisor.Handle, Supervisor.Group) fails { Error } {
+    let sup = Supervisor.new(config)?
+    let wake_id = next_global_id()
+    let exits = std.sync.Channel.unbounded<ExitNotice>()
+    let exit_tx = exits.sink()
+    let handle_tx = exits.sink()
+    let closed = Shared.new_atomic<bool>(false)
+    let stuck = Shared.new_atomic<u64>(0)
+    let handle = Supervisor.Handle {
+        tx: move handle_tx,
+        wake_id,
+        closed: closed.share(),
+        stuck: stuck.share(),
+    }
+    let state = SupGroupState {
+        sup,
+        wake_id,
+        exits: move exits,
+        exit_tx: move exit_tx,
+        closed: move closed,
+        stuck: move stuck,
+        cells: Vec.new<LiveChildCell>(),
+        stopping: Vec.new<StoppingChild>(),
+        stop_queue: std.VecDeque.new<QueuedStop>(),
+        pending: Map.new<u64, PendingStart>(),
+        seq: 0,
+        terminal_reason: .None,
+    }
+    (move handle, Supervisor.Group { slot: Mutex.new(.Some(move state)) })
+}
+
+/// Registers a child slot in start order before calling [[Supervisor.Group.run_with]].
+/// Defaults `shutdown_timeout` to 5 seconds (OTP default). Fails `Error.Closed` if already started.
+pub fn Supervisor.Group.insert_child(
+    g: Supervisor.Group,
+    name: str,
+    restart: Supervisor.Restart = .Permanent,
+    shutdown_timeout: Option<std.time.Duration> = .Some(std.time.Duration { ns: 5_000_000_000 }),
+) -> ChildId fails { Error } {
+    let res: Option<ChildId> = g.slot.with { opt =>
+        match move std.mem.take(mut opt) {
+            .None => Option<ChildId>.None
+            .Some(st) => {
+                let cid = st.sup.insert_child(name, restart, shutdown_timeout)
+                let prev = std.mem.replace(mut opt, .Some(move st))
+                match move prev {
+                    .Some(extra) => sup_group_state_close(move extra)
+                    .None => {}
+                }
+                Option<ChildId>.Some(cid)
+            }
+        }
+    }
+    match res {
+        .Some(cid) => cid
+        .None => fail .Closed
+    }
+}
+
+priv fn sup_group_state_close(move st: SupGroupState) {
+    let SupGroupState { exits, exit_tx, closed, stuck, cells, stopping, .. } = move st
+    Shared.with(closed) { flag => flag.store(true, .Release) }
+    for entry in move cells {
+        let LiveChildCell { cell, watch_id, .. } = move entry
+        let _ = cell.unwatch(watch_id)
+        cell.kill()
+        Cell.release(move cell)
+    }
+    for sc in move stopping {
+        let StoppingChild { cell, watch_id, .. } = move sc
+        let _ = cell.unwatch(watch_id)
+        cell.kill()
+        Cell.release(move cell)
+    }
+    std.sync.Sink.release(move exit_tx)
+    std.sync.Channel.release(move exits)
+    Shared.release_atomic(move closed)
+    Shared.release_atomic(move stuck)
+}
+
+priv fn group_take_live(mut cells: Vec<LiveChildCell>, child: ChildId) -> Option<LiveChildCell> {
+    for i in 0..cells.len() {
+        if cells[i].child_id() == child {
+            let entry = cells.swap_remove(i) catch { NotFound => return .None }
+            return .Some(move entry)
+        }
+    }
+    .None
+}
+
+priv fn group_remove_live_by_actor(mut cells: Vec<LiveChildCell>, actor: Id) {
+    for i in 0..cells.len() {
+        if cells[i].actor_id() == actor {
+            let entry = cells.swap_remove(i) catch { NotFound => return }
+            let LiveChildCell { cell, .. } = move entry
+            Cell.release(move cell)
+            return
+        }
+    }
+}
+
+priv fn group_is_stopping(gs: SupGroupState, child: ChildId) -> bool {
+    for i in 0..gs.stopping.len() {
+        if gs.stopping[i].child_id() == child { return true }
+    }
+    for i in 0..gs.stop_queue.len() {
+        if gs.stop_queue.get(i) is .Some(q) && q.child == child { return true }
+    }
+    false
+}
+
+priv fn group_has_non_stuck_stopping(gs: SupGroupState) -> bool {
+    for i in 0..gs.stopping.len() {
+        if !(gs.stopping[i].stop_phase() is .Stuck) { return true }
+    }
+    false
+}
+
+priv fn group_remove_stopping_by_actor(mut gs: SupGroupState, actor: Id) -> bool {
+    for i in 0..gs.stopping.len() {
+        if gs.stopping[i].actor_id() == actor {
+            let sc = gs.stopping.swap_remove(i) catch { NotFound => return false }
+            let StoppingChild { cell, phase, .. } = move sc
+            if phase is .Stuck {
+                Shared.with(gs.stuck) { n => let _ = n.fetch_sub(1, .AcqRel) }
+            }
+            Cell.release(move cell)
+            return true
+        }
+    }
+    false
+}
+
+/// Starts the next queued reverse-order stop once no earlier stop in the barrier is in flight
+/// (for `OneForOne` outside shutdown, starts queued stops immediately in parallel).
+priv fn group_pump_stop_queue(mut gs: SupGroupState, now_ns: u64) {
+    let serial = gs.terminal_reason is .Some || !(gs.sup.strategy is .OneForOne)
+    loop {
+        if serial && group_has_non_stuck_stopping(gs) { break }
+        let .Some(qs) = gs.stop_queue.pop_front() else { break }
+        let .Some(live) = group_take_live(mut gs.cells, qs.child) else { continue }
+        let LiveChildCell { child, actor, watch_id, cell } = move live
+        if !cell.is_alive() {
+            Cell.release(move cell)
+            continue
+        }
+        cell.shutdown()
+        let dl: Option<u64> = match qs.timeout {
+            .Some(d) => .Some(now_ns.saturating_add(duration_clamp_ns(d)))
+            .None => .None
+        }
+        gs.stopping.push(StoppingChild {
+            child,
+            actor,
+            watch_id,
+            cell: move cell,
+            phase: .Graceful,
+            deadline_ns: dl,
+        })
+    }
+}
+
+/// Advances graceful -> kill -> stuck transitions without blocking. Returns `.Some(reason)` if a
+/// child exceeded `kill_timeout` and must escalate.
+priv fn group_advance_stops(mut gs: SupGroupState, now_ns: u64) -> Option<ExitReason> {
+    let i: u64 = 0
+    while i < gs.stopping.len() {
+        if gs.stopping[i].is_stopped() {
+            let sc = gs.stopping.swap_remove(i) catch { NotFound => break }
+            let StoppingChild { cell, phase, .. } = move sc
+            if phase is .Stuck {
+                Shared.with(gs.stuck) { n => let _ = n.fetch_sub(1, .AcqRel) }
+            }
+            Cell.release(move cell)
+            continue
+        }
+        let ph = gs.stopping[i].stop_phase()
+        let dl = gs.stopping[i].stop_deadline()
+        if dl is .Some(due) && now_ns >= due {
+            match ph {
+                .Graceful => {
+                    let sc = gs.stopping.swap_remove(i) catch { NotFound => break }
+                    let StoppingChild { child, actor, watch_id, cell, .. } = move sc
+                    cell.kill()
+                    let (next_ph, next_dl): (StopPhase, Option<u64>) = match gs.sup.kill_timeout_ns {
+                        .Some(kns) => (.Killing, .Some(now_ns.saturating_add(kns)))
+                        .None => {
+                            Shared.with(gs.stuck) { n => let _ = n.fetch_add(1, .AcqRel) }
+                            (.Stuck, .None)
+                        }
+                    }
+                    gs.stopping.push(StoppingChild {
+                        child, actor, watch_id, cell: move cell, phase: next_ph, deadline_ns: next_dl,
+                    })
+                    continue
+                }
+                .Killing => {
+                    let sc = gs.stopping.swap_remove(i) catch { NotFound => break }
+                    let StoppingChild { child, actor, watch_id, cell, .. } = move sc
+                    Shared.with(gs.stuck) { n => let _ = n.fetch_add(1, .AcqRel) }
+                    gs.stopping.push(StoppingChild {
+                        child, actor, watch_id, cell: move cell, phase: .Stuck, deadline_ns: .None,
+                    })
+                    return .Some(.Failed { message: "supervisor child ${child.raw()} stuck after kill" })
+                }
+                .Stuck => {}
+            }
+        }
+        i += 1
+    }
+    group_pump_stop_queue(mut gs, now_ns)
+    .None
+}
+
+priv fn group_apply_actions(mut gs: SupGroupState, move actions: Vec<Supervisor.Action>, now_ns: u64) {
+    for act in move actions {
+        match act {
+            .Stop { child, timeout, .. } => {
+                let _ = gs.pending.remove(child.raw())
+                gs.stop_queue.push_back(QueuedStop { child, timeout })
+            }
+            .Start { child, at_ns, attempt } => {
+                if gs.terminal_reason is .None {
+                    gs.seq = gs.seq.wrapping_add(1)
+                    gs.pending.insert(child.raw(), PendingStart { at_ns, seq: gs.seq, child, attempt })
+                }
+            }
+            .Remove { child } => {
+                let _ = gs.pending.remove(child.raw())
+                if !group_is_stopping(gs, child) {
+                    match move group_take_live(mut gs.cells, child) {
+                        .Some(live) => {
+                            let LiveChildCell { cell, watch_id, .. } = move live
+                            let _ = cell.unwatch(watch_id)
+                            Cell.release(move cell)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .Escalate { reason, .. } => {
+                gs.pending.clear()
+                if gs.terminal_reason is .None {
+                    gs.terminal_reason = .Some(.Failed { message: "supervisor exhausted: ${reason.summary()}" })
+                }
+            }
+        }
+    }
+    group_pump_stop_queue(mut gs, now_ns)
+}
+
+priv fn group_handle_notice(mut gs: SupGroupState, notice: ExitNotice, ev_now: u64) {
+    if notice.actor == gs.wake_id {
+        group_begin_shutdown(mut gs, .Shutdown, ev_now)
+        return
+    }
+    if group_remove_stopping_by_actor(mut gs, notice.actor) {
+        group_pump_stop_queue(mut gs, ev_now)
+        return
+    }
+    group_remove_live_by_actor(mut gs.cells, notice.actor)
+    let dec = gs.sup.on_exit(notice.actor, notice.reason, ev_now)
+    group_apply_actions(mut gs, move dec.actions, ev_now)
+}
+
+/// Checks the strict incarnation and dependency-order gate for starting `child`:
+/// 1. `child`'s own previous incarnation must be completely stopped (never in `stopping`/`stop_queue`).
+/// 2. Under `OneForAll` / `RestForOne`, no child in the affected stop barrier may still be
+///    stopping, and no earlier child in start order may still be stopping or pending start.
+priv fn group_can_start(gs: SupGroupState, child: ChildId) -> bool {
+    if gs.terminal_reason is .Some { return false }
+    if group_is_stopping(gs, child) { return false }
+    if gs.sup.strategy is .OneForOne { return true }
+    if gs.stopping.len() > 0 || !gs.stop_queue.is_empty() { return false }
+    let .Some(idx) = sup_find_child(gs.sup, child) else { return false }
+    // Wait for all pending stops in the group (OneForAll) or at/after `idx` (RestForOne).
+    for i in 0..gs.sup.children.len() {
+        let cid = gs.sup.children[i].id
+        if i < idx {
+            if group_is_stopping(gs, cid) || gs.pending.contains(cid.raw()) {
+                return false
+            }
+        } else if i > idx {
+            if group_is_stopping(gs, cid) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn group_next_eligible_start(gs: SupGroupState) -> Option<PendingStart> {
+    if gs.terminal_reason is .Some || gs.pending.len() == 0 { return .None }
+    let best: Option<PendingStart> = .None
+    for raw in gs.pending.keys_view() {
+        let .Some(p) = gs.pending.get_cloned(raw) else { continue }
+        if !group_can_start(gs, p.child) { continue }
+        let better = match best {
+            .None => true
+            .Some(b) => p.at_ns < b.at_ns || (p.at_ns == b.at_ns && p.seq < b.seq)
+        }
+        if better { best = .Some(p) }
+    }
+    best
+}
+
+priv fn group_next_deadline(gs: SupGroupState) -> Option<u64> {
+    let best: Option<u64> = match group_next_eligible_start(gs) {
+        .Some(p) => .Some(p.at_ns)
+        .None => .None
+    }
+    for i in 0..gs.stopping.len() {
+        if gs.stopping[i].stop_deadline() is .Some(dl) {
+            best = match best {
+                .None => .Some(dl)
+                .Some(b) => .Some(if dl < b { dl } else { b })
+            }
+        }
+    }
+    best
+}
+
+priv fn group_begin_shutdown(mut gs: SupGroupState, reason: ExitReason, now_ns: u64) {
+    if gs.terminal_reason is .Some { return }
+    gs.terminal_reason = .Some(reason.clone())
+    gs.pending.clear()
+    let plan = gs.sup.shutdown_plan()
+    group_apply_actions(mut gs, move plan, now_ns)
+}
+
+/// Consumes `g`, releasing its channels and killing any attached cells if never started.
+pub fn Supervisor.Group.close(move g: Supervisor.Group) {
+    let Supervisor.Group { slot } = move g
+    match move Mutex.into_inner(move slot) {
+        .Some(st) => sup_group_state_close(move st)
+        .None => {}
+    }
+}
+
+/// Runs the non-blocking supervisor loop until `handle.shutdown()` finishes stopping children,
+/// scope cancellation, restart exhaustion, a stuck child exceeding `kill_timeout`, or (when
+/// `stop_when_empty` is `true`) all children finish.
+///
+/// Borrows `g` so it can be called directly inside `fork { ... }`. `start_child(child_id, attempt)`
+/// is invoked at a single site inside this `@inline` function so it may capture arbitrary ambient
+/// `needs` and spawn actors of completely different types.
+@inline
+pub fn Supervisor.Group.run_with(
+    g: Supervisor.Group,
+    start_child: (ChildId, u64) -> Result<Cell, str>,
+) -> ExitReason needs { std.sys.Clock } {
+    let claimed: Option<SupGroupState> = g.slot.with { opt => std.mem.take(mut opt) }
+    let .Some(gs) = claimed else { return .Shutdown }
+    let init_now = std.sys.Clock.now()
+    let init_actions = gs.sup.start_plan(init_now)
+    group_apply_actions(mut gs, move init_actions, init_now)
+
+    let result: ExitReason = loop {
+        let now_ns = std.sys.Clock.now()
+        if std.tasks.scope_cancelled() {
+            break .Shutdown
+        }
+        let want_close = Shared.with(gs.closed) { f => f.load(.Acquire) }
+        if want_close {
+            group_begin_shutdown(mut gs, .Shutdown, now_ns)
+        }
+        // Drain already-queued exit notices before starting any due child so `OneForAll` /
+        // `RestForOne` never starts a dependent sibling while an earlier sibling's exit waits.
+        loop {
+            match gs.exits.try_recv() {
+                .Ok(notice) => group_handle_notice(mut gs, notice, now_ns)
+                .Err(e) => {
+                    if e is .Closed { group_begin_shutdown(mut gs, .Shutdown, now_ns) }
+                    break
+                }
+            }
+        }
+        if group_advance_stops(mut gs, now_ns) is .Some(stuck_err) {
+            break stuck_err
+        }
+        if gs.terminal_reason is .Some(tr) {
+            if gs.stop_queue.is_empty() && !group_has_non_stuck_stopping(gs) {
+                break tr.clone()
+            }
+        } else {
+            // Fire the earliest eligible due start (gated on previous incarnation exit & order).
+            if group_next_eligible_start(gs) is .Some(item) && item.at_ns <= now_ns {
+                let _ = gs.pending.remove(item.child.raw())
+                match move start_child(item.child, item.attempt) {
+                    .Ok(cell) => {
+                        let aid = cell.id()
+                        let wid = cell.watch(gs.exit_tx.share())
+                        let started_at = std.sys.Clock.now()
+                        let _ = gs.sup.mark_started(item.child, aid, started_at)
+                        gs.cells.push(LiveChildCell { child: item.child, actor: aid, watch_id: wid, cell: move cell })
+                    }
+                    .Err(msg) => {
+                        let fail_now = std.sys.Clock.now()
+                        let dec = gs.sup.on_start_failed(item.child, .Failed { message: msg }, fail_now)
+                        group_apply_actions(mut gs, move dec.actions, fail_now)
+                    }
+                }
+                continue
+            }
+            if gs.sup.stop_when_empty
+                && gs.sup.running_count() == 0
+                && gs.pending.len() == 0
+                && gs.stopping.len() == 0
+                && gs.stop_queue.is_empty()
+            {
+                break .Normal
+            }
+        }
+
+        // Wait for the next child ExitNotice, shutdown sentinel, or stop/start deadline.
+        let notice_opt: Option<ExitNotice> = match group_next_deadline(gs) {
+            .Some(due_ns) => {
+                let cur = std.sys.Clock.now()
+                if due_ns <= cur { continue }
+                match gs.exits.recv_timeout(due_ns - cur) {
+                    .Ok(n) => .Some(n)
+                    .Err(e) => match e {
+                        .Timeout => continue
+                        .Closed => {
+                            if std.tasks.scope_cancelled() { break .Shutdown }
+                            .None
+                        }
+                    }
+                }
+            }
+            .None => try { .Some(gs.exits.recv()?) } catch { std.sync.ChannelClosed => .None }
+        }
+        let ev_now = std.sys.Clock.now()
+        match notice_opt {
+            .None => {
+                group_begin_shutdown(mut gs, .Shutdown, ev_now)
+                break .Shutdown
+            }
+            .Some(notice) => group_handle_notice(mut gs, notice, ev_now)
+        }
+    }
+    sup_group_state_close(move gs)
+    result
+}

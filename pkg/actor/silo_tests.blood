@@ -1,0 +1,726 @@
+/// Tests for Orleans-style virtual actors (`Grain`, `Silo`, `Silo.Live`, `Silo.Sharded`):
+/// lazy single activation, O(1) LRU eviction (never evicting busy grains), idle passivation,
+/// activation failure recovery, ordered snapshot persistence, and multi-core sharding.
+namespace actor
+
+priv enum CartMsg {
+    Add(u64),
+    Total(Reply<u64>),
+    Remind(i64),
+    Close,
+}
+
+impl Message for CartMsg {
+    fn decline(move m: CartMsg) {
+        match move m {
+            .Add(_) | .Remind(_) | .Close => {}
+            .Total(r) => r.decline()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CartGrain {
+    priv sum: u64,
+    priv reminders: u64,
+}
+
+impl Grain<str, CartMsg> for CartGrain {
+    fn activate(key: str, mut _context: GrainContext<str, CartMsg>) -> Self fails { Error } {
+        if key == "bad" { fail .Failed }
+        CartGrain { sum: 0, reminders: 0 }
+    }
+
+    fn handle(mut state: Self, _key: str, move msg: CartMsg, mut context: GrainContext<str, CartMsg>) -> Outcome {
+        match move msg {
+            .Add(n) => { state.sum += n; .Continue }
+            .Total(r) => { let _ = r.send(state.sum + state.reminders * 1000); .Continue }
+            .Remind(ms) => { let _ = context.schedule_once(std.time.millis(ms), 1); .Continue }
+            .Close => .Stop
+        }
+    }
+
+    fn on_signal(mut state: Self, _key: str, move signal: Signal, mut _context: GrainContext<str, CartMsg>) -> Outcome {
+        if signal is .Timer { state.reminders += 1 }
+        .Continue
+    }
+
+    fn deactivate(move _state: Self, _key: str, _reason: Silo.DeactivateReason) {}
+}
+
+priv fn silo_must_send(mut s: Silo<str, CartGrain, CartMsg>, key: str, move m: CartMsg) -> Id {
+    match move s.tell(key, move m) {
+        .Ok(id) => id
+        .Err(e) => { Message.decline(e.into_inner()); assert false; next_global_id() }
+    }
+}
+
+test "silo validates config, activates lazily once, evicts LRU idle, and protects busy grains" {
+    match move try Silo.new<str, CartGrain, CartMsg>(Silo.Config { max_active: .Some(0) }) {
+        .Err(e) => assert e == .InvalidConfig
+        .Ok(bad) => { let _ = bad.shutdown(); assert false }
+    }
+    match move try Silo.new<str, CartGrain, CartMsg>(Silo.Config { throughput: 0 }) {
+        .Err(e) => assert e == .InvalidConfig
+        .Ok(bad) => { let _ = bad.shutdown(); assert false }
+    }
+    match move try Silo.new<str, CartGrain, CartMsg>(Silo.Config { idle_timeout: .Some(std.time.millis(-5)) }) {
+        .Err(e) => assert e == .InvalidConfig
+        .Ok(bad) => { let _ = bad.shutdown(); assert false }
+    }
+
+    let s = Silo.new<str, CartGrain, CartMsg>(Silo.Config { max_active: .Some(2) })?
+    let id_a1 = silo_must_send(mut s, "a", .Add(10))
+    let id_a2 = silo_must_send(mut s, "a", .Add(5))
+    assert id_a1 == id_a2
+    let _id_b = silo_must_send(mut s, "b", .Add(20))
+
+    // Both `a` and `b` are busy (queued, not yet stepped) -> `c` cannot evict either!
+    match move s.tell("c", .Add(1)) {
+        .Err(e) => { assert e.kind() == .Full; Message.decline(e.into_inner()) }
+        .Ok(_) => assert false
+    }
+    let _ = s.run_until_idle()
+    assert s.stats().activations == 2
+    assert (s.inspect("a") { g => g.sum }) == .Some(15u64)
+
+    // Touch `a` so `b` becomes the LRU idle grain; sending to `c` evicts `b`, not `a`.
+    let _ = silo_must_send(mut s, "a", .Add(1))
+    let _ = s.run_until_idle()
+    let _ = silo_must_send(mut s, "c", .Add(30))
+    let _ = s.run_until_idle()
+    assert s.is_active("a") && s.is_active("c") && !s.is_active("b")
+    assert s.stats().evictions == 1
+
+    // Activation failure declines queued Reply and does not stay registered.
+    let p_bad = try s.request<str, CartGrain, CartMsg, u64>("bad", { move r => .Total(move r) })
+    let _ = s.run_until_idle()
+    match move p_bad {
+        .Ok(p) => assert (try Pending.wait(move p)) == .Err(.NoReply)
+        .Err(_) => assert false
+    }
+    assert !s.is_active("bad")
+    assert s.stats().activation_failures == 1
+    // Activate-before-evict: failed "bad" activation must NOT evict healthy "a" or "c".
+    assert s.is_active("a") && s.is_active("c")
+    assert s.stats().evictions == 1
+
+    let st = s.shutdown()
+    assert st.activations == st.deactivations
+}
+
+test "silo passivates idle grains and fires grain timers in virtual time" {
+    let s = Silo.new<str, CartGrain, CartMsg>(Silo.Config { idle_timeout: .Some(std.time.seconds(10)) })?
+    let _ = silo_must_send(mut s, "alice", .Add(5))
+    let _ = silo_must_send(mut s, "bob", .Remind(4_000))
+    let _ = s.run_for(std.time.seconds(6))
+    // `bob` handled its reminder at t=4s (idle 2s); `alice` idle 6s.
+    assert s.is_active("alice") && s.is_active("bob")
+    assert (s.inspect("bob") { g => g.reminders }) == .Some(1u64)
+    let _ = s.run_for(std.time.seconds(5))
+    // At t=11s, `alice` (idle 11s) is passivated while `bob` (idle 7s) stays active.
+    assert !s.is_active("alice") && s.is_active("bob")
+    assert s.stats().idle_passivations == 1
+    // Re-activating `alice` works cleanly.
+    let _ = silo_must_send(mut s, "alice", .Add(9))
+    let _ = s.run_until_idle()
+    assert (s.inspect("alice") { g => g.sum }) == .Some(9u64)
+    assert s.deactivate("alice") && !s.is_active("alice")
+    let _ = s.shutdown()
+}
+
+priv fn drain_silo_with_store(mut s: Silo<str, u64, u64>, mut store: std.BTreeMap<str, u64>) {
+    loop {
+        let deacts = s.take_deactivations()
+        for (k, v, _r) in move deacts {
+            store.insert(k, v)
+        }
+        let ran = Silo.step_with(
+            mut s,
+            { k, mut _ctx => .Ok(store.get_cloned(k) ?? 0) },
+            { mut v, _k, move ev, mut _ctx => match ev { .Message(n) => { v += n; .Continue }, _ => .Continue } },
+            { move _v, _k, _r => {} },
+        )
+        if !ran { break }
+    }
+}
+
+test "silo step_with flushes evicted snapshot before reloading the same key and shuts down sorted" {
+    let store = std.BTreeMap.new<str, u64>()
+    let shutdown_order: Vec<str> = []
+    let s = Silo.new<str, u64, u64>(Silo.Config { max_active: .Some(1) })?
+    assert s.enqueue("k1", 10) is .Ok
+    drain_silo_with_store(mut s, mut store)
+    // Evict `k1` by enqueueing `k2` -> `k1` saved (10) before `k2` activates.
+    assert s.enqueue("k2", 7) is .Ok
+    drain_silo_with_store(mut s, mut store)
+    // Reload `k1` -> must see 10 + 5 = 15.
+    assert s.enqueue("k1", 5) is .Ok
+    drain_silo_with_store(mut s, mut store)
+    let _ = Silo.shutdown_with(move s) { move v, k, _r => store.insert(k.clone(), v) }
+    assert store.get_cloned("k1") == .Some(15u64)
+    assert store.get_cloned("k2") == .Some(7u64)
+
+    // Sorted shutdown order.
+    let s2 = Silo.new<str, u64, u64>()?
+    assert s2.enqueue("zebra", 1) is .Ok
+    assert s2.enqueue("alpha", 1) is .Ok
+    assert s2.enqueue("middle", 1) is .Ok
+    while (Silo.step_with(
+        mut s2,
+        { _k, mut _ctx => .Ok(0u64) },
+        { mut _v, _k, move _ev, mut _ctx => .Continue },
+        { move _v, _k, _r => {} },
+    )) {}
+    let _ = Silo.shutdown_with(move s2) { move _v, k, _r => shutdown_order.push(k.clone()) }
+    assert shutdown_order == ["alpha", "middle", "zebra"]
+}
+
+test "silo sharded serves virtual actors concurrently across 4 shards" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (cluster, lives) = Silo.open_sharded<str, CartMsg>(4)?
+        defer Silo.close_sharded(move lives)
+        defer cluster.release()
+        assert cluster.shards() == 4
+        let total_act: u64 = 0
+        let total_deact: u64 = 0
+        scope {
+            let runner = fork {
+                std.tasks.run_workers<Silo.Stats>(4) { i =>
+                    Silo.Live.serve<str, CartGrain, CartMsg>(lives[i])
+                }
+            }
+            for i in 0u64..40u64 {
+                let key = "user-$i"
+                match move cluster.tell(key, .Add(i + 1)) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+                match move cluster.tell(key, .Add(10)) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            }
+            for i in 0u64..40u64 {
+                let key = "user-$i"
+                assert (try cluster.ask<str, CartMsg, u64>(key, std.time.seconds(5), { move r => .Total(move r) })) == .Ok(i + 11)
+            }
+            cluster.deactivate("user-0")
+            cluster.shutdown()
+            let stats_list = runner.join_ok()
+            for st in stats_list {
+                total_act += st.activations
+                total_deact += st.deactivations
+            }
+        }
+        assert total_act == 40
+        assert total_deact == 40
+    }
+}
+
+priv service SnapStore {
+    fn load(key: str) -> u64
+    fn save(key: str, val: u64)
+}
+
+priv layer SnapStoreMem(data: Shared<Mutex<std.BTreeMap<str, u64>>>): SnapStore {
+    fn load(key: str) -> u64 {
+        let k = key.clone()
+        Shared.with_mutex(data) { m => m.get_cloned(k) ?? 0 }
+    }
+    fn save(key: str, val: u64) {
+        let k = key.clone()
+        Shared.with_mutex(data) { m => m.insert(k.clone(), val) }
+    }
+}
+
+@derive(Copy)
+priv struct PinnedCart {
+    priv sum: u64,
+    priv _pin: std.Pinned,
+}
+
+test "silo live serve_with persists pinned grains across a bounded max_active burst" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let db = Shared.new_mutex(std.BTreeMap.new<str, u64>())
+        defer Shared.release_mutex(move db)
+        let (handle, live) = Silo.open<str, CartMsg>(Silo.Config { max_active: .Some(2) })?
+        defer live.close()
+        defer handle.release()
+        let stats = scope {
+            let t = fork {
+                provide { SnapStoreMem(db) } {
+                    live.serve_with<str, PinnedCart, CartMsg>(
+                        { k, mut _ctx => .Ok(PinnedCart { sum: SnapStore.load(k), _pin: std.Pinned {} }) },
+                        { mut st, _k, move ev, mut _ctx => match move ev {
+                            .Message(m) => match move m {
+                                .Add(n) => { st.sum += n; .Continue }
+                                .Total(r) => { let _ = r.send(st.sum); .Continue }
+                                .Remind(_) => .Continue
+                                .Close => .Stop
+                            }
+                            .Stopping => .Stop
+                            .Started | .Signal | .Restarting => .Continue
+                        } },
+                        { move st, k, _r => SnapStore.save(k, st.sum) },
+                    )
+                }
+            }
+            // Burst 8 distinct keys into a max_active=2 silo: pacing must avoid dropping any key.
+            for i in 0u64..8u64 {
+                match move handle.tell("k$i", .Add(i + 10)) {
+                    .Ok(_) => {}
+                    .Err(e) => { Message.decline(e.into_inner()); assert false }
+                }
+            }
+            // Re-read every key (forces reload from SnapStore after eviction).
+            for i in 0u64..8u64 {
+                assert (try handle.ask<str, CartMsg, u64>("k$i", std.time.seconds(5), { move r => .Total(move r) })) == .Ok(i + 10)
+            }
+            handle.shutdown()
+            t.join_ok()
+        }
+        assert stats.evictions >= 6
+        assert stats.activations == stats.deactivations
+    }
+}
+
+priv enum SiloRegMsg {
+    Add(u64),
+    Forward { dst: str, n: u64, done: Reply<()> },
+    Get(Reply<u64>),
+    GetNow(Reply<u64>),
+    Spin,
+    SpinTellKey,
+    SpinZeroTimerAndTell { dst: str, reply: Reply<u64> },
+    BounceTo(str),
+    ArmInterval(u64),
+    GetTicks(Reply<u64>),
+    ArmTick(u64),
+    ArmStashLater(u64),
+    ArmReplyLater { delay_ns: u64, reply: Reply<u64> },
+    CancelAndStop,
+    SetRecvTimeout(u64),
+    StashMe,
+    ProbeDecline { rej: Shared<Atomic<u8>>, observed: Shared<Atomic<u8>> },
+}
+
+impl Message for SiloRegMsg {
+    fn decline(move m: SiloRegMsg) {
+        match move m {
+            .Forward { done, .. } => done.decline()
+            .Get(r) | .GetNow(r) | .GetTicks(r) => r.decline()
+            .SpinZeroTimerAndTell { reply, .. } => reply.decline()
+            .ArmReplyLater { reply, .. } => reply.decline()
+            .ProbeDecline { rej, observed } => {
+                let code = Shared.with(rej) { a => a.load(.Acquire) }
+                Shared.with(observed) { a => a.store(code, .Release) }
+                Shared.release_atomic(move rej)
+                Shared.release_atomic(move observed)
+            }
+            .Add(_) | .Spin | .SpinTellKey | .ArmTick(_) | .ArmStashLater(_)
+            | .BounceTo(_) | .ArmInterval(_) | .CancelAndStop | .SetRecvTimeout(_) | .StashMe => {}
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SiloRegGrain {
+    priv sum: u64,
+    priv ticks: u64,
+    priv rearm_zero: bool,
+    priv last_timer: Option<TimerId>,
+}
+
+impl Grain<str, SiloRegMsg> for SiloRegGrain {
+    fn activate(key: str, mut _ctx: GrainContext<str, SiloRegMsg>) -> Self fails { Error } {
+        if key == "fail-act" { fail .Failed }
+        SiloRegGrain { sum: 0, ticks: 0, rearm_zero: false, last_timer: .None }
+    }
+    fn handle(mut st: Self, key: str, move msg: SiloRegMsg, mut ctx: GrainContext<str, SiloRegMsg>) -> Outcome {
+        match move msg {
+            .Add(n) => { st.sum += n; .Continue }
+            .Forward { dst, n, done } => {
+                ctx.tell_key(dst, .Add(n))
+                let _ = done.send(())
+                .Continue
+            }
+            .Get(r) => { let _ = r.send(st.sum); .Continue }
+            .GetNow(r) => { let _ = r.send(ctx.now_ns()); .Continue }
+            .GetTicks(r) => { let _ = r.send(st.ticks); .Continue }
+            .Spin => {
+                st.sum += 1
+                match move ctx.notify(.Spin) {
+                    .Ok(_) => {}
+                    .Err(e) => Message.decline(e.into_inner())
+                }
+                .Continue
+            }
+            .SpinTellKey => {
+                st.sum += 1
+                ctx.tell_key(key, .SpinTellKey)
+                .Continue
+            }
+            .SpinZeroTimerAndTell { dst, reply } => {
+                st.rearm_zero = true
+                st.last_timer = .Some(ctx.schedule_once(std.time.Duration { ns: 0 }, 9))
+                ctx.tell_key(dst, .Get(move reply))
+                .Continue
+            }
+            .BounceTo(dst) => {
+                ctx.tell_key(dst, .BounceTo(key.clone()))
+                .Continue
+            }
+            .ArmInterval(ns) => {
+                st.last_timer = .Some(ctx.schedule_interval(std.time.Duration { ns: ns.to_i64() }, 3))
+                .Continue
+            }
+            .ArmTick(ns) => {
+                st.last_timer = .Some(ctx.schedule_once(std.time.Duration { ns: ns.to_i64() }, 1))
+                .Continue
+            }
+            .ArmStashLater(ns) => {
+                st.last_timer = .Some(ctx.notify_later(std.time.Duration { ns: ns.to_i64() }, .StashMe))
+                .Continue
+            }
+            .ArmReplyLater { delay_ns, reply } => {
+                st.last_timer = .Some(ctx.notify_later(std.time.Duration { ns: delay_ns.to_i64() }, .Get(move reply)))
+                .Continue
+            }
+            .CancelAndStop => {
+                if st.last_timer is .Some(tid) { ctx.cancel_timer(tid) }
+                .Stop
+            }
+            .SetRecvTimeout(ns) => {
+                ctx.set_receive_timeout(.Some(std.time.Duration { ns: ns.to_i64() }))
+                .Continue
+            }
+            .StashMe => {
+                match move ctx.stash(.Add(1)) {
+                    .Ok(_) => {}
+                    .Err(m) => Message.decline(move m)
+                }
+                .Continue
+            }
+            .ProbeDecline { rej, observed } => {
+                Shared.release_atomic(move rej)
+                Shared.release_atomic(move observed)
+                .Continue
+            }
+        }
+    }
+    fn on_signal(mut st: Self, _key: str, move sig: Signal, mut ctx: GrainContext<str, SiloRegMsg>) -> Outcome {
+        if sig is .Timer {
+            st.ticks += 1
+            if st.rearm_zero {
+                st.last_timer = .Some(ctx.schedule_once(std.time.Duration { ns: 0 }, 9))
+            }
+        }
+        .Continue
+    }
+    fn deactivate(move _st: Self, _key: str, _reason: Silo.DeactivateReason) {}
+}
+
+test "silo sharded tell_key routes to owning shard without duplicate activation" {
+    // P0 #2: `GrainContext.tell_key` from shard(src) to shard(dst) must hit dst's owning shard.
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (cluster, lives) = Silo.open_sharded<str, SiloRegMsg>(4, Silo.Config {}, 42)?
+        defer Silo.close_sharded(move lives)
+        defer cluster.release()
+        let src = "src-0"
+        let src_sh = silo_shard_of(cluster, src)
+        let dst = ""
+        for i in 0u64..64u64 {
+            let cand = "dst-$i"
+            if silo_shard_of(cluster, cand) != src_sh {
+                dst = cand
+                break
+            }
+        }
+        assert dst != ""
+        let dst_sh = silo_shard_of(cluster, dst)
+        let stats = scope {
+            let tw = fork {
+                std.tasks.run_workers<Silo.Stats>(4) { i =>
+                    Silo.Live.serve<str, SiloRegGrain, SiloRegMsg>(lives[i])
+                }
+            }
+            assert (try cluster.ask<str, SiloRegMsg, ()>(src, std.time.seconds(5), { move r =>
+                .Forward { dst: dst.clone(), n: 7, done: move r }
+            })) == .Ok(())
+            // `Forward` sends `done` before `silo_live_flush_key_outbox` pushes to `dst_sh`; wait
+            // until `dst` observes the cross-shard message (and add 3 directly on `dst`).
+            let saw = false
+            for _ in 0..5000 {
+                let v = try cluster.ask<str, SiloRegMsg, u64>(dst, std.time.seconds(5), { move r => .Get(move r) })
+                if v == .Ok(7) { saw = true; break }
+                let wf = std.sync.WaitFlag.new()
+                let _ = wf.wait_timeout(1_000_000)
+                std.sync.WaitFlag.close(move wf)
+            }
+            assert saw
+            cluster.shutdown()
+            tw.join_ok()
+        }
+        let total_act: u64 = 0
+        for i in 0..stats.len() { total_act += stats[i].activations }
+        assert total_act == 2
+        assert stats[src_sh].activations == 1
+        assert stats[dst_sh].activations == 1
+    }
+}
+
+test "silo preserves max_active when idle victim wakes and keeps LRU sorted on suppressed probe" {
+    // P1 #18a: waking an idle victim whose slot is reserved by a pending key returns `Err(.Full)`.
+    let s1 = Silo.new<str, SiloRegGrain, SiloRegMsg>(Silo.Config { max_active: .Some(1) })?
+    match move s1.tell("a", .Add(1)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    // P2: `is_active` is `false` while pending first activation, `true` after `step`.
+    assert !s1.is_active("a")
+    let _ = s1.run_until_idle()
+    assert s1.is_active("a") && s1.len() == 1
+    match move s1.tell("b", .Add(2)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    match move s1.tell("a", .Add(3)) {
+        .Err(e) => { assert e.kind() == .Full; Message.decline(e.into_inner()) }
+        .Ok(_) => assert false
+    }
+    let _ = s1.run_until_idle()
+    assert s1.len() == 1 && s1.is_active("b") && !s1.is_active("a")
+    let _ = s1.shutdown()
+
+    // P1 #18b: due timer on idle victim A is held while pending B reserves the last slot, so B
+    // cannot starve; if a pending activation fails, A's deferred timer still fires afterward.
+    let s2 = Silo.new<str, SiloRegGrain, SiloRegMsg>(Silo.Config { max_active: .Some(1) })?
+    match move s2.tell("a", .ArmTick(10)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = s2.run_until_idle()
+    let pfail = try s2.request<str, SiloRegGrain, SiloRegMsg, u64>("fail-act", { move r => .Get(move r) })
+    assert s2.advance_to(10) == 0
+    let _ = s2.run_until_idle()
+    match move pfail { .Ok(p) => assert (try Pending.wait(move p)) == .Err(.NoReply), .Err(_) => assert false }
+    assert s2.is_active("a") && s2.advance_to(10) == 1
+    let _ = s2.run_until_idle()
+    // Also test `silo_checkout_next` deferral directly if A is woken while B is pending.
+    let a2_id = Id.from_raw(s2.by_key.get_cloned("a") ?? 0) ?? next_global_id()
+    let pb = try s2.request<str, SiloRegGrain, SiloRegMsg, u64>("b", { move r => .Get(move r) })
+    silo_push_signal(mut s2, a2_id, .TimerTick { id: timer_id_from_nz(next_global_nonzero()), tag: 1, repeating: false })
+    assert s2.idle_len == 0
+    while s2.step() {
+        assert s2.len() <= 1
+    }
+    assert s2.len() == 1 && s2.is_active("b") && !s2.is_active("a")
+    match move pb { .Ok(p) => assert (try Pending.wait(move p)) == .Ok(0), .Err(_) => assert false }
+    let _ = s2.shutdown()
+
+    // P1 #18c: if active A is woken and stashes (stays non-idle with empty ready) while B is
+    // pending, `silo_checkout_next` retires B cleanly without exceeding `max_active` or spinning.
+    let s3 = Silo.new<str, SiloRegGrain, SiloRegMsg>(Silo.Config { max_active: .Some(1) })?
+    let a3_id = match move s3.tell("a", .Add(1)) { .Ok(i) => i, .Err(e) => { Message.decline(e.into_inner()); let _ = s3.shutdown(); fail Error.Failed } }
+    let _ = s3.run_until_idle()
+    let pb3 = try s3.request<str, SiloRegGrain, SiloRegMsg, u64>("b", { move r => .Get(move r) })
+    if silo_key_of(s3, a3_id) is .Some(ak) {
+        let _ = (try s3.entries.update(ak) { e =>
+            let r = mailbox_push_user(mut e.frame.mailbox, .StashMe)
+            enqueue_result_decline(move r)
+            if !e.queued_ready { e.queued_ready = true }
+        }).is_ok()
+        silo_lru_unlink(mut s3, a3_id)
+        s3.ready.push_back(a3_id)
+    }
+    let turns = s3.run_until_idle(32)
+    assert turns < 32
+    assert s3.len() == 1 && s3.is_active("a") && !s3.is_active("b")
+    assert s3.stats().dropped == 1
+    match move pb3 { .Ok(p) => assert (try Pending.wait(move p)) == .Err(.NoReply), .Err(_) => assert false }
+    let _ = s3.shutdown()
+
+    // P1 #18d: continuously re-armed 0-delay timer + `tell_key("b")` cannot starve pending `b`.
+    let sz = Silo.new<str, SiloRegGrain, SiloRegMsg>(Silo.Config { max_active: .Some(1) })?
+    let (rz, pz) = Reply.pair<u64>()
+    match move sz.tell("a", .SpinZeroTimerAndTell { dst: "b", reply: move rz }) {
+        .Ok(_) => {}
+        .Err(e) => { Message.decline(e.into_inner()); assert false }
+    }
+    for t in 0u64..8u64 {
+        let _ = sz.advance_to(t)
+        let _ = sz.step()
+        assert sz.len() <= 1
+    }
+    assert sz.is_active("b") && !sz.is_active("a")
+    assert (try Pending.wait(move pz)) == .Ok(0)
+    let _ = sz.shutdown()
+
+    // P1 #18e: timer deferral is scoped to idle eviction candidates only — a busy (stashed) grain
+    // A's timer MUST still fire while B and C continuously alternate via `tell_key` at max_active=2.
+    let sb = Silo.new<str, SiloRegGrain, SiloRegMsg>(Silo.Config { max_active: .Some(2) })?
+    match move sb.tell("a", .StashMe) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    match move sb.tell("a", .ArmTick(5)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = sb.run_until_idle()
+    match move sb.tell("b", .BounceTo("c")) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = sb.step() // b becomes idle, c is pending -> busy == 2 == max_active, idle_len == 1
+    assert silo_pending_needs_idle_victim(sb)
+    assert sb.advance_to(5) == 1 // A is stashed (not in LRU), so A's timer fires immediately!
+    for _ in 0..4 { let _ = sb.step() }
+    let pa_ticks = try sb.request<str, SiloRegGrain, SiloRegMsg, u64>("a", { move r => .GetTicks(move r) })
+    for _ in 0..4 { let _ = sb.step() }
+    match move pa_ticks { .Ok(p) => assert (try Pending.wait(move p)) == .Ok(1), .Err(_) => assert false }
+    let _ = sb.shutdown()
+
+    // P2: `collect_idle` must NOT passivate an idle grain whose already-due timer (including an
+    // `IntervalTick`) was deferred behind a pending activation that subsequently fails.
+    let si = Silo.new<str, SiloRegGrain, SiloRegMsg>(Silo.Config {
+        max_active: .Some(1),
+        idle_timeout: .Some(std.time.Duration { ns: 10 }),
+    })?
+    match move si.tell("a", .ArmInterval(5)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = si.run_until_idle()
+    let pf_i = try si.request<str, SiloRegGrain, SiloRegMsg, u64>("fail-act", { move r => .Get(move r) })
+    assert si.advance_to(10) == 0 // deferred; `a` must NOT be collected at t=10!
+    assert si.is_active("a")
+    assert si.next_deadline() == .Some(5)
+    let _ = si.run_until_idle() // `fail-act` fails and is retired
+    match move pf_i { .Ok(p) => assert (try Pending.wait(move p)) == .Err(.NoReply), .Err(_) => assert false }
+    assert si.advance_to(10) == 1 // `a`'s deferred interval tick now fires before passivation
+    let _ = si.run_until_idle()
+    assert si.is_active("a")
+    assert si.next_deadline() == .Some(15)
+    let _ = si.shutdown()
+
+    // P2: suppressed `RecvTimeout` probe must NOT promote an older grain to MRU ahead of a newer one.
+    let s4 = Silo.new<str, SiloRegGrain, SiloRegMsg>(Silo.Config {
+        idle_timeout: .Some(std.time.Duration { ns: 80 }),
+    })?
+    let a_id = match move s4.tell("a", .SetRecvTimeout(100)) {
+        .Ok(i) => i
+        .Err(e) => { Message.decline(e.into_inner()); let _ = s4.shutdown(); fail Error.Failed }
+    }
+    let _ = s4.run_until_idle()
+    let _ = s4.advance_to(60)
+    match move s4.tell("a", .Add(1)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = s4.run_until_idle() // a.last_active_ns == 60, old RecvTimeout probe still at 100
+    let _ = s4.advance_to(80)
+    match move s4.tell("b", .Add(1)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = s4.run_until_idle() // b.last_active_ns == 80
+    let _ = s4.advance_to(100)  // fires suppressed RecvTimeout probe for `a`
+    let _ = s4.run_until_idle() // re-arms probe to 160; `a.last_active_ns` stays 60
+    assert s4.lru_tail == .Some(a_id)
+    assert s4.next_deadline() == .Some(140)
+    let _ = s4.advance_to(140)
+    let _ = s4.run_until_idle()
+    assert !s4.is_active("a") && s4.is_active("b")
+    let _ = s4.shutdown()
+}
+
+test "silo DropNewest publishes reject code before decline, bounds timers, and cancels on stop" {
+    // P1 #22: `SILO_REJ_FULL` must be visible inside `Message.decline` itself (zero race with `ask`).
+    let sd = Silo.new<str, SiloRegGrain, SiloRegMsg>(Silo.Config {
+        mailbox: MailboxConfig { capacity: .Some(1), overflow: .DropNewest },
+    })?
+    match move sd.tell("k", .Add(1)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let rej = Shared.new_atomic<u8>(SILO_REJ_NONE); defer Shared.release_atomic(move rej)
+    let obs = Shared.new_atomic<u8>(255u8); defer Shared.release_atomic(move obs)
+    silo_live_apply_send(mut sd, SiloSend<str, SiloRegMsg> {
+        key: "k",
+        msg: .ProbeDecline { rej: rej.share(), observed: obs.share() },
+        reject: .Some(rej.share()),
+    })
+    assert (Shared.with(obs) { a => a.load(.Acquire) }) == SILO_REJ_FULL
+    assert sd.stats().dropped == 1
+    let _ = sd.shutdown()
+
+    // P1 #6 & P1 #17 (silo): `cancel_timer` + stop clears `s.timers` and declines `OnceMessage`;
+    // fired `OnceMessage` honors bounded `MailboxConfig.capacity`.
+    let st = Silo.new<str, SiloRegGrain, SiloRegMsg>(Silo.Config {
+        mailbox: MailboxConfig { capacity: .Some(1), overflow: .Reject },
+    })?
+    let (r_cancel, p_cancel) = Reply.pair<u64>()
+    match move st.tell("c", .ArmReplyLater { delay_ns: 1_000, reply: move r_cancel }) {
+        .Ok(_) => {}
+        .Err(e) => { Message.decline(e.into_inner()); assert false }
+    }
+    let _ = st.run_until_idle()
+    assert st.next_deadline() == .Some(1_000)
+    match move st.tell("c", .CancelAndStop) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = st.run_until_idle()
+    assert st.next_deadline() is .None
+    assert (try Pending.wait(move p_cancel)) == .Err(.NoReply)
+
+    let (r_full, p_full) = Reply.pair<u64>()
+    match move st.tell("f", .ArmReplyLater { delay_ns: 10, reply: move r_full }) {
+        .Ok(_) => {}
+        .Err(e) => { Message.decline(e.into_inner()); assert false }
+    }
+    let _ = st.run_until_idle()
+    match move st.tell("f", .Add(5)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = st.advance_to(10)
+    assert (try Pending.wait(move p_full)) == .Err(.NoReply)
+    assert st.stats().dropped == 1
+    let _ = st.shutdown()
+}
+
+test "silo live self-notifying grain at max_active=1 neither starves ingress nor blocks shutdown" {
+    // P1 #19: self-`notify` and self-`tell_key` must allow ingress polling and clean shutdown.
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (h, l) = Silo.open<str, SiloRegMsg>(Silo.Config {
+            max_active: .Some(1),
+            throughput: 4,
+            mailbox: MailboxConfig { capacity: .Some(8) },
+        })?
+        defer l.close()
+        defer h.release()
+        scope {
+            let t = fork { Silo.Live.serve<str, SiloRegGrain, SiloRegMsg>(l) }
+            match move h.tell("a", .Spin) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+            // First `ask` confirms `a` is actively spinning; second `ask` must arrive while
+            // `max_active = 1` is already saturated and still be served (not starved).
+            let ga1 = try h.ask<str, SiloRegMsg, u64>("a", std.time.seconds(5), { move r => .Get(move r) })
+            let n1 = match ga1 { .Ok(v) => v, .Err(_) => { assert false; 0u64 } }
+            assert n1 >= 1
+            let ga2 = try h.ask<str, SiloRegMsg, u64>("a", std.time.seconds(5), { move r => .Get(move r) })
+            assert ga2 is .Ok(n2) && n2 > n1
+            // External request to a second grain gets `Error.Full` instead of hanging until timeout.
+            let gb = try h.ask<str, SiloRegMsg, u64>("b", std.time.seconds(5), { move r => .Get(move r) })
+            assert gb == .Err(.Full)
+            // Shutdown terminates cleanly even while `a` keeps calling `ctx.notify(.Spin)`.
+            h.shutdown()
+            let _ = t.join_ok()
+        }
+
+        let (h2, l2) = Silo.open<str, SiloRegMsg>(Silo.Config {
+            max_active: .Some(1),
+            throughput: 4,
+            mailbox: MailboxConfig { capacity: .Some(8) },
+        })?
+        defer l2.close()
+        defer h2.release()
+        scope {
+            let t2 = fork { Silo.Live.serve<str, SiloRegGrain, SiloRegMsg>(l2) }
+            match move h2.tell("a", .SpinTellKey) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+            assert (try h2.ask<str, SiloRegMsg, u64>("a", std.time.seconds(5), { move r => .Get(move r) })) is .Ok
+            h2.shutdown()
+            let _ = t2.join_ok()
+        }
+
+        // Continuously re-armed 0-delay timer + `tell_key("b")` in `Silo.Live` does not starve `b`.
+        let (h3, l3) = Silo.open<str, SiloRegMsg>(Silo.Config { max_active: .Some(1), throughput: 4 })?
+        defer l3.close()
+        defer h3.release()
+        scope {
+            let t3 = fork { Silo.Live.serve<str, SiloRegGrain, SiloRegMsg>(l3) }
+            let gb = try h3.ask<str, SiloRegMsg, u64>("a", std.time.seconds(5), { move r =>
+                .SpinZeroTimerAndTell { dst: "b", reply: move r }
+            })
+            assert gb == .Ok(0)
+            h3.shutdown()
+            let _ = t3.join_ok()
+        }
+    }
+
+    // Shutdown still advances `silo.now_ns` monotonically without firing timers.
+    let clk_st = Shared.new_mutex(StepClockState { now_ns: 123_456, step_ns: 1_000 })
+    defer Shared.release_mutex(move clk_st)
+    provide { StepClock(clk_st) } {
+        let (hc, lc) = Silo.open<str, SiloRegMsg>(Silo.Config { throughput: 1 })?
+        defer lc.close()
+        let r1 = try hc.request<str, SiloRegMsg, u64>("k", { move r => .GetNow(move r) })
+        let r2 = try hc.request<str, SiloRegMsg, u64>("k", { move r => .GetNow(move r) })
+        hc.shutdown()
+        let _ = Silo.Live.serve<str, SiloRegGrain, SiloRegMsg>(lc)
+        let t1 = match move r1 { .Ok(p) => (try Pending.wait(move p)).unwrap_or(0), .Err(_) => 0 }
+        let t2 = match move r2 { .Ok(p) => (try Pending.wait(move p)).unwrap_or(0), .Err(_) => 0 }
+        assert t1 >= 123_456 && t2 > t1
+        hc.release()
+    }
+}

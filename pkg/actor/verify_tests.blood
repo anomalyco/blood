@@ -1,0 +1,1302 @@
+/// Exhaustive `pkg/verify` model-checking proofs (safety, deadlock freedom, and fail-first mutation
+/// gates) for `pkg/actor`'s eight core concurrency protocols:
+/// 1. `Cell` 4-state scheduling machine + `0 -> 1` edge-triggered `UserBox` wakeup,
+/// 2. `room_waiters` FIFO direct slot handoff with racing timeout/cancellation,
+/// 3. `SyncArbiter` `WAKE_MULTI` bounded wakeup (`sched + in_flight_wakes <= W`),
+/// 4. `Cell.link` / `Cell.unlink` single-lock monotonic-token 3-step handshake,
+/// 5. `Supervisor.Group` non-blocking per-incarnation gate and `RestForOne` start order,
+/// 6. `ReplySlot` `REPLY_WAITING` conditional wakeup (no lost wake on `send` vs park),
+/// 7. `cell_finish` `has_links` Dekker fast path (no missed concurrent watcher/link/monitor), and
+/// 8. `Pool` spawn-vs-shutdown Dekker ordering (`live` before `phase` + post-stop `live` re-check).
+namespace actor
+
+priv fn actor_bfs(name: str, max_states: u64 = 50_000) -> verify.ExploreOptions {
+    .{ name: name.clone(), max_states: .Some(max_states), deadlock: true }
+}
+
+priv fn actor_inv(op: str, tag: str) -> verify.FailureId {
+    verify.FailureId.invariant(op, verify.FailureKind.Custom(tag.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Cell 4-state `sched` + `0 -> 1` edge-triggered `UserBox` wakeup
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ProdPc { Ready, NotifyEdge, NotifySkip, Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum WorkPc { Idle, Drain, CheckMore, EndTurn, PushWake }
+@derive(Eq, Copy)
+priv enum SchedBug { Clean, DropDirty, SkipEdgeWake }
+@derive(Eq, Ord, Hash, Copy)
+priv enum SchedAct { P0, P1, W0, W1, Stutter }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SchedState {
+    /// 0=IDLE, 1=SCHEDULED, 2=RUNNING, 3=RUNNING_DIRTY
+    priv sched: u8,
+    priv ubox: u8,
+    priv wakes: u8,
+    priv handled: u8,
+    priv p0: ProdPc,
+    priv p1: ProdPc,
+    priv w0: WorkPc,
+    priv w1: WorkPc,
+    priv w0_more: bool,
+    priv w1_more: bool,
+}
+
+@derive(Copy)
+priv struct SchedModel { priv bug: SchedBug }
+
+priv fn sched_done(s: SchedState) -> bool {
+    s.p0 is .Done && s.p1 is .Done && s.ubox == 0 && s.wakes == 0
+        && s.w0 is .Idle && s.w1 is .Idle && s.sched == 0 && s.handled == 2
+}
+
+priv fn sched_step_prod(m: SchedModel, s: SchedState, which: u8) -> Option<SchedState> {
+    let n = s
+    let pc = if which == 0 { s.p0 } else { s.p1 }
+    let next_pc = match pc {
+        .Ready => {
+            let was_empty = n.ubox == 0
+            n.ubox += 1
+            if was_empty && !(m.bug is .SkipEdgeWake) { ProdPc.NotifyEdge } else { ProdPc.NotifySkip }
+        }
+        .NotifyEdge => {
+            if n.sched == 0 {
+                n.sched = 1
+                n.wakes += 1
+            } else if n.sched == 2 && !(m.bug is .DropDirty) {
+                n.sched = 3
+            }
+            ProdPc.Done
+        }
+        .NotifySkip => {
+            // Non-empty producer only wakes if `sched == IDLE` (unless SkipEdgeWake mutant skips all).
+            if !(m.bug is .SkipEdgeWake) && n.sched == 0 {
+                n.sched = 1
+                n.wakes += 1
+            }
+            ProdPc.Done
+        }
+        .Done => return .None
+    }
+    if which == 0 { n.p0 = next_pc } else { n.p1 = next_pc }
+    .Some(n)
+}
+
+priv fn sched_step_work(s: SchedState, which: u8) -> Option<SchedState> {
+    let n = s
+    let pc = if which == 0 { s.w0 } else { s.w1 }
+    let more = if which == 0 { s.w0_more } else { s.w1_more }
+    let next_more = more
+    let next_pc = match pc {
+        .Idle => {
+            if n.wakes == 0 { return .None }
+            n.wakes -= 1
+            if n.sched == 0 || n.sched == 1 {
+                n.sched = 2
+                WorkPc.Drain
+            } else {
+                WorkPc.Idle
+            }
+        }
+        .Drain => {
+            // Bounded quantum: consume at most 1 item per turn to exercise re-queueing.
+            if n.ubox > 0 {
+                n.ubox -= 1
+                n.handled += 1
+            }
+            WorkPc.CheckMore
+        }
+        .CheckMore => {
+            next_more = n.ubox > 0
+            WorkPc.EndTurn
+        }
+        .EndTurn => {
+            if more {
+                n.sched = 1
+                WorkPc.PushWake
+            } else if n.sched == 2 {
+                n.sched = 0
+                WorkPc.Idle
+            } else {
+                n.sched = 1
+                WorkPc.PushWake
+            }
+        }
+        .PushWake => {
+            n.wakes += 1
+            WorkPc.Idle
+        }
+    }
+    if which == 0 { n.w0 = next_pc; n.w0_more = next_more } else { n.w1 = next_pc; n.w1_more = next_more }
+    .Some(n)
+}
+
+priv fn sched_step(m: SchedModel, s: SchedState, a: SchedAct) -> Option<SchedState> {
+    match a {
+        .P0 => sched_step_prod(m, s, 0)
+        .P1 => sched_step_prod(m, s, 1)
+        .W0 => sched_step_work(s, 0)
+        .W1 => sched_step_work(s, 1)
+        .Stutter => if sched_done(s) { .Some(s) } else { .None }
+    }
+}
+
+impl verify.Model<SchedState, SchedAct> for SchedModel {
+    fn init(_m: Self, mut out: Vec<SchedState>) {
+        out.push(SchedState {
+            sched: 0, ubox: 0, wakes: 0, handled: 0,
+            p0: .Ready, p1: .Ready, w0: .Idle, w1: .Idle,
+            w0_more: false, w1_more: false,
+        })
+    }
+    fn actions(m: Self, s: SchedState, mut out: Vec<SchedAct>) {
+        let all: [SchedAct; 4] = [.P0, .P1, .W0, .W1]
+        for i in 0..4 { if sched_step(m, s, all[i]) is .Some { out.push(all[i]) } }
+        if out.len() == 0 && sched_done(s) { out.push(.Stutter) }
+    }
+    fn step(m: Self, s: SchedState, a: SchedAct) -> Option<SchedState> { sched_step(m, s, a) }
+    fn check(_m: Self, s: SchedState, mut broken: Vec<verify.FailureId>) {
+        let r0 = s.w0 is .Drain || s.w0 is .CheckMore || s.w0 is .EndTurn
+        let r1 = s.w1 is .Drain || s.w1 is .CheckMore || s.w1 is .EndTurn
+        if r0 && r1 { broken.push(actor_inv("sched", "concurrent-turn")) }
+        if s.wakes > 2 { broken.push(actor_inv("sched", "wake-flood")) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `room_waiters` FIFO direct handoff + racing cancel/timeout (cap = 1)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitPc { Init, Parked, Granted, Cancelled, Done }
+@derive(Eq, Copy)
+priv enum WaitBug { Clean, LeakCancelledWaiter, DropRacingGrant }
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitAct { W0Reg, W0Cancel, W0Finish, W1Reg, W1Finish, Release1, Stutter }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct WaitState {
+    /// Starts at 1 (full, cap = 1).
+    priv queued: u8,
+    priv releases_left: u8,
+    /// FIFO queue of up to 2 waiter IDs (0=empty, 1=w0, 2=w1).
+    priv q0: u8,
+    priv q1: u8,
+    priv w0: WaitPc,
+    priv w1: WaitPc,
+    priv w0_cancelled_flag: bool,
+}
+
+@derive(Copy)
+priv struct WaitModel { priv bug: WaitBug }
+
+priv fn wait_push(mut s: WaitState, id: u8) {
+    if s.q0 == 0 { s.q0 = id } else if s.q1 == 0 { s.q1 = id }
+}
+
+priv fn wait_pop(mut s: WaitState) -> u8 {
+    let head = s.q0
+    s.q0 = s.q1
+    s.q1 = 0
+    head
+}
+
+priv fn wait_remove(mut s: WaitState, id: u8) {
+    if s.q0 == id { s.q0 = s.q1; s.q1 = 0 }
+    else if s.q1 == id { s.q1 = 0 }
+}
+
+priv fn wait_do_release(mut s: WaitState) {
+    let head = wait_pop(mut s)
+    if head == 1 {
+        if s.w0 is .Parked { s.w0 = .Granted }
+        // Under LeakCancelledWaiter, dead w0 swallows the grant!
+    } else if head == 2 {
+        if s.w1 is .Parked { s.w1 = .Granted }
+    } else if s.queued > 0 {
+        s.queued -= 1
+    }
+}
+
+priv fn wait_done(s: WaitState) -> bool {
+    (s.w0 is .Cancelled || s.w0 is .Done) && s.w1 is .Done && s.q0 == 0 && s.q1 == 0 && s.releases_left == 0
+}
+
+priv fn wait_step(m: WaitModel, s: WaitState, a: WaitAct) -> Option<WaitState> {
+    let n = s
+    match a {
+        .W0Reg => {
+            if !(n.w0 is .Init) { return .None }
+            if n.q0 == 0 && n.queued == 0 { n.queued = 1; n.w0 = .Granted }
+            else { wait_push(mut n, 1); n.w0 = .Parked }
+        }
+        .W0Cancel => {
+            if n.w0 is .Parked {
+                if !(m.bug is .LeakCancelledWaiter) { wait_remove(mut n, 1) }
+                n.w0 = .Cancelled
+                n.w0_cancelled_flag = true
+            } else if n.w0 is .Granted {
+                // Cancel raced with grant: must transfer the slot forward!
+                n.w0 = .Cancelled
+                n.w0_cancelled_flag = true
+                if !(m.bug is .DropRacingGrant) {
+                    wait_do_release(mut n)
+                }
+            } else {
+                return .None
+            }
+        }
+        .W0Finish => {
+            if !(n.w0 is .Granted) { return .None }
+            n.w0 = .Done
+            // Consumer later drains w0's message too so w1 can still make progress.
+            n.releases_left += 1
+        }
+        .W1Reg => {
+            if !(n.w1 is .Init) { return .None }
+            if n.q0 == 0 && n.queued == 0 { n.queued = 1; n.w1 = .Granted }
+            else { wait_push(mut n, 2); n.w1 = .Parked }
+        }
+        .W1Finish => {
+            if !(n.w1 is .Granted) { return .None }
+            n.w1 = .Done
+        }
+        .Release1 => {
+            if n.releases_left == 0 { return .None }
+            n.releases_left -= 1
+            wait_do_release(mut n)
+        }
+        .Stutter => if wait_done(s) { return .Some(s) } else { return .None }
+    }
+    .Some(n)
+}
+
+impl verify.Model<WaitState, WaitAct> for WaitModel {
+    fn init(_m: Self, mut out: Vec<WaitState>) {
+        out.push(WaitState {
+            queued: 1, releases_left: 1, q0: 0, q1: 0,
+            w0: .Init, w1: .Init, w0_cancelled_flag: false,
+        })
+    }
+    fn actions(m: Self, s: WaitState, mut out: Vec<WaitAct>) {
+        let all: [WaitAct; 6] = [.W0Reg, .W0Cancel, .W0Finish, .W1Reg, .W1Finish, .Release1]
+        for i in 0..6 { if wait_step(m, s, all[i]) is .Some { out.push(all[i]) } }
+        if out.len() == 0 && wait_done(s) { out.push(.Stutter) }
+    }
+    fn step(m: Self, s: WaitState, a: WaitAct) -> Option<WaitState> { wait_step(m, s, a) }
+    fn check(_m: Self, s: WaitState, mut broken: Vec<verify.FailureId>) {
+        if s.queued > 1 { broken.push(actor_inv("waiter", "over-cap")) }
+        if s.w0 is .Granted && s.w1 is .Granted { broken.push(actor_inv("waiter", "double-grant")) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `SyncArbiter` `WAKE_MULTI` bounded wakeup (`sched + wakes <= W`, W = 2)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SyncPc { TryPop, Reg, Recheck, Parked }
+@derive(Eq, Copy)
+priv enum SyncBug { Clean, WakeEach, SkipRecheck }
+@derive(Eq, Ord, Hash, Copy)
+priv enum SyncAct { Send, Notify, W0, W1, Stutter }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SyncState {
+    priv user: u8,
+    priv to_send: u8,
+    priv pending_notify: u8,
+    priv sched: u8,
+    priv wakes: u8,
+    priv handled: u8,
+    priv w0: SyncPc,
+    priv w1: SyncPc,
+    priv r0: bool,
+    priv r1: bool,
+}
+
+@derive(Copy)
+priv struct SyncModel { priv bug: SyncBug }
+
+priv fn sync_done(s: SyncState) -> bool {
+    s.to_send == 0 && s.pending_notify == 0 && s.user == 0 && s.handled == 3
+        && s.wakes == 0 && s.w0 is .Parked && s.w1 is .Parked
+}
+
+priv fn sync_step_w(m: SyncModel, s: SyncState, which: u8) -> Option<SyncState> {
+    let n = s
+    let pc = if which == 0 { s.w0 } else { s.w1 }
+    let reg = if which == 0 { s.r0 } else { s.r1 }
+    let next_reg = reg
+    let next_pc = match pc {
+        .TryPop => {
+            if n.user > 0 {
+                n.user -= 1
+                n.handled += 1
+                if next_reg && n.sched > 0 { n.sched -= 1; next_reg = false }
+                SyncPc.TryPop
+            } else {
+                SyncPc.Reg
+            }
+        }
+        .Reg => {
+            if !next_reg {
+                n.sched += 1
+                next_reg = true
+            }
+            if m.bug is .SkipRecheck { SyncPc.Parked } else { SyncPc.Recheck }
+        }
+        .Recheck => {
+            if n.user > 0 {
+                if n.sched > 0 { n.sched -= 1; next_reg = false }
+                SyncPc.TryPop
+            } else {
+                SyncPc.Parked
+            }
+        }
+        .Parked => {
+            if n.wakes == 0 { return .None }
+            n.wakes -= 1
+            next_reg = false
+            SyncPc.TryPop
+        }
+    }
+    if which == 0 { n.w0 = next_pc; n.r0 = next_reg } else { n.w1 = next_pc; n.r1 = next_reg }
+    .Some(n)
+}
+
+priv fn sync_step(m: SyncModel, s: SyncState, a: SyncAct) -> Option<SyncState> {
+    let n = s
+    match a {
+        .Send => {
+            if n.to_send == 0 { return .None }
+            n.to_send -= 1
+            n.user += 1
+            n.pending_notify += 1
+            .Some(n)
+        }
+        .Notify => {
+            if n.pending_notify == 0 { return .None }
+            n.pending_notify -= 1
+            if m.bug is .WakeEach {
+                n.wakes += 1
+            } else if n.sched > 0 {
+                n.sched -= 1
+                n.wakes += 1
+            }
+            .Some(n)
+        }
+        .W0 => sync_step_w(m, s, 0)
+        .W1 => sync_step_w(m, s, 1)
+        .Stutter => if sync_done(s) { .Some(s) } else { .None }
+    }
+}
+
+impl verify.Model<SyncState, SyncAct> for SyncModel {
+    fn init(_m: Self, mut out: Vec<SyncState>) {
+        out.push(SyncState {
+            user: 0, to_send: 3, pending_notify: 0, sched: 0, wakes: 0, handled: 0,
+            w0: .TryPop, w1: .TryPop, r0: false, r1: false,
+        })
+    }
+    fn actions(m: Self, s: SyncState, mut out: Vec<SyncAct>) {
+        let all: [SyncAct; 4] = [.Send, .Notify, .W0, .W1]
+        for i in 0..4 { if sync_step(m, s, all[i]) is .Some { out.push(all[i]) } }
+        if out.len() == 0 && sync_done(s) { out.push(.Stutter) }
+    }
+    fn step(m: Self, s: SyncState, a: SyncAct) -> Option<SyncState> { sync_step(m, s, a) }
+    fn check(_m: Self, s: SyncState, mut broken: Vec<verify.FailureId>) {
+        let regs: u8 = (if s.r0 { 1 } else { 0 }) + (if s.r1 { 1 } else { 0 })
+        if s.sched + s.wakes > 2 { broken.push(actor_inv("wake_multi", "exceeds-workers")) }
+        if s.sched + s.wakes != regs { broken.push(actor_inv("wake_multi", "credit-drift")) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `Cell.link` / `Cell.unlink` single-lock monotonic-token 3-step protocol
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum LinkPc { Mint, S1, S2, S3, Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum UnlinkPc { U1, U2, Done }
+@derive(Eq, Copy)
+priv enum LinkBug { Clean, SkipVerify, UnlinkBlind, MintBeforeLock }
+@derive(Eq, Ord, Hash, Copy)
+priv enum LinkAct { L1, L2, U, Stutter }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct LinkState {
+    /// Stored link token on `first` and `second` (0 = unlinked).
+    priv first_tok: u8,
+    priv second_tok: u8,
+    priv next_tok: u8,
+    priv l1: LinkPc,
+    priv l1_tok: u8,
+    priv l2: LinkPc,
+    priv l2_tok: u8,
+    priv u: UnlinkPc,
+    priv u_tok: u8,
+}
+
+@derive(Copy)
+priv struct LinkModel { priv bug: LinkBug }
+
+priv fn link_done(s: LinkState) -> bool { s.l1 is .Done && s.l2 is .Done && s.u is .Done }
+
+priv fn link_step_l(m: LinkModel, s: LinkState, which: u8) -> Option<LinkState> {
+    let n = s
+    let pc = if which == 0 { s.l1 } else { s.l2 }
+    let tok = if which == 0 { s.l1_tok } else { s.l2_tok }
+    let next_tok = tok
+    let next_pc = match pc {
+        .Mint => {
+            // `MintBeforeLock` mutant allocates `fresh_tok` before acquiring `first.links`.
+            next_tok = n.next_tok
+            n.next_tok += 1
+            LinkPc.S1
+        }
+        .S1 => {
+            if n.first_tok != 0 {
+                next_tok = n.first_tok
+            } else if m.bug is .MintBeforeLock {
+                n.first_tok = tok
+            } else {
+                next_tok = n.next_tok
+                n.next_tok += 1
+                n.first_tok = next_tok
+            }
+            LinkPc.S2
+        }
+        .S2 => {
+            if n.second_tok == 0 || tok > n.second_tok {
+                n.second_tok = tok
+            }
+            if m.bug is .SkipVerify { LinkPc.Done } else { LinkPc.S3 }
+        }
+        .S3 => {
+            if n.first_tok != tok && n.second_tok == tok {
+                n.second_tok = 0
+            }
+            LinkPc.Done
+        }
+        .Done => return .None
+    }
+    if which == 0 { n.l1 = next_pc; n.l1_tok = next_tok } else { n.l2 = next_pc; n.l2_tok = next_tok }
+    .Some(n)
+}
+
+priv fn link_step(m: LinkModel, s: LinkState, a: LinkAct) -> Option<LinkState> {
+    let n = s
+    match a {
+        .L1 => link_step_l(m, s, 0)
+        .L2 => link_step_l(m, s, 1)
+        .U => match n.u {
+            .U1 => {
+                n.u_tok = n.first_tok
+                n.first_tok = 0
+                n.u = .U2
+                .Some(n)
+            }
+            .U2 => {
+                if m.bug is .UnlinkBlind {
+                    n.second_tok = 0
+                } else if n.u_tok != 0 && n.second_tok == n.u_tok {
+                    n.second_tok = 0
+                }
+                n.u = .Done
+                .Some(n)
+            }
+            .Done => .None
+        }
+        .Stutter => if link_done(s) { .Some(s) } else { .None }
+    }
+}
+
+impl verify.Model<LinkState, LinkAct> for LinkModel {
+    fn init(m: Self, mut out: Vec<LinkState>) {
+        let start: LinkPc = if m.bug is .MintBeforeLock { .Mint } else { .S1 }
+        out.push(LinkState {
+            first_tok: 0, second_tok: 0, next_tok: 1,
+            l1: start, l1_tok: 0, l2: start, l2_tok: 0, u: .U1, u_tok: 0,
+        })
+    }
+    fn actions(m: Self, s: LinkState, mut out: Vec<LinkAct>) {
+        let all: [LinkAct; 3] = [.L1, .L2, .U]
+        for i in 0..3 { if link_step(m, s, all[i]) is .Some { out.push(all[i]) } }
+        if out.len() == 0 && link_done(s) { out.push(.Stutter) }
+    }
+    fn step(m: Self, s: LinkState, a: LinkAct) -> Option<LinkState> { link_step(m, s, a) }
+    fn check(_m: Self, s: LinkState, mut broken: Vec<verify.FailureId>) {
+        if link_done(s) && s.first_tok != s.second_tok {
+            broken.push(actor_inv("link", "half-link"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `Supervisor.Group` non-blocking incarnation gate (RestForOne, 2 children)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SupSlot { Running, Stopping, Killing, Stuck, Pending }
+@derive(Eq, Copy)
+priv enum SupBug { Clean, StartAfterKillTimeout, StartBeforeUpstream }
+@derive(Eq, Ord, Hash, Copy)
+priv enum SupAct { Crash0, Timeout1, KillTimeout1, Exit1, Start0, Start1, Stutter }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SupState {
+    priv c0: SupSlot,
+    priv c1: SupSlot,
+    priv c1_live_instances: u8,
+    priv escalated: bool,
+    priv crashed_once: bool,
+}
+
+@derive(Copy)
+priv struct SupModel { priv bug: SupBug }
+
+priv fn sup_done(s: SupState) -> bool {
+    s.escalated || (s.crashed_once && s.c0 is .Running && s.c1 is .Running)
+}
+
+priv fn sup_step(m: SupModel, s: SupState, a: SupAct) -> Option<SupState> {
+    if s.escalated {
+        return if a is .Stutter { .Some(s) } else { .None }
+    }
+    let n = s
+    match a {
+        .Crash0 => {
+            if n.crashed_once || !(n.c0 is .Running) { return .None }
+            n.crashed_once = true
+            n.c0 = .Pending
+            n.c1 = .Stopping
+        }
+        .Timeout1 => {
+            if !(n.c1 is .Stopping) { return .None }
+            n.c1 = .Killing
+        }
+        .KillTimeout1 => {
+            if !(n.c1 is .Killing) { return .None }
+            if m.bug is .StartAfterKillTimeout {
+                // Old bug: treat stuck child as gone and allow replacement while still alive!
+                n.c1 = .Pending
+            } else {
+                n.c1 = .Stuck
+                n.escalated = true
+            }
+        }
+        .Exit1 => {
+            if !(n.c1 is .Stopping || n.c1 is .Killing) { return .None }
+            n.c1_live_instances -= 1
+            n.c1 = .Pending
+        }
+        .Start0 => {
+            if !(n.c0 is .Pending) { return .None }
+            // RestForOne barrier: wait until c1 is no longer stopping/killing/stuck.
+            if n.c1 is .Stopping || n.c1 is .Killing || n.c1 is .Stuck { return .None }
+            n.c0 = .Running
+        }
+        .Start1 => {
+            if !(n.c1 is .Pending) { return .None }
+            if !(m.bug is .StartBeforeUpstream) && !(n.c0 is .Running) { return .None }
+            n.c1 = .Running
+            n.c1_live_instances += 1
+        }
+        .Stutter => if sup_done(s) { return .Some(s) } else { return .None }
+    }
+    .Some(n)
+}
+
+impl verify.Model<SupState, SupAct> for SupModel {
+    fn init(_m: Self, mut out: Vec<SupState>) {
+        out.push(SupState {
+            c0: .Running, c1: .Running, c1_live_instances: 1,
+            escalated: false, crashed_once: false,
+        })
+    }
+    fn actions(m: Self, s: SupState, mut out: Vec<SupAct>) {
+        let all: [SupAct; 6] = [.Crash0, .Timeout1, .KillTimeout1, .Exit1, .Start0, .Start1]
+        for i in 0..6 { if sup_step(m, s, all[i]) is .Some { out.push(all[i]) } }
+        if out.len() == 0 && sup_done(s) { out.push(.Stutter) }
+    }
+    fn step(m: Self, s: SupState, a: SupAct) -> Option<SupState> { sup_step(m, s, a) }
+    fn check(_m: Self, s: SupState, mut broken: Vec<verify.FailureId>) {
+        if s.c1_live_instances > 1 { broken.push(actor_inv("sup", "overlapping-incarnation")) }
+        if s.crashed_once && s.c1 is .Running && !(s.c0 is .Running) {
+            broken.push(actor_inv("sup", "downstream-before-upstream"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive proof tests + fail-first mutation gates
+// ---------------------------------------------------------------------------
+
+test "verify proves 4-state sched and 0->1 edge wakeup, and catches mutants" {
+    let ok = verify.spec<SchedModel, SchedState, SchedAct>(SchedModel { bug: .Clean }).try_explore(actor_bfs("sched"))
+    assert ok.verdict is .Proved
+    let m1 = verify.spec<SchedModel, SchedState, SchedAct>(SchedModel { bug: .DropDirty }).try_explore(actor_bfs("sched-m1"))
+    let m2 = verify.spec<SchedModel, SchedState, SchedAct>(SchedModel { bug: .SkipEdgeWake }).try_explore(actor_bfs("sched-m2"))
+    verify.assert_all_break([
+        verify.breaks("drop_dirty", m1.verdict, op: .Some("state"), kind: .Some(.Deadlock)),
+        verify.breaks("skip_edge_wake", m2.verdict, op: .Some("state"), kind: .Some(.Deadlock)),
+    ])
+}
+
+test "verify proves FIFO direct-handoff room_waiters and catches cancel/grant mutants" {
+    let ok = verify.spec<WaitModel, WaitState, WaitAct>(WaitModel { bug: .Clean }).try_explore(actor_bfs("waiter"))
+    assert ok.verdict is .Proved
+    let m1 = verify.spec<WaitModel, WaitState, WaitAct>(WaitModel { bug: .LeakCancelledWaiter }).try_explore(actor_bfs("waiter-m1"))
+    let m2 = verify.spec<WaitModel, WaitState, WaitAct>(WaitModel { bug: .DropRacingGrant }).try_explore(actor_bfs("waiter-m2"))
+    verify.assert_all_break([
+        verify.breaks("leak_cancelled_waiter", m1.verdict, op: .Some("state"), kind: .Some(.Deadlock)),
+        verify.breaks("drop_racing_grant", m2.verdict, op: .Some("state"), kind: .Some(.Deadlock)),
+    ])
+}
+
+test "verify proves SyncArbiter WAKE_MULTI stays <= W with no lost wakeups, and catches mutants" {
+    let ok = verify.spec<SyncModel, SyncState, SyncAct>(SyncModel { bug: .Clean }).try_explore(actor_bfs("wake-multi"))
+    assert ok.verdict is .Proved
+    let m1 = verify.spec<SyncModel, SyncState, SyncAct>(SyncModel { bug: .WakeEach }).try_explore(actor_bfs("wake-m1"))
+    let m2 = verify.spec<SyncModel, SyncState, SyncAct>(SyncModel { bug: .SkipRecheck }).try_explore(actor_bfs("wake-m2"))
+    verify.assert_all_break([
+        verify.breaks("wake_each", m1.verdict, op: .Some("wake_multi"), kind: .Some(.Custom("credit-drift"))),
+        verify.breaks("skip_recheck", m2.verdict, op: .Some("state"), kind: .Some(.Deadlock)),
+    ])
+}
+
+test "verify proves single-lock tokened Cell.link/unlink leaves no half-links, and catches mutants" {
+    let ok = verify.spec<LinkModel, LinkState, LinkAct>(LinkModel { bug: .Clean }).try_explore(actor_bfs("link"))
+    assert ok.verdict is .Proved
+    let m1 = verify.spec<LinkModel, LinkState, LinkAct>(LinkModel { bug: .SkipVerify }).try_explore(actor_bfs("link-m1"))
+    let m2 = verify.spec<LinkModel, LinkState, LinkAct>(LinkModel { bug: .UnlinkBlind }).try_explore(actor_bfs("link-m2"))
+    let m3 = verify.spec<LinkModel, LinkState, LinkAct>(LinkModel { bug: .MintBeforeLock }).try_explore(actor_bfs("link-m3"))
+    verify.assert_all_break([
+        verify.breaks("skip_verify", m1.verdict, op: .Some("link"), kind: .Some(.Custom("half-link"))),
+        verify.breaks("unlink_blind", m2.verdict, op: .Some("link"), kind: .Some(.Custom("half-link"))),
+        verify.breaks("mint_before_lock", m3.verdict, op: .Some("link"), kind: .Some(.Custom("half-link"))),
+    ])
+}
+
+test "verify proves Supervisor incarnation gate and RestForOne ordering, and catches mutants" {
+    let ok = verify.spec<SupModel, SupState, SupAct>(SupModel { bug: .Clean }).try_explore(actor_bfs("sup"))
+    assert ok.verdict is .Proved
+    let m1 = verify.spec<SupModel, SupState, SupAct>(SupModel { bug: .StartAfterKillTimeout }).try_explore(actor_bfs("sup-m1"))
+    let m2 = verify.spec<SupModel, SupState, SupAct>(SupModel { bug: .StartBeforeUpstream }).try_explore(actor_bfs("sup-m2"))
+    verify.assert_all_break([
+        verify.breaks("start_after_kill_timeout", m1.verdict, op: .Some("sup"), kind: .Some(.Custom("overlapping-incarnation"))),
+        verify.breaks("start_before_upstream", m2.verdict, op: .Some("sup"), kind: .Some(.Custom("downstream-before-upstream"))),
+    ])
+}
+// ---------------------------------------------------------------------------
+// 6. `ReplySlot` `REPLY_WAITING` conditional-wake + `cell_finish` `has_links` Dekker
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RepProdPc { Init, WriteAndSwap, MaybeWake, Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum RepConsPc { Init, TryWait, Parked, Done }
+@derive(Eq, Copy)
+priv enum RepBug { Clean, StoreInsteadOfSwap, SkipWakeOnWaiting }
+@derive(Eq, Ord, Hash, Copy)
+priv enum RepAct { Prod, Cons, Stutter }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct RepState {
+    /// 0=OPEN, 1=WAITING, 2=READY
+    priv st: u8,
+    priv prev_st: u8,
+    priv flag_set: bool,
+    priv p: RepProdPc,
+    priv c: RepConsPc,
+}
+
+@derive(Copy)
+priv struct RepModel { priv bug: RepBug }
+
+priv fn rep_done(s: RepState) -> bool { s.p is .Done && s.c is .Done }
+
+priv fn rep_step(m: RepModel, s: RepState, a: RepAct) -> Option<RepState> {
+    let n = s
+    match a {
+        .Prod => match n.p {
+            .Init => {
+                // StoreInsteadOfSwap mutant reads `st` before a separate store (missing racing WAITING).
+                if m.bug is .StoreInsteadOfSwap {
+                    n.prev_st = n.st
+                    n.p = .WriteAndSwap
+                } else {
+                    n.prev_st = n.st
+                    n.st = 2
+                    n.p = .MaybeWake
+                }
+                .Some(n)
+            }
+            .WriteAndSwap => {
+                n.st = 2
+                n.p = .MaybeWake
+                .Some(n)
+            }
+            .MaybeWake => {
+                if n.prev_st == 1 && !(m.bug is .SkipWakeOnWaiting) {
+                    n.flag_set = true
+                }
+                n.p = .Done
+                .Some(n)
+            }
+            .Done => .None
+        }
+        .Cons => match n.c {
+            .Init => {
+                if n.st == 2 { n.c = .Done } else { n.c = .TryWait }
+                .Some(n)
+            }
+            .TryWait => {
+                if n.st == 0 {
+                    n.st = 1
+                    n.c = .Parked
+                } else {
+                    n.c = .Done
+                }
+                .Some(n)
+            }
+            .Parked => {
+                if !n.flag_set { return .None }
+                n.c = .Done
+                .Some(n)
+            }
+            .Done => .None
+        }
+        .Stutter => if rep_done(s) { .Some(s) } else { .None }
+    }
+}
+
+impl verify.Model<RepState, RepAct> for RepModel {
+    fn init(_m: Self, mut out: Vec<RepState>) {
+        out.push(RepState { st: 0, prev_st: 0, flag_set: false, p: .Init, c: .Init })
+    }
+    fn actions(m: Self, s: RepState, mut out: Vec<RepAct>) {
+        let all: [RepAct; 2] = [.Prod, .Cons]
+        for i in 0..2 { if rep_step(m, s, all[i]) is .Some { out.push(all[i]) } }
+        if out.len() == 0 && rep_done(s) { out.push(.Stutter) }
+    }
+    fn step(m: Self, s: RepState, a: RepAct) -> Option<RepState> { rep_step(m, s, a) }
+    fn check(_m: Self, s: RepState, mut broken: Vec<verify.FailureId>) {
+        if s.p is .Done && s.c is .Parked && !s.flag_set {
+            broken.push(actor_inv("reply", "lost-wake"))
+        }
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FinPc { SetExit, CheckLinks, DrainLocked, Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum WatchPc { ArmFlag, CheckAndInsert, Done }
+@derive(Eq, Copy)
+priv enum FinBug { Clean, SkipRecheck, InsertBeforeArm }
+@derive(Eq, Ord, Hash, Copy)
+priv enum FinAct { Fin, Watch, Stutter }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct FinState {
+    priv exited: bool,
+    priv has_links: bool,
+    priv inserted: bool,
+    priv notified: bool,
+    priv f: FinPc,
+    priv w: WatchPc,
+}
+
+@derive(Copy)
+priv struct FinModel { priv bug: FinBug }
+
+priv fn fin_done(s: FinState) -> bool { s.f is .Done && s.w is .Done }
+
+priv fn fin_step(m: FinModel, s: FinState, a: FinAct) -> Option<FinState> {
+    let n = s
+    match a {
+        .Fin => match n.f {
+            .SetExit => {
+                n.exited = true
+                n.f = if m.bug is .SkipRecheck { .Done } else { .CheckLinks }
+                .Some(n)
+            }
+            .CheckLinks => {
+                n.f = if n.has_links { .DrainLocked } else { .Done }
+                .Some(n)
+            }
+            .DrainLocked => {
+                if n.inserted { n.inserted = false; n.notified = true }
+                n.f = .Done
+                .Some(n)
+            }
+            .Done => .None
+        }
+        .Watch => match n.w {
+            .ArmFlag => {
+                if m.bug is .InsertBeforeArm {
+                    if n.exited { n.notified = true } else { n.inserted = true }
+                } else {
+                    n.has_links = true
+                }
+                n.w = .CheckAndInsert
+                .Some(n)
+            }
+            .CheckAndInsert => {
+                if m.bug is .InsertBeforeArm {
+                    n.has_links = true
+                } else if n.exited {
+                    n.notified = true
+                } else {
+                    n.inserted = true
+                }
+                n.w = .Done
+                .Some(n)
+            }
+            .Done => .None
+        }
+        .Stutter => if fin_done(s) { .Some(s) } else { .None }
+    }
+}
+
+impl verify.Model<FinState, FinAct> for FinModel {
+    fn init(_m: Self, mut out: Vec<FinState>) {
+        out.push(FinState { exited: false, has_links: false, inserted: false, notified: false, f: .SetExit, w: .ArmFlag })
+    }
+    fn actions(m: Self, s: FinState, mut out: Vec<FinAct>) {
+        let all: [FinAct; 2] = [.Fin, .Watch]
+        for i in 0..2 { if fin_step(m, s, all[i]) is .Some { out.push(all[i]) } }
+        if out.len() == 0 && fin_done(s) { out.push(.Stutter) }
+    }
+    fn step(m: Self, s: FinState, a: FinAct) -> Option<FinState> { fin_step(m, s, a) }
+    fn check(_m: Self, s: FinState, mut broken: Vec<verify.FailureId>) {
+        if fin_done(s) && (!s.notified || s.inserted) {
+            broken.push(actor_inv("cell_finish", "missed-watcher"))
+        }
+    }
+}
+
+test "verify proves ReplySlot REPLY_WAITING and cell_finish has_links Dekker, and catches mutants" {
+    let rok = verify.spec<RepModel, RepState, RepAct>(RepModel { bug: .Clean }).try_explore(actor_bfs("reply-wait"))
+    assert rok.verdict is .Proved
+    let rm1 = verify.spec<RepModel, RepState, RepAct>(RepModel { bug: .StoreInsteadOfSwap }).try_explore(actor_bfs("reply-m1"))
+    let rm2 = verify.spec<RepModel, RepState, RepAct>(RepModel { bug: .SkipWakeOnWaiting }).try_explore(actor_bfs("reply-m2"))
+    verify.assert_all_break([
+        verify.breaks("store_instead_of_swap", rm1.verdict, op: .Some("reply"), kind: .Some(.Custom("lost-wake"))),
+        verify.breaks("skip_wake_on_waiting", rm2.verdict, op: .Some("reply"), kind: .Some(.Custom("lost-wake"))),
+    ])
+
+    let fok = verify.spec<FinModel, FinState, FinAct>(FinModel { bug: .Clean }).try_explore(actor_bfs("cell-fin"))
+    assert fok.verdict is .Proved
+    let fm1 = verify.spec<FinModel, FinState, FinAct>(FinModel { bug: .SkipRecheck }).try_explore(actor_bfs("fin-m1"))
+    let fm2 = verify.spec<FinModel, FinState, FinAct>(FinModel { bug: .InsertBeforeArm }).try_explore(actor_bfs("fin-m2"))
+    verify.assert_all_break([
+        verify.breaks("skip_recheck", fm1.verdict, op: .Some("cell_finish"), kind: .Some(.Custom("missed-watcher"))),
+        verify.breaks("insert_before_arm", fm2.verdict, op: .Some("cell_finish"), kind: .Some(.Custom("missed-watcher"))),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 8. `Pool` spawn-vs-shutdown Dekker ordering (`live` before `phase` + re-check)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PSpawnPc { Lock, Step1, Step2, InsertUnlock, RollbackUnlock, Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum PStopPc { DecLive, CheckPhase, RecheckLive, Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum PWorkPc { WaitDrain, CheckLive, ScanShard, Done }
+@derive(Eq, Copy)
+priv enum PSpawnBug { Clean, PhaseBeforeLive, SkipLiveRecheck }
+@derive(Eq, Ord, Hash, Copy)
+priv enum PSpawnAct { Spawn, Shutdown, Stopper, Worker, Stutter }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct PSpawnState {
+    priv draining: bool,
+    priv shard_locked: bool,
+    priv live: u8,
+    priv slot_present: bool,
+    priv spawned_ok: bool,
+    priv reaped: bool,
+    priv ready_closed: bool,
+    priv closed_while_live: bool,
+    priv sp: PSpawnPc,
+    priv st: PStopPc,
+    priv wk: PWorkPc,
+}
+
+@derive(Copy)
+priv struct PSpawnModel { priv bug: PSpawnBug }
+
+priv fn pspawn_done(s: PSpawnState) -> bool {
+    s.draining && s.sp is .Done && s.st is .Done && s.wk is .Done
+}
+
+priv fn pspawn_step(m: PSpawnModel, s: PSpawnState, a: PSpawnAct) -> Option<PSpawnState> {
+    let n = s
+    match a {
+        .Shutdown => {
+            if n.draining { return .None }
+            n.draining = true
+            .Some(n)
+        }
+        .Spawn => match n.sp {
+            .Lock => {
+                if n.shard_locked { return .None }
+                n.shard_locked = true
+                n.sp = .Step1
+                .Some(n)
+            }
+            .Step1 => {
+                if m.bug is .PhaseBeforeLive {
+                    if n.draining { n.shard_locked = false; n.sp = .Done } else { n.sp = .Step2 }
+                } else {
+                    n.live += 1
+                    n.sp = .Step2
+                }
+                .Some(n)
+            }
+            .Step2 => {
+                if m.bug is .PhaseBeforeLive {
+                    n.slot_present = true
+                    n.spawned_ok = true
+                    n.live += 1
+                    n.shard_locked = false
+                    if n.ready_closed { n.closed_while_live = true }
+                    n.sp = .Done
+                } else if n.draining {
+                    n.sp = .RollbackUnlock
+                } else {
+                    n.sp = .InsertUnlock
+                }
+                .Some(n)
+            }
+            .InsertUnlock => {
+                n.slot_present = true
+                n.spawned_ok = true
+                n.shard_locked = false
+                if n.ready_closed { n.closed_while_live = true }
+                n.sp = .Done
+                .Some(n)
+            }
+            .RollbackUnlock => {
+                n.live -= 1
+                n.shard_locked = false
+                n.sp = .Done
+                .Some(n)
+            }
+            .Done => .None
+        }
+        .Stopper => match n.st {
+            .DecLive => {
+                // Prior actor A (initially counted in `live = 1`) finishes and decrements `live`.
+                let prev = n.live
+                n.live -= 1
+                n.st = if prev == 1 { .CheckPhase } else { .Done }
+                .Some(n)
+            }
+            .CheckPhase => {
+                if !n.draining {
+                    n.st = .Done
+                } else if m.bug is .SkipLiveRecheck {
+                    n.ready_closed = true
+                    if n.slot_present || n.live > 0 { n.closed_while_live = true }
+                    n.st = .Done
+                } else {
+                    n.st = .RecheckLive
+                }
+                .Some(n)
+            }
+            .RecheckLive => {
+                if n.live == 0 {
+                    n.ready_closed = true
+                    if n.slot_present { n.closed_while_live = true }
+                }
+                n.st = .Done
+                .Some(n)
+            }
+            .Done => .None
+        }
+        .Worker => match n.wk {
+            .WaitDrain => {
+                if !n.draining { return .None }
+                n.wk = .CheckLive
+                .Some(n)
+            }
+            .CheckLive => {
+                if n.live == 0 {
+                    n.ready_closed = true
+                    if n.slot_present { n.closed_while_live = true }
+                    n.wk = .Done
+                } else {
+                    n.wk = .ScanShard
+                }
+                .Some(n)
+            }
+            .ScanShard => {
+                if n.shard_locked { return .None }
+                if n.slot_present {
+                    n.slot_present = false
+                    n.reaped = true
+                    n.live -= 1
+                }
+                n.wk = .Done
+                .Some(n)
+            }
+            .Done => .None
+        }
+        .Stutter => if pspawn_done(s) { .Some(s) } else { .None }
+    }
+}
+
+impl verify.Model<PSpawnState, PSpawnAct> for PSpawnModel {
+    fn init(_m: Self, mut out: Vec<PSpawnState>) {
+        out.push(PSpawnState {
+            draining: false, shard_locked: false, live: 1, slot_present: false,
+            spawned_ok: false, reaped: false, ready_closed: false, closed_while_live: false,
+            sp: .Lock, st: .DecLive, wk: .WaitDrain,
+        })
+    }
+    fn actions(m: Self, s: PSpawnState, mut out: Vec<PSpawnAct>) {
+        let all: [PSpawnAct; 4] = [.Spawn, .Shutdown, .Stopper, .Worker]
+        for i in 0..4 { if pspawn_step(m, s, all[i]) is .Some { out.push(all[i]) } }
+        if out.len() == 0 && pspawn_done(s) { out.push(.Stutter) }
+    }
+    fn step(m: Self, s: PSpawnState, a: PSpawnAct) -> Option<PSpawnState> { pspawn_step(m, s, a) }
+    fn check(_m: Self, s: PSpawnState, mut broken: Vec<verify.FailureId>) {
+        if s.closed_while_live {
+            broken.push(actor_inv("pool_spawn", "closed-ready-while-live"))
+        }
+        if pspawn_done(s) && s.spawned_ok && !s.reaped {
+            broken.push(actor_inv("pool_spawn", "stranded-actor"))
+        }
+    }
+}
+
+test "verify proves Pool spawn-vs-shutdown Dekker ordering, and catches mutants" {
+    let ok = verify.spec<PSpawnModel, PSpawnState, PSpawnAct>(PSpawnModel { bug: .Clean }).try_explore(actor_bfs("pool-spawn"))
+    assert ok.verdict is .Proved
+    let m1 = verify.spec<PSpawnModel, PSpawnState, PSpawnAct>(PSpawnModel { bug: .PhaseBeforeLive }).try_explore(actor_bfs("pool-spawn-m1"))
+    let m2 = verify.spec<PSpawnModel, PSpawnState, PSpawnAct>(PSpawnModel { bug: .SkipLiveRecheck }).try_explore(actor_bfs("pool-spawn-m2"))
+    verify.assert_all_break([
+        verify.breaks("phase_before_live", m1.verdict, op: .Some("pool_spawn"), kind: .Some(.Custom("closed-ready-while-live"))),
+        verify.breaks("skip_live_recheck", m2.verdict, op: .Some("pool_spawn"), kind: .Some(.Custom("closed-ready-while-live"))),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 3b. `SyncArbiter` `WAKE_MULTI` with busy polling, split notify, normal
+//     worker retirement (`orphan_wakes`), and `ctrl` closure (W = 2).
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SPollPc { TryPop, Requeue, Reg, Recheck, Parked, Retired }
+@derive(Eq, Copy)
+priv enum SPollBug { Clean, DropPolledWake, LeakRetiredCredit }
+@derive(Eq, Ord, Hash, Copy)
+priv enum SPollAct { Send, ClaimSched, PushWake, Close, W0, W1, Poll0, Retire0, Stutter }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SPollState {
+    priv user: u8,
+    priv to_send: u8,
+    priv pending_notify: u8,
+    /// Producer decremented `sched` and has not yet pushed `.Wake` into `ctrl`.
+    priv in_flight_push: u8,
+    priv sched: u8,
+    priv wakes: u8,
+    priv held0: u8,
+    priv orphans: u8,
+    priv closed: bool,
+    priv w0: SPollPc,
+    priv w1: SPollPc,
+    priv r0: bool,
+    priv r1: bool,
+}
+
+@derive(Copy)
+priv struct SPollModel { priv bug: SPollBug }
+
+priv fn spoll_done(s: SPollState) -> bool {
+    if s.to_send > 0 || s.pending_notify > 0 || s.in_flight_push > 0 || s.held0 > 0 { return false }
+    if s.user > 0 { return false }
+    if s.closed {
+        (s.w0 is .Retired) && (s.w1 is .Retired)
+    } else {
+        s.wakes == 0 && (s.w0 is .Parked || s.w0 is .Retired) && (s.w1 is .Parked)
+    }
+}
+
+priv fn spoll_step_w(s: SPollState, which: u8) -> Option<SPollState> {
+    let n = s
+    let pc = if which == 0 { s.w0 } else { s.w1 }
+    let reg = if which == 0 { s.r0 } else { s.r1 }
+    let next_reg = reg
+    let next_pc = match pc {
+        .TryPop => {
+            if n.user > 0 {
+                n.user -= 1
+                if next_reg && n.sched > 0 { n.sched -= 1; next_reg = false }
+                SPollPc.TryPop
+            } else if n.closed {
+                if next_reg && n.sched > 0 { n.sched -= 1 }
+                next_reg = false
+                SPollPc.Retired
+            } else {
+                SPollPc.Reg
+            }
+        }
+        .Requeue => {
+            if which != 0 { return .None }
+            if !n.closed { n.wakes += n.held0 }
+            n.held0 = 0
+            SPollPc.TryPop
+        }
+        .Reg => {
+            if !next_reg {
+                if n.orphans > 0 {
+                    n.orphans -= 1
+                } else {
+                    n.sched += 1
+                }
+                next_reg = true
+            }
+            SPollPc.Recheck
+        }
+        .Recheck => {
+            if n.user > 0 || n.closed {
+                if n.sched > 0 { n.sched -= 1; next_reg = false }
+                SPollPc.TryPop
+            } else {
+                SPollPc.Parked
+            }
+        }
+        .Parked => {
+            if n.wakes > 0 {
+                n.wakes -= 1
+                next_reg = false
+                SPollPc.TryPop
+            } else if n.closed {
+                if n.sched > 0 { n.sched -= 1; next_reg = false }
+                SPollPc.TryPop
+            } else {
+                return .None
+            }
+        }
+        .Retired => return .None
+    }
+    if which == 0 { n.w0 = next_pc; n.r0 = next_reg } else { n.w1 = next_pc; n.r1 = next_reg }
+    .Some(n)
+}
+
+priv fn spoll_step(m: SPollModel, s: SPollState, a: SPollAct) -> Option<SPollState> {
+    let n = s
+    match a {
+        .Send => {
+            if n.to_send == 0 || n.closed { return .None }
+            n.to_send -= 1
+            n.user += 1
+            n.pending_notify += 1
+            .Some(n)
+        }
+        .ClaimSched => {
+            if n.pending_notify == 0 { return .None }
+            n.pending_notify -= 1
+            if n.sched > 0 {
+                n.sched -= 1
+                n.in_flight_push += 1
+            }
+            .Some(n)
+        }
+        .PushWake => {
+            if n.in_flight_push == 0 { return .None }
+            n.in_flight_push -= 1
+            if !n.closed { n.wakes += 1 }
+            .Some(n)
+        }
+        .Close => {
+            if n.closed { return .None }
+            n.closed = true
+            n.to_send = 0
+            .Some(n)
+        }
+        .W0 => spoll_step_w(s, 0)
+        .W1 => spoll_step_w(s, 1)
+        .Poll0 => {
+            if !(n.w0 is .TryPop) || n.wakes == 0 { return .None }
+            n.wakes -= 1
+            if n.r0 {
+                n.r0 = false
+            } else if n.orphans > 0 {
+                n.orphans -= 1
+            } else if !(m.bug is .DropPolledWake) {
+                n.held0 += 1
+                n.w0 = .Requeue
+            }
+            .Some(n)
+        }
+        .Retire0 => {
+            // W0 exits normally (e.g. handler returned `Outcome.Stop`) while W1 stays alive.
+            if !(n.w0 is .TryPop) { return .None }
+            if n.r0 {
+                if m.bug is .LeakRetiredCredit {
+                    n.r0 = false
+                } else if n.sched > 0 {
+                    n.sched -= 1
+                    n.r0 = false
+                } else if n.wakes > 0 {
+                    n.wakes -= 1
+                    n.r0 = false
+                } else {
+                    if !n.closed { n.orphans += 1 }
+                    n.r0 = false
+                }
+            }
+            n.w0 = .Retired
+            .Some(n)
+        }
+        .Stutter => if spoll_done(s) { .Some(s) } else { .None }
+    }
+}
+
+impl verify.Model<SPollState, SPollAct> for SPollModel {
+    fn init(_m: Self, mut out: Vec<SPollState>) {
+        out.push(SPollState {
+            user: 0, to_send: 2, pending_notify: 0, in_flight_push: 0,
+            sched: 0, wakes: 0, held0: 0, orphans: 0, closed: false,
+            w0: .TryPop, w1: .TryPop, r0: false, r1: false,
+        })
+    }
+    fn actions(m: Self, s: SPollState, mut out: Vec<SPollAct>) {
+        let all: [SPollAct; 8] = [.Send, .ClaimSched, .PushWake, .Close, .W0, .W1, .Poll0, .Retire0]
+        for i in 0..8 { if spoll_step(m, s, all[i]) is .Some { out.push(all[i]) } }
+        if out.len() == 0 && spoll_done(s) { out.push(.Stutter) }
+    }
+    fn step(m: Self, s: SPollState, a: SPollAct) -> Option<SPollState> { spoll_step(m, s, a) }
+    fn check(_m: Self, s: SPollState, mut broken: Vec<verify.FailureId>) {
+        let credits = s.sched + s.in_flight_push + s.wakes + s.held0
+        let regs: u8 = (if s.r0 { 1 } else { 0 }) + (if s.r1 { 1 } else { 0 })
+        if credits > 2 { broken.push(actor_inv("wake_multi_poll", "exceeds-workers")) }
+        if !s.closed && credits != regs + s.orphans {
+            broken.push(actor_inv("wake_multi_poll", "credit-drift"))
+        }
+    }
+}
+
+test "verify proves SyncArbiter WAKE_MULTI across busy poll, retirement, and close, and catches mutants" {
+    let ok = verify.spec<SPollModel, SPollState, SPollAct>(SPollModel { bug: .Clean }).try_explore(actor_bfs("wake-poll", 100_000))
+    assert ok.verdict is .Proved
+    let m1 = verify.spec<SPollModel, SPollState, SPollAct>(SPollModel { bug: .DropPolledWake }).try_explore(actor_bfs("wake-poll-m1", 100_000))
+    let m2 = verify.spec<SPollModel, SPollState, SPollAct>(SPollModel { bug: .LeakRetiredCredit }).try_explore(actor_bfs("wake-poll-m2", 100_000))
+    verify.assert_all_break([
+        verify.breaks("drop_polled_wake", m1.verdict, op: .Some("wake_multi_poll"), kind: .Some(.Custom("credit-drift"))),
+        verify.breaks("leak_retired_credit", m2.verdict, op: .Some("wake_multi_poll"), kind: .Some(.Custom("credit-drift"))),
+    ])
+}

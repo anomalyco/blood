@@ -1,0 +1,994 @@
+/// Thread-safe, HashDoS-safe actor discovery and fan-out: [[Registry]] (Actix/OTP/Ractor named
+/// lookup), [[Group]] (OTP/Ractor `pg` process group), and [[PubSub]] (Actix `Broker` / Kameo
+/// topic pub-sub).
+///
+/// - [[Registry]] stores [[WeakAddress]] handles (so registration never pins a
+///   `Disconnect.Stop` actor alive) and watches every registered actor via [[Cell.watch]],
+///   draining exits lazily on `register`/`replace`/`get`/`len`/`names`/`prune` with zero
+///   background threads and calling [[Cell.unwatch]] on removal.
+/// - [[Group]] and [[PubSub]] topic buckets share an indexed `AddrSet<M>` (`O(1)` join/leave/
+///   contains, `O(M)` dead-ID removal instead of `O(N * M)`).
+/// - [[PubSub]] mutates topic buckets in place via `std.SlotMap.update` (zero `BTreeMap` or
+///   `SlotMap` remove/reinsert churn on publish, zero topic-string cloning on lookup).
+/// - All message sends run strictly outside the internal mutex using non-blocking `Address.tell`.
+namespace actor
+
+/// Delivery counts returned by [[Group.broadcast]], [[PubSub.publish]], and [[Router.broadcast]].
+@derive(Copy, Eq, Show)
+pub struct Group.Report {
+    pub delivered: u64 = 0,
+    pub full: u64 = 0,
+    pub closed: u64 = 0,
+}
+
+/// Indexed, deduplicated set of strong [[Address]] handles (`O(1)` insert/remove/contains).
+priv struct AddrSet<M> {
+    priv items: Vec<Address<M>>,
+    /// Internal `Id.raw()` -> dense index in `items`.
+    priv index: Map<u64, u64>,
+}
+
+@inline
+priv fn addr_set_new<M: ?Discard>() -> AddrSet<M> {
+    AddrSet<M> { items: Vec.new<Address<M>>(), index: Map.new<u64, u64>() }
+}
+
+@inline
+priv fn addr_set_len<M: ?Discard>(s: AddrSet<M>) -> u64 { s.items.len() }
+
+priv fn addr_set_insert<M: ?Discard + Storable + std.Portable>(mut s: AddrSet<M>, addr: Address<M>) -> bool {
+    let raw = addr.id().raw()
+    if s.index.contains(raw) { return false }
+    let idx = s.items.len()
+    s.items.push(addr.share())
+    s.index.insert(raw, idx)
+    true
+}
+
+priv fn addr_set_remove<M: ?Discard + Storable + std.Portable>(mut s: AddrSet<M>, id: Id) -> Option<Address<M>> {
+    let .Some(idx) = s.index.remove(id.raw()) else { return .None }
+    let last = s.items.len() - 1
+    let removed = s.items.swap_remove(idx) catch { NotFound => return .None }
+    if idx < last {
+        let moved_raw = s.items[idx].id().raw()
+        s.index.insert(moved_raw, idx)
+    }
+    .Some(move removed)
+}
+
+priv fn addr_set_contains_live<M: ?Discard + Storable + std.Portable>(s: AddrSet<M>, id: Id) -> bool {
+    let .Some(idx) = s.index.get_cloned(id.raw()) else { return false }
+    !s.items[idx].is_closed()
+}
+
+priv fn addr_set_prune<M: ?Discard + Storable + std.Portable>(mut s: AddrSet<M>, mut dead: Vec<Address<M>>) {
+    let i: u64 = 0
+    while i < s.items.len() {
+        if !s.items[i].is_closed() {
+            i += 1
+        } else {
+            let raw = s.items[i].id().raw()
+            let _ = s.index.remove(raw)
+            let last = s.items.len() - 1
+            let item = s.items.swap_remove(i) catch { NotFound => break }
+            if i < last {
+                let moved_raw = s.items[i].id().raw()
+                s.index.insert(moved_raw, i)
+            }
+            dead.push(move item)
+        }
+    }
+}
+
+priv fn addr_set_remove_ids<M: ?Discard + Storable + std.Portable>(
+    mut s: AddrSet<M>,
+    ids: [Id],
+    mut dead: Vec<Address<M>>,
+) {
+    for id in ids {
+        match move addr_set_remove(mut s, id) {
+            .Some(a) => dead.push(move a)
+            .None => {}
+        }
+    }
+}
+
+priv fn addr_set_snapshot<M: ?Discard + Storable + std.Portable>(
+    mut s: AddrSet<M>,
+    mut live: Vec<Address<M>>,
+    mut dead: Vec<Address<M>>,
+) {
+    addr_set_prune(mut s, mut dead)
+    live.reserve(s.items.len())
+    for i in 0..s.items.len() {
+        live.push(s.items[i].share())
+    }
+}
+
+@inline
+priv fn release_addrs<M: ?Discard + Storable + std.Portable + Message>(move addrs: Vec<Address<M>>) {
+    for a in move addrs { Address.release(move a) }
+}
+
+@inline
+priv fn addr_set_release<M: ?Discard + Storable + std.Portable + Message>(move s: AddrSet<M>) {
+    let AddrSet { items, .. } = move s
+    release_addrs(move items)
+}
+
+/// Sends a clone of `msg` to each target outside any lock, returning `(report, dead_ids)`.
+priv fn fanout_cloned<M: std.Clone + Storable + std.Portable + Message>(
+    move targets: Vec<Address<M>>,
+    move msg: M,
+    pre_closed: u64,
+) -> (Group.Report, Vec<Id>) {
+    let report = Group.Report { closed: pre_closed }
+    let dead: Vec<Id> = []
+    for addr in move targets {
+        let id = addr.id()
+        match move addr_admit(addr.cell, addr.tx, msg.clone()) {
+            .Queued | .DroppedOldest => report.delivered += 1
+            .DroppedNewest => report.full += 1
+            .Err(err) => {
+                let kind = err.kind()
+                Message.decline(SendError.into_inner(move err))
+                if kind is .Full {
+                    report.full += 1
+                } else {
+                    report.closed += 1
+                    dead.push(id)
+                }
+            }
+        }
+        Address.release(move addr)
+    }
+    (report, dead)
+}
+
+// ---------------------------------------------------------------------------
+// Registry (WeakAddress + zero-thread Cell.watch auto-cleanup)
+// ---------------------------------------------------------------------------
+
+priv struct RegEntry<M> {
+    priv name: str,
+    priv id: Id,
+    priv watch_id: WatchId,
+    priv weak: WeakAddress<M>,
+}
+
+priv fn reg_entry_release<M: ?Discard + Storable + std.Portable + Message>(move e: RegEntry<M>) {
+    let RegEntry { watch_id, weak, .. } = move e
+    let c = weak.cell()
+    let _ = c.unwatch(watch_id)
+    Cell.release(move c)
+    WeakAddress.release(move weak)
+}
+
+priv fn reg_entries_release<M: ?Discard + Storable + std.Portable + Message>(move list: Vec<RegEntry<M>>) {
+    for e in move list { reg_entry_release(move e) }
+}
+
+priv struct RegistryInner<M> {
+    priv names: std.BTreeMap<str, u64>,
+    priv slots: std.SlotMap<RegEntry<M>>,
+    /// Reverse index `Id.raw()` -> registered names for O(log N) exit-driven auto-cleanup.
+    priv by_id: Map<u64, Vec<str>>,
+    priv exits: std.sync.Channel<ExitNotice>,
+    priv exit_tx: std.sync.Sink<ExitNotice>,
+}
+
+/// Thread-safe, shareable, must-consume `name -> WeakAddress<M>` directory with automatic
+/// `Cell.watch`-driven cleanup (no background thread; never pins `Disconnect.Stop` actors).
+pub struct Registry<M> {
+    priv inner: Shared<Mutex<RegistryInner<M>>>,
+}
+
+/// Creates an empty [[Registry]].
+pub fn Registry.new<M: ?Discard + Storable + std.Portable>() -> Registry<M> {
+    let exits = std.sync.Channel.unbounded<ExitNotice>()
+    let exit_tx = exits.sink()
+    Registry<M> {
+        inner: Shared.new_mutex(RegistryInner<M> {
+            names: std.BTreeMap.new<str, u64>(),
+            slots: std.SlotMap.new<RegEntry<M>>(),
+            by_id: Map.new<u64, Vec<str>>(),
+            exits: move exits,
+            exit_tx: move exit_tx,
+        }),
+    }
+}
+
+/// Returns another owned handle to the same [[Registry]].
+@inline
+pub fn Registry.share<M: ?Discard + Storable + std.Portable>(r: Registry<M>) -> Registry<M> {
+    Registry<M> { inner: r.inner.share() }
+}
+
+/// Releases one owned handle; the last handle unwatches and releases all stored entries.
+pub fn Registry.release<M: ?Discard + Storable + std.Portable + Message>(move r: Registry<M>) {
+    let Registry { inner } = move r
+    Shared.release_mutex_with(move inner) { move reg =>
+        let RegistryInner { slots, exits, exit_tx, .. } = move reg
+        reg_entries_release(std.SlotMap.into_values(move slots))
+        std.sync.Sink.release(move exit_tx)
+        std.sync.Channel.release(move exits)
+    }
+}
+
+priv fn reg_by_id_add<M: ?Discard + Storable + std.Portable>(mut reg: RegistryInner<M>, id: Id, name: str) {
+    let raw = id.raw()
+    match reg.by_id.remove(raw) {
+        .Some(list) => {
+            if !list.contains(name) { list.push(name.clone()) }
+            reg.by_id.insert(raw, list)
+        }
+        .None => {
+            let list: Vec<str> = [name.clone()]
+            reg.by_id.insert(raw, list)
+        }
+    }
+}
+
+priv fn reg_by_id_remove<M: ?Discard + Storable + std.Portable>(mut reg: RegistryInner<M>, id: Id, name: str) {
+    let raw = id.raw()
+    if reg.by_id.remove(raw) is .Some(list) {
+        list.retain { n => n != name }
+        if list.len() > 0 { reg.by_id.insert(raw, list) }
+    }
+}
+
+/// Drains up to 256 queued `ExitNotice`s and removes dead entries in O(log N) each, appending
+/// removed entries to `out` for unwatch/release strictly outside the registry mutex. Returns the
+/// number of notices popped.
+priv fn reg_drain_exits<M: ?Discard + Storable + std.Portable>(
+    mut reg: RegistryInner<M>,
+    mut out: Vec<RegEntry<M>>,
+) -> u64 {
+    let popped: u64 = 0
+    for _ in 0..256 {
+        let .Ok(notice) = reg.exits.try_recv() else { break }
+        popped += 1
+        let raw_id = notice.actor.raw()
+        let .Some(names) = reg.by_id.remove(raw_id) else { continue }
+        for nm in names {
+            let .Some(kraw) = reg.names.get_cloned(nm) else { continue }
+            let .Some(k) = std.SlotMap.Key.from_raw<RegEntry<M>>(kraw) else {
+                let _ = reg.names.remove(nm)
+                continue
+            }
+            let same = match reg.slots.get_view(k) {
+                .Some(e) => e.id == notice.actor
+                .None => false
+            }
+            if same {
+                let _ = reg.names.remove(nm)
+                match move reg.slots.remove(k) {
+                    .Some(e) => out.push(move e)
+                    .None => {}
+                }
+            }
+        }
+    }
+    popped
+}
+
+/// Drains every currently queued `ExitNotice` (bounded by already-registered watchers, since new
+/// registrations serialize on the registry mutex).
+priv fn reg_drain_all_exits<M: ?Discard + Storable + std.Portable>(
+    mut reg: RegistryInner<M>,
+    mut out: Vec<RegEntry<M>>,
+) {
+    loop {
+        if reg_drain_exits(mut reg, mut out) < 256 { break }
+    }
+}
+
+/// Registers `addr` (stored weakly as a [[WeakAddress]]) under `name`. Automatically replaces a
+/// previous entry whose actor is closing or stopped. Returns `false` if a live actor already owns
+/// `name` or if `addr` is already closed.
+pub fn Registry.register<M: ?Discard + Storable + std.Portable + Message>(
+    r: Registry<M>,
+    name: str,
+    addr: Address<M>,
+) -> bool {
+    if addr.is_closed() { return false }
+    let id = addr.id()
+    let exit_tx = Shared.with_mutex(r.inner) { reg => reg.exit_tx.share() }
+    let cell = addr.cell()
+    let wid = cell.watch(move exit_tx)
+    let weak = addr.downgrade()
+    let (ok, evicted): (bool, Vec<RegEntry<M>>) = Shared.with_mutex(r.inner) { reg =>
+        let dead = Vec.new<RegEntry<M>>()
+        let _ = reg_drain_exits(mut reg, mut dead)
+        if addr.is_closed() { return (false, move dead) }
+        if reg.names.get_cloned(name) is .Some(raw) {
+            if std.SlotMap.Key.from_raw<RegEntry<M>>(raw) is .Some(k) {
+                let live = match reg.slots.get_view(k) {
+                    .Some(existing) => !existing.weak.is_closed()
+                    .None => false
+                }
+                if live {
+                    return (false, move dead)
+                }
+                match move reg.slots.remove(k) {
+                    .Some(old) => {
+                        reg_by_id_remove(mut reg, old.id, name)
+                        dead.push(move old)
+                    }
+                    .None => {}
+                }
+            }
+            let _ = reg.names.remove(name)
+        }
+        let k = reg.slots.insert(RegEntry<M> {
+            name: name.clone(),
+            id,
+            watch_id: wid,
+            weak: weak.share(),
+        })
+        reg.names.insert(name.clone(), k.raw())
+        reg_by_id_add(mut reg, id, name)
+        (true, move dead)
+    }
+    WeakAddress.release(move weak)
+    if !ok { let _ = cell.unwatch(wid) }
+    Cell.release(move cell)
+    reg_entries_release(move evicted)
+    ok
+}
+
+/// Inserts `addr` (stored weakly) under `name`, returning the previous actor's upgraded [[Address]]
+/// if one was registered and is still open. If `addr` is already closing or stopped, any previous
+/// entry under `name` is still removed and returned, and `addr` is not retained.
+pub fn Registry.replace<M: ?Discard + Storable + std.Portable + Message>(
+    r: Registry<M>,
+    name: str,
+    addr: Address<M>,
+) -> Option<Address<M>> {
+    let id = addr.id()
+    let (watch_cell, wid_opt): (Option<Cell>, Option<WatchId>) = if addr.is_closed() {
+        (.None, .None)
+    } else {
+        let exit_tx = Shared.with_mutex(r.inner) { reg => reg.exit_tx.share() }
+        let cell = addr.cell()
+        let wid = cell.watch(move exit_tx)
+        (.Some(move cell), .Some(wid))
+    }
+    let weak = addr.downgrade()
+    let (prev, inserted, dead): (Option<RegEntry<M>>, bool, Vec<RegEntry<M>>) = Shared.with_mutex(r.inner) { reg =>
+        let d = Vec.new<RegEntry<M>>()
+        let _ = reg_drain_exits(mut reg, mut d)
+        let old: Option<RegEntry<M>> = match reg.names.remove(name) {
+            .Some(raw) => match std.SlotMap.Key.from_raw<RegEntry<M>>(raw) {
+                .Some(k) => reg.slots.remove(k)
+                .None => .None
+            }
+            .None => .None
+        }
+        if old is .Some(oe) {
+            reg_by_id_remove(mut reg, oe.id, name)
+        }
+        // Re-check `is_closed()` under the mutex AFTER `reg_drain_exits` so a one-shot exit notice
+        // emitted between `cell.watch` and locking cannot be drained before inserting a dead entry.
+        if wid_opt is .Some(wid) && !addr.is_closed() {
+            let k = reg.slots.insert(RegEntry<M> {
+                name: name.clone(),
+                id,
+                watch_id: wid,
+                weak: weak.share(),
+            })
+            reg.names.insert(name.clone(), k.raw())
+            reg_by_id_add(mut reg, id, name)
+            (move old, true, move d)
+        } else {
+            (move old, false, move d)
+        }
+    }
+    WeakAddress.release(move weak)
+    match move watch_cell {
+        .Some(cell) => {
+            if !inserted {
+                if wid_opt is .Some(wid) { let _ = cell.unwatch(wid) }
+            }
+            Cell.release(move cell)
+        }
+        .None => {}
+    }
+    reg_entries_release(move dead)
+    match move prev {
+        .Some(e) => {
+            let up = e.weak.upgrade()
+            reg_entry_release(move e)
+            up
+        }
+        .None => .None
+    }
+}
+
+/// Looks up `name`, returning an upgraded strong [[Address]] if present and open (pruning a
+/// closing/stopped entry in place).
+pub fn Registry.get<M: ?Discard + Storable + std.Portable + Message>(
+    r: Registry<M>,
+    name: str,
+) -> Option<Address<M>> {
+    let (found, dead): (Option<Address<M>>, Vec<RegEntry<M>>) = Shared.with_mutex(r.inner) { reg =>
+        let d = Vec.new<RegEntry<M>>()
+        let _ = reg_drain_exits(mut reg, mut d)
+        let .Some(raw) = reg.names.get_cloned(name) else {
+            return (Option<Address<M>>.None, move d)
+        }
+        let .Some(k) = std.SlotMap.Key.from_raw<RegEntry<M>>(raw) else {
+            let _ = reg.names.remove(name)
+            return (Option<Address<M>>.None, move d)
+        }
+        let hit: Option<Address<M>> = match reg.slots.get_view(k) {
+            .Some(e) => e.weak.upgrade()
+            .None => .None
+        }
+        match move hit {
+            .Some(a) => (Option<Address<M>>.Some(move a), move d)
+            .None => {
+                let _ = reg.names.remove(name)
+                match move reg.slots.remove(k) {
+                    .Some(old) => {
+                        reg_by_id_remove(mut reg, old.id, name)
+                        d.push(move old)
+                    }
+                    .None => {}
+                }
+                (Option<Address<M>>.None, move d)
+            }
+        }
+    }
+    reg_entries_release(move dead)
+    found
+}
+
+/// Removes `name` and returns its upgraded [[Address]] if still open.
+pub fn Registry.unregister<M: ?Discard + Storable + std.Portable + Message>(
+    r: Registry<M>,
+    name: str,
+) -> Option<Address<M>> {
+    let (removed, dead): (Option<RegEntry<M>>, Vec<RegEntry<M>>) = Shared.with_mutex(r.inner) { reg =>
+        let d = Vec.new<RegEntry<M>>()
+        let _ = reg_drain_exits(mut reg, mut d)
+        let .Some(raw) = reg.names.remove(name) else { return (Option<RegEntry<M>>.None, move d) }
+        let .Some(k) = std.SlotMap.Key.from_raw<RegEntry<M>>(raw) else { return (Option<RegEntry<M>>.None, move d) }
+        let old = reg.slots.remove(k)
+        if old is .Some(oe) { reg_by_id_remove(mut reg, oe.id, name) }
+        (move old, move d)
+    }
+    reg_entries_release(move dead)
+    match move removed {
+        .Some(e) => {
+            let up = e.weak.upgrade()
+            reg_entry_release(move e)
+            up
+        }
+        .None => .None
+    }
+}
+
+/// Removes `name` only if it currently points to `id` (prevents a dying actor from unregistering
+/// its restarted replacement).
+pub fn Registry.unregister_if<M: ?Discard + Storable + std.Portable + Message>(
+    r: Registry<M>,
+    name: str,
+    id: Id,
+) -> bool {
+    let removed: Option<RegEntry<M>> = Shared.with_mutex(r.inner) { reg =>
+        let .Some(raw) = reg.names.get_cloned(name) else { return Option<RegEntry<M>>.None }
+        let .Some(k) = std.SlotMap.Key.from_raw<RegEntry<M>>(raw) else { return Option<RegEntry<M>>.None }
+        let same = match reg.slots.get_view(k) {
+            .Some(e) => e.id == id
+            .None => false
+        }
+        if !same { return Option<RegEntry<M>>.None }
+        let _ = reg.names.remove(name)
+        reg_by_id_remove(mut reg, id, name)
+        reg.slots.remove(k)
+    }
+    match move removed {
+        .Some(e) => { reg_entry_release(move e); true }
+        .None => false
+    }
+}
+
+/// Whether `name` currently maps to an open actor.
+pub fn Registry.contains<M: ?Discard + Storable + std.Portable + Message>(r: Registry<M>, name: str) -> bool {
+    match move r.get(name) {
+        .Some(a) => { Address.release(move a); true }
+        .None => false
+    }
+}
+
+/// Eagerly drains all pending exits and removes any closing/stopped entries, returning how many
+/// were pruned.
+pub fn Registry.prune<M: ?Discard + Storable + std.Portable + Message>(r: Registry<M>) -> u64 {
+    let dead: Vec<RegEntry<M>> = Shared.with_mutex(r.inner) { reg =>
+        let out = Vec.new<RegEntry<M>>()
+        reg_drain_all_exits(mut reg, mut out)
+        let stale_names: Vec<str> = []
+        reg.names.for_each { nm, raw =>
+            let closed = match std.SlotMap.Key.from_raw<RegEntry<M>>(raw) {
+                .Some(k) => match reg.slots.get_view(k) {
+                    .Some(e) => e.weak.is_closed()
+                    .None => true
+                }
+                .None => true
+            }
+            if closed { stale_names.push(nm.clone()) }
+        }
+        for nm in stale_names {
+            if reg.names.remove(nm) is .Some(raw) {
+                if std.SlotMap.Key.from_raw<RegEntry<M>>(raw) is .Some(k) {
+                    match move reg.slots.remove(k) {
+                        .Some(e) => {
+                            reg_by_id_remove(mut reg, e.id, nm)
+                            out.push(move e)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        out
+    }
+    let n = dead.len()
+    reg_entries_release(move dead)
+    n
+}
+
+/// Number of currently registered entries (draining pending exit notifications first).
+pub fn Registry.len<M: ?Discard + Storable + std.Portable + Message>(r: Registry<M>) -> u64 {
+    let (n, dead) = Shared.with_mutex(r.inner) { reg =>
+        let d = Vec.new<RegEntry<M>>()
+        reg_drain_all_exits(mut reg, mut d)
+        (reg.names.len(), move d)
+    }
+    reg_entries_release(move dead)
+    n
+}
+
+/// Sorted list of currently registered names (draining pending exit notifications first).
+pub fn Registry.names<M: ?Discard + Storable + std.Portable + Message>(r: Registry<M>) -> Vec<str> {
+    let (ks, dead) = Shared.with_mutex(r.inner) { reg =>
+        let d = Vec.new<RegEntry<M>>()
+        reg_drain_all_exits(mut reg, mut d)
+        (reg.names.keys_cloned(), move d)
+    }
+    reg_entries_release(move dead)
+    ks
+}
+
+// ---------------------------------------------------------------------------
+// Group (OTP / Ractor `pg`, O(1) indexed membership)
+// ---------------------------------------------------------------------------
+
+/// Thread-safe, shareable, must-consume process group of typed [[Address]]es (`O(1)` join/leave/
+/// contains, deduplicated by [[Id]], auto-pruning closed members).
+pub struct Group<M> {
+    priv inner: Shared<Mutex<AddrSet<M>>>,
+}
+
+/// Creates an empty [[Group]].
+pub fn Group.new<M: ?Discard + Storable + std.Portable>() -> Group<M> {
+    Group<M> { inner: Shared.new_mutex(addr_set_new<M>()) }
+}
+
+/// Returns another owned handle to the same [[Group]].
+@inline
+pub fn Group.share<M: ?Discard + Storable + std.Portable>(g: Group<M>) -> Group<M> {
+    Group<M> { inner: g.inner.share() }
+}
+
+/// Releases one owned handle; the last handle releases all member [[Address]]es.
+pub fn Group.release<M: ?Discard + Storable + std.Portable + Message>(move g: Group<M>) {
+    let Group { inner } = move g
+    Shared.release_mutex_with(move inner) { move set => addr_set_release(move set) }
+}
+
+/// Adds `addr` to the group in O(1) if open and not already a member. Always consumes `addr`.
+pub fn Group.join<M: ?Discard + Storable + std.Portable + Message>(g: Group<M>, move addr: Address<M>) -> bool {
+    if addr.is_closed() {
+        Address.release(move addr)
+        return false
+    }
+    let added = Shared.with_mutex(g.inner) { set => addr_set_insert(mut set, addr) }
+    Address.release(move addr)
+    added
+}
+
+/// Removes member `id` from the group in O(1). Returns `true` if present.
+pub fn Group.leave<M: ?Discard + Storable + std.Portable + Message>(g: Group<M>, id: Id) -> bool {
+    let removed = Shared.with_mutex(g.inner) { set => addr_set_remove(mut set, id) }
+    match move removed {
+        .Some(a) => { Address.release(move a); true }
+        .None => false
+    }
+}
+
+/// Whether `id` is an open member of the group (O(1)).
+pub fn Group.contains<M: ?Discard + Storable + std.Portable>(g: Group<M>, id: Id) -> bool {
+    Shared.with_mutex(g.inner) { set => addr_set_contains_live(set, id) }
+}
+
+/// Number of currently stored members (call [[Group.prune]] to drop closed ones eagerly).
+pub fn Group.len<M: ?Discard + Storable + std.Portable>(g: Group<M>) -> u64 {
+    Shared.with_mutex(g.inner) { set => addr_set_len(set) }
+}
+
+/// Removes all closed/stopped members and returns how many were pruned.
+pub fn Group.prune<M: ?Discard + Storable + std.Portable + Message>(g: Group<M>) -> u64 {
+    let dead = Shared.with_mutex(g.inner) { set =>
+        let d = Vec.new<Address<M>>()
+        addr_set_prune(mut set, mut d)
+        d
+    }
+    let n = dead.len()
+    release_addrs(move dead)
+    n
+}
+
+priv fn group_snapshot<M: ?Discard + Storable + std.Portable + Message>(g: Group<M>) -> (Vec<Address<M>>, u64) {
+    let (live, dead) = Shared.with_mutex(g.inner) { set =>
+        let l = Vec.new<Address<M>>()
+        let d = Vec.new<Address<M>>()
+        addr_set_snapshot(mut set, mut l, mut d)
+        (move l, move d)
+    }
+    let closed_n = dead.len()
+    release_addrs(move dead)
+    (move live, closed_n)
+}
+
+/// Returns shared [[Address]] handles for all currently open members (pruning closed ones).
+pub fn Group.members<M: ?Discard + Storable + std.Portable + Message>(g: Group<M>) -> Vec<Address<M>> {
+    let (live, _) = group_snapshot(g)
+    live
+}
+
+/// Broadcasts a clone of `msg` to every open member via non-blocking `tell` outside the lock,
+/// pruning closed members (including those already closed at snapshot time, counted in `closed`).
+pub fn Group.broadcast<M: std.Clone + Storable + std.Portable + Message>(g: Group<M>, msg: M) -> Group.Report {
+    let (targets, pre_closed) = group_snapshot(g)
+    let (report, dead_ids) = fanout_cloned(move targets, msg.clone(), pre_closed)
+    if dead_ids.len() > 0 {
+        let removed = Shared.with_mutex(g.inner) { set =>
+            let d = Vec.new<Address<M>>()
+            addr_set_remove_ids(mut set, dead_ids.view_of(), mut d)
+            d
+        }
+        release_addrs(move removed)
+    }
+    report
+}
+
+/// Broadcasts a freshly built (possibly linear) message to every open member via non-blocking `tell`.
+@inline
+pub fn Group.broadcast_with<M: ?Discard + Storable + std.Portable + Message>(
+    g: Group<M>,
+    build: () -> M,
+) -> Group.Report {
+    let (targets, pre_closed) = group_snapshot(g)
+    let report = Group.Report { closed: pre_closed }
+    let dead_ids: Vec<Id> = []
+    for addr in move targets {
+        let id = addr.id()
+        let msg = build()
+        match move addr_admit(addr.cell, addr.tx, move msg) {
+            .Queued | .DroppedOldest => report.delivered += 1
+            .DroppedNewest => report.full += 1
+            .Err(err) => {
+                if err.kind() is .Full {
+                    report.full += 1
+                } else {
+                    report.closed += 1
+                    dead_ids.push(id)
+                }
+                Message.decline(SendError.into_inner(move err))
+            }
+        }
+        Address.release(move addr)
+    }
+    if dead_ids.len() > 0 {
+        let removed = Shared.with_mutex(g.inner) { set =>
+            let d = Vec.new<Address<M>>()
+            addr_set_remove_ids(mut set, dead_ids.view_of(), mut d)
+            d
+        }
+        release_addrs(move removed)
+    }
+    report
+}
+
+// ---------------------------------------------------------------------------
+// PubSub (in-place SlotMap.update + indexed AddrSet buckets)
+// ---------------------------------------------------------------------------
+
+priv struct PubSubInner<M> {
+    priv topics: std.BTreeMap<str, u64>,
+    priv buckets: std.SlotMap<AddrSet<M>>,
+}
+
+/// Thread-safe, shareable, must-consume topic-based pub-sub broker. Empty topics are removed
+/// automatically on unsubscribe, publish, and prune.
+pub struct PubSub<M> {
+    priv inner: Shared<Mutex<PubSubInner<M>>>,
+}
+
+/// Creates an empty [[PubSub]] broker.
+pub fn PubSub.new<M: ?Discard + Storable + std.Portable>() -> PubSub<M> {
+    PubSub<M> {
+        inner: Shared.new_mutex(PubSubInner<M> {
+            topics: std.BTreeMap.new<str, u64>(),
+            buckets: std.SlotMap.new<AddrSet<M>>(),
+        }),
+    }
+}
+
+/// Returns another owned handle to the same [[PubSub]] broker.
+@inline
+pub fn PubSub.share<M: ?Discard + Storable + std.Portable>(p: PubSub<M>) -> PubSub<M> {
+    PubSub<M> { inner: p.inner.share() }
+}
+
+/// Releases one owned handle; the last handle releases all subscriber [[Address]]es.
+pub fn PubSub.release<M: ?Discard + Storable + std.Portable + Message>(move p: PubSub<M>) {
+    let PubSub { inner } = move p
+    Shared.release_mutex_with(move inner) { move ps =>
+        let PubSubInner { buckets, .. } = move ps
+        let all = std.SlotMap.into_values(move buckets)
+        for set in move all { addr_set_release(move set) }
+    }
+}
+
+/// Subscribes `addr` to `topic` (deduplicated by [[Id]], in-place). Always consumes `addr`.
+pub fn PubSub.subscribe<M: ?Discard + Storable + std.Portable + Message>(
+    p: PubSub<M>,
+    topic: str,
+    move addr: Address<M>,
+) -> bool {
+    if addr.is_closed() {
+        Address.release(move addr)
+        return false
+    }
+    let added = Shared.with_mutex(p.inner) { ps =>
+        if ps.topics.get_cloned(topic) is .Some(raw) {
+            if std.SlotMap.Key.from_raw<AddrSet<M>>(raw) is .Some(k) {
+                let ok = false
+                let _ = (try ps.buckets.update(k) { set =>
+                    ok = addr_set_insert(mut set, addr)
+                }).is_ok()
+                return ok
+            }
+        }
+        let set = addr_set_new<M>()
+        let _ = addr_set_insert(mut set, addr)
+        let nk = ps.buckets.insert(move set)
+        ps.topics.insert(topic.clone(), nk.raw())
+        true
+    }
+    Address.release(move addr)
+    added
+}
+
+/// Unsubscribes `id` from `topic` in place, removing the topic only if it becomes empty.
+pub fn PubSub.unsubscribe<M: ?Discard + Storable + std.Portable + Message>(
+    p: PubSub<M>,
+    topic: str,
+    id: Id,
+) -> bool {
+    let removed: Option<Address<M>> = Shared.with_mutex(p.inner) { ps =>
+        let .Some(raw) = ps.topics.get_cloned(topic) else { return Option<Address<M>>.None }
+        let .Some(k) = std.SlotMap.Key.from_raw<AddrSet<M>>(raw) else { return Option<Address<M>>.None }
+        let hit: Option<Address<M>> = .None
+        let now_empty = false
+        let _ = (try ps.buckets.update(k) { set =>
+            let r = addr_set_remove(mut set, id)
+            let prev = std.mem.replace(mut hit, move r)
+            match move prev { .Some(a) => Address.release(move a), .None => {} }
+            now_empty = addr_set_len(set) == 0
+        }).is_ok()
+        if now_empty {
+            let _ = ps.topics.remove(topic)
+            match move ps.buckets.remove(k) {
+                .Some(empty_set) => addr_set_release(move empty_set)
+                .None => {}
+            }
+        }
+        move hit
+    }
+    match move removed {
+        .Some(a) => { Address.release(move a); true }
+        .None => false
+    }
+}
+
+/// Unsubscribes `id` from every topic, returning how many subscriptions were removed.
+pub fn PubSub.unsubscribe_all<M: ?Discard + Storable + std.Portable + Message>(p: PubSub<M>, id: Id) -> u64 {
+    let removed: Vec<Address<M>> = Shared.with_mutex(p.inner) { ps =>
+        let hits: Vec<(str, u64)> = []
+        ps.topics.for_each { tname, raw =>
+            if std.SlotMap.Key.from_raw<AddrSet<M>>(raw) is .Some(k) {
+                if ps.buckets.get_view(k) is .Some(set) {
+                    if set.index.contains(id.raw()) {
+                        hits.push((tname.clone(), raw))
+                    }
+                }
+            }
+        }
+        let out = Vec.new<Address<M>>()
+        for (tname, raw) in hits {
+            let .Some(k) = std.SlotMap.Key.from_raw<AddrSet<M>>(raw) else { continue }
+            let now_empty = false
+            let _ = (try ps.buckets.update(k) { set =>
+                match move addr_set_remove(mut set, id) {
+                    .Some(a) => out.push(move a)
+                    .None => {}
+                }
+                now_empty = addr_set_len(set) == 0
+            }).is_ok()
+            if now_empty {
+                let _ = ps.topics.remove(tname)
+                match move ps.buckets.remove(k) {
+                    .Some(empty_set) => addr_set_release(move empty_set)
+                    .None => {}
+                }
+            }
+        }
+        out
+    }
+    let n = removed.len()
+    release_addrs(move removed)
+    n
+}
+
+priv fn pubsub_snapshot<M: ?Discard + Storable + std.Portable + Message>(
+    p: PubSub<M>,
+    topic: str,
+) -> (Vec<Address<M>>, u64) {
+    let (live, dead) = Shared.with_mutex(p.inner) { ps =>
+        let l = Vec.new<Address<M>>()
+        let d = Vec.new<Address<M>>()
+        let .Some(raw) = ps.topics.get_cloned(topic) else { return (move l, move d) }
+        let .Some(k) = std.SlotMap.Key.from_raw<AddrSet<M>>(raw) else { return (move l, move d) }
+        let now_empty = false
+        let _ = (try ps.buckets.update(k) { set =>
+            addr_set_snapshot(mut set, mut l, mut d)
+            now_empty = addr_set_len(set) == 0
+        }).is_ok()
+        if now_empty {
+            let _ = ps.topics.remove(topic)
+            match move ps.buckets.remove(k) {
+                .Some(empty_set) => addr_set_release(move empty_set)
+                .None => {}
+            }
+        }
+        (move l, move d)
+    }
+    let pre_closed = dead.len()
+    release_addrs(move dead)
+    (move live, pre_closed)
+}
+
+priv fn pubsub_prune_ids<M: ?Discard + Storable + std.Portable + Message>(
+    p: PubSub<M>,
+    topic: str,
+    ids: [Id],
+) {
+    let dead: Vec<Address<M>> = Shared.with_mutex(p.inner) { ps =>
+        let d = Vec.new<Address<M>>()
+        let .Some(raw) = ps.topics.get_cloned(topic) else { return d }
+        let .Some(k) = std.SlotMap.Key.from_raw<AddrSet<M>>(raw) else { return d }
+        let now_empty = false
+        let _ = (try ps.buckets.update(k) { set =>
+            addr_set_remove_ids(mut set, ids, mut d)
+            now_empty = addr_set_len(set) == 0
+        }).is_ok()
+        if now_empty {
+            let _ = ps.topics.remove(topic)
+            match move ps.buckets.remove(k) {
+                .Some(empty_set) => addr_set_release(move empty_set)
+                .None => {}
+            }
+        }
+        d
+    }
+    release_addrs(move dead)
+}
+
+/// Publishes a clone of `msg` to all open subscribers of `topic` via non-blocking `tell` outside
+/// the lock.
+pub fn PubSub.publish<M: std.Clone + Storable + std.Portable + Message>(
+    p: PubSub<M>,
+    topic: str,
+    msg: M,
+) -> Group.Report {
+    let (targets, pre_closed) = pubsub_snapshot(p, topic)
+    let (report, dead_ids) = fanout_cloned(move targets, msg.clone(), pre_closed)
+    if dead_ids.len() > 0 {
+        pubsub_prune_ids(p, topic, dead_ids.view_of())
+    }
+    report
+}
+
+/// Publishes a freshly built (possibly linear) message to all open subscribers of `topic`.
+@inline
+pub fn PubSub.publish_with<M: ?Discard + Storable + std.Portable + Message>(
+    p: PubSub<M>,
+    topic: str,
+    build: () -> M,
+) -> Group.Report {
+    let (targets, pre_closed) = pubsub_snapshot(p, topic)
+    let report = Group.Report { closed: pre_closed }
+    let dead_ids: Vec<Id> = []
+    for addr in move targets {
+        let id = addr.id()
+        let msg = build()
+        match move addr_admit(addr.cell, addr.tx, move msg) {
+            .Queued | .DroppedOldest => report.delivered += 1
+            .DroppedNewest => report.full += 1
+            .Err(err) => {
+                if err.kind() is .Full {
+                    report.full += 1
+                } else {
+                    report.closed += 1
+                    dead_ids.push(id)
+                }
+                Message.decline(SendError.into_inner(move err))
+            }
+        }
+        Address.release(move addr)
+    }
+    if dead_ids.len() > 0 {
+        pubsub_prune_ids(p, topic, dead_ids.view_of())
+    }
+    report
+}
+
+/// Number of currently stored subscribers on `topic`.
+pub fn PubSub.subscriber_count<M: ?Discard + Storable + std.Portable>(p: PubSub<M>, topic: str) -> u64 {
+    Shared.with_mutex(p.inner) { ps =>
+        let .Some(raw) = ps.topics.get_cloned(topic) else { return 0u64 }
+        let .Some(k) = std.SlotMap.Key.from_raw<AddrSet<M>>(raw) else { return 0u64 }
+        match ps.buckets.get_view(k) {
+            .Some(set) => addr_set_len(set)
+            .None => 0
+        }
+    }
+}
+
+/// Number of non-empty topics.
+pub fn PubSub.topic_count<M: ?Discard + Storable + std.Portable>(p: PubSub<M>) -> u64 {
+    Shared.with_mutex(p.inner) { ps => ps.topics.len() }
+}
+
+/// Removes all closed/stopped subscribers and drops empty topics, returning how many subscribers
+/// were pruned.
+pub fn PubSub.prune<M: ?Discard + Storable + std.Portable + Message>(p: PubSub<M>) -> u64 {
+    let dead: Vec<Address<M>> = Shared.with_mutex(p.inner) { ps =>
+        let out = Vec.new<Address<M>>()
+        let keys: Vec<(str, u64)> = []
+        ps.topics.for_each { tname, raw => keys.push((tname.clone(), raw)) }
+        for (tname, raw) in keys {
+            let .Some(k) = std.SlotMap.Key.from_raw<AddrSet<M>>(raw) else { continue }
+            let now_empty = false
+            let _ = (try ps.buckets.update(k) { set =>
+                addr_set_prune(mut set, mut out)
+                now_empty = addr_set_len(set) == 0
+            }).is_ok()
+            if now_empty {
+                let _ = ps.topics.remove(tname)
+                match move ps.buckets.remove(k) {
+                    .Some(empty_set) => addr_set_release(move empty_set)
+                    .None => {}
+                }
+            }
+        }
+        out
+    }
+    let n = dead.len()
+    release_addrs(move dead)
+    n
+}

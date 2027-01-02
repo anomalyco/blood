@@ -1,0 +1,289 @@
+/// Linear, one-shot, typed request-reply handles ([[Reply]] and [[Pending]]).
+///
+/// Backed by a single-allocation `Shared<ReplySlot<R>>` (64 bytes for a `u64` payload, growing with
+/// `R`; zero FDs, zero
+/// Vyukov ring) using `std.sync.Mutex` (`Guard` crossing, so `Reply<Address<Self>>` stays
+/// `Portable + Shareable` and cycle-safe) and `std.sync.WaitFlag` for 0-alloc cancellable waits.
+/// `Error` outcomes are encoded directly in `state`, so [[Reply.decline]] and [[Reply.reject]]
+/// never lock the payload `Mutex` (pure atomic CAS while `Pending` has not parked); `done.notify_all()`
+/// runs only when [[Pending]] has entered `REPLY_WAITING`, where `WaitFlag` may briefly acquire its
+/// internal waiter-line lock.
+///
+/// [[Reply]] is 8 bytes and strictly must-consume (`!Discard`): the compiler guarantees every
+/// request is answered, forwarded, rejected, or explicitly declined. All operations work uniformly
+/// for both discardable and linear (`?Discard + Message`) reply types.
+namespace actor
+
+priv const REPLY_OPEN: u32 = 0
+priv const REPLY_WAITING: u32 = 1
+priv const REPLY_READY: u32 = 2
+priv const REPLY_CLOSED: u32 = 3
+priv const REPLY_ERR_BASE: u32 = 16
+
+@inline
+priv fn reply_encode_err(e: Error) -> u32 {
+    let code: u32 = match e {
+        .InvalidConfig => 0
+        .Closed => 1
+        .Full => 2
+        .NoReply => 3
+        .Timeout => 4
+        .Cancelled => 5
+        .Failed => 6
+    }
+    REPLY_ERR_BASE + code
+}
+
+@inline
+priv fn reply_decode_err(st: u32) -> Error {
+    match st.wrapping_sub(REPLY_ERR_BASE) {
+        0 => .InvalidConfig
+        1 => .Closed
+        2 => .Full
+        3 => .NoReply
+        4 => .Timeout
+        5 => .Cancelled
+        _ => .Failed
+    }
+}
+
+priv struct ReplySlot<R> {
+    priv state: Atomic<u32>,
+    priv value: Mutex<Option<R>>,
+    priv done: std.sync.WaitFlag,
+}
+
+/// Producer half of a one-shot reply slot (8 bytes). Must be consumed via [[Reply.send]],
+/// [[Reply.decline]], or [[Reply.reject]], or forwarded inside another message.
+pub struct Reply<R> {
+    priv slot: Shared<ReplySlot<R>>,
+}
+
+/// Consumer half of a one-shot reply slot (8 bytes) returned by [[Reply.pair]] and `request`.
+pub struct Pending<R> {
+    priv slot: Shared<ReplySlot<R>>,
+}
+
+@inline
+priv fn reply_slot_release<R: ?Discard + Storable + std.Portable + Message>(
+    move slot: Shared<ReplySlot<R>>,
+) {
+    Shared.release_with(move slot) { move inner =>
+        let ReplySlot { state, value, done } = move inner
+        let _ = Atomic.into_inner(move state)
+        std.sync.WaitFlag.close(move done)
+        match move Mutex.into_inner(move value) {
+            .Some(v) => Message.decline(move v)
+            .None => {}
+        }
+    }
+}
+
+/// Creates a matched one-shot `(Reply<R>, Pending<R>)` pair in a single heap allocation.
+pub fn Reply.pair<R: ?Discard + Storable + std.Portable>() -> (Reply<R>, Pending<R>) {
+    let slot = Shared.new(ReplySlot<R> {
+        state: Atomic.new<u32>(REPLY_OPEN),
+        value: Mutex.new(Option<R>.None),
+        done: std.sync.WaitFlag.new(),
+    })
+    let other = slot.share()
+    (Reply<R> { slot: move slot }, Pending<R> { slot: move other })
+}
+
+/// Whether the caller has already timed out, cancelled, or consumed its [[Pending]] handle
+/// (single lock-free atomic load). Handlers can check this before starting expensive work.
+@inline
+pub fn Reply.is_closed<R: ?Discard + Storable + std.Portable>(r: Reply<R>) -> bool {
+    Shared.with(r.slot) { s => s.state.load(.Acquire) == REPLY_CLOSED }
+}
+
+/// Answers the caller with `value`. Returns `Err(value)` unchanged if the caller already timed
+/// out or cancelled its [[Pending]] handle.
+pub fn Reply.send<R: ?Discard + Storable + std.Portable + Message>(
+    move r: Reply<R>,
+    move value: R,
+) -> Result<(), R> {
+    let Reply { slot } = move r
+    let hold: Option<R> = .Some(move value)
+    let returned: Option<R> = Shared.with(slot) { s =>
+        if s.state.load(.Acquire) == REPLY_CLOSED {
+            return std.mem.take(mut hold)
+        }
+        let (unsent, wake): (Option<R>, bool) = s.value.with { opt =>
+            if s.state.load(.Acquire) == REPLY_CLOSED {
+                (std.mem.take(mut hold), false)
+            } else {
+                let placed = std.mem.take(mut hold)
+                let prev_val = std.mem.replace(mut opt, move placed)
+                let prev_st = s.state.swap(REPLY_READY, .AcqRel)
+                (move prev_val, prev_st == REPLY_WAITING)
+            }
+        }
+        if wake {
+            s.done.notify_all()
+        }
+        move unsent
+    }
+    match move hold {
+        .Some(v) => Message.decline(move v)
+        .None => {}
+    }
+    reply_slot_release(move slot)
+    match move returned {
+        .Some(v) => .Err(move v)
+        .None => .Ok(())
+    }
+}
+
+@inline
+priv fn reply_finish_err<R: ?Discard + Storable + std.Portable + Message>(move r: Reply<R>, error: Error) {
+    let Reply { slot } = move r
+    let target = reply_encode_err(error)
+    Shared.with(slot) { s =>
+        let cur = s.state.load(.Acquire)
+        loop {
+            if cur != REPLY_OPEN && cur != REPLY_WAITING { break }
+            let (actual, won) = s.state.compare_exchange(cur, target, .AcqRel, .Acquire)
+            if won {
+                if cur == REPLY_WAITING { s.done.notify_all() }
+                break
+            }
+            cur = actual
+        }
+    }
+    reply_slot_release(move slot)
+}
+
+/// Closes the reply slot without a value and without locking the payload `Mutex` (if [[Pending]] is
+/// already waiting, `WaitFlag.notify_all` may briefly acquire its internal waiter-line lock); the
+/// waiting caller fails with `Error.NoReply`.
+pub fn Reply.decline<R: ?Discard + Storable + std.Portable + Message>(move r: Reply<R>) {
+    reply_finish_err(move r, .NoReply)
+}
+
+/// Answers the caller with a specific [[Error]] (such as `.Failed` or `.Full`) without locking the
+/// payload `Mutex` (if [[Pending]] is already waiting, `WaitFlag.notify_all` may briefly acquire
+/// its internal waiter-line lock).
+pub fn Reply.reject<R: ?Discard + Storable + std.Portable + Message>(move r: Reply<R>, error: Error) {
+    reply_finish_err(move r, error)
+}
+
+impl<R: ?Discard + Storable + std.Portable + Message> Message for Reply<R> {
+    @inline
+    fn decline(move msg: Reply<R>) {
+        Reply.decline(move msg)
+    }
+}
+
+/// Whether the producer has already answered, rejected, or declined this slot (lock-free).
+@inline
+pub fn Pending.is_ready<R: ?Discard + Storable + std.Portable>(p: Pending<R>) -> bool {
+    Shared.with(p.slot) { s =>
+        let st = s.state.load(.Acquire)
+        st != REPLY_OPEN && st != REPLY_WAITING
+    }
+}
+
+priv fn pending_wait_ns<R: ?Discard + Storable + std.Portable + Message>(
+    move p: Pending<R>,
+    timeout_ns: Option<u64>,
+) -> R fails { Error } {
+    let Pending { slot } = move p
+    let (prev_state, got): (u32, Option<R>) = Shared.with(slot) { s =>
+        let st = s.state.load(.Acquire)
+        if st == REPLY_OPEN && !(timeout_ns is .Some(0)) {
+            for _ in 0..256 {
+                st = s.state.load(.Acquire)
+                if st != REPLY_OPEN { break }
+            }
+            if st == REPLY_OPEN {
+                let (actual, won) = s.state.compare_exchange(REPLY_OPEN, REPLY_WAITING, .AcqRel, .Acquire)
+                if won {
+                    let _ = s.done.wait_cancel(timeout_ns)
+                } else {
+                    st = actual
+                }
+            }
+        }
+        let st2 = s.state.load(.Acquire)
+        if st2 >= REPLY_ERR_BASE {
+            s.state.store(REPLY_CLOSED, .Release)
+            return (st2, Option<R>.None)
+        }
+        s.value.with { opt =>
+            let cur = s.state.swap(REPLY_CLOSED, .AcqRel)
+            (cur, std.mem.take(mut opt))
+        }
+    }
+    reply_slot_release(move slot)
+    match move got {
+        .Some(v) => move v
+        .None => {
+            if prev_state >= REPLY_ERR_BASE { fail reply_decode_err(prev_state) }
+            if timeout_ns is .None || std.tasks.scope_cancelled() { fail .Cancelled }
+            fail .Timeout
+        }
+    }
+}
+
+/// Waits without a deadline until answered, declined (`Error.NoReply`), or the calling task scope
+/// is cancelled (`Error.Cancelled`). Prefer [[Pending.wait_within]] or `ask` so waits stay bounded;
+/// never call inside a `Pool` or `Inbox` turn for a peer sharing the same carrier.
+pub fn Pending.wait<R: ?Discard + Storable + std.Portable + Message>(move p: Pending<R>) -> R fails { Error } {
+    pending_wait_ns(move p, .None)?
+}
+
+/// Waits up to `timeout` for a reply (negative or zero `timeout` polls immediately). A reply that
+/// lands concurrently with the timeout or cancellation is returned instead of discarded.
+pub fn Pending.wait_within<R: ?Discard + Storable + std.Portable + Message>(
+    move p: Pending<R>,
+    timeout: std.time.Duration,
+) -> R fails { Error } {
+    pending_wait_ns(move p, .Some(duration_clamp_ns(timeout)))?
+}
+
+/// Checks immediately whether a reply is ready without blocking. Returns `Err(p)` with the handle
+/// preserved if still pending.
+pub fn Pending.try_take<R: ?Discard + Storable + std.Portable + Message>(
+    move p: Pending<R>,
+) -> Result<Result<R, Error>, Pending<R>> {
+    let st = Shared.with(p.slot) { s => s.state.load(.Acquire) }
+    if st == REPLY_OPEN || st == REPLY_WAITING { return .Err(move p) }
+    let Pending { slot } = move p
+    let (prev_st, got): (u32, Option<R>) = Shared.with(slot) { s =>
+        let cur = s.state.load(.Acquire)
+        if cur >= REPLY_ERR_BASE {
+            s.state.store(REPLY_CLOSED, .Release)
+            return (cur, Option<R>.None)
+        }
+        s.value.with { opt =>
+            let was = s.state.swap(REPLY_CLOSED, .AcqRel)
+            (was, std.mem.take(mut opt))
+        }
+    }
+    reply_slot_release(move slot)
+    match move got {
+        .Some(v) => .Ok(.Ok(move v))
+        .None => {
+            let err: Error = if prev_st >= REPLY_ERR_BASE { reply_decode_err(prev_st) } else { .NoReply }
+            .Ok(.Err(err))
+        }
+    }
+}
+
+/// Cancels interest in a reply (so [[Reply.is_closed]] becomes `true`), declining any reply that
+/// arrived concurrently strictly outside the slot lock.
+pub fn Pending.cancel<R: ?Discard + Storable + std.Portable + Message>(move p: Pending<R>) {
+    let Pending { slot } = move p
+    let late: Option<R> = Shared.with(slot) { s =>
+        s.value.with { opt =>
+            s.state.store(REPLY_CLOSED, .Release)
+            std.mem.take(mut opt)
+        }
+    }
+    reply_slot_release(move slot)
+    match move late {
+        .Some(v) => Message.decline(move v)
+        .None => {}
+    }
+}

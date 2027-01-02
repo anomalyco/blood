@@ -1,0 +1,1612 @@
+/// Standalone dedicated actor ([[open]], [[Inbox]], [[pipe]]) and Actix-style multi-worker
+/// shared-mailbox [[SyncArbiter]] with its narrow, honest [[SyncContext]] and [[SyncActor]].
+namespace actor
+
+priv const INBOX_PUMP_BATCH: u64 = 256
+priv const INBOX_CTRL_INTERVAL: u32 = 64
+
+/// User-message transport for [[Inbox]] and [[SyncArbiter]]:
+/// - `Chan`: `std.sync.Channel<M>` (lock-free Vyukov ring for power-of-two `1..=4096`) for
+///   `Reject` and `DropNewest`, with an optional keep-alive `Sink` under `Disconnect.KeepAlive`.
+/// - `Box`: authoritative per-actor `UserBox<M>` for `DropOldest` so eviction happens strictly at
+///   admission time even while the handler is blocked.
+priv enum SharedUser<M> {
+    Chan { rx: std.sync.Channel<M>, keep_tx: Option<std.sync.Sink<M>> },
+    Box(Shared<Mutex<UserBox<M>>>),
+}
+
+priv fn shared_user_open<M: ?Discard + Storable + std.Portable>(
+    config: MailboxConfig,
+    disconnect: Disconnect,
+    cell: Cell,
+) -> (Address<M>, SharedUser<M>) {
+    if config.overflow is .DropOldest || config.capacity is .None {
+        let ubox = user_box_new<M>(config)
+        let addr = address_new_box(ubox.share(), cell.share())
+        (move addr, .Box(move ubox))
+    } else {
+        let cap = config.capacity ?? 0
+        let rx = std.sync.Channel.new<M>(cap)
+        let keep_tx: Option<std.sync.Sink<M>> = if disconnect is .Stop {
+            .None
+        } else {
+            .Some(rx.sink())
+        }
+        let addr = address_new_chan(rx.sink(), cell.share())
+        (move addr, .Chan { rx: move rx, keep_tx: move keep_tx })
+    }
+}
+
+@inline
+priv fn shared_user_close<M: ?Discard + Storable + std.Portable>(u: SharedUser<M>) {
+    match u {
+        .Chan { rx, .. } => rx.close()
+        .Box(ubox) => user_box_close(ubox)
+    }
+}
+
+@inline
+priv fn shared_user_is_empty<M: ?Discard + Storable + std.Portable>(u: SharedUser<M>) -> bool {
+    match u {
+        .Chan { rx, .. } => rx.len() == 0
+        .Box(ubox) => user_box_is_empty(ubox)
+    }
+}
+
+priv fn shared_user_close_drain<M: ?Discard + Storable + std.Portable + Message>(u: SharedUser<M>) -> u64 {
+    match u {
+        .Chan { rx, .. } => {
+            rx.close()
+            let rem = Vec.new<M>()
+            let _ = rx.drain(mut rem)
+            decline_vec(move rem)
+        }
+        .Box(ubox) => {
+            let rem = user_box_close_take(ubox)
+            let n = rem.len
+            queue_decline(move rem)
+            n
+        }
+    }
+}
+
+priv fn shared_user_release<M: ?Discard + Storable + std.Portable + Message>(move u: SharedUser<M>) -> u64 {
+    match move u {
+        .Chan { rx, keep_tx } => {
+            rx.close()
+            match move keep_tx {
+                .Some(tx) => std.sync.Sink.release(move tx)
+                .None => {}
+            }
+            let rem = std.sync.Channel.into_vec(move rx)
+            decline_vec(move rem)
+        }
+        .Box(ubox) => {
+            let rem = user_box_close_take(ubox)
+            let n = rem.len
+            queue_decline(move rem)
+            user_box_release(move ubox)
+            n
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbox (dedicated single-actor runtime)
+// ---------------------------------------------------------------------------
+
+priv struct InboxState<M> {
+    priv user: SharedUser<M>,
+    priv ctrl: std.sync.Channel<ControlEvent>,
+    priv cell: Cell,
+    priv frame: ActorFrame<M>,
+    priv timers: TimerTable<M>,
+    priv local_seq: u64,
+    priv drop_oldest: bool,
+    priv user_closed: bool,
+    priv since_ctrl: u32,
+    priv cached_now_ns: u64,
+    priv pending_rel: u64,
+    priv in_flight_on: bool,
+    priv running_set: bool,
+}
+
+/// Receiving half of a dedicated single-actor mailbox created by [[open]].
+///
+/// `Inbox` is `Portable + Shareable` and must-consume: borrow it directly inside
+/// `fork { inbox.run(state) }` (the first runner claims the inner mailbox and runs unlocked) and
+/// release it with `defer inbox.close()`.
+///
+/// Note: on inline-`fork` schedulers (native `Tasks.Deterministic` and `wasm32`), `fork` runs
+/// `inbox.run` before returning; use pure [[Arbiter]] there instead.
+pub struct Inbox<M> {
+    priv id: Id,
+    priv cell: Cell,
+    priv slot: Mutex<Option<InboxState<M>>>,
+}
+
+/// Opens a dedicated actor mailbox, returning its shareable [[Address]] and its [[Inbox]].
+///
+/// Defaults `disconnect` to `.Stop` (independent of `config`) so releasing the last strong
+/// [[Address]] drains queued messages and stops the actor with `ExitReason.Normal` even when a
+/// custom [[MailboxConfig]] is passed.
+pub fn open<M: ?Discard + Storable + std.Portable>(
+    config: MailboxConfig = MailboxConfig {},
+    disconnect: Disconnect = .Stop,
+) -> (Address<M>, Inbox<M>) fails { Error } {
+    validate_mailbox_config(config)?
+    let id = next_global_id()
+    let ctrl = std.sync.Channel.unbounded<ControlEvent>()
+    let cell = cell_new(id, config, disconnect, WAKE_COALESCED, ctrl.sink())
+    let (addr, user) = shared_user_open<M>(config, disconnect, cell)
+    let inner = InboxState<M> {
+        user: move user,
+        ctrl: move ctrl,
+        cell: cell.share(),
+        frame: frame_new<M>(id, config, .Global),
+        timers: timer_table_new<M>(),
+        local_seq: 0,
+        drop_oldest: config.overflow is .DropOldest,
+        user_closed: false,
+        since_ctrl: INBOX_CTRL_INTERVAL,
+        cached_now_ns: 0,
+        pending_rel: 0,
+        in_flight_on: false,
+        running_set: false,
+    }
+    let inbox = Inbox<M> {
+        id,
+        cell: move cell,
+        slot: Mutex.new(.Some(move inner)),
+    }
+    (move addr, move inbox)
+}
+
+/// This inbox's actor [[Id]].
+@inline
+pub fn Inbox.id<M: ?Discard + Storable>(ib: Inbox<M>) -> Id { ib.id }
+
+/// Returns a shared, type-erased [[Cell]] for this inbox's actor.
+@inline
+pub fn Inbox.cell<M: ?Discard + Storable>(ib: Inbox<M>) -> Cell { ib.cell.share() }
+
+@inline
+priv fn inbox_claim<M: ?Discard + Storable + std.Portable>(ib: Inbox<M>) -> Option<InboxState<M>> {
+    ib.slot.with { s => std.mem.take(mut s) }
+}
+
+priv fn inbox_apply_ctrl<M: ?Discard + Storable + std.Portable>(mut ib: InboxState<M>, move ev: ControlEvent) {
+    match move ev {
+        .Wake | .Tick => {}
+        .Signal(boxed) => {
+            let SignalEvent { signal, .. } = boxed.get()
+            if (signal is .Shutdown || signal is .Disconnect || signal is .Kill) && !ib.user_closed {
+                ib.user_closed = true
+                shared_user_close(ib.user)
+            }
+            mailbox_push_signal(mut ib.frame.mailbox, move signal)
+        }
+        .Shutdown => {
+            if !ib.user_closed {
+                ib.user_closed = true
+                shared_user_close(ib.user)
+            }
+            mailbox_push_signal(mut ib.frame.mailbox, .Shutdown)
+        }
+        .Abort => {
+            if !ib.user_closed {
+                ib.user_closed = true
+                shared_user_close(ib.user)
+            }
+            mailbox_push_signal(mut ib.frame.mailbox, .Kill)
+        }
+    }
+}
+
+priv fn inbox_pump_ctrl_and_timers<M: ?Discard + Storable + std.Portable + Message>(
+    mut ib: InboxState<M>,
+    now_ns: u64,
+) {
+    ib.since_ctrl = 0
+    for _ in 0..256 {
+        match ib.ctrl.try_recv() {
+            .Ok(ev) => inbox_apply_ctrl(mut ib, move ev)
+            .Err(_) => break
+        }
+    }
+    if timer_table_next(ib.timers) is .None { return }
+    loop {
+        match move timer_table_pop_due(mut ib.timers, now_ns) {
+            .None => break
+            .Some(fired) => {
+                let FiredTimer { id, kind, .. } = move fired
+                match move kind {
+                    .OnceMessage { msg } => {
+                        if !frame_timer_remove(mut ib.frame, id.raw()) {
+                            Message.decline(move msg)
+                        } else {
+                            inbox_admit_self(mut ib, move msg)
+                        }
+                    }
+                    .OnceTick { tag } => {
+                        mailbox_push_signal(mut ib.frame.mailbox, .TimerTick { id, tag, repeating: false })
+                    }
+                    .IntervalTick { tag, .. } => {
+                        mailbox_push_signal(mut ib.frame.mailbox, .TimerTick { id, tag, repeating: true })
+                    }
+                    .ReceiveTimeout { gen } => {
+                        mailbox_push_signal(mut ib.frame.mailbox, .RecvTimeout { id, gen })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Admits a self-directed `tell_local(self)` or fired `OnceMessage` timer payload through the
+/// inbox's authoritative `MailboxConfig` capacity and `Overflow` policy (declining on rejection).
+priv fn inbox_admit_self<M: ?Discard + Storable + std.Portable + Message>(
+    mut ib: InboxState<M>,
+    move msg: M,
+) {
+    if ib.frame.mailbox.closed || frame_is_draining(ib.frame) || ib.cell.is_closed() {
+        Message.decline(move msg)
+        return
+    }
+    if ib.pending_rel > 0 && ib.frame.mailbox.capacity is .Some {
+        cell_release_slots(ib.cell, ib.pending_rel)
+        ib.pending_rel = 0
+    }
+    if ib.drop_oldest {
+        match ib.user {
+            .Box(ubox) => match move cell_box_admit_drop_oldest(ib.cell, ubox, move msg) {
+                .Queued | .DroppedOldest | .DroppedNewest => {}
+                .Err(err) => Message.decline(SendError.into_inner(move err))
+            }
+            .Chan => Message.decline(move msg)
+        }
+        return
+    }
+    match cell_try_reserve(ib.cell) {
+        .Reserved => match ib.user {
+            .Chan { rx, .. } => match move rx.try_send(move msg) {
+                .Ok(_) => {}
+                .Err(err) => {
+                    cell_release_slots(ib.cell, 1)
+                    match move err {
+                        .Full { item } => Message.decline(move item)
+                        .Closed { item } => Message.decline(move item)
+                    }
+                }
+            }
+            .Box(ubox) => {
+                let (rej, _) = user_box_push_reserved(ubox, move msg)
+                match move rej {
+                    .None => {}
+                    .Some(item) => {
+                        cell_release_slots(ib.cell, 1)
+                        Message.decline(move item)
+                    }
+                }
+            }
+        }
+        .Full | .DropNewest | .Closed | .Timeout | .Cancelled => Message.decline(move msg)
+    }
+}
+
+/// Pulls up to `INBOX_PUMP_BATCH` user messages from `Chan` into `frame.mailbox.user`.
+/// (`DropOldest` leaves messages inside `UserBox` until immediately before dispatch so eviction
+/// remains strictly bounded to `capacity` while a handler is running.)
+priv fn inbox_pump_chan<M: ?Discard + Storable + std.Portable + Message>(mut ib: InboxState<M>) {
+    match ib.user {
+        .Box(ubox) => {
+            if !ib.drop_oldest {
+                let lim: u64 = if ib.frame.mailbox.user.len == 0 { 0 } else { INBOX_PUMP_BATCH }
+                let _ = user_box_pop_batch(ubox, lim, mut ib.frame.mailbox.user)
+            }
+        }
+        .Chan { rx, .. } => {
+            let hint = ib.frame.mailbox.capacity ?? 0
+            for _ in 0..INBOX_PUMP_BATCH {
+                match move rx.try_recv() {
+                    .Ok(msg) => {
+                        // Already accepted before `rx.close()`; keep for graceful drain even when
+                        // `frame.mailbox.closed` was set by `Shutdown`/`Disconnect`.
+                        queue_push_back_hint(mut ib.frame.mailbox.user, move msg, hint)
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn inbox_pop_one_box<M: ?Discard + Storable + std.Portable>(ib: InboxState<M>) -> Option<M> {
+    match ib.user {
+        .Box(ubox) => {
+            let (item, _) = user_box_pop_one(ubox)
+            move item
+        }
+        .Chan => .None
+    }
+}
+
+priv struct InboxDispatch<M> {
+    priv event: Event<M>,
+    priv is_stopping: bool,
+    priv now_ns: u64,
+}
+
+priv enum InboxStep<M> {
+    Dispatch(InboxDispatch<M>),
+    Done(ExitReason),
+}
+
+priv fn inbox_next_blocking<M: ?Discard + Storable + std.Portable + Message>(
+    mut ib: InboxState<M>,
+    ctx: Context<M>,
+) -> InboxStep<M> needs { std.sys.Clock } {
+    loop {
+        if cell_is_killing(ib.cell) {
+            return .Done(.Killed)
+        }
+        if std.tasks.scope_cancelled() {
+            return .Done(.Shutdown)
+        }
+        let need_pump = ib.since_ctrl >= INBOX_CTRL_INTERVAL || !frame_has_work(ib.frame)
+        if need_pump {
+            cell_mark_running(ib.cell)
+            ib.cached_now_ns = std.sys.Clock.now()
+            inbox_pump_ctrl_and_timers(mut ib, ib.cached_now_ns)
+            // Always pump external ingress on `need_pump` (even when `mailbox.user` is non-empty)
+            // so a self-notifying actor cannot starve external `Address.tell` / `ask` senders.
+            if !ib.drop_oldest {
+                inbox_pump_chan(mut ib)
+            }
+        } else {
+            let next_due = timer_table_next(ib.timers)
+            if frame_has_recv_timeout(ib.frame) || next_due is .Some {
+                ib.cached_now_ns = std.sys.Clock.now()
+                if next_due is .Some(due) && due <= ib.cached_now_ns {
+                    inbox_pump_ctrl_and_timers(mut ib, ib.cached_now_ns)
+                    if !ib.drop_oldest { inbox_pump_chan(mut ib) }
+                }
+            }
+            if !ib.drop_oldest && ib.frame.mailbox.user.len == 0 && ib.frame.sig_streak >= MAX_SIGNAL_STREAK {
+                inbox_pump_chan(mut ib)
+            }
+        }
+        let now_ns = ib.cached_now_ns
+        let has_ext = if ib.drop_oldest {
+            !shared_user_is_empty(ib.user)
+        } else {
+            false
+        }
+        let raw_step = frame_next_step(mut ib.frame, ctx.self_cell, now_ns, has_ext)
+        let fstep: FrameStep<M> = match move raw_step {
+            .NeedExternalUser => match move inbox_pop_one_box(ib) {
+                .Some(msg) => .Dispatch(frame_dispatch_external_user(mut ib.frame, move msg, now_ns))
+                .None => continue
+            }
+            other => move other
+        }
+        match move fstep {
+            .NeedExternalUser => continue
+            .Done(reason) => {
+                // Before finishing a graceful drain, ensure `user` is closed and completely empty.
+                if (reason is .Shutdown || reason is .Normal) && frame_is_draining(ib.frame) {
+                    if !ib.user_closed {
+                        ib.user_closed = true
+                        shared_user_close(ib.user)
+                    }
+                    if ib.drop_oldest {
+                        match move inbox_pop_one_box(ib) {
+                            .Some(msg) => {
+                                queue_push_back_hint(mut ib.frame.mailbox.user, move msg, 1)
+                                ib.frame.status = .Running
+                                continue
+                            }
+                            .None => {}
+                        }
+                    } else {
+                        inbox_pump_chan(mut ib)
+                        if ib.frame.mailbox.user.len > 0 {
+                            ib.frame.status = .Running
+                            continue
+                        }
+                    }
+                }
+                return .Done(reason)
+            }
+            .Dispatch(fd) => {
+                let FrameDispatch { event, from_user_lane, is_stopping, .. } = move fd
+                ib.since_ctrl = ib.since_ctrl.saturating_add(1)
+                if from_user_lane {
+                    ib.pending_rel += 1
+                    if cell_should_flush_release(ib.frame.mailbox.capacity, ib.pending_rel, ib.frame.mailbox.user.len == 0) {
+                        cell_release_slots(ib.cell, ib.pending_rel)
+                        ib.pending_rel = 0
+                    }
+                }
+                if !ib.in_flight_on {
+                    cell_in_flight_set(ib.cell, 1)
+                    ib.in_flight_on = true
+                }
+                if is_stopping {
+                    ib.running_set = false
+                    cell_set_state(ib.cell, CELL_STOPPING)
+                } else if !ib.running_set && ib.frame.status is .Running {
+                    ib.running_set = true
+                    cell_set_state(ib.cell, CELL_RUNNING)
+                }
+                return .Dispatch(InboxDispatch<M> { event: move event, is_stopping, now_ns })
+            }
+            .Idle => {}
+        }
+        // Check if `Chan` still has items not yet pumped (when `need_pump` was false).
+        if !ib.drop_oldest {
+            inbox_pump_chan(mut ib)
+            if ib.frame.mailbox.user.len > 0 { continue }
+        }
+        // Flush any lazy `ReceiveTimeout` re-arm requested during `frame_next_step` before parking.
+        if ib.frame.recv_timeout_dirty {
+            let tops = Vec.new<TimerOp<M>>()
+            frame_sync_receive_timeout(mut ib.frame, mut ib.local_seq, mut tops)
+            let dec = Vec.new<M>()
+            let _ = apply_timer_ops(mut ib.timers, ib.frame.id, move tops, mut dec)
+            let _ = decline_vec(move dec)
+        }
+        if !need_pump {
+            ib.since_ctrl = INBOX_CTRL_INTERVAL
+            continue
+        }
+        if ib.pending_rel > 0 {
+            cell_release_slots(ib.cell, ib.pending_rel)
+            ib.pending_rel = 0
+        }
+        if ib.in_flight_on {
+            cell_in_flight_set(ib.cell, 0)
+            ib.in_flight_on = false
+        }
+        // Brief spin before kernel park for low-latency cross-core ping-pong / ask.
+        let saw_work = for _ in 0..128 {
+            if ib.cell.queued() > 0 { break true }
+        } else { false }
+        if saw_work { continue }
+        // Dekker park: transition RUNNING -> IDLE; if a producer marked RUNNING_DIRTY, re-loop.
+        if !cell_try_idle(ib.cell) { continue }
+        if !shared_user_is_empty(ib.user) || ib.ctrl.len() > 0 { continue }
+        ib.since_ctrl = INBOX_CTRL_INTERVAL
+        match timer_table_next(ib.timers) {
+            .Some(due_ns) => {
+                let cur = std.sys.Clock.now()
+                if due_ns <= cur { continue }
+                match ib.ctrl.recv_timeout(due_ns - cur) {
+                    .Ok(ev) => inbox_apply_ctrl(mut ib, move ev)
+                    .Err(e) => match e {
+                        .Timeout => {}
+                        .Closed => return .Done(.Shutdown)
+                    }
+                }
+            }
+            .None => {
+                let ev_opt: Option<ControlEvent> = try { .Some(ib.ctrl.recv()?) } catch { std.sync.ChannelClosed => .None }
+                match ev_opt {
+                    .Some(ev) => inbox_apply_ctrl(mut ib, move ev)
+                    .None => return .Done(.Shutdown)
+                }
+            }
+        }
+    }
+}
+
+priv fn inbox_commit<M: ?Discard + Storable + std.Portable + Message>(
+    mut ib: InboxState<M>,
+    mut ctx: Context<M>,
+    was_stopping: bool,
+    outcome: Outcome,
+) -> Option<ExitReason> needs { std.sys.Clock } {
+    let has_timer_work = ctx.timer_ops.len() > 0 || !(ctx.timeout_change is .Unchanged)
+    let now_ns = if has_timer_work {
+        let fresh = std.sys.Clock.now()
+        ib.cached_now_ns = fresh
+        fresh
+    } else {
+        ib.cached_now_ns
+    }
+    let outbox = outbox_new<M>()
+    let timer_ops = Vec.new<TimerOp<M>>()
+    let link_ops: Vec<LinkOp> = []
+    let delta = frame_apply_step(
+        mut ib.frame,
+        mut ctx,
+        was_stopping,
+        outcome,
+        now_ns,
+        mut outbox,
+        mut timer_ops,
+        mut link_ops,
+    )
+    if delta.flushed_rel > 0 {
+        ib.pending_rel = ib.pending_rel.saturating_sub(delta.flushed_rel)
+    }
+    if delta.added_user > 0 { cell_add_queued(ib.cell, delta.added_user) }
+    let self_id = ib.frame.id
+    let Outbox { first: out_first, rest: out_rest } = move outbox
+    match move out_first {
+        .Some(s) => {
+            let LocalSend { target, msg } = move s
+            if target == self_id {
+                inbox_admit_self(mut ib, move msg)
+            } else {
+                Message.decline(move msg)
+            }
+        }
+        .None => {}
+    }
+    for s in move out_rest {
+        let LocalSend { target, msg } = move s
+        if target == self_id {
+            inbox_admit_self(mut ib, move msg)
+        } else {
+            Message.decline(move msg)
+        }
+    }
+    // Honor `*_local` honestly on standalone Inbox (OTP `noproc` for non-self IDs).
+    for op in link_ops {
+        match op {
+            .Link { peer } => {
+                if peer != self_id {
+                    mailbox_push_signal(
+                        mut ib.frame.mailbox,
+                        .PeerExit { from: peer, token: 0, reason: .Failed { message: "noproc" } },
+                    )
+                }
+            }
+            .Unlink => {}
+            .Monitor { id, target } => {
+                if target == self_id {
+                    cell_monitor_with_id(ib.cell, ib.cell, id)
+                } else {
+                    cell_monitor_dead(ib.cell, target, id, .Failed { message: "noproc" })
+                }
+            }
+            .Demonitor { id, target } => {
+                if target == self_id {
+                    let _ = Cell.demonitor(ib.cell, ib.cell, id)
+                } else {
+                    let _ = cell_consume_down(ib.cell, id)
+                }
+            }
+            .Stop { target } => {
+                if target == self_id { mailbox_push_signal(mut ib.frame.mailbox, .Stop) }
+            }
+            .Kill { target } => {
+                if target == self_id {
+                    ib.cell.kill()
+                    mailbox_push_signal(mut ib.frame.mailbox, .Kill)
+                }
+            }
+        }
+    }
+    if delta.stopped is .None {
+        if was_stopping { cell_set_state(ib.cell, CELL_RUNNING) }
+        if ib.frame.recv_timeout_dirty || timer_ops.len() > 0 {
+            frame_sync_receive_timeout(mut ib.frame, mut ib.local_seq, mut timer_ops)
+            let dec = Vec.new<M>()
+            let _ = apply_timer_ops(mut ib.timers, self_id, move timer_ops, mut dec)
+            let _ = decline_vec(move dec)
+        } else {
+            timer_ops_decline(move timer_ops)
+        }
+    } else {
+        let cancel_ids: Vec<u64> = []
+        timer_ops_decline_collect_cancels(move timer_ops, mut cancel_ids)
+        if cancel_ids.len() > 0 {
+            let dec = Vec.new<M>()
+            timer_table_cancel_owner_raw(mut ib.timers, self_id, cancel_ids.view_of(), mut dec)
+            let _ = decline_vec(move dec)
+        }
+    }
+    delta.stopped
+}
+
+priv fn inbox_teardown<M: ?Discard + Storable + std.Portable + Message>(move ib: InboxState<M>, reason: ExitReason) {
+    let InboxState { user, ctrl, cell, frame, timers, pending_rel, .. } = move ib
+    if !cell.is_closed() { cell_mark_closing_quiet(cell) }
+    cell_in_flight_set(cell, 0)
+    let drained_user = shared_user_release(move user)
+    let frame_user_n = frame.mailbox.user.len
+    let (_, _) = frame_close(move frame)
+    let total_rel = pending_rel.saturating_add(drained_user).saturating_add(frame_user_n)
+    if total_rel > 0 { cell_release_slots(cell, total_rel) }
+    timer_table_close(move timers)
+    cell_finish(cell, reason)
+    Cell.release(move cell)
+    std.sync.Channel.release(move ctrl)
+}
+
+/// Consumes `ib`. If no runner claimed it yet, declines queued messages and finishes its [[Cell]]
+/// with `ExitReason.Shutdown`; if a runner already ran it, simply releases the handle.
+pub fn Inbox.close<M: ?Discard + Storable + std.Portable + Message>(move ib: Inbox<M>) {
+    let Inbox { cell, slot, .. } = move ib
+    match move Mutex.into_inner(move slot) {
+        .Some(inner) => inbox_teardown(move inner, .Shutdown)
+        .None => {}
+    }
+    Cell.release(move cell)
+}
+
+@inline
+priv fn inbox_drop_hook<M: ?Discard + Storable + std.Portable>(
+    ib: InboxState<M>,
+) -> Option<Shared<Mutex<UserBox<M>>>> {
+    if !ib.drop_oldest { return .None }
+    match ib.user {
+        .Box(ubox) => .Some(ubox.share())
+        .Chan => .None
+    }
+}
+
+/// Runs a dedicated actor with an inline effectful callback (capturing arbitrary ambient `needs`
+/// and mutable locals). Borrows `inbox` so it can be called directly inside `fork { ... }`; if
+/// `inbox` was already claimed, stops `state` with `ExitReason.Shutdown` and returns immediately.
+@inline
+pub fn Inbox.run_with<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    inbox: Inbox<M>,
+    move state: S,
+    on_event: (mut S, move Event<M>, mut Context<M>) -> Outcome,
+    on_stop: (move S, ExitReason) -> (),
+) -> ExitReason needs { std.sys.Clock } {
+    let (reason, to_close): (ExitReason, Option<InboxState<M>>) = match move inbox_claim(inbox) {
+        .None => (.Shutdown, .None)
+        .Some(ib) => {
+            let dh = inbox_drop_hook(ib)
+            let ctx = frame_open_context_with_drop(mut ib.frame, 0, ib.local_seq, .Some(ib.cell.share()), move dh)
+            let r: ExitReason = loop {
+                let istep = inbox_next_blocking(mut ib, ctx)
+                match move istep {
+                    .Done(done_r) => break done_r
+                    .Dispatch(idisp) => {
+                        let InboxDispatch { event, is_stopping, now_ns } = move idisp
+                        frame_prep_context(ib.frame, mut ctx, now_ns, ib.pending_rel)
+                        let outcome = on_event(mut state, move event, mut ctx)
+                        if inbox_commit(mut ib, mut ctx, is_stopping, outcome) is .Some(stop_r) {
+                            break stop_r
+                        }
+                    }
+                }
+            }
+            ib.local_seq = frame_close_context(mut ib.frame, move ctx)
+            (r, .Some(move ib))
+        }
+    }
+    on_stop(move state, reason.clone())
+    match move to_close {
+        .Some(ib) => inbox_teardown(move ib, reason.clone())
+        .None => {}
+    }
+    reason
+}
+
+/// Runs a pure [[Actor]] on `inbox` until it stops, returning its [[ExitReason]].
+pub fn Inbox.run<A: ?Discard + Storable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    inbox: Inbox<M>,
+    move state: A,
+) -> ExitReason needs { std.sys.Clock } {
+    Inbox.run_with(
+        inbox,
+        move state,
+        { mut s, move ev, mut ctx => dispatch_actor_event(mut s, move ev, mut ctx) },
+        { move s, r => Actor.stopped(move s, r) },
+    )
+}
+
+/// Waits out a restart backoff delay on `ib.ctrl`, returning `.Some(reason)` if `Stop`,
+/// `Shutdown`, `Disconnect`, `Kill`, or scope cancellation interrupts the wait.
+priv fn inbox_wait_backoff<M: ?Discard + Storable + std.Portable + Message>(
+    mut ib: InboxState<M>,
+    delay_ns: u64,
+) -> Option<ExitReason> needs { std.sys.Clock } {
+    if ib.pending_rel > 0 { cell_release_slots(ib.cell, ib.pending_rel); ib.pending_rel = 0 }
+    if ib.in_flight_on { cell_in_flight_set(ib.cell, 0); ib.in_flight_on = false }
+    if delay_ns == 0 { return .None }
+    let deadline = std.sys.Clock.now().saturating_add(delay_ns)
+    loop {
+        if cell_is_killing(ib.cell) { return .Some(.Killed) }
+        if std.tasks.scope_cancelled() { return .Some(.Shutdown) }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        match ib.ctrl.recv_timeout(deadline - now) {
+            .Ok(ev) => match ev {
+                .Wake | .Tick => {}
+                .Abort => return .Some(.Killed)
+                .Shutdown => return .Some(.Shutdown)
+                .Signal(boxed) => {
+                    let SignalEvent { signal, .. } = boxed.get()
+                    match signal {
+                    .Kill => return .Some(.Killed)
+                    .Shutdown => return .Some(.Shutdown)
+                    .Stop | .Disconnect => return .Some(.Normal)
+                    .TimerTick | .RecvTimeout | .RetireTimer | .PeerExit | .DropMonitor | .Down => {
+                        mailbox_push_signal(mut ib.frame.mailbox, move signal)
+                    }
+                    }
+                }
+            }
+            .Err(e) => match e {
+                .Timeout => return .None
+                .Closed => return .Some(.Shutdown)
+            }
+        }
+    }
+}
+
+priv fn inbox_prepare_restart<M: ?Discard + Storable + std.Portable + Message>(
+    mut ib: InboxState<M>,
+    reason: ExitReason,
+    fresh: bool,
+) {
+    let dec = Vec.new<M>()
+    let owned = frame_timers_take_vec(mut ib.frame)
+    timer_table_cancel_owner_raw(mut ib.timers, ib.frame.id, owned.view_of(), mut dec)
+    let _ = decline_vec(move dec)
+    frame_reset_recv_timeout(mut ib.frame)
+    ib.frame.mailbox.closed = false
+    ib.frame.in_stopping = false
+    ib.frame.pending_kind = PEND_NONE
+    ib.frame.pending_exit = .None
+    ib.frame.drain_mode = DRAIN_NONE
+    ib.frame.sig_streak = 0
+    ib.frame.restart_count = ib.frame.restart_count.saturating_add(1)
+    if fresh {
+        // OTP fresh-state restart: clean incarnation gets `Event.Started`, fresh `trap_exit`,
+        // and no leftover stash or replay messages from the crashed incarnation.
+        let _ = ib.frame.stash.clear()
+        let _ = queue_clear_decline(mut ib.frame.mailbox.replay)
+        ib.frame.trap_exit = false
+        ib.frame.started = false
+        ib.frame.pending_kind = PEND_NONE
+        ib.frame.status = .Starting
+    } else {
+        // Actix in-place restart: preserves `state` and delivers `Event.Restarting`.
+        frame_set_pending(mut ib.frame, PEND_RESTART, reason)
+        ib.frame.status = .Running
+    }
+    if ib.pending_rel > 0 { cell_release_slots(ib.cell, ib.pending_rel); ib.pending_rel = 0 }
+    ib.since_ctrl = INBOX_CTRL_INTERVAL
+    ib.running_set = true
+    cell_set_state(ib.cell, CELL_RUNNING)
+}
+
+priv fn inbox_should_stop_supervising<M: ?Discard + Storable + std.Portable>(
+    ib: InboxState<M>,
+    mode: Supervisor.Restart,
+    reason: ExitReason,
+) -> bool {
+    if reason is .Shutdown || ib.cell.is_closed() || std.tasks.scope_cancelled() {
+        return true
+    }
+    !mode.should_restart(reason)
+}
+
+/// Runs an actor with Actix-style in-place supervision: keeps the same [[Address]], [[Cell]], and
+/// `state` across restarts, calling `Actor.restarting` before resuming.
+pub fn Inbox.run_restarting<A: ?Discard + Storable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    inbox: Inbox<M>,
+    move state: A,
+    policy: RestartPolicy,
+) -> ExitReason needs { std.sys.Clock } fails { Error } {
+    let .Some(ib) = inbox_claim(inbox) else {
+        Actor.stopped(move state, .Shutdown)
+        return .Shutdown
+    }
+    let tracker = match try RestartTracker.from_policy(policy) {
+        .Ok(t) => t
+        .Err(e) => {
+            Actor.stopped(move state, .Shutdown)
+            inbox_teardown(move ib, .Shutdown)
+            fail e
+        }
+    }
+    let mode = policy.restart
+    let final_reason: ExitReason = loop {
+        let dh = inbox_drop_hook(ib)
+        let ctx = frame_open_context_with_drop(mut ib.frame, 0, ib.local_seq, .Some(ib.cell.share()), move dh)
+        let step_reason: ExitReason = loop {
+            let istep = inbox_next_blocking(mut ib, ctx)
+                match move istep {
+                .Done(r) => break r
+                .Dispatch(idisp) => {
+                        let InboxDispatch { event, is_stopping, now_ns } = move idisp
+                    frame_prep_context(ib.frame, mut ctx, now_ns, ib.pending_rel)
+                    let outcome = dispatch_actor_event(mut state, move event, mut ctx)
+                    if inbox_commit(mut ib, mut ctx, is_stopping, outcome) is .Some(r) {
+                        break r
+                    }
+                }
+            }
+        }
+        ib.local_seq = frame_close_context(mut ib.frame, move ctx)
+        if inbox_should_stop_supervising(ib, mode, step_reason) { break step_reason }
+        let .Some(delay_ns) = tracker.record(std.sys.Clock.now()) else { break step_reason }
+        if inbox_wait_backoff(mut ib, delay_ns) is .Some(interrupted) { break interrupted }
+        if ib.cell.is_closed() { break .Shutdown }
+        inbox_prepare_restart(mut ib, step_reason, false)
+    }
+    Actor.stopped(move state, final_reason.clone())
+    inbox_teardown(move ib, final_reason.clone())
+    final_reason
+}
+
+/// Runs an actor with OTP-style fresh-state supervision while keeping the same [[Address]] and
+/// [[Cell]] alive across restarts. Each fresh state built by `build(attempt)` starts with
+/// `Event.Started`, `trap_exit == false`, and an empty stash/replay lane.
+@inline
+pub fn Inbox.run_supervised_with<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    inbox: Inbox<M>,
+    policy: RestartPolicy,
+    build: u64 -> S,
+    on_event: (mut S, move Event<M>, mut Context<M>) -> Outcome,
+    on_stop: (move S, ExitReason) -> (),
+) -> ExitReason needs { std.sys.Clock } fails { Error } {
+    let .Some(ib) = inbox_claim(inbox) else { return .Shutdown }
+    let tracker = match try RestartTracker.from_policy(policy) {
+        .Ok(t) => t
+        .Err(e) => {
+            inbox_teardown(move ib, .Shutdown)
+            fail e
+        }
+    }
+    let mode = policy.restart
+    let attempt: u64 = 0
+    let final_reason: ExitReason = loop {
+        let state = build(attempt)
+        let dh = inbox_drop_hook(ib)
+        let ctx = frame_open_context_with_drop(mut ib.frame, 0, ib.local_seq, .Some(ib.cell.share()), move dh)
+        let exit_reason: ExitReason = loop {
+            let istep = inbox_next_blocking(mut ib, ctx)
+                match move istep {
+                .Done(r) => break r
+                .Dispatch(idisp) => {
+                        let InboxDispatch { event, is_stopping, now_ns } = move idisp
+                    frame_prep_context(ib.frame, mut ctx, now_ns, ib.pending_rel)
+                    let outcome = on_event(mut state, move event, mut ctx)
+                    if inbox_commit(mut ib, mut ctx, is_stopping, outcome) is .Some(r) {
+                        break r
+                    }
+                }
+            }
+        }
+        ib.local_seq = frame_close_context(mut ib.frame, move ctx)
+        on_stop(move state, exit_reason.clone())
+        if inbox_should_stop_supervising(ib, mode, exit_reason) { break exit_reason }
+        let .Some(delay_ns) = tracker.record(std.sys.Clock.now()) else { break exit_reason }
+        if inbox_wait_backoff(mut ib, delay_ns) is .Some(interrupted) { break interrupted }
+        if ib.cell.is_closed() { break .Shutdown }
+        attempt = attempt.saturating_add(1)
+        inbox_prepare_restart(mut ib, exit_reason, true)
+    }
+    inbox_teardown(move ib, final_reason.clone())
+    final_reason
+}
+
+/// Runs a pure [[Actor]] with OTP-style fresh-state supervision keeping one [[Address]] alive.
+@inline
+pub fn Inbox.run_supervised<A: ?Discard + Storable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    inbox: Inbox<M>,
+    policy: RestartPolicy,
+    build: u64 -> A,
+) -> ExitReason needs { std.sys.Clock } fails { Error } {
+    Inbox.run_supervised_with(
+        inbox,
+        policy,
+        { attempt => build(attempt) },
+        { mut s, move ev, mut ctx => dispatch_actor_event(mut s, move ev, mut ctx) },
+        { move s, r => Actor.stopped(move s, r) },
+    )?
+}
+
+/// Evaluates `work()` and delivers its result non-blockingly to `target` (Akka/Pekko `pipeToSelf`).
+/// Call inside `fork { actor.pipe(addr) { ... } }` to offload slow or blocking work without
+/// stalling an actor's turn. Returns `true` iff the message was actually queued (returns `false`
+/// on `Full`, `Closed`, or `Overflow.DropNewest`, declining the message).
+@inline
+pub fn pipe<M: ?Discard + Storable + std.Portable + Message>(
+    target: Address<M>,
+    work: () -> M,
+) -> bool {
+    let msg = work()
+    match move addr_admit(target.cell, target.tx, move msg) {
+        .Queued | .DroppedOldest => true
+        .DroppedNewest => false
+        .Err(err) => {
+            Message.decline(SendError.into_inner(move err))
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SyncContext, SyncActor, and SyncArbiter (Actix-style shared-mailbox pool)
+// ---------------------------------------------------------------------------
+
+/// Narrow, honest execution context for [[SyncArbiter]] workers (Actix `SyncContext`).
+///
+/// Intentionally omits timers, receive timeouts, stash, and `*_local` links so unsupported
+/// operations fail at compile time instead of being silently discarded.
+pub struct SyncContext {
+    priv id: Id,
+    priv worker_index: u64,
+    priv stop_req: StopRequest,
+    priv cell: Cell,
+}
+
+/// The shared [[SyncArbiter]] actor [[Id]].
+@inline
+pub fn SyncContext.id(c: SyncContext) -> Id { c.id }
+
+/// Zero-based index assigned to this worker (`0..workers` under `run_default`).
+@inline
+pub fn SyncContext.worker_index(c: SyncContext) -> u64 { c.worker_index }
+
+/// Returns a shared [[Cell]] for the enclosing [[SyncArbiter]].
+@inline
+pub fn SyncContext.cell(c: SyncContext) -> Cell { c.cell.share() }
+
+/// Whether the enclosing [[SyncArbiter]] is closing, draining, or being killed.
+@inline
+pub fn SyncContext.is_stopping(c: SyncContext) -> bool { c.cell.is_closed() }
+
+/// Stops this worker gracefully after the current message returns. If it is the last active
+/// worker, the [[SyncArbiter]] closes its mailbox and declines remaining messages so callers
+/// never hang.
+@inline
+pub fn SyncContext.stop(mut c: SyncContext) {
+    if !(c.stop_req is .Terminate) {
+        c.stop_req = .Stop(.Normal)
+    }
+}
+
+/// Stops this worker with an explicit `reason`. An abnormal reason aborts the whole
+/// [[SyncArbiter]].
+@inline
+pub fn SyncContext.stop_with(mut c: SyncContext, move reason: ExitReason) {
+    if !(c.stop_req is .Terminate) {
+        c.stop_req = .Stop(move reason)
+    }
+}
+
+/// Immediately aborts this worker and the enclosing [[SyncArbiter]] with `ExitReason.Killed`.
+@inline
+pub fn SyncContext.terminate(mut c: SyncContext) {
+    c.stop_req = .Terminate(.Killed)
+}
+
+/// Pure worker trait for [[SyncArbiter]] (for effectful/blocking workers capturing `needs`, use
+/// [[SyncArbiter.run_worker_with]]).
+pub trait SyncActor<M: ?Discard> {
+    /// Called once on this worker before its first message.
+    fn started(mut _state: Self, mut _context: SyncContext) -> Outcome { .Continue }
+    /// Handles one message pulled from the shared mailbox.
+    fn handle(mut state: Self, move msg: M, mut context: SyncContext) -> Outcome
+    /// Consumes this worker's state on exit.
+    fn stopped(move state: Self, reason: ExitReason)
+}
+
+/// Configuration for [[SyncArbiter]].
+@derive(Copy, Eq, Show)
+pub struct SyncArbiter.Config {
+    /// Number of concurrent worker instances sharing the mailbox (`1..=64`).
+    pub workers: u64 = 4,
+    /// Shared mailbox configuration (supports all [[Overflow]] policies).
+    pub mailbox: MailboxConfig = MailboxConfig {},
+    /// Behavior once the last strong [[Address]] is released (independent of `mailbox`).
+    pub disconnect: Disconnect = .Stop,
+}
+
+priv const SYNC_OPEN: u8 = 0
+priv const SYNC_DRAINING: u8 = 1
+priv const SYNC_DISCONNECT: u8 = 2
+priv const SYNC_ABORTED: u8 = 3
+
+// Packed `SyncArbiter.worker_state`: bits 0..31 = active, bits 32..62 = started, bit 63 = finished.
+priv const SYNC_ACTIVE_MASK: u64 = 0xFFFF_FFFF
+priv const SYNC_STARTED_SHIFT: u64 = 32
+priv const SYNC_STARTED_MASK: u64 = 0x7FFF_FFFF
+priv const SYNC_STARTED_ONE: u64 = 1u64 << 32
+priv const SYNC_FINISHED_BIT: u64 = 1u64 << 63
+
+/// Maximum worker count accepted by [[SyncArbiter]] and [[Pool]].
+pub const MAX_WORKERS: u64 = 64
+
+/// Actix-style pool of `N` worker instances sharing one bounded mailbox and one [[Address]]
+/// (similar to `N` Go workers ranging over one shared channel).
+///
+/// Uses `WAKE_MULTI` parked-worker accounting so busy traffic pushes **zero** control wakeups and
+/// in-flight wakeups are strictly bounded by the configured worker count (`<= W`, including any
+/// unclaimed `orphan_wakes` credit from a worker that retired mid-wakeup).
+pub struct SyncArbiter<M> {
+    priv user: SharedUser<M>,
+    priv ctrl: std.sync.Channel<ControlEvent>,
+    priv cell: Cell,
+    priv phase: Atomic<u8>,
+    priv worker_state: Atomic<u64>,
+    /// Unclaimed `WAKE_MULTI` credits left behind when a worker exited normally while a producer
+    /// had already decremented `cell.sched` and had not yet delivered its `.Wake` to `ctrl`.
+    priv orphan_wakes: Atomic<u64>,
+    priv first_fail: Mutex<Option<ExitReason>>,
+    priv workers: u64,
+}
+
+/// Opens a [[SyncArbiter]] and returns its shared [[Address]] and runner.
+pub fn SyncArbiter.open<M: ?Discard + Storable + std.Portable>(
+    config: SyncArbiter.Config = SyncArbiter.Config {},
+) -> (Address<M>, SyncArbiter<M>) fails { Error } {
+    if config.workers == 0 || config.workers > MAX_WORKERS { fail .InvalidConfig }
+    validate_mailbox_config(config.mailbox)?
+    let id = next_global_id()
+    let ctrl = std.sync.Channel.unbounded<ControlEvent>()
+    let cell = cell_new(id, config.mailbox, config.disconnect, WAKE_MULTI, ctrl.sink())
+    let (addr, user) = shared_user_open<M>(config.mailbox, config.disconnect, cell)
+    let sa = SyncArbiter<M> {
+        user: move user,
+        ctrl: move ctrl,
+        cell: move cell,
+        phase: Atomic.new<u8>(SYNC_OPEN),
+        worker_state: Atomic.new<u64>(0),
+        orphan_wakes: Atomic.new<u64>(0),
+        first_fail: Mutex.new(Option<ExitReason>.None),
+        workers: config.workers,
+    }
+    (move addr, move sa)
+}
+
+/// Configured worker count.
+@inline
+pub fn SyncArbiter.workers<M: ?Discard + Storable>(sa: SyncArbiter<M>) -> u64 { sa.workers }
+
+/// Returns a shared [[Cell]] for this [[SyncArbiter]].
+@inline
+pub fn SyncArbiter.cell<M: ?Discard + Storable>(sa: SyncArbiter<M>) -> Cell { sa.cell.share() }
+
+/// Requests graceful shutdown of all workers (closes admission and drains queued messages).
+pub fn SyncArbiter.shutdown<M: ?Discard + Storable + std.Portable>(sa: SyncArbiter<M>) {
+    let _ = sa.phase.compare_exchange(SYNC_OPEN, SYNC_DRAINING, .AcqRel, .Acquire)
+    sa.cell.shutdown()
+    shared_user_close(sa.user)
+    sa.ctrl.close()
+}
+
+priv fn sync_record_fail<M: ?Discard + Storable + std.Portable>(sa: SyncArbiter<M>, reason: ExitReason) {
+    sa.first_fail.with { opt =>
+        if opt is .None { opt = .Some(reason.clone()) }
+    }
+}
+
+priv fn sync_finish_reason<M: ?Discard + Storable + std.Portable>(sa: SyncArbiter<M>, fallback: ExitReason) -> ExitReason {
+    let recorded = sa.first_fail.with { opt => opt.clone() }
+    recorded ?? fallback
+}
+
+@inline
+priv fn sync_abort<M: ?Discard + Storable + std.Portable>(sa: SyncArbiter<M>) {
+    sa.phase.store(SYNC_ABORTED, .Release)
+    cell_mark_closing_quiet(sa.cell)
+    shared_user_close(sa.user)
+    sa.ctrl.close()
+}
+
+@inline
+priv fn sync_begin_drain<M: ?Discard + Storable + std.Portable>(sa: SyncArbiter<M>, target_phase: u8) {
+    if target_phase == SYNC_DRAINING {
+        loop {
+            let cur = sa.phase.load(.Acquire)
+            if cur == SYNC_ABORTED || cur == SYNC_DRAINING { break }
+            let (_, won) = sa.phase.compare_exchange(cur, SYNC_DRAINING, .AcqRel, .Acquire)
+            if won { break }
+        }
+    } else {
+        let _ = sa.phase.compare_exchange(SYNC_OPEN, target_phase, .AcqRel, .Acquire)
+    }
+    cell_mark_closing_quiet(sa.cell)
+    shared_user_close(sa.user)
+    sa.ctrl.close()
+}
+
+@inline
+priv fn sync_exit_reason(phase: u8) -> ExitReason {
+    if phase == SYNC_ABORTED { .Killed }
+    else if phase == SYNC_DRAINING { .Shutdown }
+    else { .Normal }
+}
+
+@derive(Copy)
+priv enum SyncPop<M> {
+    Item(M),
+    Empty,
+    Closed,
+}
+
+@inline
+priv fn sync_try_pop<M: ?Discard + Storable + std.Portable>(sa: SyncArbiter<M>) -> SyncPop<M> {
+    match sa.user {
+        .Chan { rx, .. } => match move rx.try_recv() {
+            .Ok(msg) => .Item(move msg)
+            .Err(e) => match e {
+                .Empty => .Empty
+                .Closed => .Closed
+            }
+        }
+        .Box(ubox) => {
+            let (item, closed) = user_box_pop_one(ubox)
+            match move item {
+                .Some(msg) => .Item(move msg)
+                .None => if closed { .Closed } else { .Empty }
+            }
+        }
+    }
+}
+
+priv fn sync_handle_ctrl<M: ?Discard + Storable + std.Portable>(
+    sa: SyncArbiter<M>,
+    move ev: ControlEvent,
+) -> (bool, Option<ExitReason>) {
+    // Returns `(was_wake, immediate_exit)`.
+    match move ev {
+        .Wake => (true, .None)
+        .Tick => (false, .None)
+        .Abort => { sync_record_fail(sa, .Killed); sync_abort(sa); (false, .Some(.Killed)) }
+        .Shutdown => { sync_begin_drain(sa, SYNC_DRAINING); (false, .None) }
+        .Signal(boxed) => match boxed.get().signal {
+            .Kill => { sync_record_fail(sa, .Killed); sync_abort(sa); (false, .Some(.Killed)) }
+            .Stop | .Shutdown => { sync_begin_drain(sa, SYNC_DRAINING); (false, .None) }
+            .Disconnect => { sync_begin_drain(sa, SYNC_DISCONNECT); (false, .None) }
+            .DropMonitor { id } => { cell_remove_incoming_monitor(sa.cell, id); (false, .None) }
+            .PeerExit { from, token, reason } => {
+                if token == 0 || cell_consume_peer_exit(sa.cell, from, token) {
+                    if reason.is_abnormal() {
+                        let exit_r = ExitReason.LinkedExit { from, message: reason.summary() }
+                        sync_record_fail(sa, exit_r)
+                        sync_abort(sa)
+                        return (false, .Some(exit_r))
+                    }
+                }
+                (false, .None)
+            }
+            .Down { monitor, .. } => { let _ = cell_consume_down(sa.cell, monitor); (false, .None) }
+            .TimerTick | .RecvTimeout | .RetireTimer => (false, .None)
+        }
+    }
+}
+
+/// Pulls the next user message for one [[SyncArbiter]] worker using bounded `WAKE_MULTI` parking.
+///
+/// Invariant (while `ctrl` is open):
+/// `cell.sched + in_flight_wakes + held_requeue_wakes == count(live registered) + orphan_wakes <= W`.
+/// Once `ctrl` is closed, `ctrl.recv()` never blocks again and wakes every parked worker, so
+/// dropped re-queues after closure cannot lose a wakeup.
+/// Busy workers periodically poll `ctrl` (every `INBOX_CTRL_INTERVAL` items) so `.Stop`,
+/// `.Shutdown`, and abnormal `.PeerExit` cannot starve behind a saturated user queue; any `.Wake`
+/// popped while `registered == false` either retires an `orphan_wakes` credit or is immediately
+/// re-queued, and busy traffic with an empty `ctrl` pushes zero wakes.
+@derive(Copy)
+priv struct SyncWorkerLocal {
+    priv registered: bool,
+    priv in_flight_on: bool,
+    priv since_ctrl: u32,
+    priv pending_rel: u64,
+    priv flush_at: u64,
+}
+
+@inline
+priv fn sync_worker_local_new<M: ?Discard + Storable>(sa: SyncArbiter<M>) -> SyncWorkerLocal {
+    let cap = cell_capacity(sa.cell)
+    let flush_at: u64 = if cap == 0 {
+        64
+    } else if cap <= 32 {
+        1
+    } else {
+        let denom = sa.workers.saturating_mul(4)
+        let share = if denom == 0 { 1 } else { cap / denom }
+        if share == 0 { 1 } else if share > 32 { 32 } else { share }
+    }
+    SyncWorkerLocal {
+        registered: false,
+        in_flight_on: false,
+        since_ctrl: INBOX_CTRL_INTERVAL,
+        pending_rel: 0,
+        flush_at,
+    }
+}
+
+@inline
+priv fn sync_try_take_orphan<M: ?Discard + Storable>(sa: SyncArbiter<M>) -> bool {
+    loop {
+        let cur = sa.orphan_wakes.load(.Acquire)
+        if cur == 0 { return false }
+        let (_, won) = sa.orphan_wakes.compare_exchange(cur, cur - 1, .SeqCst, .Acquire)
+        if won { return true }
+    }
+}
+
+/// Non-blockingly drains queued control signals without losing any sibling's `WAKE_MULTI` token.
+priv fn sync_poll_ctrl<M: ?Discard + Storable + std.Portable>(
+    sa: SyncArbiter<M>,
+    mut wl: SyncWorkerLocal,
+) -> Option<ExitReason> {
+    wl.since_ctrl = 0
+    let avail = sa.ctrl.len()
+    if avail == 0 { return .None }
+    // At most `sa.workers` `.Wake` tokens can be in flight, so `sa.workers + 64` always reaches
+    // control signals sitting behind them.
+    let cap = sa.workers.saturating_add(64)
+    let budget = if avail < cap { avail } else { cap }
+    let requeue_wakes: u64 = 0
+    let exit_out: Option<ExitReason> = .None
+    for _ in 0..budget {
+        match sa.ctrl.try_recv() {
+            .Ok(ev) => {
+                let (was_wake, exit_opt) = sync_handle_ctrl(sa, move ev)
+                if was_wake {
+                    if wl.registered {
+                        wl.registered = false
+                    } else if !sync_try_take_orphan(sa) {
+                        requeue_wakes += 1
+                    }
+                }
+                if exit_opt is .Some(r) {
+                    exit_out = .Some(r)
+                    break
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    if requeue_wakes > 0 && exit_out is .None && !sa.ctrl.is_closed() {
+        let sid = sa.cell.id()
+        for _ in 0..requeue_wakes {
+            if sa.ctrl.try_send(.Wake { target: sid }) is .Err { break }
+        }
+    }
+    exit_out
+}
+
+@inline
+priv fn sync_worker_flush_idle<M: ?Discard + Storable>(sa: SyncArbiter<M>, mut wl: SyncWorkerLocal) {
+    if wl.pending_rel > 0 {
+        cell_release_slots(sa.cell, wl.pending_rel)
+        wl.pending_rel = 0
+    }
+    if wl.in_flight_on {
+        cell_in_flight_dec(sa.cell)
+        wl.in_flight_on = false
+    }
+}
+
+/// Flushes idle accounting and reconciles any remaining `WAKE_MULTI` registration credit when a
+/// worker exits (e.g. a handler returned `Outcome.Stop` after losing `cell_multi_park_cancel`).
+priv fn sync_worker_retire<M: ?Discard + Storable + std.Portable>(
+    sa: SyncArbiter<M>,
+    mut wl: SyncWorkerLocal,
+) -> Option<ExitReason> {
+    sync_worker_flush_idle(sa, mut wl)
+    if !wl.registered { return .None }
+    if cell_multi_park_cancel(sa.cell) {
+        wl.registered = false
+        return .None
+    }
+    let exit_opt = sync_poll_ctrl(sa, mut wl)
+    if wl.registered {
+        if !cell_multi_park_cancel(sa.cell) && !sa.ctrl.is_closed() {
+            let _ = sa.orphan_wakes.fetch_add(1, .SeqCst)
+        }
+        wl.registered = false
+    }
+    exit_opt
+}
+
+priv fn sync_worker_next<M: ?Discard + Storable + std.Portable>(
+    sa: SyncArbiter<M>,
+    mut wl: SyncWorkerLocal,
+) -> Result<M, ExitReason> {
+    loop {
+        let killing = cell_is_killing(sa.cell)
+        if killing || sa.phase.load(.Acquire) == SYNC_ABORTED {
+            if wl.registered && cell_multi_park_cancel(sa.cell) { wl.registered = false }
+            sync_worker_flush_idle(sa, mut wl)
+            if killing { sync_record_fail(sa, .Killed) }
+            sync_abort(sa)
+            return .Err(.Killed)
+        }
+        if std.tasks.scope_cancelled() {
+            if wl.registered && cell_multi_park_cancel(sa.cell) { wl.registered = false }
+            sync_worker_flush_idle(sa, mut wl)
+            sync_abort(sa)
+            return .Err(.Shutdown)
+        }
+        if wl.since_ctrl >= INBOX_CTRL_INTERVAL {
+            if sync_poll_ctrl(sa, mut wl) is .Some(r) {
+                if wl.registered && cell_multi_park_cancel(sa.cell) { wl.registered = false }
+                sync_worker_flush_idle(sa, mut wl)
+                return .Err(r)
+            }
+        }
+        match move sync_try_pop(sa) {
+            .Item(msg) => {
+                if wl.registered && cell_multi_park_cancel(sa.cell) { wl.registered = false }
+                wl.since_ctrl = wl.since_ctrl.saturating_add(1)
+                let was_idle = !wl.in_flight_on
+                if was_idle {
+                    cell_in_flight_inc(sa.cell)
+                    wl.in_flight_on = true
+                }
+                wl.pending_rel += 1
+                // Always flush the first item after being idle so a single blocking request never
+                // appears still queued; batch subsequent items during sustained bursts.
+                if was_idle || wl.pending_rel >= wl.flush_at {
+                    cell_release_slots(sa.cell, wl.pending_rel)
+                    wl.pending_rel = 0
+                }
+                return .Ok(move msg)
+            }
+            .Closed => {
+                if wl.registered && cell_multi_park_cancel(sa.cell) { wl.registered = false }
+                sync_worker_flush_idle(sa, mut wl)
+                sa.ctrl.close()
+                return .Err(sync_exit_reason(sa.phase.load(.Acquire)))
+            }
+            .Empty => {}
+        }
+        // Flush batched slot releases and clear `in_flight` before parking or draining.
+        sync_worker_flush_idle(sa, mut wl)
+        let ph = sa.phase.load(.Acquire)
+        if ph != SYNC_OPEN {
+            if wl.registered && cell_multi_park_cancel(sa.cell) { wl.registered = false }
+            shared_user_close(sa.user)
+            sa.ctrl.close()
+            if ph == SYNC_ABORTED { return .Err(.Killed) }
+            // Retry `sync_try_pop` after closing `sa.user` so any message accepted between the
+            // prior `.Empty` and `shutdown()`/`Disconnect` drains before returning on `.Closed`.
+            continue
+        }
+        if !wl.registered {
+            if !sync_try_take_orphan(sa) {
+                cell_multi_park_begin(sa.cell)
+            }
+            wl.registered = true
+        }
+        // Dekker re-check after announcing park.
+        if !shared_user_is_empty(sa.user) || sa.phase.load(.Acquire) != SYNC_OPEN || cell_is_killing(sa.cell) {
+            if cell_multi_park_cancel(sa.cell) { wl.registered = false }
+            continue
+        }
+        let ev_opt: Option<ControlEvent> = try { .Some(sa.ctrl.recv()?) } catch { std.sync.ChannelClosed => .None }
+        match ev_opt {
+            .None => {
+                if cell_multi_park_cancel(sa.cell) { wl.registered = false }
+                if std.tasks.scope_cancelled() {
+                    sync_abort(sa)
+                    return .Err(.Shutdown)
+                }
+                if sa.phase.load(.Acquire) == SYNC_ABORTED || cell_is_killing(sa.cell) {
+                    return .Err(.Killed)
+                }
+                // `ctrl` closed: drain any remaining `user` items, or exit if empty.
+                shared_user_close(sa.user)
+            }
+            .Some(ev) => {
+                wl.since_ctrl = 0
+                let (was_wake, exit_opt) = sync_handle_ctrl(sa, move ev)
+                if was_wake { wl.registered = false }
+                if exit_opt is .Some(r) {
+                    if wl.registered && cell_multi_park_cancel(sa.cell) { wl.registered = false }
+                    return .Err(r)
+                }
+            }
+        }
+    }
+}
+
+/// Atomically registers a starting worker (incrementing both `started` and `active` in one CAS) so
+/// an exiting peer can never mistake a starting worker for an already-finished pool. Returns
+/// `.None` once `sa.workers` have already started (preserving the `WAKE_MULTI` `<= W` bound) or
+/// once the final configured worker has sealed `SYNC_FINISHED_BIT`.
+priv fn sync_worker_enter<M: ?Discard + Storable>(sa: SyncArbiter<M>) -> Option<u64> {
+    loop {
+        let cur = sa.worker_state.load(.Acquire)
+        if (cur & SYNC_FINISHED_BIT) != 0 { return .None }
+        let started = (cur >> SYNC_STARTED_SHIFT) & SYNC_STARTED_MASK
+        let active = cur & SYNC_ACTIVE_MASK
+        if started >= sa.workers || started >= SYNC_STARTED_MASK || active >= SYNC_ACTIVE_MASK { return .None }
+        let next = cur + SYNC_STARTED_ONE + 1
+        let (_, won) = sa.worker_state.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if won { return .Some(started) }
+    }
+}
+
+/// Atomically decrements `active` and returns `true` for the unique last worker once at least
+/// `sa.workers` have started, sealing `SYNC_FINISHED_BIT` against late entrants.
+priv fn sync_worker_leave<M: ?Discard + Storable>(sa: SyncArbiter<M>) -> bool {
+    loop {
+        let cur = sa.worker_state.load(.Acquire)
+        let active = cur & SYNC_ACTIVE_MASK
+        if active == 0 { return false }
+        let started = (cur >> SYNC_STARTED_SHIFT) & SYNC_STARTED_MASK
+        let is_last = active == 1 && started >= sa.workers && (cur & SYNC_FINISHED_BIT) == 0
+        let next = (cur - 1) | (if is_last { SYNC_FINISHED_BIT } else { 0 })
+        let (_, won) = sa.worker_state.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if won { return is_last }
+    }
+}
+
+priv fn sync_finish_last_worker<M: ?Discard + Storable + std.Portable + Message>(
+    sa: SyncArbiter<M>,
+    reason: ExitReason,
+) {
+    if !sa.cell.is_closed() { cell_mark_closing_quiet(sa.cell) }
+    let dn = shared_user_close_drain(sa.user)
+    if dn > 0 { cell_release_slots(sa.cell, dn) }
+    sa.ctrl.close()
+    let base = if reason is .Normal { sync_exit_reason(sa.phase.load(.Acquire)) } else { reason }
+    cell_finish(sa.cell, sync_finish_reason(sa, base))
+}
+
+/// Runs one worker loop against a borrowed [[SyncArbiter]] using an inline effectful callback.
+/// Call inside `std.tasks.run_workers` or `fork` to give each worker its own `!Portable` state and
+/// arbitrary ambient `needs`, then call [[SyncArbiter.close]] once all workers exit. At most
+/// `sa.workers()` calls enter the pool; extra calls immediately invoke `on_stop` and return.
+@inline
+pub fn SyncArbiter.run_worker_with<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    sa: SyncArbiter<M>,
+    move state: S,
+    on_message: (mut S, move M, mut SyncContext) -> Outcome,
+    on_stop: (move S, ExitReason) -> (),
+) -> ExitReason {
+    let enter = sync_worker_enter(sa)
+    let reason: ExitReason = match enter {
+        .None => sync_finish_reason(sa, sync_exit_reason(sa.phase.load(.Acquire)))
+        .Some(worker_index) => {
+            cell_set_state(sa.cell, CELL_RUNNING)
+            let ctx = SyncContext {
+                id: sa.cell.id(),
+                worker_index,
+                stop_req: .Keep,
+                cell: sa.cell.share(),
+            }
+            let wl = sync_worker_local_new(sa)
+            let out_r: ExitReason = loop {
+                match move sync_worker_next(sa, mut wl) {
+                    .Err(r) => break r
+                    .Ok(msg) => {
+                        let outcome = on_message(mut state, move msg, mut ctx)
+                        if !(outcome is .Continue && ctx.stop_req is .Keep) {
+                            let req = std.mem.replace(mut ctx.stop_req, .Keep)
+                            if resolve_stop(outcome, req) is .Some((r, _)) {
+                                if r.is_abnormal() {
+                                    sync_record_fail(sa, r)
+                                    sync_abort(sa)
+                                }
+                                break r
+                            }
+                        }
+                    }
+                }
+            }
+            if sync_worker_retire(sa, mut wl) is .Some(ret_r) && !out_r.is_abnormal() {
+                out_r = ret_r
+            }
+            let SyncContext { cell: ctx_cell, .. } = move ctx
+            Cell.release(move ctx_cell)
+            out_r
+        }
+    }
+    on_stop(move state, reason.clone())
+    if enter is .Some && sync_worker_leave(sa) {
+        // Last worker exited: close admission and decline leftover items so callers never hang.
+        sync_finish_last_worker(sa, reason.clone())
+    }
+    reason
+}
+
+/// Runs one pure [[SyncActor]] worker against a borrowed [[SyncArbiter]]. At most `sa.workers()`
+/// calls enter the pool; extra calls immediately invoke `SyncActor.stopped` and return.
+pub fn SyncArbiter.run_worker<A: ?Discard + Storable + SyncActor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    sa: SyncArbiter<M>,
+    move state: A,
+) -> ExitReason {
+    let enter = sync_worker_enter(sa)
+    let reason: ExitReason = match enter {
+        .None => sync_finish_reason(sa, sync_exit_reason(sa.phase.load(.Acquire)))
+        .Some(worker_index) => {
+            cell_set_state(sa.cell, CELL_RUNNING)
+            let ctx = SyncContext {
+                id: sa.cell.id(),
+                worker_index,
+                stop_req: .Keep,
+                cell: sa.cell.share(),
+            }
+            let start_out = SyncActor.started(mut state, mut ctx)
+            let start_req = std.mem.replace(mut ctx.stop_req, .Keep)
+            let r_done: ExitReason = match resolve_stop(start_out, start_req) {
+                .Some((r, _)) => {
+                    if r.is_abnormal() { sync_record_fail(sa, r); sync_abort(sa) }
+                    r
+                }
+                .None => {
+                    let wl = sync_worker_local_new(sa)
+                    let out_r = loop {
+                        match move sync_worker_next(sa, mut wl) {
+                            .Err(r) => break r
+                            .Ok(msg) => {
+                                let outcome = SyncActor.handle(mut state, move msg, mut ctx)
+                                if !(outcome is .Continue && ctx.stop_req is .Keep) {
+                                    let req = std.mem.replace(mut ctx.stop_req, .Keep)
+                                    if resolve_stop(outcome, req) is .Some((r, _)) {
+                                        if r.is_abnormal() { sync_record_fail(sa, r); sync_abort(sa) }
+                                        break r
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if sync_worker_retire(sa, mut wl) is .Some(ret_r) && !out_r.is_abnormal() {
+                        out_r = ret_r
+                    }
+                    out_r
+                }
+            }
+            let SyncContext { cell: ctx_cell, .. } = move ctx
+            Cell.release(move ctx_cell)
+            r_done
+        }
+    }
+    SyncActor.stopped(move state, reason.clone())
+    if enter is .Some && sync_worker_leave(sa) {
+        sync_finish_last_worker(sa, reason.clone())
+    }
+    reason
+}
+
+/// Runs `sa.workers()` copies of a `Default` pure [[SyncActor]] across `std.tasks.run_workers` and
+/// returns the pool's exit reason. Terminal cleanup and `Cell` completion are owned solely by the
+/// last admitted worker leaving via [[SyncArbiter.run_worker]], so an overlapping `run_default`
+/// call cannot tear down `sa` while earlier manual workers are still running. Borrows `sa` so it
+/// can be called directly inside `fork { ... }`; release `sa` afterward with `defer sa.close()`.
+pub fn SyncArbiter.run_default<A: ?Discard + Storable + std.Default + SyncActor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    sa: SyncArbiter<M>,
+) -> ExitReason needs { std.tasks.Tasks } {
+    let n = sa.workers
+    let reasons = std.tasks.run_workers<ExitReason>(n) { _idx =>
+        SyncArbiter.run_worker(sa, std.Default.default<A>())
+    }
+    let final_reason: ExitReason = .Normal
+    for r in reasons {
+        if r.is_abnormal() {
+            final_reason = r.clone()
+            break
+        }
+        if r is .Shutdown { final_reason = .Shutdown }
+    }
+    sa.cell.exit_reason() ?? sync_finish_reason(sa, final_reason)
+}
+
+/// Closes `sa`, declining any remaining queued messages and finishing its [[Cell]] with `reason`.
+pub fn SyncArbiter.close_with_reason<M: ?Discard + Storable + std.Portable + Message>(
+    move sa: SyncArbiter<M>,
+    reason: ExitReason,
+) {
+    let SyncArbiter { user, ctrl, cell, first_fail, .. } = move sa
+    let _ = Mutex.into_inner(move first_fail)
+    let dn = shared_user_release(move user)
+    if dn > 0 { cell_release_slots(cell, dn) }
+    cell_finish(cell, reason)
+    Cell.release(move cell)
+    std.sync.Channel.release(move ctrl)
+}
+
+/// Closes `sa` with `ExitReason.Shutdown`.
+pub fn SyncArbiter.close<M: ?Discard + Storable + std.Portable + Message>(move sa: SyncArbiter<M>) {
+    SyncArbiter.close_with_reason(move sa, .Shutdown)
+}

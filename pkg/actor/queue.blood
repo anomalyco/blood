@@ -1,0 +1,875 @@
+/// Linear-safe (`?Discard`) circular-ring deque, bounded [[Stash]], per-actor multi-lane mailbox,
+/// authoritative cross-thread [[UserBox]], and `std.sys.TimerHeap`-backed timer table shared by all
+/// `pkg/actor` runtimes.
+///
+/// Lock-safety invariant: `mailbox_push_*`, `user_box_*`, and `timer_table_{insert,cancel}*` NEVER
+/// invoke user-defined `Message.decline` on rejected, evicted, or cancelled payloads; they return
+/// those owned values so callers decline them strictly after releasing every runtime lock.
+namespace actor
+
+/// Worst-case O(1) (amortized on growth) power-of-two circular ring deque supporting linear
+/// (`?Discard + Storable + Message`) elements with zero heap allocation while empty.
+priv struct Queue<T> {
+    priv buf: Vec<Option<T>>,
+    priv head: u64,
+    priv len: u64,
+}
+
+@inline
+priv fn queue_new<T: ?Discard>() -> Queue<T> {
+    Queue<T> { buf: Vec.new<Option<T>>(), head: 0, len: 0 }
+}
+
+@inline
+priv fn queue_len<T: ?Discard>(q: Queue<T>) -> u64 { q.len }
+
+@inline
+priv fn queue_is_empty<T: ?Discard>(q: Queue<T>) -> bool { q.len == 0 }
+
+@inline
+priv fn queue_next_pow2(n: u64) -> u64 {
+    let p: u64 = 1
+    while p < n && p < (1u64 << 62) {
+        p = p << 1
+    }
+    p
+}
+
+@cold
+priv fn queue_grow<T: ?Discard + Storable + Message>(mut q: Queue<T>, max_hint: u64) {
+    let old_cap = q.buf.len()
+    let new_cap = if old_cap == 0 {
+        if max_hint > 0 && max_hint < 8 { queue_next_pow2(max_hint) } else { 8u64 }
+    } else {
+        old_cap.saturating_mul(2)
+    }
+    let next = Vec.with_capacity<Option<T>>(new_cap)
+    if old_cap > 0 {
+        let mask = old_cap - 1
+        for i in 0..q.len {
+            let idx = (q.head.wrapping_add(i)) & mask
+            next.push(std.mem.take(mut q.buf[idx]))
+        }
+    }
+    let pad = new_cap - next.len()
+    for _ in 0..pad {
+        next.push(.None)
+    }
+    let old = std.mem.replace(mut q.buf, move next)
+    for slot in move old {
+        match move slot {
+            .Some(v) => Message.decline(move v)
+            .None => {}
+        }
+    }
+    q.head = 0
+}
+
+@inline
+priv fn queue_push_back_hint<T: ?Discard + Storable + Message>(
+    mut q: Queue<T>,
+    move item: T,
+    max_hint: u64,
+) {
+    if q.len == q.buf.len() {
+        queue_grow(mut q, max_hint)
+    }
+    let mask = q.buf.len() - 1
+    let idx = (q.head.wrapping_add(q.len)) & mask
+    let prev = std.mem.replace(mut q.buf[idx], .Some(move item))
+    q.len += 1
+    // Invariant: `idx` was unoccupied because `q.len < q.buf.len()` before insertion.
+    match move prev {
+        .Some(v) => Message.decline(move v)
+        .None => {}
+    }
+}
+
+@inline
+priv fn queue_push_back<T: ?Discard + Storable + Message>(mut q: Queue<T>, move item: T) {
+    queue_push_back_hint(mut q, move item, 0)
+}
+
+@inline
+priv fn queue_push_front<T: ?Discard + Storable + Message>(mut q: Queue<T>, move item: T) {
+    if q.len == q.buf.len() {
+        queue_grow(mut q, 0)
+    }
+    let mask = q.buf.len() - 1
+    let idx = q.head.wrapping_sub(1) & mask
+    let prev = std.mem.replace(mut q.buf[idx], .Some(move item))
+    q.head = idx
+    q.len += 1
+    match move prev {
+        .Some(v) => Message.decline(move v)
+        .None => {}
+    }
+}
+
+@inline
+priv fn queue_pop_front<T: ?Discard + Storable>(mut q: Queue<T>) -> Option<T> {
+    if q.len == 0 { return .None }
+    let mask = q.buf.len() - 1
+    let idx = q.head & mask
+    let out = std.mem.take(mut q.buf[idx])
+    q.head = q.head.wrapping_add(1) & mask
+    q.len -= 1
+    out
+}
+
+@inline
+priv fn queue_pop_back<T: ?Discard + Storable>(mut q: Queue<T>) -> Option<T> {
+    if q.len == 0 { return .None }
+    let mask = q.buf.len() - 1
+    let new_len = q.len - 1
+    let idx = q.head.wrapping_add(new_len) & mask
+    let out = std.mem.take(mut q.buf[idx])
+    q.len = new_len
+    out
+}
+
+/// Moves every element of `src` in front of `dst`, preserving `src`'s FIFO order.
+priv fn queue_prepend_from<T: ?Discard + Storable + Message>(mut dst: Queue<T>, mut src: Queue<T>) {
+    if src.len == 0 { return }
+    if dst.len == 0 {
+        let swapped = std.mem.replace(mut dst, std.mem.replace(mut src, queue_new<T>()))
+        queue_decline(move swapped)
+        return
+    }
+    while src.len > 0 {
+        match move queue_pop_back(mut src) {
+            .Some(item) => queue_push_front(mut dst, move item)
+            .None => break
+        }
+    }
+}
+
+/// Moves every element of `src` to the back of `dst`, preserving `src`'s FIFO order.
+priv fn queue_append_from<T: ?Discard + Storable + Message>(mut dst: Queue<T>, mut src: Queue<T>) {
+    if src.len == 0 { return }
+    if dst.len == 0 {
+        let swapped = std.mem.replace(mut dst, std.mem.replace(mut src, queue_new<T>()))
+        queue_decline(move swapped)
+        return
+    }
+    while src.len > 0 {
+        match move queue_pop_front(mut src) {
+            .Some(item) => queue_push_back(mut dst, move item)
+            .None => break
+        }
+    }
+}
+
+/// Moves up to `limit` items from `src` to the back of `dst` in FIFO order. When `dst` is empty
+/// and `src.len <= limit`, swaps the ring buffers in O(1) while preserving both capacities.
+priv fn queue_take_batch<T: ?Discard + Storable + Message>(
+    mut src: Queue<T>,
+    limit: u64,
+    mut dst: Queue<T>,
+) -> u64 {
+    if src.len == 0 || limit == 0 { return 0 }
+    if dst.len == 0 && src.len <= limit {
+        let n = src.len
+        std.mem.swap(mut src, mut dst)
+        return n
+    }
+    let moved: u64 = 0
+    while moved < limit && src.len > 0 {
+        match move queue_pop_front(mut src) {
+            .Some(item) => {
+                queue_push_back(mut dst, move item)
+                moved += 1
+            }
+            .None => break
+        }
+    }
+    moved
+}
+
+/// Drains all elements from `q` into `out` in FIFO order without calling `Message.decline`.
+priv fn queue_drain_into<T: ?Discard + Storable>(mut q: Queue<T>, mut out: Vec<T>) -> u64 {
+    let moved: u64 = 0
+    while q.len > 0 {
+        match move queue_pop_front(mut q) {
+            .Some(item) => {
+                out.push(move item)
+                moved += 1
+            }
+            .None => break
+        }
+    }
+    moved
+}
+
+/// Consumes `q`, declining every [[Message]] in FIFO order with zero extra allocation.
+priv fn queue_decline<M: ?Discard + Storable + Message>(move q: Queue<M>) {
+    while q.len > 0 {
+        match move queue_pop_front(mut q) {
+            .Some(item) => Message.decline(move item)
+            .None => break
+        }
+    }
+    let Queue { buf, .. } = move q
+    for slot in move buf {
+        match move slot {
+            .Some(item) => Message.decline(move item)
+            .None => {}
+        }
+    }
+}
+
+/// Drains `q` in place, declining every [[Message]] in FIFO order and keeping ring capacity.
+priv fn queue_clear_decline<M: ?Discard + Storable + Message>(mut q: Queue<M>) -> u64 {
+    let count: u64 = 0
+    while q.len > 0 {
+        match move queue_pop_front(mut q) {
+            .Some(item) => {
+                Message.decline(move item)
+                count += 1
+            }
+            .None => break
+        }
+    }
+    count
+}
+
+/// Declines every message in `items` in FIFO order (call strictly outside runtime locks).
+@inline
+priv fn decline_vec<M: ?Discard + Message>(move items: Vec<M>) -> u64 {
+    let n = items.len()
+    for item in move items { Message.decline(move item) }
+    n
+}
+
+/// Bounded, FIFO, linear-safe buffer for postponing messages until an actor changes state
+/// (Akka/Pekko `StashBuffer` and OTP `gen_statem` postpone).
+pub struct Stash<M> {
+    priv items: Queue<M>,
+    priv capacity: u64,
+}
+
+/// Creates an empty stash holding at most `capacity` messages (`0` refuses every `push`).
+@inline
+pub fn Stash.with_capacity<M: ?Discard>(capacity: u64) -> Stash<M> {
+    Stash<M> { items: queue_new<M>(), capacity }
+}
+
+/// Number of currently stashed messages.
+@inline
+pub fn Stash.len<M: ?Discard>(s: Stash<M>) -> u64 { s.items.len }
+
+/// Maximum number of messages `s` accepts.
+@inline
+pub fn Stash.capacity<M: ?Discard>(s: Stash<M>) -> u64 { s.capacity }
+
+/// Whether `s` holds no messages.
+@inline
+pub fn Stash.is_empty<M: ?Discard>(s: Stash<M>) -> bool { s.items.len == 0 }
+
+/// Whether `s` has reached its capacity.
+@inline
+pub fn Stash.is_full<M: ?Discard>(s: Stash<M>) -> bool { s.items.len >= s.capacity }
+
+/// Appends `msg` to the stash, returning `Err(msg)` unchanged when full.
+pub fn Stash.push<M: ?Discard + Storable + Message>(mut s: Stash<M>, move msg: M) -> Result<(), M> {
+    if s.items.len >= s.capacity {
+        return .Err(move msg)
+    }
+    queue_push_back_hint(mut s.items, move msg, s.capacity)
+    .Ok(())
+}
+
+/// Removes and returns the oldest stashed message.
+@inline
+pub fn Stash.pop<M: ?Discard + Storable>(mut s: Stash<M>) -> Option<M> {
+    queue_pop_front(mut s.items)
+}
+
+/// Moves every stashed message into `out` in FIFO order, returning how many moved.
+pub fn Stash.drain_into<M: ?Discard + Storable>(mut s: Stash<M>, mut out: Vec<M>) -> u64 {
+    queue_drain_into(mut s.items, mut out)
+}
+
+/// Declines and removes all stashed messages, keeping `s` usable.
+pub fn Stash.clear<M: ?Discard + Storable + Message>(mut s: Stash<M>) -> u64 {
+    queue_clear_decline(mut s.items)
+}
+
+/// Consumes `s`, declining any remaining messages in FIFO order.
+pub fn Stash.close<M: ?Discard + Storable + Message>(move s: Stash<M>) {
+    let Stash { items, .. } = move s
+    queue_decline(move items)
+}
+
+/// Moves all stashed items into `dst` (preserving FIFO order), returning the count moved.
+priv fn stash_drain_to_queue<M: ?Discard + Storable + Message>(mut s: Stash<M>, mut dst: Queue<M>) -> u64 {
+    let n = s.items.len
+    queue_append_from(mut dst, mut s.items)
+    n
+}
+
+/// Moves the oldest stashed item into `dst`, returning `true` if one moved.
+priv fn stash_pop_to_queue<M: ?Discard + Storable + Message>(mut s: Stash<M>, mut dst: Queue<M>) -> bool {
+    match move queue_pop_front(mut s.items) {
+        .Some(item) => {
+            queue_push_back(mut dst, move item)
+            true
+        }
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authoritative per-actor cross-thread UserBox (Pool, Arbiter.Live, DropOldest)
+// ---------------------------------------------------------------------------
+
+/// Single authoritative per-actor FIFO user queue protected by its own leaf `Mutex`.
+///
+/// Used by [[Pool]] and [[Arbiter.Live]] (eliminating shared ingress channels, cross-actor shard
+/// contention on `Address.tell`, and ingress-vs-shutdown races) and by `Overflow.DropOldest` on
+/// [[Inbox]] and [[SyncArbiter]] (evicting strictly at admission time, even while a handler is
+/// running). Never invokes `Message.decline` while locked.
+priv struct UserBox<M> {
+    priv items: Queue<M>,
+    /// `0` means unbounded.
+    priv capacity: u64,
+    priv closed: bool,
+}
+
+@inline
+priv fn user_box_new<M: ?Discard + Storable + std.Portable>(config: MailboxConfig) -> Shared<Mutex<UserBox<M>>> {
+    let cap = config.capacity ?? 0
+    Shared.new_mutex(UserBox<M> {
+        items: queue_new<M>(),
+        capacity: cap,
+        closed: false,
+    })
+}
+
+@inline
+priv fn user_box_release<M: ?Discard + Storable + std.Portable + Message>(
+    move b: Shared<Mutex<UserBox<M>>>,
+) {
+    Shared.release_mutex_with(move b) { move ub =>
+        let UserBox { items, .. } = move ub
+        queue_decline(move items)
+    }
+}
+
+/// Pushes a message whose slot was already reserved in `Cell.queued` (`Reject` / `DropNewest`).
+/// Returns `(rejected, was_empty)`: `rejected` is `.Some(msg)` if closed; `was_empty` is `true`
+/// on the `0 -> 1` transition (driving edge-triggered wakeups without a `SeqCst` fence per msg).
+@inline
+priv fn user_box_push_reserved<M: ?Discard + Storable + std.Portable + Message>(
+    b: Shared<Mutex<UserBox<M>>>,
+    move msg: M,
+) -> (Option<M>, bool) {
+    let hold: Option<M> = .Some(move msg)
+    let was_empty = Shared.with_mutex(b) { ub =>
+        if ub.closed { return false }
+        let empty = ub.items.len == 0
+        match move std.mem.take(mut hold) {
+            .Some(m) => queue_push_back_hint(mut ub.items, move m, ub.capacity)
+            .None => {}
+        }
+        empty
+    }
+    (move hold, was_empty)
+}
+
+@derive(Copy)
+priv enum DropOldestPush<M> {
+    Queued { new_len: u64 },
+    Evicted { old: M, new_len: u64 },
+    Closed { item: M },
+}
+
+/// Pops one message from `b` (used by `DropOldest` and `SyncArbiter`), returning `(item, closed)`.
+priv fn user_box_pop_one<M: ?Discard + Storable + std.Portable>(
+    b: Shared<Mutex<UserBox<M>>>,
+) -> (Option<M>, bool) {
+    Shared.with_mutex(b) { ub =>
+        (queue_pop_front(mut ub.items), ub.closed)
+    }
+}
+
+/// Moves up to `limit` messages from `b` into `dst` (O(1) ring swap when `dst` is empty and
+/// `b.len <= limit`). Returns `(moved, remaining_non_empty)`.
+priv fn user_box_pop_batch<M: ?Discard + Storable + std.Portable + Message>(
+    b: Shared<Mutex<UserBox<M>>>,
+    limit: u64,
+    mut dst: Queue<M>,
+) -> (u64, bool) {
+    Shared.with_mutex(b) { ub =>
+        if ub.items.len == 0 { return (0u64, false) }
+        if dst.len == 0 && (limit == 0 || ub.items.len <= limit) {
+            let n = ub.items.len
+            std.mem.swap(mut ub.items, mut dst)
+            return (n, false)
+        }
+        let n = queue_take_batch(mut ub.items, if limit == 0 { ub.items.len } else { limit }, mut dst)
+        (n, ub.items.len > 0)
+    }
+}
+
+@inline
+priv fn user_box_is_empty<M: ?Discard + Storable + std.Portable>(b: Shared<Mutex<UserBox<M>>>) -> bool {
+    Shared.with_mutex(b) { ub => ub.items.len == 0 }
+}
+
+/// Marks `b` closed so future sends immediately receive `Closed`, while keeping already-queued
+/// messages available for graceful drain.
+@inline
+priv fn user_box_close<M: ?Discard + Storable + std.Portable>(b: Shared<Mutex<UserBox<M>>>) {
+    Shared.with_mutex(b) { ub => ub.closed = true }
+}
+
+/// Marks `b` closed and extracts all remaining messages (to be declined outside the lock).
+priv fn user_box_close_take<M: ?Discard + Storable + std.Portable + Message>(
+    b: Shared<Mutex<UserBox<M>>>,
+) -> Queue<M> {
+    Shared.with_mutex(b) { ub =>
+        ub.closed = true
+        std.mem.replace(mut ub.items, queue_new<M>())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-actor Mailbox (signals + separate replay lane + user lane)
+// ---------------------------------------------------------------------------
+
+/// Outcome of pushing a user message into a local [[Mailbox]]. Evicted/dropped items are returned
+/// so callers invoke `Message.decline` strictly outside any lock.
+@derive(Copy)
+priv enum EnqueueResult<M> {
+    Accepted,
+    DroppedOldest { evicted: M },
+    DroppedNewest { item: M },
+    Full { item: M },
+    Closed { item: M },
+}
+
+/// Per-actor three-lane mailbox:
+/// 1. `signals`: priority system/control lane (with O(1) `has_kill` shortcut),
+/// 2. `replay`: unstashed messages (dispatched ahead of `user`, never evicted by `DropOldest`,
+///    and not counted against external `Cell.queued` capacity),
+/// 3. `user`: external user messages, bounded `Context.notify`, and fired one-shot timer messages.
+/// Lazily boxed signal queue (8 B inline instead of 64 B `std.VecDeque`; 0 allocs until a signal arrives).
+@inline
+priv fn sig_queue_is_empty(q: Option<std.Box<std.VecDeque<ControlSignal>>>) -> bool {
+    match q {
+        .None => true
+        .Some(b) => b.view().is_empty()
+    }
+}
+
+priv fn sig_queue_push(mut q: Option<std.Box<std.VecDeque<ControlSignal>>>, move sig: ControlSignal) {
+    match std.mem.take(mut q) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 { sl[0].push_back(move sig) }
+            q = .Some(move b)
+        }
+        .None => {
+            let d = std.VecDeque.new<ControlSignal>()
+            d.push_back(move sig)
+            q = .Some(std.Box.new(move d))
+        }
+    }
+}
+
+@inline
+priv fn sig_queue_pop(mut q: Option<std.Box<std.VecDeque<ControlSignal>>>) -> Option<ControlSignal> {
+    if q is .None { return .None }
+    match std.mem.take(mut q) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            let item = if sl.len() > 0 { sl[0].pop_front() } else { .None }
+            q = .Some(move b)
+            item
+        }
+        .None => .None
+    }
+}
+
+priv struct Mailbox<M> {
+    priv signals: Option<std.Box<std.VecDeque<ControlSignal>>>,
+    priv replay: Queue<M>,
+    priv user: Queue<M>,
+    priv capacity: Option<u64>,
+    priv overflow: Overflow,
+    priv closed: bool,
+    priv has_kill: bool,
+}
+
+priv fn mailbox_new<M: ?Discard>(config: MailboxConfig) -> Mailbox<M> {
+    Mailbox<M> {
+        signals: .None,
+        replay: queue_new<M>(),
+        user: queue_new<M>(),
+        capacity: config.capacity,
+        overflow: config.overflow,
+        closed: false,
+        has_kill: false,
+    }
+}
+
+@inline
+priv fn mailbox_user_len<M: ?Discard>(mb: Mailbox<M>) -> u64 { mb.user.len }
+
+@inline
+priv fn mailbox_signals_empty<M: ?Discard>(mb: Mailbox<M>) -> bool { sig_queue_is_empty(mb.signals) }
+
+@inline
+priv fn mailbox_has_user_or_replay<M: ?Discard>(mb: Mailbox<M>) -> bool {
+    mb.replay.len > 0 || mb.user.len > 0
+}
+
+@inline
+priv fn mailbox_has_work<M: ?Discard>(mb: Mailbox<M>) -> bool {
+    mb.has_kill || !sig_queue_is_empty(mb.signals) || mb.replay.len > 0 || mb.user.len > 0
+}
+
+@inline
+priv fn mailbox_close<M: ?Discard>(mut mb: Mailbox<M>) { mb.closed = true }
+
+priv fn mailbox_push_signal<M: ?Discard>(mut mb: Mailbox<M>, move sig: ControlSignal) {
+    if sig is .Kill {
+        mb.has_kill = true
+        mb.closed = true
+        return
+    }
+    sig_queue_push(mut mb.signals, move sig)
+}
+
+@inline
+priv fn mailbox_pop_signal<M: ?Discard>(mut mb: Mailbox<M>) -> Option<ControlSignal> {
+    if mb.has_kill {
+        mb.has_kill = false
+        return .Some(.Kill)
+    }
+    sig_queue_pop(mut mb.signals)
+}
+
+/// Enqueues a user message honoring `capacity` and `overflow`, never calling `Message.decline`.
+priv fn mailbox_push_user<M: ?Discard + Storable + Message>(
+    mut mb: Mailbox<M>,
+    move msg: M,
+) -> EnqueueResult<M> {
+    if mb.closed { return .Closed { item: move msg } }
+    let hint = mb.capacity ?? 0
+    if mb.capacity is .Some(limit) && mb.user.len >= limit {
+        match mb.overflow {
+            .Reject => return .Full { item: move msg }
+            .DropNewest => return .DroppedNewest { item: move msg }
+            .DropOldest => {
+                let old_opt = queue_pop_front(mut mb.user)
+                queue_push_back_hint(mut mb.user, move msg, hint)
+                match move old_opt {
+                    .Some(old) => return .DroppedOldest { evicted: move old }
+                    .None => return .Accepted
+                }
+            }
+        }
+    }
+    queue_push_back_hint(mut mb.user, move msg, hint)
+    .Accepted
+}
+
+/// Pops the next message from `replay` (if any) or `user`. Returns `(msg, from_user_lane)`.
+@inline
+priv fn mailbox_pop_next_msg<M: ?Discard + Storable>(mut mb: Mailbox<M>) -> (Option<M>, bool) {
+    if mb.replay.len > 0 {
+        return (queue_pop_front(mut mb.replay), false)
+    }
+    if mb.user.len > 0 {
+        return (queue_pop_front(mut mb.user), true)
+    }
+    (.None, false)
+}
+
+@inline
+priv fn mailbox_prepend_replay<M: ?Discard + Storable + Message>(mut mb: Mailbox<M>, mut items: Queue<M>) {
+    queue_prepend_from(mut mb.replay, mut items)
+}
+
+/// Removes any already-queued `Down` signal for `monitor` (used by pure [[Arbiter.demonitor]]).
+priv fn mailbox_purge_down<M: ?Discard>(mut mb: Mailbox<M>, monitor: MonitorId) {
+    match std.mem.take(mut mb.signals) {
+        .None => {}
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 {
+                let n = sl[0].len()
+                for _ in 0..n {
+                    match sl[0].pop_front() {
+                        .None => break
+                        .Some(sig) => {
+                            let drop_it = match sig {
+                                .Down { monitor: mid, .. } => mid == monitor
+                                .Stop | .Shutdown | .Disconnect | .Kill | .TimerTick
+                                | .RecvTimeout | .RetireTimer | .PeerExit | .DropMonitor => false
+                            }
+                            if !drop_it { sl[0].push_back(move sig) }
+                        }
+                    }
+                }
+            }
+            mb.signals = .Some(move b)
+        }
+    }
+}
+
+/// Consumes `mb` (outside any lock), declining every remaining replay and user message and
+/// returning how many were declined.
+priv fn mailbox_close_decline<M: ?Discard + Storable + Message>(move mb: Mailbox<M>) -> u64 {
+    let Mailbox { replay, user, .. } = move mb
+    let n = replay.len + user.len
+    queue_decline(move replay)
+    queue_decline(move user)
+    n
+}
+
+// ---------------------------------------------------------------------------
+// TimerTable (std.sys.TimerHeap-backed, lock-safe, saturation-safe)
+// ---------------------------------------------------------------------------
+
+/// Payload of a scheduled timer in [[TimerTable]].
+@derive(Copy)
+priv enum TimerKind<M> {
+    OnceMessage { msg: M },
+    OnceTick { tag: u64 },
+    IntervalTick { period_ns: u64, tag: u64 },
+    ReceiveTimeout { gen: u64 },
+}
+
+@derive(Copy)
+priv struct TimerRow<M> {
+    priv id: TimerId,
+    priv owner: Id,
+    priv kind: TimerKind<M>,
+}
+
+/// Fired timer returned by [[timer_table_pop_due]].
+@derive(Copy)
+priv struct FiredTimer<M> {
+    priv id: TimerId,
+    priv owner: Id,
+    priv kind: TimerKind<M>,
+}
+
+/// Indexed timer table over `std.sys.TimerHeap` with O(log n) arm/cancel, dense slot reuse, and
+/// support for linear (`?Discard`) one-shot message payloads.
+priv struct TimerTable<M> {
+    priv heap: std.sys.TimerHeap,
+    priv rows: Vec<Option<TimerRow<M>>>,
+    priv free: Vec<u32>,
+    /// Internal `TimerId.raw()` -> dense slot index (IDs are minted internally, never user input).
+    priv by_id: Map<u64, u32>,
+}
+
+priv fn timer_table_new<M: ?Discard>() -> TimerTable<M> {
+    TimerTable<M> {
+        heap: std.sys.TimerHeap.new(),
+        rows: Vec.new<Option<TimerRow<M>>>(),
+        free: [],
+        by_id: Map.new<u64, u32>(),
+    }
+}
+
+@inline
+priv fn timer_table_next<M: ?Discard>(t: TimerTable<M>) -> Option<u64> {
+    t.heap.next()
+}
+
+@inline
+priv fn timer_kind_into_msg<M: ?Discard>(move kind: TimerKind<M>) -> Option<M> {
+    match move kind {
+        .OnceMessage { msg } => .Some(move msg)
+        .OnceTick | .IntervalTick | .ReceiveTimeout => .None
+    }
+}
+
+@inline
+priv fn timer_kind_decline<M: ?Discard + Message>(move kind: TimerKind<M>) {
+    match move kind {
+        .OnceMessage { msg } => Message.decline(move msg)
+        .OnceTick | .IntervalTick | .ReceiveTimeout => {}
+    }
+}
+
+/// Arms a timer at absolute monotonic `due_ns`. Appends any rejected/displaced `OnceMessage`
+/// payload to `declined` instead of calling `Message.decline` under a lock. Returns `false` only
+/// if `std.sys.TIMER_SLOTS` is exhausted.
+priv fn timer_table_insert<M: ?Discard + Storable>(
+    mut t: TimerTable<M>,
+    id: TimerId,
+    owner: Id,
+    due_ns: u64,
+    move kind: TimerKind<M>,
+    mut declined: Vec<M>,
+) -> bool {
+    let slot: u64 = match t.free.try_pop() {
+        .Some(s) => {
+            let idx = s.to_u64()
+            let prev = std.mem.replace(mut t.rows[idx], .Some(TimerRow { id, owner, kind: move kind }))
+            match move prev {
+                .Some(old) => {
+                    let TimerRow { kind: ok, .. } = move old
+                    match move timer_kind_into_msg(move ok) {
+                        .Some(m) => declined.push(move m)
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            idx
+        }
+        .None => {
+            let idx = t.rows.len()
+            if idx >= std.sys.TIMER_SLOTS {
+                match move timer_kind_into_msg(move kind) {
+                    .Some(m) => declined.push(move m)
+                    .None => {}
+                }
+                return false
+            }
+            t.rows.push(.Some(TimerRow { id, owner, kind: move kind }))
+            idx
+        }
+    }
+    t.by_id.insert(id.raw(), slot.to_u32())
+    t.heap.set(slot, .Some(due_ns))
+    true
+}
+
+/// Cancels `id` if armed (and owned by `owner` when `owner` is `.Some`), appending any cancelled
+/// `OnceMessage` payload to `declined` for disposal outside any lock.
+priv fn timer_table_cancel<M: ?Discard + Storable>(
+    mut t: TimerTable<M>,
+    id: TimerId,
+    owner: Option<Id>,
+    mut declined: Vec<M>,
+) -> bool {
+    let .Some(slot_u32) = t.by_id.get_cloned(id.raw()) else { return false }
+    let slot = slot_u32.to_u64()
+    if owner is .Some(want) {
+        let matches = match t.rows[slot] {
+            .Some(row) => row.owner == want && row.id == id
+            .None => false
+        }
+        if !matches { return false }
+    }
+    let _ = t.by_id.remove(id.raw())
+    t.heap.set(slot, .None)
+    match move std.mem.take(mut t.rows[slot]) {
+        .Some(row) => {
+            let TimerRow { kind, .. } = move row
+            match move timer_kind_into_msg(move kind) {
+                .Some(m) => declined.push(move m)
+                .None => {}
+            }
+            t.free.push(slot_u32)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Pops the earliest timer due at or before `now_ns`.
+///
+/// Repeating interval timers re-arm at `due_ns + period` (or `now_ns + period` when behind,
+/// preventing catch-up storms after stalls). When the clock saturates at `std.u64.MAX` so no
+/// strictly later deadline exists (`next_due <= now_ns`), the final tick is delivered once as
+/// `OnceTick` and the timer is retired and its slot reclaimed (guaranteeing termination).
+priv fn timer_table_pop_due<M: ?Discard + Storable>(
+    mut t: TimerTable<M>,
+    now_ns: u64,
+) -> Option<FiredTimer<M>> {
+    loop {
+        let .Some(due_ns) = t.heap.next() else { return .None }
+        if due_ns > now_ns { return .None }
+        let .Some(slot) = t.heap.pop_due(now_ns) else { return .None }
+        match move std.mem.take(mut t.rows[slot]) {
+            .None => continue
+            .Some(row) => {
+                let TimerRow { id, owner, kind } = move row
+                match move kind {
+                    .IntervalTick { period_ns, tag } => {
+                        let step = if period_ns == 0 { 1 } else { period_ns }
+                        let cand = due_ns.saturating_add(step)
+                        let next_due = if cand <= now_ns { now_ns.saturating_add(step) } else { cand }
+                        if next_due > now_ns {
+                            let prev = std.mem.replace(
+                                mut t.rows[slot],
+                                .Some(TimerRow { id, owner, kind: .IntervalTick { period_ns: step, tag } }),
+                            )
+                            // Slot was just taken above so `prev` is always `.None`.
+                            match move prev {
+                                .Some(old) => {
+                                    let TimerRow { id: oid, owner: oow, kind: ok } = move old
+                                    t.heap.set(slot, .Some(next_due))
+                                    return .Some(FiredTimer { id: oid, owner: oow, kind: move ok })
+                                }
+                                .None => {}
+                            }
+                            t.heap.set(slot, .Some(next_due))
+                            return .Some(FiredTimer { id, owner, kind: .IntervalTick { period_ns: step, tag } })
+                        }
+                        let _ = t.by_id.remove(id.raw())
+                        t.heap.set(slot, .None)
+                        t.free.push(slot.to_u32())
+                        return .Some(FiredTimer { id, owner, kind: .OnceTick { tag } })
+                    }
+                    .OnceMessage { msg } => {
+                        let _ = t.by_id.remove(id.raw())
+                        t.heap.set(slot, .None)
+                        t.free.push(slot.to_u32())
+                        return .Some(FiredTimer { id, owner, kind: .OnceMessage { msg: move msg } })
+                    }
+                    .OnceTick { tag } => {
+                        let _ = t.by_id.remove(id.raw())
+                        t.heap.set(slot, .None)
+                        t.free.push(slot.to_u32())
+                        return .Some(FiredTimer { id, owner, kind: .OnceTick { tag } })
+                    }
+                    .ReceiveTimeout { gen } => {
+                        let _ = t.by_id.remove(id.raw())
+                        t.heap.set(slot, .None)
+                        t.free.push(slot.to_u32())
+                        return .Some(FiredTimer { id, owner, kind: .ReceiveTimeout { gen } })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Cancels every timer in `ids` (raw `TimerId` words) owned by `owner`, appending cancelled
+/// `OnceMessage` payloads to `declined` for disposal outside any lock.
+priv fn timer_table_cancel_owner_raw<M: ?Discard + Storable>(
+    mut t: TimerTable<M>,
+    owner: Id,
+    ids: [u64],
+    mut declined: Vec<M>,
+) {
+    for raw in ids {
+        if timer_id_from_raw(raw) is .Some(id) {
+            let _ = timer_table_cancel(mut t, id, .Some(owner), mut declined)
+        }
+    }
+}
+
+/// Consumes `t` (outside any lock), declining every remaining one-shot message payload.
+priv fn timer_table_close<M: ?Discard + Message>(move t: TimerTable<M>) {
+    let TimerTable { rows, .. } = move t
+    for entry in move rows {
+        match move entry {
+            .Some(row) => {
+                let TimerRow { kind, .. } = move row
+                timer_kind_decline(move kind)
+            }
+            .None => {}
+        }
+    }
+}
