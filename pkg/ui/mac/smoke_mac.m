@@ -6048,16 +6048,16 @@ static void ps_plan_text_only(DamagePlan *p, uint32_t slot, PsPtRect dot, float 
         ps_px(dot.x1, scale), ps_px(dot.y1, scale)
     };
 }
-static void ps_plan_scroll(DamagePlan *p, uint32_t slot, int32_t dy_px, PsPtRect region,
+static void ps_plan_scroll(DamagePlan *p, uint32_t slot, int32_t dy_px, PsPtRect scroll_rect,
                            const PsPtRect *rects, uint32_t n, float scale) {
     ps_plan_clear(p);
     p->kind = UI_DAMAGE_PLAN_SCROLL;
-    p->flags = UI_DAMAGE_FLAG_SCROLL;
+    p->flags = UI_DAMAGE_FLAG_SCROLL | UI_DAMAGE_FLAG_NEED_COPY;
     p->surface_slot = slot;
     p->dy = dy_px;
-    p->region = (DamageRect){
-        ps_px(region.x0, scale), ps_px(region.y0, scale),
-        ps_px(region.x1, scale), ps_px(region.y1, scale)
+    p->scroll_rect = (DamageRect){
+        ps_px(scroll_rect.x0, scale), ps_px(scroll_rect.y0, scale),
+        ps_px(scroll_rect.x1, scale), ps_px(scroll_rect.y1, scale)
     };
     if (n > 8u) n = 8u;
     p->draw_count = n;
@@ -6215,14 +6215,14 @@ static bool verify_persist_headless_scale(float scale) {
     if (!ps_ok1) printf("persist_damage_diag anchor scale=%.0f us=%llu res=%u full=%llu cnt=%u\n", scale, (unsigned long long)us, result.status, (unsigned long long)ui_metal_test_persist_full(m), ui_metal_test_persist_surface_count(m));
     ok = ok && ps_ok1 && ps_parity_slot("scroll-anchor", m, ref, &a, 0u, pw, ph);
 
-    PsPtRect region = { 24.0f, 32.0f, 216.0f, 160.0f };
+    PsPtRect scroll_rect = { 24.0f, 32.0f, 216.0f, 160.0f };
     PsPtRect draws[4] = {
         { 24.0f, 132.0f, 216.0f, 160.0f },
         { 30.0f, 30.0f, 210.0f, 46.0f },
         { 218.0f, 30.0f, 226.0f, 162.0f },
         { 30.0f, 70.0f, 210.0f, 130.0f }
     };
-    ps_plan_scroll(&plan, 1u, (int32_t)lroundf(-28.0f * scale), region, draws, 4u, scale);
+    ps_plan_scroll(&plan, 1u, (int32_t)lroundf(-28.0f * scale), scroll_rect, draws, 4u, scale);
     result = (DamageResult){ 0 };
     us = ui_metal_render_frame_plan(m, b.quads, b.qn, b.tris, b.tn, b.icons, b.icn,
         b.runs, b.rn, b.text, b.text_len, b.strokes, b.sn, b.images, b.imn,

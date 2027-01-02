@@ -140,7 +140,7 @@ typedef struct DamagePlan {
     uint32_t flags;
     uint32_t surface_slot;
     int32_t dy;
-    DamageRect region;
+    DamageRect scroll_rect;
     uint32_t draw_count;
     DamageRect draw_rects[8];
     uint32_t delta_count;
@@ -153,7 +153,7 @@ _Static_assert(offsetof(DamagePlan, kind) == 0, "DamagePlan.kind: offset");
 _Static_assert(offsetof(DamagePlan, flags) == 4, "DamagePlan.flags: offset");
 _Static_assert(offsetof(DamagePlan, surface_slot) == 8, "DamagePlan.surface_slot: offset");
 _Static_assert(offsetof(DamagePlan, dy) == 12, "DamagePlan.dy: offset");
-_Static_assert(offsetof(DamagePlan, region) == 16, "DamagePlan.region: offset");
+_Static_assert(offsetof(DamagePlan, scroll_rect) == 16, "DamagePlan.scroll_rect: offset");
 _Static_assert(offsetof(DamagePlan, draw_count) == 32, "DamagePlan.draw_count: offset");
 _Static_assert(offsetof(DamagePlan, draw_rects) == 36, "DamagePlan.draw_rects: offset");
 _Static_assert(offsetof(DamagePlan, delta_count) == 164, "DamagePlan.delta_count: offset");

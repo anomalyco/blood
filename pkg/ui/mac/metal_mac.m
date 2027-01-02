@@ -7592,7 +7592,7 @@ static void persist_blit_outside(id<MTLBlitCommandEncoder> blit, id<MTLTexture> 
 
 static bool persist_scroll_blit(id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<MTLTexture> dst,
                                 UiDrawRect reg, int32_t dy, uint32_t pw, uint32_t ph) {
-    if (!blit || !src || !dst) return false;
+    if (!blit || !src || !dst || src == dst) return false;
     reg = persist_rect_clamp(reg, pw, ph);
     if (!persist_rect_valid(reg)) return false;
     int32_t h = reg.y1 - reg.y0;
@@ -8734,6 +8734,8 @@ static uint64_t ui_metal_render_frame_impl(
                        persist_plan.kind == UI_DAMAGE_PLAN_PARTIAL ||
                        persist_plan.kind == UI_DAMAGE_PLAN_SCROLL) {
                 uint32_t tslot = persist_plan.surface_slot;
+                // Target must differ from the previous slot: partial copies and scroll blits
+                // read previous pixels from that slot and must never self-blit src == dst.
                 bool slot_ok = tslot < UI_SURF_RING && m->surf[tslot].tex && m->surf[tslot].surf &&
                     atomic_load_explicit(&persist_state_early->slot_state[tslot], memory_order_acquire) == UI_SURF_IDLE &&
                     atomic_load_explicit(&persist_state_early->displayed_slot, memory_order_acquire) != (int32_t)tslot &&
@@ -8806,7 +8808,7 @@ static uint64_t ui_metal_render_frame_impl(
                             if (!can_inc || (!need_copy && !replay) || (need_copy && replay)) can_inc = false;
                             if (replay && !m->surf_valid[tslot]) can_inc = false;
                         } else if (persist_plan.kind == UI_DAMAGE_PLAN_SCROLL) {
-                            if (!can_inc || !prev_ok) can_inc = false;
+                            if (!can_inc || !prev_ok || !need_copy) can_inc = false;
                         }
                         if (can_inc) {
                             persist_planned = true;
@@ -9042,7 +9044,7 @@ static uint64_t ui_metal_render_frame_impl(
             bool pblit_ok = true;
             if (persist_plan.kind == UI_DAMAGE_PLAN_PARTIAL &&
                 (persist_plan.flags & UI_DAMAGE_FLAG_NEED_COPY) != 0u) {
-                if (!prev_tex) {
+                if (!prev_tex || prev_tex == target_tex) {
                     pblit_ok = false;
                 } else {
                     id<MTLBlitCommandEncoder> pblit = [cb blitCommandEncoder];
@@ -9055,15 +9057,16 @@ static uint64_t ui_metal_render_frame_impl(
                     }
                 }
             } else if (persist_plan.kind == UI_DAMAGE_PLAN_SCROLL) {
-                if (!prev_tex) {
+                bool need_copy = (persist_plan.flags & UI_DAMAGE_FLAG_NEED_COPY) != 0u;
+                if (!prev_tex || prev_tex == target_tex || !need_copy) {
                     pblit_ok = false;
                 } else {
                     id<MTLBlitCommandEncoder> pblit = [cb blitCommandEncoder];
                     if (!pblit) {
                         pblit_ok = false;
                     } else {
-                        UiDrawRect reg = { persist_plan.region.x0, persist_plan.region.y0,
-                                           persist_plan.region.x1, persist_plan.region.y1 };
+                        UiDrawRect reg = { persist_plan.scroll_rect.x0, persist_plan.scroll_rect.y0,
+                                           persist_plan.scroll_rect.x1, persist_plan.scroll_rect.y1 };
                         if (!persist_scroll_blit(pblit, prev_tex, target_tex, reg, persist_plan.dy,
                                                  m->surf_w, m->surf_h)) pblit_ok = false;
                         [pblit endEncoding];
