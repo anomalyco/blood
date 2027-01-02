@@ -68,6 +68,7 @@
 #define BC_XCHACHA20_NONCE_LEN 24u
 #define BC_SCRYPT_MAX_LOG_N 22u
 #define BC_SCRYPT_MAX_RP UINT64_C(1073741823)
+#define BC_SCRYPT_MAX_OUT_LEN (((uint64_t)UINT32_MAX) * UINT64_C(32))
 #define BC_SHA1_MAX_LEN (UINT64_C(1) << 61)
 
 _Static_assert(INT_MAX == 2147483647, "crypto.awslc expects 32-bit INT_MAX");
@@ -392,6 +393,7 @@ int32_t blood_crypto_scrypt(
 ) {
     ERR_clear_error();
     if (out == NULL || out_len == 0 ||
+        (uint64_t)out_len > BC_SCRYPT_MAX_OUT_LEN ||
         !valid_buf(pass, pass_len) || !valid_buf(salt, salt_len)) {
         return BC_ERR_BACKEND;
     }
