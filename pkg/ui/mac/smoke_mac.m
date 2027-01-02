@@ -2108,10 +2108,12 @@ static bool verify_glyph_atlas_clear_mode(bool force_staged) {
 
 @interface SmokeNilDrawableLayer : CAMetalLayer
 @property (nonatomic, assign) BOOL allowDrawable;
+@property (nonatomic, assign) uint32_t calls;
 @end
 
 @implementation SmokeNilDrawableLayer
 - (id<CAMetalDrawable>)nextDrawable {
+    self.calls++;
     return self.allowDrawable ? [super nextDrawable] : nil;
 }
 @end
@@ -3494,9 +3496,16 @@ static bool verify_overlay_drawable_atomicity(const uint8_t *chars, uint32_t nch
     CAMetalLayer *base = [CAMetalLayer layer];
     SmokeNilDrawableLayer *ov = [SmokeNilDrawableLayer layer];
     ov.allowDrawable = NO;
+    ov.maximumDrawableCount = 2u;
     UiMetal *m = ui_metal_create((__bridge void *)base, 64u, 64u, 1.0f, false);
     if (!m) return false;
+    GlyphBudgetWakeProbe probe;
+    atomic_init(&probe.count, 0);
+    probe.sem = nil;
+    ui_metal_set_icon_ready_cb(m, glyph_budget_wake_cb, &probe);
+    ui_metal_test_set_drop_retry_base_ns(m, 10000uLL * 1000000uLL);
     ui_metal_set_overlay_layer(m, (__bridge void *)ov);
+    bool count_ok = ov.maximumDrawableCount == 3u;
     ui_metal_test_set_fail_large_glyph_alloc(m, true);
     TextRun base_r = run(4.0f, 0.0f, 240.0f, 240.0f, 0u, 1u, 200u, 0u);
     TextRun ov_r = run(4.0f, 0.0f, 240.0f, 240.0f, 1u, 1u, 200u, 0u);
@@ -3506,11 +3515,16 @@ static bool verify_overlay_drawable_atomicity(const uint8_t *chars, uint32_t nch
 
     // 1. A frame with overlay primitives whose overlay drawable returns nil drops as a whole:
     //    the base frame is not presented alone and the overlay never freezes on stale pixels.
+    uint32_t calls0 = ov.calls;
     (void)ui_metal_render_frame(m, NULL, 0, NULL, 0, NULL, 0, trio, 3u, chars, nchars,
                                 NULL, 0, NULL, 0, NULL, 0, 0.0f, flags);
-    bool missing_drawable_ok = ui_metal_dropped_frames(m) == 1uLL &&
+    bool missing_drawable_ok = ov.calls == calls0 + 1u &&
+                               ui_metal_dropped_frames(m) == 1uLL &&
                                ui_metal_test_last_emitted_glyphs(m) == 0u &&
-                               (ui_metal_test_overlay_state(m) & 4u) == 0u;
+                               ui_metal_dropped_glyphs(m) == 0uLL &&
+                               (ui_metal_test_overlay_state(m) & 4u) == 0u &&
+                               ui_metal_test_immediate_wake_needed(m) &&
+                               ui_metal_test_atlas_wake_armed(m);
 
     // 2. With both drawables available the same frame renders base and overlay together.
     ov.allowDrawable = YES;
@@ -3518,27 +3532,41 @@ static bool verify_overlay_drawable_atomicity(const uint8_t *chars, uint32_t nch
                                 NULL, 0, NULL, 0, NULL, 0, 0.0f, flags);
     bool mixed_live_ok = ui_metal_dropped_frames(m) == 1uLL &&
                          (ui_metal_test_overlay_state(m) & 4u) != 0u &&
-                         ui_metal_test_last_emitted_glyphs(m) == 3u;
+                         ui_metal_test_last_emitted_glyphs(m) == 3u &&
+                         ui_metal_dropped_glyphs(m) == 3uLL &&
+                         !ui_metal_test_immediate_wake_needed(m) &&
+                         !ui_metal_test_atlas_wake_armed(m);
 
     // 3. A frame with no overlay primitives clears the overlay once, then base-only frames no
     //    longer require an overlay drawable and still commit.
     (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0.0f);
     ov.allowDrawable = NO;
+    uint32_t calls3 = ov.calls;
     (void)ui_metal_render_frame(m, NULL, 0, NULL, 0, NULL, 0, &base_r, 1u, chars, nchars,
                                 NULL, 0, NULL, 0, NULL, 0, 0.0f, flags);
-    bool base_only_ok = ui_metal_dropped_frames(m) == 1uLL &&
-                        ui_metal_test_last_emitted_glyphs(m) == 1u;
+    bool base_only_ok = ov.calls == calls3 &&
+                        ui_metal_dropped_frames(m) == 1uLL &&
+                        ui_metal_test_last_emitted_glyphs(m) == 1u &&
+                        ui_metal_dropped_glyphs(m) == 4uLL &&
+                        !ui_metal_test_immediate_wake_needed(m) &&
+                        !ui_metal_test_atlas_wake_armed(m);
 
     // 4. Overlay primitives with a nil drawable still drop rather than reusing stale pixels.
+    uint32_t calls4 = ov.calls;
     (void)ui_metal_render_frame(m, NULL, 0, NULL, 0, NULL, 0, &ov_r, 1u, chars, nchars,
                                 NULL, 0, NULL, 0, NULL, 0, 0.0f, flags);
-    bool stale_ok = ui_metal_dropped_frames(m) == 2uLL &&
-                    ui_metal_test_last_emitted_glyphs(m) == 1u;
+    bool stale_ok = ov.calls == calls4 + 1u &&
+                    ui_metal_dropped_frames(m) == 2uLL &&
+                    ui_metal_test_last_emitted_glyphs(m) == 1u &&
+                    ui_metal_dropped_glyphs(m) == 4uLL &&
+                    ui_metal_test_immediate_wake_needed(m) &&
+                    ui_metal_test_atlas_wake_armed(m);
 
     ui_metal_test_set_fail_large_glyph_alloc(m, false);
     ui_metal_set_overlay_layer(m, NULL);
+    ui_metal_set_icon_ready_cb(m, NULL, NULL);
     ui_metal_destroy(m);
-    return missing_drawable_ok && mixed_live_ok && base_only_ok && stale_ok;
+    return count_ok && missing_drawable_ok && mixed_live_ok && base_only_ok && stale_ok;
 }
 #endif
 
@@ -5711,6 +5739,7 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
     ui_metal_set_overlay_layer(m, (__bridge void *)ov);
     ok = ok && ov.nilContentsCount == 0u
         && ui_metal_test_overlay_state(m) == (1u | 2u)
+        && ov.maximumDrawableCount == 3u
         && ov.drawableSize.width == 32.0 && ov.drawableSize.height == 32.0;
 
     // Same-layer attach is a no-op and must not touch contents.
@@ -5732,6 +5761,7 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
     ui_metal_set_overlay_layer(m, (__bridge void *)ov);
     ok = ok && ov.nilContentsCount == 0u
         && ui_metal_test_overlay_state(m) == (1u | 2u)
+        && ov.maximumDrawableCount == 3u
         && ov.drawableSize.width == 32.0 && ov.drawableSize.height == 32.0;
 
     if (allocated) {
