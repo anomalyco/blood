@@ -81,7 +81,7 @@ Exit code is `0` when every generated program checks and agrees on a verdict acr
 - `src/main.blood` — CLI, batch orchestration, bisection, edit-mode verification, and reporting.
 - `src/world.blood`: incremental world model, isolated child environments, workspace edits, and snapshot materialization.
 - `src/edits.blood`: curated incremental-soundness corpus and seeded multi-step edit-chain generator.
-- `src/oracle.blood`: incremental step execution, output normalization, warm-vs-oracle comparison, shrinking, bisection, and parallel runner.
+- `src/oracle.blood` and `src/oracle/{normalize,receipts,exec,compare,replay,cases}.blood`: incremental step execution, output normalization, receipt parsing, warm-vs-oracle comparison, shrinking, bisection, and parallel runner.
 - `src/ablate.blood`: `<cache>/v1/ws`-aware cache-layer ablation, effective-environment routing checks, and `repro.json`/`replay.sh` save/load.
 - `src/selftest.blood`: `--self-test` checks invoked by `src/main.blood`.
 - `src/diff_fuzz_tests.blood`: unit tests (`blood test`).

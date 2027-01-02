@@ -8,7 +8,7 @@ Pure-Blood readers and writers for native toolchain binary formats (`caps: []`, 
 - `macho64.blood`, `codesign.blood` — Mach-O 64 and ad-hoc code signatures
 - `pe.blood` — PE32 / PE32+
 - `dwarf_line.blood` — DWARF line tables
-- `symbols.blood` — symbol tables, build IDs, offset-to-vaddr, and line lookup
+- `symbols.blood`, `symbols/{elf,macho,pe}.blood`: symbol tables, build IDs, offset-to-vaddr, and line lookup
 - `x86_isa_scan.blood` — x86-64 instruction scanning
 - `endian.blood`, `patch.blood` — endian helpers and binary patching
 

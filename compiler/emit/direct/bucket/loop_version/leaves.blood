@@ -1,0 +1,484 @@
+/// Pure-scalar single-block leaf extraction and fast-path-only splicing for
+/// `loop_version.blood`.
+///
+/// Leaves are pre-forwarded into a tiny, slot-free, type-table-independent SSA
+/// form so same-shard members and folded cross-shard leaves can be spliced into
+/// a versioned fast-path loop without allocating new caller slots or widening
+/// `BlockOwnership.entry`. Unlike `inline_opt.blood`'s `il_plan_wave`, which
+/// operates on attached `UnitLeaf` rows in the caller's `UnitInput`, this also
+/// covers same-shard members and cross-shard pool leaves that are not attached
+/// as `UnitLeaf`s. The fallback loop keeps the original `BirOp.Call` and exact
+/// trap blame.
+namespace blood.emit
+
+priv const LV_MAX_LEAF_INSTS: u64 = 40
+priv const LV_MAX_LEAF_PARAMS: u64 = 8
+
+/// Unranged scalar or boolean type, independent of any single unit's type table.
+@derive(Copy, Eq)
+priv enum LvScalarTy {
+    Bool
+    Scalar(compiler.BirScalar)
+}
+
+/// One slot-free, single-block pure-scalar operation extracted from a leaf callee.
+@derive(Copy)
+priv enum LvLeafOp {
+    Const { value: compiler.BirLiteral }
+    Unary { ty: LvScalarTy, op: compiler.BirUnaryOp, src: u32 }
+    Binary { operand_ty: LvScalarTy, op: compiler.BirBinOp, lhs: u32, rhs: u32 }
+    Cast { src_ty: LvScalarTy, dst_ty: LvScalarTy, kind: compiler.BirCastKind, src: u32 }
+    MathUnary { scalar: compiler.BirScalar, op: compiler.BirMathOp, src: u32 }
+}
+
+/// One extracted leaf instruction producing virtual SSA value `params.len() + idx`.
+@derive(Copy)
+priv struct LvLeafInst {
+    priv dst_ty: LvScalarTy
+    priv op: LvLeafOp
+}
+
+/// Pre-forwarded representation of a tiny pure-scalar leaf containing at least
+/// one `IntAddChecked` or `IntMulChecked`.
+priv struct LvLeaf {
+    priv params: Vec<LvScalarTy>
+    priv param_convs: Vec<compiler.ParamConvention>
+    priv ret_ty: LvScalarTy
+    priv ret_val: u32
+    priv ops: Vec<LvLeafInst>
+    priv target_mask: u16
+}
+
+/// Shard-level index of eligible pure-scalar leaves from same-shard members and
+/// (under `LeafEmitMode.Emit`) folded cross-shard candidate leaves.
+priv struct LvLeafPool {
+    priv leaves: Vec<LvLeaf> = []
+    priv by_id: Map<blood.link.UnitId, u64> = Map.new()
+}
+
+priv fn lv_scalar_ty(types: [compiler.BirTypeNode], ty: u32) -> Option<LvScalarTy> {
+    let ti = ty.to_u64()
+    if ti >= types.len() { return .None }
+    match types[ti] {
+        .Bool => .Some(.Bool)
+        .Scalar { scalar, range: .None } if !(scalar is .F16) => .Some(.Scalar(scalar))
+        _ => .None
+    }
+}
+
+priv fn lv_unsigned_scalar(types: [compiler.BirTypeNode], ty: u32) -> Option<compiler.BirScalar> {
+    let ti = ty.to_u64()
+    if ti >= types.len() { return .None }
+    match types[ti] {
+        .Scalar { scalar, range: .None }
+            if !compiler.is_float(scalar) && !compiler.is_signed_int(scalar) => .Some(scalar)
+        _ => .None
+    }
+}
+
+priv fn lv_umax(s: compiler.BirScalar) -> u64 {
+    blood.prove.unsigned_max(compiler.bit_width(s).to_u8())
+}
+
+priv fn lv_bin_checked_arith(op: compiler.BirBinOp) -> bool {
+    op is .IntAddChecked | .IntSubChecked | .IntMulChecked
+}
+
+priv fn lv_bin_target_helper(op: compiler.BirBinOp) -> bool {
+    op is .Clmul | .CompressBits | .ExpandBits | .Crc32cRawU64
+}
+
+priv fn lv_op_can_trap(op: compiler.BirOp) -> bool {
+    match op {
+        .Binary { op: bop, .. } => compiler.bin_op_traps(bop)
+        .Unary { op: .IntNegChecked, .. } => true
+        .Cast { kind, .. } => !compiler.bir_cast_is_trap_free(kind)
+        _ => false
+    }
+}
+
+priv fn lv_find_type(types: [compiler.BirTypeNode], want: LvScalarTy) -> Option<u32> {
+    for i in 0..types.len() {
+        let hit = match (want, types[i]) {
+            (.Bool, .Bool) => true
+            (.Scalar(ws), .Scalar { scalar, range: .None }) => ws == scalar
+            _ => false
+        }
+        if hit { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn lv_intern_type(mut types: Vec<compiler.BirTypeNode>, want: LvScalarTy) -> Option<u32> {
+    if lv_find_type(types.view_of(), want) is .Some(id) { return .Some(id) }
+    if types.len() >= std.u32.MAX.to_u64() { return .None }
+    let id = types.len().to_u32()
+    let node: compiler.BirTypeNode = match want {
+        .Bool => .Bool
+        .Scalar(scalar) => .Scalar { scalar, range: .None }
+    }
+    types.push(node)
+    .Some(id)
+}
+
+priv fn lv_leaf_header_ok(f: compiler.BirFunction) -> bool {
+    compiler.leaf_body_eligible(f) && !f.signal_safe
+        && f.budget is .None && f.fails is .None && !compiler.checks_contract(f)
+        && f.wired.is_empty() && f.needs.is_empty() && f.call_caps.is_empty()
+        && f.blocks.len() == 1 && f.params.len() <= LV_MAX_LEAF_PARAMS
+}
+
+priv fn lv_leaf_own_ok(own: Option<compiler.OwnershipOp>) -> bool {
+    match own {
+        .None => true
+        .Some(.Copy { access: .Root { .. }, .. }) => true
+        .Some(.CopyReg { src: .Inspect { .. }, .. }) => true
+        .Some(.Take { access: .Root { .. }, .. }) => true
+        _ => false
+    }
+}
+
+priv fn lv_leaf_reg_ok(
+    types: [compiler.BirTypeNode],
+    f: compiler.BirFunction,
+    reg_val: [Option<u32>],
+    dst: u32,
+) -> Option<LvScalarTy> {
+    let du = dst.to_u64()
+    if du >= f.reg_types.len() || reg_val[du] is .Some { return .None }
+    lv_scalar_ty(types, f.reg_types[du])
+}
+
+priv fn lv_leaf_read(reg_val: [Option<u32>], r: u32) -> Option<u32> {
+    let ru = r.to_u64()
+    if ru >= reg_val.len() { return .None }
+    reg_val[ru]
+}
+
+priv fn lv_ty_is_unit(types: [compiler.BirTypeNode], ty: u32) -> bool {
+    let ti = ty.to_u64()
+    ti < types.len() && types[ti] is .Unit
+}
+
+/// Extract a single-block, slot-forwarded pure-scalar leaf if `f` is eligible and
+/// contains at least one `IntAddChecked` or `IntMulChecked`.
+priv fn lv_extract_leaf(f: compiler.BirFunction, types: [compiler.BirTypeNode]) -> Option<LvLeaf> {
+    if !lv_leaf_header_ok(f) { return .None }
+    let .Some(cown) = f.counted else { return .None }
+    let blk = f.blocks[0]
+    if blk.id != 0 || blk.insts.len() > LV_MAX_LEAF_INSTS { return .None }
+    let .Return { value: ret_reg, .. } = blk.term else { return .None }
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    if cown.slots.len() != ns || cown.regs.len() != nr || cown.blocks.len() != 1 { return .None }
+    let ret_ty = lv_scalar_ty(types, f.return_type)?
+    for si in 0..ns {
+        let sl = f.slots[si]
+        let ty_ok = lv_scalar_ty(types, sl.ty) is .Some || lv_ty_is_unit(types, sl.ty)
+        if sl.guarded || !(sl.ownership is .Ordinary)
+            || cown.slots[si].borrowed || cown.slots[si].needs_zero || !ty_ok
+        {
+            return .None
+        }
+    }
+    for ri in 0..nr {
+        if cown.regs[ri].borrowed || cown.regs[ri].needs_zero { return .None }
+    }
+    let slot_val: Vec<Option<u32>> = Vec.filled(ns, .None)
+    let params: Vec<LvScalarTy> = Vec.with_capacity(f.params.len())
+    let param_convs: Vec<compiler.ParamConvention> = Vec.with_capacity(f.params.len())
+    let val_tys: Vec<LvScalarTy> = Vec.with_capacity(f.params.len() + blk.insts.len())
+    for pi in 0..f.params.len() {
+        let p = f.params[pi]
+        let su = p.slot.to_u64()
+        if !(p.convention is .Read | .Move) || su >= ns || slot_val[su] is .Some { return .None }
+        let sl = f.slots[su]
+        if sl.ty != p.ty || !(sl.kind is .ParamValue | .ParamSink | .ParamBorrow) { return .None }
+        let pt = lv_scalar_ty(types, p.ty)?
+        slot_val[su] = .Some(pi.to_u32())
+        params.push(pt)
+        param_convs.push(p.convention)
+        val_tys.push(pt)
+    }
+    let reg_val: Vec<Option<u32>> = Vec.filled(nr, .None)
+    let unit_reg = Vec.filled(nr, false)
+    let ops: Vec<LvLeafInst> = []
+    let has_add_mul = false
+    for inst in blk.insts {
+        if !lv_leaf_own_ok(inst.ownership) { return .None }
+        match inst.op {
+            .LoadPlace { dst, place } if place.projections.is_empty() => {
+                let su = place.root.to_u64()
+                if su >= ns { return .None }
+                let v = slot_val[su]?
+                let dt = lv_leaf_reg_ok(types, f, reg_val.view_of(), dst)?
+                if val_tys[v.to_u64()] != dt { return .None }
+                if inst.ownership is .Some(.Take { .. }) { slot_val[su] = .None }
+                reg_val[dst.to_u64()] = .Some(v)
+            }
+            .StorePlace { place, src } if place.projections.is_empty() => {
+                let su = place.root.to_u64()
+                if su >= ns { return .None }
+                if lv_ty_is_unit(types, f.slots[su].ty) {
+                    if src.to_u64() < nr && unit_reg[src.to_u64()] { continue }
+                    return .None
+                }
+                let v = lv_leaf_read(reg_val.view_of(), src)?
+                let st = lv_scalar_ty(types, f.slots[su].ty)?
+                if val_tys[v.to_u64()] != st { return .None }
+                slot_val[su] = .Some(v)
+            }
+            .Copy { dst, src } => {
+                let v = lv_leaf_read(reg_val.view_of(), src)?
+                let dt = lv_leaf_reg_ok(types, f, reg_val.view_of(), dst)?
+                if val_tys[v.to_u64()] != dt { return .None }
+                reg_val[dst.to_u64()] = .Some(v)
+            }
+            .Const { dst, value } => {
+                if value is .Unit {
+                    let du = dst.to_u64()
+                    if du >= nr || !lv_ty_is_unit(types, f.reg_types[du]) { return .None }
+                    unit_reg[du] = true
+                    continue
+                }
+                let dt = lv_leaf_reg_ok(types, f, reg_val.view_of(), dst)?
+                let nv = val_tys.len().to_u32()
+                val_tys.push(dt)
+                ops.push(LvLeafInst { dst_ty: dt, op: .Const { value } })
+                reg_val[dst.to_u64()] = .Some(nv)
+            }
+            .Unary { dst, ty, op, src } => {
+                if op is .IntNegChecked { return .None }
+                let ut = lv_scalar_ty(types, ty)?
+                let sv = lv_leaf_read(reg_val.view_of(), src)?
+                let dt = lv_leaf_reg_ok(types, f, reg_val.view_of(), dst)?
+                let nv = val_tys.len().to_u32()
+                val_tys.push(dt)
+                ops.push(LvLeafInst { dst_ty: dt, op: .Unary { ty: ut, op, src: sv } })
+                reg_val[dst.to_u64()] = .Some(nv)
+            }
+            .Binary { dst, operand_ty, op, lhs, rhs } => {
+                if lv_bin_target_helper(op) { return .None }
+                if op is .IntAddChecked | .IntMulChecked { has_add_mul = true }
+                let ot = lv_scalar_ty(types, operand_ty)?
+                let lv = lv_leaf_read(reg_val.view_of(), lhs)?
+                let rv = lv_leaf_read(reg_val.view_of(), rhs)?
+                let dt = lv_leaf_reg_ok(types, f, reg_val.view_of(), dst)?
+                let nv = val_tys.len().to_u32()
+                val_tys.push(dt)
+                ops.push(LvLeafInst {
+                    dst_ty: dt,
+                    op: .Binary { operand_ty: ot, op, lhs: lv, rhs: rv },
+                })
+                reg_val[dst.to_u64()] = .Some(nv)
+            }
+            .Cast { dst, src_ty, dst_ty, kind, src } => {
+                if kind is .RangeChecked | .RangeProved { return .None }
+                let st = lv_scalar_ty(types, src_ty)?
+                let ct = lv_scalar_ty(types, dst_ty)?
+                let sv = lv_leaf_read(reg_val.view_of(), src)?
+                let dt = lv_leaf_reg_ok(types, f, reg_val.view_of(), dst)?
+                if dt != ct { return .None }
+                let nv = val_tys.len().to_u32()
+                val_tys.push(dt)
+                ops.push(LvLeafInst {
+                    dst_ty: dt,
+                    op: .Cast { src_ty: st, dst_ty: ct, kind, src: sv },
+                })
+                reg_val[dst.to_u64()] = .Some(nv)
+            }
+            .MathUnary { dst, scalar, op, src } => {
+                if scalar is .F16 { return .None }
+                let sv = lv_leaf_read(reg_val.view_of(), src)?
+                let dt = lv_leaf_reg_ok(types, f, reg_val.view_of(), dst)?
+                let nv = val_tys.len().to_u32()
+                val_tys.push(dt)
+                ops.push(LvLeafInst { dst_ty: dt, op: .MathUnary { scalar, op, src: sv } })
+                reg_val[dst.to_u64()] = .Some(nv)
+            }
+            _ => return .None
+        }
+    }
+    if !has_add_mul { return .None }
+    let ret_val = lv_leaf_read(reg_val.view_of(), ret_reg)?
+    if val_tys[ret_val.to_u64()] != ret_ty { return .None }
+    .Some(LvLeaf { params, param_convs, ret_ty, ret_val, ops, target_mask: f.target_mask })
+}
+
+/// Collect eligible pure-scalar leaves from same-shard members (`decs`) and the
+/// bucket's already-folded cross-shard `kept` slice (empty under `InspectOnly`).
+priv fn lv_collect_shard_leaves(
+    mode: LoopVersionMode,
+    ids: [blood.link.UnitId],
+    counted: [bool],
+    decs: [blood.link.DecodedClosed],
+    pool: DirectLeafPool,
+    kept: [u64],
+) -> LvLeafPool {
+    let out = LvLeafPool {}
+    if mode is .Disabled { return out }
+    for i in 0..ids.len() {
+        if counted[i] || !(blood.link.step_count_flag(decs[i], counted[i]) is .Off) { continue }
+        if out.by_id.contains(ids[i]) { continue }
+        if lv_extract_leaf(decs[i].function, decs[i].types.view_of()) is .Some(leaf) {
+            out.by_id.insert(ids[i], out.leaves.len())
+            out.leaves.push(move leaf)
+        }
+    }
+    for pi in kept {
+        let cand = pool.cands[pi]
+        if out.by_id.contains(cand.id) { continue }
+        if lv_extract_leaf(cand.function, cand.types.view_of()) is .Some(leaf) {
+            out.by_id.insert(cand.id, out.leaves.len())
+            out.leaves.push(move leaf)
+        }
+    }
+    out
+}
+
+/// Map a unit's local `folded` def indices to entries in `lv_pool` (excluding `self_id`).
+priv fn lv_unit_callees(
+    lv_pool: LvLeafPool,
+    self_id: blood.link.UnitId,
+    folded: [blood.link.DefRef],
+) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    if lv_pool.leaves.is_empty() { return out }
+    for d in 0..folded.len() {
+        if folded[d] is .Unit { id } && id != self_id {
+            if lv_pool.by_id.get_cloned(id) is .Some(li) {
+                out.push((d.to_u32(), li))
+            }
+        }
+    }
+    out
+}
+
+priv fn lv_lookup_callee(lv_callees: [(u32, u64)], def: u32) -> Option<u64> {
+    for (d, li) in lv_callees {
+        if d == def { return .Some(li) }
+    }
+    .None
+}
+
+priv fn lv_callee_row_ok(callees: [compiler.UnitCallee], def: u32) -> bool {
+    for c in callees {
+        if c.def == def {
+            return !c.caller_site && c.fails is .None && c.fork_role is .Ordinary
+        }
+    }
+    false
+}
+
+priv fn lv_match_inline_call(
+    uin: compiler.UnitInput,
+    own: compiler.FnOwnership,
+    lv_pool: LvLeafPool,
+    lv_callees: [(u32, u64)],
+    inst: compiler.BirInst,
+    io: compiler.InstOwnership,
+) -> Option<u64> {
+    if !(inst.ownership is .None) || !cbr_io_empty(io) { return .None }
+    let .Call { dst, callee, args } = inst.op else { return .None }
+    let li = lv_lookup_callee(lv_callees, callee)?
+    if !lv_callee_row_ok(uin.callees.view_of(), callee) { return .None }
+    let leaf = lv_pool.leaves[li]
+    let f = uin.function
+    if (leaf.target_mask & f.target_mask) != f.target_mask { return .None }
+    if args.len() != leaf.params.len() { return .None }
+    let nr = f.reg_types.len()
+    let du = dst.to_u64()
+    if du >= nr || own.regs[du].borrowed || own.regs[du].needs_zero { return .None }
+    if lv_scalar_ty(uin.types.view_of(), f.reg_types[du]) != .Some(leaf.ret_ty) { return .None }
+    for pi in 0..args.len() {
+        let .ByValue { reg, convention } = args[pi] else { return .None }
+        let ru = reg.to_u64()
+        if !(convention is .Read | .Move) || !std.Eq.eq(convention, leaf.param_convs[pi])
+            || ru >= nr || own.regs[ru].borrowed || own.regs[ru].needs_zero
+        {
+            return .None
+        }
+        if lv_scalar_ty(uin.types.view_of(), f.reg_types[ru]) != .Some(leaf.params[pi]) {
+            return .None
+        }
+    }
+    .Some(li)
+}
+
+/// Destination buffers for splicing one `LvLeaf` into a cloned fast-path block.
+priv struct LvSpliceOut {
+    priv insts: Vec<compiler.BirInst>
+    priv ios: Vec<compiler.InstOwnership>
+    priv trap_sites: Vec<(u32, u32)>
+}
+
+/// Splice `leaf` into `out` in place of `call_inst`, attributing every emitted
+/// instruction to `call_inst`'s caller-local origin. Every potentially trapping
+/// op is recorded in `out.trap_sites` so the caller rejects the rewrite unless
+/// `Mode.Infer` discharges all of them.
+priv fn lv_splice_leaf(
+    mut f: compiler.BirFunction,
+    mut own: compiler.FnOwnership,
+    types: [compiler.BirTypeNode],
+    leaf: LvLeaf,
+    call_inst: compiler.BirInst,
+    reg_map: [u32],
+    new_bi: u32,
+    mut out: LvSpliceOut,
+) -> bool {
+    let .Call { dst: call_dst, args, .. } = call_inst.op else { return false }
+    let vals: Vec<u32> = Vec.with_capacity(leaf.params.len() + leaf.ops.len())
+    for a in args {
+        let .ByValue { reg, .. } = a else { return false }
+        vals.push(reg_map[reg.to_u64()])
+    }
+    let no_rc = il_plain_rc()
+    for li in leaf.ops {
+        let .Some(dt) = lv_find_type(types, li.dst_ty) else { return false }
+        let .Some(fr) = lv_alloc_reg(mut f, mut own, dt, no_rc) else { return false }
+        let op: compiler.BirOp = match li.op {
+            .Const { value } => .Const { dst: fr, value }
+            .Unary { ty, op: uop, src } => {
+                let .Some(ut) = lv_find_type(types, ty) else { return false }
+                .Unary { dst: fr, ty: ut, op: uop, src: vals[src.to_u64()] }
+            }
+            .Binary { operand_ty, op: bop, lhs, rhs } => {
+                let .Some(ot) = lv_find_type(types, operand_ty) else { return false }
+                .Binary {
+                    dst: fr, operand_ty: ot, op: bop,
+                    lhs: vals[lhs.to_u64()], rhs: vals[rhs.to_u64()],
+                }
+            }
+            .Cast { src_ty, dst_ty, kind, src } => {
+                let .Some(st) = lv_find_type(types, src_ty) else { return false }
+                let .Some(ct) = lv_find_type(types, dst_ty) else { return false }
+                .Cast { dst: fr, src_ty: st, dst_ty: ct, kind, src: vals[src.to_u64()] }
+            }
+            .MathUnary { scalar, op: mop, src } =>
+                .MathUnary { dst: fr, scalar, op: mop, src: vals[src.to_u64()] }
+        }
+        if lv_op_can_trap(op) {
+            out.trap_sites.push((new_bi, out.insts.len().to_u32()))
+        }
+        out.insts.push(compiler.BirInst {
+            ownership: .None,
+            origin: call_inst.origin,
+            op,
+            body_start: call_inst.body_start,
+            body_len: call_inst.body_len,
+        })
+        out.ios.push(qo_empty_io())
+        vals.push(fr)
+    }
+    let mapped_dst = reg_map[call_dst.to_u64()]
+    let ret_r = vals[leaf.ret_val.to_u64()]
+    out.insts.push(compiler.BirInst {
+        ownership: .Some(.CopyReg { dst: mapped_dst, src: .Inspect { reg: ret_r } }),
+        origin: call_inst.origin,
+        op: .Copy { dst: mapped_dst, src: ret_r },
+        body_start: call_inst.body_start,
+        body_len: call_inst.body_len,
+    })
+    out.ios.push(qo_empty_io())
+    true
+}

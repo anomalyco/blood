@@ -1,0 +1,286 @@
+/// Retained LZMA decoder state, history trimming, rollback attempts, and LZMA2 chunk loop.
+namespace xz
+
+/// Retained LZMA decoder state for incremental chunk decoding: probability model, coder
+/// state and rep distances, and up to two dictionary windows of decoded history (trimmed
+/// amortized to the dictionary size). The streaming XZ decoder parses chunk headers, applies
+/// reset modes with set_props/reset_state/reset_dictionary, and decodes chunks into `work`.
+priv struct LzmaDecoderState {
+    priv probs: Lzma2,
+    priv st: LzmaState,
+    priv work: Vec<u8>,
+    priv total: u64,
+}
+
+/// Creates an incremental decoder with the given dictionary size. Props and coder state start
+/// unset; call set_props and reset_state before the first compressed chunk.
+priv fn lzma_state_new(dict_size: u64) -> LzmaDecoderState {
+    let eff: u64 = if dict_size == 0u64 { 0u64 } else { lzma_effective_dict_size(dict_size) }
+    LzmaDecoderState {
+        probs: lzma2_new(),
+        st: lzma2_state_new(eff),
+        work: Vec.new<u8>(),
+        total: 0u64,
+    }
+}
+
+/// Effective dictionary window size in bytes (zero when created with size zero).
+priv fn lzma_state_dict_size(state: LzmaDecoderState) -> u64 {
+    state.st.dict_size
+}
+
+/// Whether LZMA properties are set for the next compressed chunk.
+priv fn lzma_state_props_set(state: LzmaDecoderState) -> bool {
+    state.st.props_set
+}
+
+/// Whether coder state and probabilities are initialized for compressed decoding.
+priv fn lzma_state_state_set(state: LzmaDecoderState) -> bool {
+    state.st.state_set
+}
+
+/// Sets LZMA properties from one properties byte; does not reset coder state.
+priv fn lzma_state_set_props(mut state: LzmaDecoderState, prop: u8) -> () fails { Error } {
+    lzma2_set_props(mut state.st, prop)?
+}
+
+/// Resets LZMA coder state, rep distances, and probabilities (the LZMA2 state reset).
+/// Requires props to have been set; keeps dictionary history and decoded position.
+priv fn lzma_state_reset_state(mut state: LzmaDecoderState) -> () fails { Error } {
+    if !state.st.props_set { fail Error.Corrupt }
+    lzma2_reset_state(mut state.probs, mut state.st)
+}
+
+/// Clears dictionary history and resets the decoded position to zero (LZMA2 dictionary reset).
+/// Does not reset probabilities or coder state; call reset_state separately when required.
+priv fn lzma_state_reset_dictionary(mut state: LzmaDecoderState) -> () {
+    state.work.clear()
+    state.total = 0u64
+}
+
+/// Resets this decoder for a fresh independent XZ block: restores the initial probability
+/// model and coder/dictionary state for `dict_size`, clears all decoded history, and reuses
+/// `work` capacity only when it is within `max_work_cap`; otherwise releases it.
+priv fn lzma_reset_block(mut state: LzmaDecoderState, dict_size: u64, max_work_cap: u64) {
+    let eff: u64 = if dict_size == 0u64 { 0u64 } else { lzma_effective_dict_size(dict_size) }
+    state.probs = lzma2_new()
+    state.st = lzma2_state_new(eff)
+    state.work.clear()
+    state.total = 0u64
+    if state.work.cap() > max_work_cap {
+        state.work = Vec.new<u8>()
+    }
+}
+
+/// Clears the props-set and state-set markers without touching the model or dictionary.
+/// For an LZMA2 stream parser mirroring xz: a stored chunk with dictionary reset (control 1)
+/// requires a later reset mode 2 or 3 before another range-coded chunk.
+priv fn lzma_state_clear_props_and_state(mut state: LzmaDecoderState) -> () {
+    state.st.props_set = false
+    state.st.state_set = false
+}
+
+priv fn lzma_state_trim_with_slack(mut state: LzmaDecoderState, slack: u64) {
+    let limit: u64 = state.st.dict_size
+    if limit == 0u64 { return }
+    if state.work.len() > limit && state.work.len() - limit >= slack {
+        let len: u64 = state.work.len()
+        let drop: u64 = len - limit
+        let dst: [u8] = state.work.items.slice_u8_mut(0u64, len)
+        lzma_copy_forward(mut dst, 0u64, drop, limit)
+        state.work.truncate(limit)
+    }
+}
+
+/// Streaming trim slack: a quarter dictionary between history shifts keeps copy work
+/// amortized linear without retaining a second dictionary window.
+priv fn lzma_stream_trim_slack(dict_size: u64) -> u64 {
+    dict_size / 4u64
+}
+
+/// Streaming compressed chunks trim back to one dictionary only after at least one slack
+/// window of new output, so frequent small chunks never shift the dictionary every chunk.
+priv fn lzma_state_trim_chunk(mut state: LzmaDecoderState) {
+    let limit: u64 = state.st.dict_size
+    lzma_state_trim_with_slack(mut state, lzma_stream_trim_slack(limit))
+}
+
+/// Decodes as many complete symbols as the available partial chunk payload permits into out,
+/// retaining them in the dictionary/state. Never reads past data_end or writes more than
+/// max_unpack; returns bytes written and whether invalid data was encountered. Container
+/// callers pass an explicit real lookahead byte only within their allowed input span, and it is
+/// consumed at most once by range normalization; EOF callers pass .None.
+priv fn lzma_decode_chunk_partial_lookahead_progress(
+    mut state: LzmaDecoderState,
+    src: [u8],
+    data_start: u64,
+    data_end: u64,
+    max_unpack: u64,
+    cap_limit: u64,
+    lookahead: Option<u8>,
+    mut out: Vec<u8>,
+) -> LzmaPartialProgress {
+    if state.st.dict_size == 0u64 || !state.st.props_set || !state.st.state_set {
+        return lzma_partial_progress(lzma_partial_corrupt_result(), 0u64)
+    }
+    let old_len: u64 = state.work.len()
+    if state.total < old_len {
+        return lzma_partial_progress(lzma_partial_corrupt_result(), 0u64)
+    }
+    let origin: u64 = state.total - old_len
+    let p: LzmaPartialProgress = lzma_decode_chunk_partial_inner(
+        src, data_start, data_end, max_unpack, cap_limit, origin, lookahead,
+        mut state.probs, mut state.st, mut state.work)
+    let decoded: [u8] = state.work.view_of()[old_len..state.work.len()]
+    out.push_bytes(decoded)
+    state.total += p.result.written
+    lzma_state_trim_chunk(mut state)
+    p
+}
+
+@derive(Copy, Eq)
+priv enum LzmaRollback {
+    Discard,
+    Restore,
+    Reset,
+}
+
+priv fn lzma_decode_chunk_try(
+    mut state: LzmaDecoderState,
+    src: [u8],
+    unpack_size: u64,
+    pos_origin: u64,
+    cap_limit: u64,
+) -> Result<(), Error> {
+    try {
+        .Ok(lzma_decode_chunk(
+            src, 0u64, src.len(), unpack_size, 0u64, pos_origin, cap_limit,
+            mut state.probs, mut state.st, mut state.work)?)
+    } catch { e => .Err { error: e } }
+}
+
+/// Runs the strict chunk decoder over `state.work`, rolling back output growth on failure
+/// and restoring the probability model according to `rollback`: `Restore` snapshots the
+/// 28 KiB model for `.Keep` chunks, `Reset` re-runs the shared state reset for chunks that
+/// already reset state, and `Discard` skips restoration for terminal strict failures.
+priv fn lzma_decode_chunk_attempt(
+    mut state: LzmaDecoderState,
+    src: [u8],
+    unpack_size: u64,
+    pos_origin: u64,
+    cap_limit: u64,
+    rollback: LzmaRollback,
+) -> Result<(), Error> {
+    let old_len: u64 = state.work.len()
+    if rollback is .Restore {
+        let backup: [u16; 14336] = state.probs.probs
+        let r: Result<(), Error> = lzma_decode_chunk_try(
+            mut state, src, unpack_size, pos_origin, cap_limit)
+        if r.is_err() {
+            state.work.truncate(old_len)
+            state.probs.probs = backup
+        }
+        return r
+    }
+    let r: Result<(), Error> = lzma_decode_chunk_try(
+        mut state, src, unpack_size, pos_origin, cap_limit)
+    if r.is_err() {
+        state.work.truncate(old_len)
+        if rollback is .Reset { lzma2_reset_state(mut state.probs, mut state.st) }
+    }
+    r
+}
+
+priv fn lzma_append_stored_history_limited(
+    mut state: LzmaDecoderState, src: [u8], cap_limit: u64, trim_slack: u64,
+) -> () fails { Error } {
+    if state.st.dict_size == 0u64 { fail Error.Malformed }
+    lzma_state_trim_after_append(mut state, src, cap_limit, trim_slack)
+}
+
+priv fn lzma_state_trim_after_append(
+    mut state: LzmaDecoderState, src: [u8], cap_limit: u64, trim_slack: u64,
+) {
+    lzma_ensure_cap_limited(mut state.work, state.work.len() + src.len, cap_limit)
+    state.work.push_bytes(src)
+    state.total += src.len
+    lzma_state_trim_with_slack(mut state, trim_slack)
+}
+
+/// LZMA2 stream decoder. `src` is the block's compressed data slice; returns bytes consumed
+/// through and including the LZMA2 end marker (0x00). Appends to `out`; a caller that fails
+/// restores its own prior length. `base` is `out.len()` at the start of the caller's call and
+/// `max_out` caps bytes appended beyond `base`.
+priv fn decode_lzma2(
+    src: [u8],
+    dict_size: u64,
+    base: u64,
+    max_out: u64,
+    trunc_err: Error,
+    mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    let probs: Lzma2 = lzma2_new()
+    let st: LzmaState = lzma2_state_new(dict_size)
+    let at: u64 = 0u64
+    let dict_start: u64 = out.len()
+    while true {
+        if at >= src.len { fail trunc_err }
+        let control: u8 = src[at]
+        at += 1u64
+        if control == 0u8 {
+            return at
+        }
+        if control == 1u8 || control == 2u8 {
+            if src.len - at < 2u64 { fail trunc_err }
+            let size: u64 = ((src[at].to_u64() << 8u64) | src[at + 1u64].to_u64()) + 1u64
+            at += 2u64
+            if size > src.len - at { fail trunc_err }
+            if control == 1u8 {
+                dict_start = out.len()
+                st.need_dict_reset = false
+                st.state_set = false
+                st.props_set = false
+            } else if st.need_dict_reset {
+                fail Error.Corrupt
+            }
+            let written: u64 = out.len() - base
+            if size > max_out - written { fail Error.OutputTooLarge }
+            lzma_ensure_cap(mut out, std.u64.saturating_add(out.len(), size))
+            out.push_bytes(src[at..at + size])
+            at += size
+            continue
+        }
+        if control < 0x80u8 { fail Error.Corrupt }
+        if src.len - at < 4u64 { fail trunc_err }
+        let unpack_size: u64 = (((control & 0x1fu8).to_u64()) << 16u64)
+            + (((src[at].to_u64() << 8u64) | src[at + 1u64].to_u64()) + 1u64)
+        let comp_size: u64 = ((src[at + 2u64].to_u64() << 8u64) | src[at + 3u64].to_u64()) + 1u64
+        at += 4u64
+        let reset: u64 = (control.to_u64() >> 5u64) & 3u64
+        if reset >= 2u64 {
+            if at >= src.len { fail trunc_err }
+            let prop: u8 = src[at]
+            at += 1u64
+            lzma2_set_props(mut st, prop)?
+        }
+        if reset == 3u64 {
+            dict_start = out.len()
+            st.need_dict_reset = false
+        } else if st.need_dict_reset {
+            fail Error.Corrupt
+        }
+        if reset == 0u64 {
+            if !st.state_set || !st.props_set { fail Error.Corrupt }
+        } else {
+            if !st.props_set { fail Error.Corrupt }
+            lzma2_reset_state(mut probs, mut st)
+        }
+        if comp_size > src.len - at { fail trunc_err }
+        let data_end: u64 = at + comp_size
+        let written: u64 = out.len() - base
+        if unpack_size > max_out - written { fail Error.OutputTooLarge }
+        lzma_decode_chunk(src, at, data_end, unpack_size, dict_start, 0u64, std.u64.MAX, mut probs, mut st, mut out)?
+        at = data_end
+    }
+    0u64
+}

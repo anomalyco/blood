@@ -485,6 +485,137 @@ priv fn mu_pk_prefix_scan(mut p: Pager, cat: Catalog, primary: TreeSpec, t: Tabl
     true
 }
 
+/// Reject a short record that omits a column with an unsupported constant
+/// default, matching `ss_row_values` before skipping a non-matching row.
+@inline
+priv fn mu_check_short_defaults(primary: TreeSpec, t: Table, count: u64) fails { Error } {
+    for i in count..primary.slots.len() {
+        if primary.slots[i] is .Column(col) && dflt_short_unsupported(t.cols[col.raw].dflt) {
+            fail Error.Unsupported
+        }
+    }
+}
+
+/// Evaluate `filter` directly against a borrowed local record of a rowid table,
+/// decoding all `primary.slots.len()` fields so corrupt or trailing-byte records
+/// fail identically to `ss_row_values` without allocating `WriteRow` or `Tuple`.
+@inline
+priv fn mu_local_matches(
+    primary: TreeSpec, t: Table, tref: TableRef, q: Query, filter: ExprId,
+    lf: Option<LocalFilter>, payload: [u8], rowid: i64, sql: SqlState,
+    mut fields: LocalFields, mut e: ExecScratch,
+) -> bool fails { Error } {
+    let nslots = primary.slots.len()
+    if nslots <= LOCAL_FIELDS {
+        fields.read(payload, nslots)?
+        let count = fields.count
+        if count < nslots { mu_check_short_defaults(primary, t, count)? }
+        if lf is .Some(fast) {
+            if fast.test(q, fields, payload, rowid)? is .Some(hit) { return hit }
+        }
+        let view = RowView {
+            table: tref, payload, rowid,
+            types: fields.types[0..count], offsets: fields.offs[0..count],
+            aggs: [], values: [], sql,
+        }
+        e.result.clear()
+        return predicate(q, view, filter, mut e.result)? is .True
+    }
+    rec_fill(payload, nslots, mut e.decode.left)?
+    let count = e.decode.left.types.len()
+    if count < nslots { mu_check_short_defaults(primary, t, count)? }
+    let view = RowView {
+        table: tref, payload, rowid,
+        types: e.decode.left.types.view_of(), offsets: e.decode.left.offs.view_of(),
+        aggs: [], values: [], sql,
+    }
+    e.result.clear()
+    predicate(q, view, filter, mut e.result)? is .True
+}
+
+/// Borrow each rowid-table leaf once via `next_leaf` and spool matching rowid
+/// locators without per-row cursor fetches or owned row decoding. Returns
+/// `false` with `work.targets` untouched on any spilled cell or ineligible
+/// table/query so `mu_primary` runs the general cursor walk.
+priv fn mu_primary_local(
+    mut p: Pager, cat: Catalog, primary: TreeSpec, t: Table, q: Query,
+    filter: ExprId, range: RowRange, verify: Option<TreeId>,
+    mut e: ExecScratch, mut work: StatementWork,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !p.fast_paths || !(primary.kind is .Rowids) || primary.root.raw < 2 { return false }
+    if t.generated.len() != 0 { return false }
+    if work.targets.memory.len() != 0 || work.targets.span is .Some { return false }
+    let tref = writable_ref(t)
+    if has_clock_defaults(q, tref) { return false }
+    for slot in primary.slots {
+        match slot {
+            .Column(col) => if col.raw.to_u64() >= t.cols.len() { fail Error.Corrupt },
+            .NullAlias => (),
+            .Rowid => fail Error.Corrupt,
+        }
+    }
+    // `local_filter` drops `exact_rowid_bound` conjuncts, including `.Extension`
+    // operand sites that `narrow_rows` cannot narrow without `values`.
+    let lf: Option<LocalFilter> = if q.operands.len() == 0 {
+        local_filter(q, tref, .Some(filter))
+    } else {
+        .None
+    }
+    // Avoid advancing ConnRng twice if a later spilled cell triggers fallback.
+    // A `LocalFilter` contains no `.Call` nodes.
+    if lf is .None && exprs_have_random(q.exprs.view_of()) { return false }
+    let sql = live_sql(p)
+    let fields = LocalFields.empty()
+    let hits: Vec<i64> = []
+    let floor = p.work.spool_top
+    let c = TableCursor.open(p, primary.root.raw, false)
+    c.range = range
+    while next_leaf(mut c, mut p)? is .Some(leaf) {
+        hits.clear()
+        let spilled = false
+        {
+            let page = leaf.view(p)?
+            for i in 0..leaf.layout.count {
+                match c.local_cell(page, leaf.layout, i)? {
+                    .Skip => (),
+                    .Spilled => {
+                        spilled = true
+                        break
+                    }
+                    .Row(rowid, payload) => {
+                        if mu_local_matches(primary, t, tref, q, filter, lf, payload, rowid, sql, mut fields, mut e)? {
+                            hits.push(rowid)
+                        }
+                    }
+                }
+            }
+        }
+        if spilled {
+            if work.targets.memory.len() != 0 || work.targets.span is .Some {
+                work.targets.memory.clear()
+                work.targets.span = .None
+                work.targets.pos = 0
+                work.targets.bk_mode = .Idle
+                work.targets.bk_buf_at = 0
+                rewind_spool(mut p.work, floor)
+            }
+            return false
+        }
+        for rid in hits {
+            if verify is .Some(id) {
+                let row = mu_load(mut p, primary, t, .Rowid(rid), mut e.decode)?
+                let ix = cat.trees[id.raw]
+                encode_record_into(row, ix.slots.view_of(), mut work.key_buf)?
+                mu_require(mut p, t, ix, work.key_buf.bytes.view_of(), mut e.decode)?
+            }
+            e.row.clear()
+            tr_put_int(mut e.row, (rid.to_u64() ^ 0x8000000000000000).to_i64(), 8)
+            spool_row(mut p.work, mut work.targets, e.row.view_of())?
+        }
+    }
+    true
+}
+
 priv fn mu_primary(mut p: Pager, cat: Catalog, table: TableId, q: Query, verify: Option<TreeId>, mut e: ExecScratch, mut work: StatementWork) needs { std.sys.Fs } fails { Error } {
     let t = cat.schema.tables[table.raw]
     let primary = cat.trees[cat.tables[table.raw].primary.raw]
@@ -494,16 +625,17 @@ priv fn mu_primary(mut p: Pager, cat: Catalog, table: TableId, q: Query, verify:
             return
         }
     }
-    let defaults = ss_defaults_at(t, p.sql.now_ns)?
-    let c = open_cursor(p, primary, .Current, .Asc)
     let range = RowRange {}
     if !t.without_rowid && q.filter is .Some(expr) {
         narrow_rows(q, writable_ref(t), expr, mut range)
         if range.lo > range.hi { return }
         if verify is .None &&
             mu_rowid_disj_scan(mut p, cat, table, q, expr, range, mut e, mut work)? { return }
+        if mu_primary_local(mut p, cat, primary, t, q, expr, range, verify, mut e, mut work)? { return }
     }
     if range.lo > range.hi { return }
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let c = open_cursor(p, primary, .Current, .Asc)
     let at = if range.lo == std.i64.MIN { first(mut p, primary, mut c)? }
         else { seek(mut p, primary, mut c, .Rowid(range.lo), .Lower, mut e.decode)? }
     while at is .Some(pos) {

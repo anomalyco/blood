@@ -1,0 +1,259 @@
+/// `bench.core_ops.main`: pure-Blood, checksum-gated Blood-vs-Blood core-operation parity suite.
+///
+/// Emits raw per-run `blood.core-ops-samples/1` JSON containing `std.perf.HwExtended` deltas
+/// (`instructions:u`, `cycles:u`, `branch-misses:u`, and `time_enabled`/`time_running` residency)
+/// via `std.perf.HwCounters.open_profile_core()` (or `null` entries under `--no-pmu`), monotonic
+/// `wall_ns` (exploratory on shared VMs; wraps `snap_extended()` so `now_ns()` stays outside the
+/// PMU window), and per-run `heap_allocs`, `heap_bytes`, and `buffer_copies` deltas strictly
+/// outside the PMU/wall window. `blood-dev bench-run --suite core-ops` summarizes these raw samples
+/// into `blood.core-ops/1` via `apps/bdev`'s shared `test_bench_summarize_hw` (`.RequireAll`) and
+/// `test_bench_median_u64`, failing closed on missing `instructions:u`.
+///
+/// Exits 0 when every row agrees on its group's checksum, 3 on checksum or baseline parity failure,
+/// 2 on bad CLI flags, and 1 on runtime/PMU-unavailable error.
+///
+/// Usage (standalone package, outside root `workspace.blood` while `.github/` is frozen for the
+/// 2027.1.1 release; uses the compiler's `std-store`, whereas `blood-dev bench-run --suite core-ops`
+/// always stages `<repo>/std/` with `BLOOD_STD_STORE=0`):
+///   (cd bench/core-ops && blood --db /tmp/core-ops-db build --release --offline -o /tmp/core-ops-bench)
+///   /tmp/core-ops-bench [--runs N] [--warmup N] [--no-pmu]
+namespace bench.core_ops;
+
+priv const SUITE_ID: str = "core-ops"
+priv const RAW_ROW_SCHEMA: str = "blood.core-ops-samples/1"
+priv const DEFAULT_RUNS: u64 = 5u64
+priv const MAX_RUNS: u64 = 50u64
+priv const DEFAULT_WARMUP: u64 = 2u64
+priv const MAX_WARMUP: u64 = 10u64
+priv const PROBE_TRIES: u64 = 4u64
+priv const PROBE_STEPS: u64 = 4_096u64
+
+/// Checksum-gated Blood-vs-Blood core-operation parity suite (emits raw per-run sample JSON).
+@derive(Copy, cli.Command)
+@cli.Command(
+    name: "core-ops-bench",
+    about: "Checksum-gated Blood-vs-Blood core-operation parity suite (raw sample JSON)",
+)
+priv struct Cli {
+    @cli.Command(last_wins: true, default: "5", value_name: "N", help: "timed runs per kernel (1..=50)")
+    priv runs: u64,
+    @cli.Command(last_wins: true, default: "2", value_name: "N", help: "untimed warmup runs per kernel (0..=10)")
+    priv warmup: u64,
+    @cli.Command(help: "skip hardware PMU counters (still checks checksums and allocs)")
+    priv no_pmu: bool,
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct Config {
+    priv runs: u64 = 5u64,
+    priv warmup: u64 = 2u64,
+    priv use_pmu: bool = true,
+}
+
+/// Raw per-run samples for one kernel (wire schema `blood.core-ops-samples/1`, decoded by
+/// `apps/bdev/bench/run/report.blood`).
+@derive(Eq, std.Show, std.Json)
+priv struct CoreOpRawRow {
+    priv id: str,
+    priv group: str,
+    priv baseline_id: str,
+    priv runs: u64,
+    priv ok: bool,
+    /// Canonical decimal `u64` string so all 64 bits survive IEEE-754 JSON readers and `--compare`.
+    priv checksum: str,
+    priv hw: Vec<Option<std.perf.HwExtended>>,
+    priv wall_ns: Vec<u64>,
+    priv heap_allocs: Vec<u64>,
+    priv heap_bytes: Vec<u64>,
+    priv buf_copies: Vec<u64>,
+}
+
+@derive(Eq, std.Show, std.Json)
+priv struct CoreOpRawReport {
+    priv schema: u64,
+    priv suite: str,
+    priv row_schema: str,
+    priv runs: u64,
+    priv warmup: u64,
+    priv pmu_enabled: bool,
+    priv all_ok: bool,
+    priv failures: Vec<str>,
+    priv rows: Vec<CoreOpRawRow>,
+}
+
+priv fn validate_cli(c: Cli) -> Config fails { cli.Usage } {
+    if c.runs < 1u64 || c.runs > MAX_RUNS {
+        fail cli.refuse("--runs: expected 1..=${MAX_RUNS}, got ${c.runs}")
+    }
+    if c.warmup > MAX_WARMUP {
+        fail cli.refuse("--warmup: expected 0..=${MAX_WARMUP}, got ${c.warmup}")
+    }
+    Config { runs: c.runs, warmup: c.warmup, use_pmu: !c.no_pmu }
+}
+
+/// Confirms `instructions:u` actually ticks, retrying across brief PMU multiplex windows.
+priv fn probe_instructions(hw: std.perf.HwCounters) -> bool {
+    if !hw.available() { return false }
+    for t in 0u64..PROBE_TRIES {
+        let s0 = hw.snap_extended()
+        let x = std.u64.black_box(t + 1u64)
+        for _ in 0u64..PROBE_STEPS { x = std.rand.splitmix_word(x, 0u64) }
+        let _ = std.u64.black_box(x)
+        let s1 = hw.snap_extended()
+        if std.perf.HwExtended.diff(s1, s0).instructions is .Some(n) && n > 0u64 { return true }
+    }
+    false
+}
+
+/// Runs fixed `warmup` and `runs` iterations and records raw per-run samples without aggregating.
+/// Calls `hw.snap_extended()` directly rather than `std.perf.Bencher.step_hw` because `Bencher`
+/// reads `HwSample` (without `time_enabled`/`time_running` residency) and auto-calibrates batches.
+priv fn measure_one(
+    hw: std.perf.HwCounters,
+    cfg: Config,
+    mut fx: Fixtures,
+    spec: KernelSpec,
+) -> CoreOpRawRow {
+    for _ in 0u64..cfg.warmup {
+        let _ = std.u64.black_box(run_kernel(mut fx, spec.kernel))
+    }
+    let runs = cfg.runs
+    let hws: Vec<Option<std.perf.HwExtended>> = Vec.with_capacity(runs)
+    let wns: Vec<u64> = Vec.with_capacity(runs)
+    let hal: Vec<u64> = Vec.with_capacity(runs)
+    let hby: Vec<u64> = Vec.with_capacity(runs)
+    let bcp: Vec<u64> = Vec.with_capacity(runs)
+    let ck_ok = true
+    let ck0 = 0u64
+
+    for r in 0u64..runs {
+        let a0 = std.perf.heap_allocs()
+        let b0 = std.perf.heap_bytes()
+        let c0 = std.perf.buffer_copies()
+        let t0 = std.perf.now_ns()
+        let (ck, d_opt): (u64, Option<std.perf.HwExtended>) = if cfg.use_pmu {
+            let s0 = hw.snap_extended()
+            let v = std.u64.black_box(run_kernel(mut fx, spec.kernel))
+            let s1 = hw.snap_extended()
+            (v, .Some(std.perf.HwExtended.diff(s1, s0)))
+        } else {
+            (std.u64.black_box(run_kernel(mut fx, spec.kernel)), .None)
+        }
+        let t1 = std.perf.now_ns()
+        let c1 = std.perf.buffer_copies()
+        let b1 = std.perf.heap_bytes()
+        let a1 = std.perf.heap_allocs()
+
+        if r == 0u64 { ck0 = ck } else if ck != ck0 { ck_ok = false }
+        hws.push(d_opt)
+        wns.push(std.u64.saturating_sub(t1, t0))
+        hal.push(std.u64.saturating_sub(a1, a0))
+        hby.push(std.u64.saturating_sub(b1, b0))
+        bcp.push(std.u64.saturating_sub(c1, c0))
+    }
+
+    CoreOpRawRow {
+        id: spec.id.clone(),
+        group: spec.group.clone(),
+        baseline_id: spec.baseline_id.clone(),
+        runs,
+        ok: ck_ok,
+        checksum: "${ck0}",
+        hw: move hws,
+        wall_ns: move wns,
+        heap_allocs: move hal,
+        heap_bytes: move hby,
+        buf_copies: move bcp,
+    }
+}
+
+priv fn find_row_idx(rows: [CoreOpRawRow], id: str) -> Option<u64> {
+    for i in 0u64..rows.len() {
+        if rows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Enforces intra-row determinism and group checksum parity against `baseline_id`, leaving PMU
+/// residency/median aggregation and `ratio_vs_base` to `apps/bdev/bench/run/report.blood`.
+priv fn finalize_report(cfg: Config, move rows: Vec<CoreOpRawRow>) -> CoreOpRawReport {
+    let failures: Vec<str> = []
+    let n = rows.len()
+    for i in 0u64..n {
+        if !rows[i].ok {
+            failures.push("${rows[i].id}: checksum differed across timed runs")
+        }
+    }
+    for i in 0u64..n {
+        let bid = rows[i].baseline_id.clone()
+        let .Some(bi) = find_row_idx(rows.view_of(), bid) else {
+            rows[i].ok = false
+            failures.push("${rows[i].id}: missing baseline '${bid}'")
+            continue
+        }
+        if !rows[bi].ok && bi != i {
+            rows[i].ok = false
+            failures.push("${rows[i].id}: baseline '${bid}' failed")
+            continue
+        }
+        if rows[i].checksum != rows[bi].checksum {
+            rows[i].ok = false
+            failures.push("${rows[i].id}: checksum ${rows[i].checksum} != baseline ${bid} (${rows[bi].checksum})")
+        }
+    }
+    let all_ok = failures.is_empty()
+    CoreOpRawReport {
+        schema: 1u64,
+        suite: SUITE_ID,
+        row_schema: RAW_ROW_SCHEMA,
+        runs: cfg.runs,
+        warmup: cfg.warmup,
+        pmu_enabled: cfg.use_pmu,
+        all_ok,
+        failures: move failures,
+        rows: move rows,
+    }
+}
+
+priv fn run_suite(hw: std.perf.HwCounters, cfg: Config, scale: Scale) -> CoreOpRawReport {
+    let fx = build_fixtures(scale)
+    let rows: Vec<CoreOpRawRow> = Vec.with_capacity(KERNELS.len())
+    for spec in KERNELS {
+        rows.push(measure_one(hw, cfg, mut fx, spec))
+    }
+    finalize_report(cfg, move rows)
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("core-ops-bench: failed writing stdout")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        let cfg: Config = try {
+            let raw: Cli = cli.try_parse_env_as<Cli>("core-ops-bench", "")?
+            validate_cli(raw)?
+        } catch {
+            usage => return cli.report(move usage),
+        }
+
+        let hw = if cfg.use_pmu { std.perf.HwCounters.open_profile_core() } else { std.perf.HwCounters.none() }
+        defer std.perf.HwCounters.close(move hw)
+        if cfg.use_pmu && !probe_instructions(hw) {
+            std.sys.Stdio.eprintln("core-ops-bench: hardware PMU instructions:u counter unavailable (pass --no-pmu to run without PMU)")
+            return 1u8
+        }
+
+        let rep = run_suite(hw, cfg, .Full)
+        let wrc = write_stdout("${std.json.encode(rep)}\n")
+        if wrc != 0u8 { wrc } else if rep.all_ok { 0u8 } else { 3u8 }
+    }
+}

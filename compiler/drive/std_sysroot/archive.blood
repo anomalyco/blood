@@ -1,5 +1,6 @@
 /// Build, stage, verify, and resolve the sealed Release and Dev/Test `std` static archives
-/// (`std-archive/<target>/<key>/{libblood_std-<digest>.a,index.pack}`) inside `blood build --std-store`.
+/// (`std-archive/<target>/<key>/{libblood_std-<digest>.a,index.pack}`) and portable `rt.o`
+/// backing objects (`objs/b<64hex>.o`) inside `blood build --std-store`.
 namespace blood.drive;
 
 @derive(Copy)
@@ -124,6 +125,12 @@ priv fn k2_std_archive_at_fd(
     if !prog_dev.is_empty() { groups.push(move prog_dev) }
     if !lib_rel.is_empty() { groups.push(move lib_rel) }
     if !lib_dev.is_empty() { groups.push(move lib_dev) }
+    let rt_hooks = try {
+        blood.emit.prepare_std_rt_backing(closed.bundle)?
+    } catch {
+        e => return .Err("prepare rt backing failed: ${k2_emit_fault_label(e)}")
+    }
+    let rt_specs: Vec<blood.emit.StdRtBackingSpec> = Vec.with_capacity(K2_STD_ARCHIVE_SPECS.len())
     let held_bundle: Option<blood.query.ClosedBundle> = .Some(move closed.bundle)
     let group_count = groups.len()
     let group_idx: u64 = 0u64
@@ -188,6 +195,7 @@ priv fn k2_std_archive_at_fd(
             let opt_spec = move item.opt_spec
             let key = item.key
             if !seen_keys.insert(key) { continue }
+            rt_specs.push(blood.emit.StdRtBackingSpec { cc: move item.cc, purpose: entry.purpose, rt_mode: entry.rt_mode })
             let key_hex = key.hex()
             if !k2_std_is_single_leaf(key_hex) {
                 return .Err("invalid archive key '$key_hex'")
@@ -258,30 +266,112 @@ priv fn k2_std_archive_at_fd(
             return .Err("staged std-archive digest mismatch after copy")
         }
     }
+    if !rt_specs.is_empty() {
+        let rt_out = "$work_sa/backing-objs"
+        let built_objs = try {
+            blood.emit.build_std_rt_backing_objs_at(rt_hooks, rt_specs.view_of(), emitter, cc_path, rt_out)?
+        } catch {
+            e => return .Err("build rt backing failed: ${k2_emit_fault_label(e)}")
+        }
+        if std_stage_backing_objs_at(bundle_fd, rt_out, built_objs.view_of()) is .Some(why) {
+            return .Err(why)
+        }
+    }
     .Ok(.Unclosed)
 }
 
-/// Probe `k2-std/<row_key_hex>/std-archive` under `lib.dir` through pinned `open_dir_at_nofollow`
-/// descriptors, rejecting symlinks, non-directories, unsealed sysroots, and bundles whose sealed
-/// `std.names` or `std.sources` tables are missing, symlinked, or fail digest verification against
-/// `lib.catalog` and `lib.sources`. The returned `StdArchiveRef` carries the sysroot and `row_key`
-/// (with an empty `stage_dir` that the driver populates with a private `0700` scratch directory)
-/// so consumption re-walks `k2-std`, `<row_key_hex>`, `std-archive`, `<target>`, and `<key>` via
-/// `open_dir_at_nofollow` rather than reopening a sub-path string.
-fn k2_std_archive_root(lib: QueryStd) -> Option<blood.emit.StdArchiveRef> needs { std.os.Libc } {
+/// Copy prebuilt `rt.o` backing objects into `bundle_fd/objs/` via `O_NOFOLLOW | O_CREAT | O_EXCL`
+/// and verify each staged file's BLAKE3 digest before sealing. Returns `.Some(reason)` on failure.
+priv fn std_stage_backing_objs_at(
+    bundle_fd: std.os.DirFd,
+    src_dir: str,
+    objs: [blood.emit.BuiltStdBackingObj],
+) -> Option<str> needs { std.os.Libc } {
+    if objs.is_empty() { return .None }
+    for obj in objs {
+        if !k2_std_is_single_leaf(obj.name)
+            || !blood.emit.std_backing_obj_name_ok(obj.name)
+            || obj.digest == blood.zero_hash()
+        {
+            return .Some("invalid backing object name '${obj.name}'")
+        }
+    }
+    let copy_err: Option<str> = try {
+        let objs_fd = k2_std_mkdir_open_at(bundle_fd, blood.emit.STD_BACKING_OBJS_SUBDIR)?
+        defer std.os.DirFd.close_quiet(move objs_fd)
+        let src_fd = std.os.DirFd.open_dir_nofollow(src_dir)?
+        defer std.os.DirFd.close_quiet(move src_fd)
+        let copy_buf = std.bytes.Bytes.zeroed(65536)
+        for obj in objs {
+            let name_bytes: [u8] = obj.name
+            copy_fd_synced(src_fd, name_bytes, objs_fd, name_bytes, .Some(MODE_PACK_STAGED), mut copy_buf)?
+        }
+        std.os.DirFd.sync(objs_fd)?
+        std.os.DirFd.sync(bundle_fd)?
+        Option<str>.None
+    } catch {
+        std.os.Errno { code } => Option<str>.Some("stage backing objects (errno $code)")
+    }
+    if copy_err is .Some(_) { return copy_err }
+    let verify_fd: std.os.DirFd = (try bundle_fd.open_dir_at_nofollow(blood.emit.STD_BACKING_OBJS_SUBDIR)).ok()
+        ?? return .Some("staged backing objs directory missing or symlinked")
+    defer std.os.DirFd.close_quiet(move verify_fd)
+    for obj in objs {
+        if !blood.emit.verify_std_backing_obj_at(verify_fd, obj) {
+            return .Some("staged backing object '${obj.name}' failed post-copy verification")
+        }
+    }
+    .None
+}
+
+/// Which sealed `k2-std/<row_key>/` prebuilt subdirectories [[std_prebuilt_roots]] probes.
+@derive(Copy)
+priv enum StdPrebuiltProbe {
+    BackingOnly,
+    Both,
+}
+
+/// Verified sealed `std` prebuilt locations resolved from one `k2-std/<row_key>/` probe.
+priv struct StdPrebuiltRoots {
+    priv backing_objs: Option<str> = .None
+    priv std_archive: Option<blood.emit.StdArchiveRef> = .None
+}
+
+priv fn std_bundle_has_dir_at(bundle_fd: std.os.DirFd, leaf: str) -> bool needs { std.os.Libc } {
+    let sub_fd: std.os.DirFd = (try bundle_fd.open_dir_at_nofollow(leaf)).ok() ?? return false
+    defer std.os.DirFd.close_quiet(move sub_fd)
+    let st = (try sub_fd.borrow().fstat()).ok() ?? return false
+    std.sys.stat_meta(st).kind is std.sys.FileKind.Dir
+}
+
+/// Probe the requested `k2-std/<row_key_hex>/` prebuilt subdirectories (`objs` and/or
+/// `std-archive`) under `lib.dir` through pinned `open_dir_at_nofollow` descriptors, rejecting
+/// symlinks, non-directories, unsealed sysroots, and bundles whose sealed `std.names` or
+/// `std.sources` tables fail verification against `lib.catalog` and `lib.sources`. Runs
+/// `verify_k2_tables_at` at most once, and only when a requested subdirectory is present.
+priv fn std_prebuilt_roots(lib: QueryStd, probe: StdPrebuiltProbe) -> StdPrebuiltRoots needs { std.os.Libc } {
     if lib.dir == "" || !lib.k2 || lib.key.is_zero() || lib.catalog.is_zero() || lib.sources.is_zero() {
-        return .None
+        return StdPrebuiltRoots {}
     }
     let clean = std_store_trim_slashes(lib.dir)
-    if clean == "" { return .None }
-    let bundle_fd: std.os.DirFd = blood.emit.open_std_bundle_at_sysroot(clean, lib.key) ?? return .None
+    if clean == "" { return StdPrebuiltRoots {} }
+    let bundle_fd: std.os.DirFd = blood.emit.open_std_bundle_at_sysroot(clean, lib.key) ?? return StdPrebuiltRoots {}
     defer std.os.DirFd.close_quiet(move bundle_fd)
-    let sa_fd: std.os.DirFd = (try bundle_fd.open_dir_at_nofollow(blood.emit.STD_ARCHIVE_SUBDIR)).ok() ?? return .None
-    defer std.os.DirFd.close_quiet(move sa_fd)
-    let st = (try sa_fd.borrow().fstat()).ok() ?? return .None
-    if !(std.sys.stat_meta(st).kind is std.sys.FileKind.Dir) { return .None }
-    if !verify_k2_tables_at(lib, bundle_fd) { return .None }
-    .Some(blood.emit.StdArchiveRef { sysroot: clean, row_key: lib.key, rt_prefix: "", stage_dir: "", frozen: lib.frozen })
+    let has_objs = std_bundle_has_dir_at(bundle_fd, blood.emit.STD_BACKING_OBJS_SUBDIR)
+    let has_archive = !(probe is .BackingOnly) && std_bundle_has_dir_at(bundle_fd, blood.emit.STD_ARCHIVE_SUBDIR)
+    if !has_objs && !has_archive { return StdPrebuiltRoots {} }
+    if !verify_k2_tables_at(lib, bundle_fd) { return StdPrebuiltRoots {} }
+    let backing_objs: Option<str> = if has_objs {
+        .Some(std.path.join_in(std.path.host_flavor(), std_bundle(clean, lib.key), blood.emit.STD_BACKING_OBJS_SUBDIR))
+    } else {
+        .None
+    }
+    let std_archive: Option<blood.emit.StdArchiveRef> = if has_archive {
+        .Some(blood.emit.StdArchiveRef { sysroot: clean, row_key: lib.key, rt_prefix: "", stage_dir: "", frozen: lib.frozen })
+    } else {
+        .None
+    }
+    StdPrebuiltRoots { backing_objs, std_archive }
 }
 
 /// Attach a fresh private `0700` staging directory to `std_archive` so each invocation streams a
