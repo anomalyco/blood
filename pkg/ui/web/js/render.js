@@ -998,10 +998,14 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
       device = null
     }
     try {
+      const wantGpuTrace = Boolean(opts?.gpuTrace ?? globalThis.__BLOOD_UI_GPU_TRACE)
       if (ownsDevice) {
         const adapter = await navigator.gpu.requestAdapter()
         if (!adapter) throw Error('No WebGPU adapter')
-        device = await adapter.requestDevice()
+        const reqTs = wantGpuTrace && Boolean(adapter.features?.has?.('timestamp-query'))
+        device = reqTs
+          ? await adapter.requestDevice({ requiredFeatures: ['timestamp-query'] })
+          : await adapter.requestDevice()
         if (!device) throw Error('No WebGPU device')
       } else {
         device = borrowedDevice
@@ -1009,7 +1013,7 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
       const format = navigator.gpu.getPreferredCanvasFormat()
       const shaderSrc = wgslUrl !== undefined ? wgslUrl : new URL('ui.wgsl', import.meta.url)
       const wgsl = await (await load(shaderSrc)).text()
-      passApi = await shapePass(device, wgsl, format)
+      passApi = await shapePass(device, wgsl, format, wantGpuTrace)
       gpu = back.getContext('webgpu')
       if (!gpu) throw Error('No WebGPU context')
       gpu.configure({ device, format, alphaMode: 'premultiplied' })
@@ -1178,6 +1182,7 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
         }
         return baseInterleave || ovInterleave || crossLayer
       }
+      draw.lastGpuNs = () => passApi?.lastGpuNs?.() ?? null
       return ['WebGPU', draw, destroy]
     } catch (err) {
       destroy()
@@ -1542,7 +1547,21 @@ function hasLayerDraws(layers) {
 // when quads and strokes are base-before-overlay in ascending draw bands and every indexed
 // clip fits in the frame's clips (staging interleaved or band-decreasing frames in stable
 // (overlay, band) order and dropping out-of-range indexed clips like inst_clip_ok/clip_ok).
-async function shapePass(device, code, presentFormat) {
+function createGpuTimestampTrace(device, enabled) {
+  if (!enabled || !device.features?.has?.('timestamp-query') ||
+      typeof device.createQuerySet !== 'function' ||
+      typeof GPUBufferUsage === 'undefined' || typeof GPUMapMode === 'undefined') return null
+  try {
+    const querySet = device.createQuerySet({ type: 'timestamp', count: 2 })
+    const resolveBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC })
+    const readBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+    return { querySet, resolveBuf, readBuf, busy: false, destroyed: false, lastNs: null }
+  } catch {
+    return null
+  }
+}
+
+async function shapePass(device, code, presentFormat, wantGpuTrace = false) {
   if (presentFormat !== 'bgra8unorm' && presentFormat !== 'rgba8unorm') {
     throw Error(`Unsupported WebGPU canvas format: ${presentFormat}`)
   }
@@ -1759,19 +1778,22 @@ async function shapePass(device, code, presentFormat) {
     return { view: offView, group: offGroup }
   }
 
-  const encodeLayers = (command, dst, layers) => {
-    if (!dst) return
+  const ts = createGpuTimestampTrace(device, wantGpuTrace)
+  const encodeLayers = (command, dst, layers, stamp = false) => {
+    if (!dst) return false
     if (!hasLayerDraws(layers)) {
       const clear = command.beginRenderPass({ colorAttachments: [{
         view: dst.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
       }] })
       clear.end()
-      return
+      return false
     }
     const off = ensureOffscreen(dst.width, dst.height)
-    const pass = command.beginRenderPass({ colorAttachments: [{
-      view: off.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
-    }] })
+    const doStamp = Boolean(stamp && ts)
+    const pass = command.beginRenderPass({
+      colorAttachments: [{ view: off.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }],
+      ...(doStamp ? { timestampWrites: { querySet: ts.querySet, beginningOfPassWriteIndex: 0 } } : null),
+    })
     let activeKind = null
     let pending = null
     const flush = () => {
@@ -1807,28 +1829,58 @@ async function shapePass(device, code, presentFormat) {
     }
     flush()
     pass.end()
-    const present = command.beginRenderPass({ colorAttachments: [{
-      view: dst.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
-    }] })
+    const present = command.beginRenderPass({
+      colorAttachments: [{ view: dst.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }],
+      ...(doStamp ? { timestampWrites: { querySet: ts.querySet, endOfPassWriteIndex: 1 } } : null),
+    })
     present.setPipeline(presentPipeline)
     present.setBindGroup(0, off.group)
     present.draw(3)
     present.end()
+    if (doStamp) {
+      command.resolveQuerySet(ts.querySet, 0, 2, ts.resolveBuf, 0)
+      command.copyBufferToBuffer(ts.resolveBuf, 0, ts.readBuf, 0, 16)
+    }
+    return doStamp
   }
 
   const submitLayers = (dst, layers) => {
     if (!dst) return
+    let stamped = false
     try {
       const command = device.createCommandEncoder()
-      encodeLayers(command, dst, layers)
+      stamped = encodeLayers(command, dst, layers, Boolean(ts && !ts.busy && !ts.destroyed))
       device.queue.submit([command.finish()])
     } finally {
       flushRetired()
+    }
+    if (stamped) {
+      ts.busy = true
+      ts.readBuf.mapAsync(GPUMapMode.READ).then(() => {
+        try {
+          if (!ts.destroyed) {
+            const pair = new BigUint64Array(ts.readBuf.getMappedRange())
+            const dt = pair[1] > pair[0] ? Number(pair[1] - pair[0]) : 0
+            if (Number.isFinite(dt) && dt > 0 && dt < 60e9) {
+              ts.lastNs = dt
+              console.debug(`ui gpu trace: offscreen=0 gpu_n=1 gpu_p50_ns=${dt} gpu_p95_ns=${dt}`)
+            }
+          }
+          ts.readBuf.unmap()
+        } catch {}
+        ts.busy = false
+      }, () => { ts.busy = false })
     }
   }
 
   const destroy = () => {
     flushRetired()
+    if (ts) {
+      ts.destroyed = true
+      try { ts.querySet.destroy?.() } catch {}
+      try { ts.resolveBuf.destroy?.() } catch {}
+      try { ts.readBuf.destroy?.() } catch {}
+    }
     try { offTex?.destroy?.() } catch {}
     offTex = null
     offView = null
@@ -1841,5 +1893,5 @@ async function shapePass(device, code, presentFormat) {
     try { targetPx.destroy?.() } catch {}
     try { strokeStorage?.destroy?.() } catch {}
   }
-  return { prepare, encodeLayers, submitLayers, flushRetired, destroy }
+  return { prepare, encodeLayers, submitLayers, flushRetired, destroy, lastGpuNs: () => ts?.lastNs ?? null }
 }

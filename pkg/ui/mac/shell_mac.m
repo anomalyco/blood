@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "ui_abi.h"
 #include "../ui_host_table.h"
@@ -3098,7 +3099,80 @@ static void print_percentiles(const char *label, uint64_t *arr, uint32_t n) {
     printf("%s: n=%u min=%llu us p50=%llu us p99=%llu us max=%llu us\n", label, n, mn, p50, p99, mx);
 }
 
+typedef struct {
+    atomic_bool         enabled;
+    atomic_bool         claimed;
+    atomic_bool         ready;
+    atomic_bool         emitted;
+    uint64_t            host;
+    uint64_t            ctor_ns;
+    uint64_t            open_enter_ns;
+    uint64_t            app_done_ns;
+    uint64_t            metal_enter_ns;
+    uint64_t            metal_done_ns;
+    uint64_t            open_done_ns;
+    UiMetalStartupTrace metal;
+} UiStartupTrace;
+
+static UiStartupTrace g_startup;
+
+__attribute__((constructor)) static void ui_startup_trace_ctor(void) {
+    const char *v = getenv("BLOOD_UI_STARTUP_TRACE");
+    if (v && v[0] == '1' && v[1] == '\0') {
+        g_startup.ctor_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        atomic_store_explicit(&g_startup.enabled, true, memory_order_release);
+    }
+}
+
+static inline uint64_t startup_diff_ns(uint64_t t1, uint64_t t0) {
+    return t1 >= t0 ? (t1 - t0) : 0uLL;
+}
+
+static void startup_trace_finish_open(uint64_t handle, const UiMetal *m) {
+    ui_metal_startup_trace(m, &g_startup.metal);
+    g_startup.open_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    g_startup.host = handle;
+    atomic_store_explicit(&g_startup.ready, true, memory_order_release);
+}
+
+static void startup_trace_emit(uint64_t present_enter_ns, uint64_t present_done_ns) {
+    if (atomic_exchange_explicit(&g_startup.emitted, true, memory_order_acq_rel)) return;
+    const uint64_t total_ns = startup_diff_ns(present_done_ns, g_startup.ctor_ns);
+    const uint64_t pre_open_ns = startup_diff_ns(g_startup.open_enter_ns, g_startup.ctor_ns);
+    const uint64_t app_init_ns = startup_diff_ns(g_startup.app_done_ns, g_startup.open_enter_ns);
+    const uint64_t window_ns = startup_diff_ns(g_startup.metal_enter_ns, g_startup.app_done_ns);
+    const uint64_t metal_span_ns = startup_diff_ns(g_startup.metal_done_ns, g_startup.metal_enter_ns);
+    const uint64_t device_ns = g_startup.metal.device_ns;
+    const uint64_t library_ns = g_startup.metal.library_ns;
+    const uint64_t pso_ns = g_startup.metal.pso_ns;
+    const uint64_t metal_sub_ns = device_ns + library_ns + pso_ns;
+    const uint64_t metal_layer_ns = startup_diff_ns(metal_span_ns, metal_sub_ns);
+    const uint64_t show_ns = startup_diff_ns(g_startup.open_done_ns, g_startup.metal_done_ns);
+    const uint64_t first_frame_wait_ns = startup_diff_ns(present_enter_ns, g_startup.open_done_ns);
+    const uint64_t first_present_ns = startup_diff_ns(present_done_ns, present_enter_ns);
+    char line[512];
+    int len = snprintf(
+        line, sizeof(line),
+        "ui startup trace: total_ns=%llu pre_open_ns=%llu app_init_ns=%llu window_ns=%llu "
+        "device_ns=%llu library_ns=%llu pso_ns=%llu metal_layer_ns=%llu show_ns=%llu "
+        "first_frame_wait_ns=%llu first_present_ns=%llu\n",
+        (unsigned long long)total_ns, (unsigned long long)pre_open_ns,
+        (unsigned long long)app_init_ns, (unsigned long long)window_ns,
+        (unsigned long long)device_ns, (unsigned long long)library_ns,
+        (unsigned long long)pso_ns, (unsigned long long)metal_layer_ns,
+        (unsigned long long)show_ns, (unsigned long long)first_frame_wait_ns,
+        (unsigned long long)first_present_ns
+    );
+    if (len > 0) {
+        size_t nwrite = (size_t)len < sizeof(line) ? (size_t)len : sizeof(line) - 1u;
+        (void)write(STDERR_FILENO, line, nwrite);
+    }
+}
+
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    const bool st_open = __builtin_expect(atomic_load_explicit(&g_startup.enabled, memory_order_relaxed), false) &&
+                         !atomic_exchange_explicit(&g_startup.claimed, true, memory_order_acq_rel);
+    if (st_open) g_startup.open_enter_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     bool headless_daemon = (kind & UI_WINDOW_HEADLESS_DAEMON) != 0;
     bool headless = headless_daemon;
     bool custom_headless = headless_daemon;
@@ -3189,7 +3263,13 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     if (s->headless) {
         @autoreleasepool {
             ui_shell_core_set_visible(&s->core, !start_hidden);
+            if (st_open) {
+                uint64_t tn = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                g_startup.app_done_ns = tn;
+                g_startup.metal_enter_ns = tn;
+            }
             s->metal = ui_metal_create(NULL, s->w_pt, s->h_pt, s->scale, true);
+            if (st_open) g_startup.metal_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (!s->metal) {
                 (void)ui_host_table_release(&g_shells, handle, wake_shell_for_close);
                 pthread_cond_destroy(&s->cv);
@@ -3201,6 +3281,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             s->metal_trace = ui_metal_trace_enabled(s->metal);
             s->a11y = ui_mac_a11y_create(NULL, on_a11y_action, s);
             ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
+            if (st_open) startup_trace_finish_open(handle, s->metal);
             return handle;
         }
     }
@@ -3212,6 +3293,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         // A title that is not UTF-8 still names the window: the process's own name stands in.
         if (!tstr || tstr.length == 0) tstr = [[NSProcessInfo processInfo] processName];
         ensure_app_initialized();
+        if (st_open) g_startup.app_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         s->launch_prev_pid = g_launch_prev_pid;
 
         UiWinDelegate *del = [[UiWinDelegate alloc] init];
@@ -3329,7 +3411,9 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         s->metal_view = mv;
         s->scale = (float)win.backingScaleFactor;
         if (s->scale < 1.0f) s->scale = 2.0f;
+        if (st_open) g_startup.metal_enter_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         s->metal = ui_metal_create((__bridge void *)mv.layer, s->w_pt, s->h_pt, s->scale, false);
+        if (st_open) g_startup.metal_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (!s->metal) {
             // No GPU pipeline means no frame can ever be drawn: put the window back and answer
             // failure, rather than hand the host a shell whose every present returns 0.
@@ -3364,6 +3448,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         }
     }
     if (!start_hidden) blood_ui_set_visible(handle, 1);
+    if (st_open) startup_trace_finish_open(handle, s->metal);
     return handle;
 }
 
@@ -4417,6 +4502,12 @@ uint64_t blood_ui_present_frame(
     tl_test_last_present_sync_tx = sync_tx;
     tl_test_present_seq++;
 #endif
+    const bool st_present = __builtin_expect(atomic_load_explicit(&g_startup.enabled, memory_order_relaxed), false) &&
+                            (!offscreen_only || s->headless) &&
+                            !atomic_load_explicit(&g_startup.emitted, memory_order_relaxed) &&
+                            atomic_load_explicit(&g_startup.ready, memory_order_acquire) &&
+                            g_startup.host == host;
+    const uint64_t st_p0 = st_present ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0uLL;
     uint64_t mus = ui_metal_render_frame(
         s->metal,
         quads, qn,
@@ -4452,6 +4543,9 @@ uint64_t blood_ui_present_frame(
                 [s->window invalidateShadow];
             }
         }
+    }
+    if (st_present && mus > 0uLL) {
+        startup_trace_emit(st_p0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     }
     if (trace_on && sync_tx) {
         ui_metal_trace_sync_tx(s->metal, sync_reason, sync_flushed, sync_flush_ns);

@@ -843,9 +843,20 @@ static bool verify_metal_trace(void) {
          strstr(log_on, "line_builds=2 frame_builds=0 ") != NULL &&
          strstr(log_on, "sync_tx=1 sync_flush=1 sync_reasons=1/0/0/0/1 sync_tx_us=12/12/12/12 ") != NULL &&
          strstr(log_on, "width_hit=2 width_miss=1 width_bypass_len_97_192=1 width_bypass_len_193_plus=1 width_bypass_family=1") != NULL &&
+         strstr(log_off, "gpu_n=") == NULL &&
          strstr(log_on, "SECRET_PII") == NULL &&
          strstr(log_on, "OVERLAY_PII") == NULL &&
          strstr(log_on, "Menlo") == NULL;
+    if (ok) {
+        const char *gp = strstr(log_on, " gpu_n=");
+        if (gp) {
+            unsigned gn = 0u;
+            unsigned long long p50 = 0, p95 = 0, p99 = 0, pmax = 0;
+            ok = sscanf(gp, " gpu_n=%u gpu_p50_ns=%llu gpu_p95_ns=%llu gpu_p99_ns=%llu gpu_max_ns=%llu",
+                        &gn, &p50, &p95, &p99, &pmax) == 5 &&
+                 gn >= 1u && gn <= 2u && p50 > 0 && p50 <= p95 && p95 <= p99 && p99 <= pmax;
+        }
+    }
     if (ok) {
         char log_cap[4096] = { 0 };
         FILE *cap = tmpfile();

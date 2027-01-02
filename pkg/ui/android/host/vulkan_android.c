@@ -38,6 +38,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -67,6 +68,8 @@
 #define BLOOD_VK_MAX_QUADS                  262144u
 #define BLOOD_VK_ACQUIRE_TIMEOUT_NS         1000000000uLL
 #define BLOOD_VK_MAX_RECREATE_FAILS         3u
+#define BLOOD_VK_TRACE_CAP                  256u
+#define BLOOD_VK_TRACE_DEFAULT_INTERVAL     120u
 #define BLOOD_VK_MAX_TEXT_PREPARE_FAILS     3u
 
 typedef struct VkQuadGpu {
@@ -257,6 +260,24 @@ struct BloodAndroidRenderer {
     ClipRect *text_clip_scratch;
     size_t text_run_scratch_bytes, text_byte_scratch_bytes, text_clip_scratch_bytes;
     BloodVkFrame frames[BLOOD_VK_FRAMES];
+    uint32_t ts_valid_bits;
+    float ts_period;
+    struct {
+        bool enabled;
+        uint32_t interval;
+        uint32_t n;
+        uint64_t seq;
+        uint64_t valid_mask;
+        double period_ns;
+        VkQueryPool pool;
+        bool pending[BLOOD_VK_FRAMES];
+        uint64_t ns[BLOOD_VK_TRACE_CAP];
+        PFN_vkCreateQueryPool CreateQueryPool;
+        PFN_vkDestroyQueryPool DestroyQueryPool;
+        PFN_vkGetQueryPoolResults GetQueryPoolResults;
+        PFN_vkCmdResetQueryPool CmdResetQueryPool;
+        PFN_vkCmdWriteTimestamp CmdWriteTimestamp;
+    } gpu_trace;
     uint64_t dropped_frames;
     uint64_t wait_ns;
 };
@@ -647,6 +668,8 @@ static bool vk_pick_physical_device(BloodAndroidRenderer *r) {
     int best_score = -1;
     VkPhysicalDevice best_pd = VK_NULL_HANDLE;
     uint32_t best_qf = UINT32_MAX, best_max_dim = 0u, best_max_fb_w = 0u, best_max_fb_h = 0u;
+    uint32_t best_ts_bits = 0u;
+    float best_ts_period = 0.0f;
     bool best_mutable = false;
     for (uint32_t i = 0u; i < n; i++) {
         VkPhysicalDeviceProperties props;
@@ -670,6 +693,8 @@ static bool vk_pick_physical_device(BloodAndroidRenderer *r) {
                 best_max_dim = props.limits.maxImageDimension2D;
                 best_max_fb_w = props.limits.maxFramebufferWidth;
                 best_max_fb_h = props.limits.maxFramebufferHeight;
+                best_ts_bits = qfs[qi].timestampValidBits;
+                best_ts_period = props.limits.timestampPeriod;
                 best_mutable = has_mut;
                 break;
             }
@@ -683,6 +708,8 @@ static bool vk_pick_physical_device(BloodAndroidRenderer *r) {
     r->max_image_dim_2d = best_max_dim;
     r->max_fb_width = best_max_fb_w;
     r->max_fb_height = best_max_fb_h;
+    r->ts_valid_bits = best_ts_bits;
+    r->ts_period = best_ts_period;
     r->has_mutable_swapchain = best_mutable;
     r->vk.GetPhysicalDeviceMemoryProperties(best_pd, &r->mem_props);
     return true;
@@ -2063,6 +2090,11 @@ static bool vk_record_frame(
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
     rc = r->vk.BeginCommandBuffer(f->cmd_buf, &bi);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+    if (r->gpu_trace.enabled) {
+        const uint32_t q0 = frame_idx * 2u;
+        r->gpu_trace.CmdResetQueryPool(f->cmd_buf, r->gpu_trace.pool, q0, 2u);
+        r->gpu_trace.CmdWriteTimestamp(f->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, r->gpu_trace.pool, q0);
+    }
     if (tprep->has_upload) {
         blood_vk_text_record_upload(r->text_pass, f->cmd_buf, frame_idx, tprep->upload_y0, tprep->upload_y1);
     }
@@ -2179,6 +2211,10 @@ static bool vk_record_frame(
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &read);
         }
     }
+    if (r->gpu_trace.enabled) {
+        r->gpu_trace.CmdWriteTimestamp(
+            f->cmd_buf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->gpu_trace.pool, frame_idx * 2u + 1u);
+    }
     rc = r->vk.EndCommandBuffer(f->cmd_buf);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
     return true;
@@ -2267,6 +2303,95 @@ static bool vk_recover_sync(BloodAndroidRenderer *r, BloodVkFrame *f, bool reset
     return true;
 }
 
+static void vk_gpu_trace_flush(BloodAndroidRenderer *r) {
+    uint32_t n = r->gpu_trace.n;
+    if (n == 0u) return;
+    uint64_t *vals = r->gpu_trace.ns;
+    for (uint32_t i = 1u; i < n; i++) {
+        uint64_t v = vals[i];
+        uint32_t j = i;
+        while (j > 0u && vals[j - 1u] > v) { vals[j] = vals[j - 1u]; j--; }
+        vals[j] = v;
+    }
+    const uint64_t p50 = vals[(uint32_t)(((uint64_t)n * 50uLL + 99uLL) / 100uLL - 1uLL)];
+    const uint64_t p95 = vals[(uint32_t)(((uint64_t)n * 95uLL + 99uLL) / 100uLL - 1uLL)];
+    const uint64_t p99 = vals[(uint32_t)(((uint64_t)n * 99uLL + 99uLL) / 100uLL - 1uLL)];
+    const uint64_t pmax = vals[n - 1u];
+    r->gpu_trace.seq++;
+    r->gpu_trace.n = 0u;
+    char line[256];
+    int len = snprintf(
+        line, sizeof(line),
+        "ui gpu trace: seq=%llu offscreen=0 gpu_n=%u gpu_p50_ns=%llu gpu_p95_ns=%llu "
+        "gpu_p99_ns=%llu gpu_max_ns=%llu\n",
+        (unsigned long long)r->gpu_trace.seq, n,
+        (unsigned long long)p50, (unsigned long long)p95,
+        (unsigned long long)p99, (unsigned long long)pmax);
+    if (len > 0) {
+        size_t nwrite = (size_t)len < sizeof(line) ? (size_t)len : sizeof(line) - 1u;
+        (void)fwrite(line, 1u, nwrite, stderr);
+        (void)fflush(stderr);
+    }
+}
+
+// Non-blocking readback (no VK_QUERY_RESULT_WAIT_BIT); caller must have already waited on
+// frame_idx's in_flight fence (or DeviceWaitIdle).
+static void vk_gpu_trace_collect(BloodAndroidRenderer *r, uint32_t frame_idx) {
+    if (!r->gpu_trace.enabled || !r->gpu_trace.pending[frame_idx]) return;
+    r->gpu_trace.pending[frame_idx] = false;
+    uint64_t ts[2] = { 0uLL, 0uLL };
+    VkResult qrc = r->gpu_trace.GetQueryPoolResults(
+        r->device, r->gpu_trace.pool, frame_idx * 2u, 2u,
+        sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    if (qrc != VK_SUCCESS) return;
+    const uint64_t mask = r->gpu_trace.valid_mask;
+    const uint64_t delta = ((ts[1] & mask) - (ts[0] & mask)) & mask;
+    if (delta == 0uLL) return;
+    const double ns_d = (double)delta * r->gpu_trace.period_ns;
+    if (!isfinite(ns_d) || !(ns_d > 0.0) || !(ns_d < 60e9)) return;
+    if (r->gpu_trace.n < BLOOD_VK_TRACE_CAP) {
+        r->gpu_trace.ns[r->gpu_trace.n++] = (uint64_t)(ns_d + 0.5);
+    }
+    if (r->gpu_trace.n >= r->gpu_trace.interval) vk_gpu_trace_flush(r);
+}
+
+// Opt-in via BLOOD_UI_GPU_TRACE=1 (interval 120) or <N> (clamped to BLOOD_VK_TRACE_CAP).
+// Loaded optionally so missing query-pool entrypoints or allocation failures never fail open.
+static void vk_gpu_trace_init(BloodAndroidRenderer *r) {
+    const char *v = getenv("BLOOD_UI_GPU_TRACE");
+    if (v == NULL || v[0] < '0' || v[0] > '9') return;
+    char *end = NULL;
+    unsigned long n = strtoul(v, &end, 10);
+    if (end == v || (end != NULL && *end != '\0') || n == 0uL) return;
+    if (r->ts_valid_bits == 0u || !isfinite(r->ts_period) || !(r->ts_period > 0.0f) ||
+        r->vk.GetDeviceProcAddr == NULL) return;
+    PFN_vkVoidFunction fn_c = r->vk.GetDeviceProcAddr(r->device, "vkCreateQueryPool");
+    PFN_vkVoidFunction fn_d = r->vk.GetDeviceProcAddr(r->device, "vkDestroyQueryPool");
+    PFN_vkVoidFunction fn_g = r->vk.GetDeviceProcAddr(r->device, "vkGetQueryPoolResults");
+    PFN_vkVoidFunction fn_r = r->vk.GetDeviceProcAddr(r->device, "vkCmdResetQueryPool");
+    PFN_vkVoidFunction fn_w = r->vk.GetDeviceProcAddr(r->device, "vkCmdWriteTimestamp");
+    if (!fn_c || !fn_d || !fn_g || !fn_r || !fn_w) return;
+    memcpy(&r->gpu_trace.CreateQueryPool, &fn_c, sizeof(fn_c));
+    memcpy(&r->gpu_trace.DestroyQueryPool, &fn_d, sizeof(fn_d));
+    memcpy(&r->gpu_trace.GetQueryPoolResults, &fn_g, sizeof(fn_g));
+    memcpy(&r->gpu_trace.CmdResetQueryPool, &fn_r, sizeof(fn_r));
+    memcpy(&r->gpu_trace.CmdWriteTimestamp, &fn_w, sizeof(fn_w));
+    const VkQueryPoolCreateInfo qci = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = BLOOD_VK_FRAMES * 2u,
+    };
+    VkQueryPool pool = VK_NULL_HANDLE;
+    if (r->gpu_trace.CreateQueryPool(r->device, &qci, NULL, &pool) != VK_SUCCESS ||
+        pool == VK_NULL_HANDLE) return;
+    r->gpu_trace.pool = pool;
+    r->gpu_trace.interval = n == 1uL ? BLOOD_VK_TRACE_DEFAULT_INTERVAL
+        : (n > BLOOD_VK_TRACE_CAP ? BLOOD_VK_TRACE_CAP : (uint32_t)n);
+    r->gpu_trace.valid_mask = r->ts_valid_bits >= 64u ? UINT64_MAX : ((1uLL << r->ts_valid_bits) - 1uLL);
+    r->gpu_trace.period_ns = (double)r->ts_period;
+    r->gpu_trace.enabled = true;
+}
+
 static void blood_vk_destroy(BloodAndroidRenderer *r) {
     if (r == NULL) return;
     bool safe_to_destroy = true;
@@ -2281,6 +2406,15 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
             safe_to_destroy = acq_ok && (wait_rc == VK_SUCCESS || wait_rc == VK_ERROR_DEVICE_LOST);
         }
         if (safe_to_destroy) {
+            if (r->gpu_trace.enabled) {
+                for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) vk_gpu_trace_collect(r, i);
+                vk_gpu_trace_flush(r);
+                if (r->gpu_trace.pool != VK_NULL_HANDLE && r->gpu_trace.DestroyQueryPool != NULL) {
+                    r->gpu_trace.DestroyQueryPool(r->device, r->gpu_trace.pool, NULL);
+                    r->gpu_trace.pool = VK_NULL_HANDLE;
+                }
+                r->gpu_trace.enabled = false;
+            }
             blood_vk_text_destroy(r->text_pass, true);
             r->text_pass = NULL;
             vk_destroy_swapchain(r);
@@ -2318,6 +2452,7 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
         if (r->instance != VK_NULL_HANDLE && r->vk.DestroyInstance != NULL) r->vk.DestroyInstance(r->instance, NULL);
         if (r->vk_lib != NULL) (void)dlclose(r->vk_lib);
     }
+    if (r->gpu_trace.enabled) vk_gpu_trace_flush(r);
     free(r->text_clip_scratch);
     free(r->text_byte_scratch);
     free(r->text_run_scratch);
@@ -2359,6 +2494,7 @@ BloodAndroidRenderer *blood_android_vulkan_create_view(ANativeWindow *window, ui
     if (!vk_load_device(r)) goto fail;
     r->vk.GetDeviceQueue(r->device, r->queue_family, 0u, &r->queue);
     if (!vk_create_frames(r) || !vk_create_pixel_sets(r)) goto fail;
+    vk_gpu_trace_init(r);
     VkPipelineLayout layout_tmp = VK_NULL_HANDLE;
     if (r->vk.CreatePipelineLayout(r->device, &lci, NULL, &layout_tmp) != VK_SUCCESS) goto fail;
     r->pipeline_layout = layout_tmp;
@@ -2634,6 +2770,7 @@ static uint64_t blood_vk_present(
     vk_add_wait_ns(r, w0);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
     vk_clear_in_flight_fence(r, f->in_flight);
+    vk_gpu_trace_collect(r, r->frame_index);
     if ((r->surface_lost || r->surface == VK_NULL_HANDLE || r->swapchain == VK_NULL_HANDLE || r->swapchain_dirty) &&
         !vk_recreate_swapchain(r)) goto drop;
 
@@ -2741,6 +2878,7 @@ static uint64_t blood_vk_present(
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
     }
+    if (r->gpu_trace.enabled) r->gpu_trace.pending[r->frame_index] = true;
     r->images_in_flight[img_idx] = f->in_flight;
     for (uint32_t i = 0u; i < VK_MAX_CARDS; i++) {
         r->card.slots[i].content = r->card.slots[i].pending;

@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <dispatch/dispatch.h>
 #include "ui_abi.h"
 #include "../ui_clips.h"
@@ -403,6 +404,16 @@ typedef struct {
     uint64_t sync_reasons[5]; // resize, next, pre_show, caller, overlay
 } UiMetalTraceBucket;
 
+// Refcounted GPU timestamp sink shared with MTLCommandBuffer completion handlers so a late
+// handler after ui_metal_destroy never dereferences a freed UiMetal. Allocated only when
+// BLOOD_UI_METAL_TRACE is enabled.
+typedef struct {
+    _Atomic uint32_t refs;
+    os_unfair_lock   lock;
+    uint32_t         n[2];
+    uint64_t         ns[2][UI_METAL_TRACE_CAP];
+} UiGpuTraceSink;
+
 typedef struct {
     bool                 enabled;
     uint32_t             interval;
@@ -411,6 +422,8 @@ typedef struct {
     UiMetalTraceFrameCur cur;
     UiMetalTraceBucket   bucket[2]; // 0 = live (offscreen=0), 1 = offscreen (offscreen=1)
     atomic_uint_fast64_t width[TRACE_W_COUNT];
+    UiGpuTraceSink      *gpu_sink;
+    UiMetalStartupTrace  startup;
 } UiMetalTrace;
 
 static atomic_uint_fast64_t g_trace_win_seq = 0;
@@ -719,6 +732,53 @@ static inline void trace_width_inc(UiMetal *m, uint32_t slot) {
     atomic_fetch_add_explicit(&m->trace.width[slot], 1uLL, memory_order_relaxed);
 }
 
+static UiGpuTraceSink *gpu_sink_create(void) {
+    UiGpuTraceSink *s = calloc(1, sizeof(UiGpuTraceSink));
+    if (!s) return NULL;
+    atomic_init(&s->refs, 1u);
+    s->lock = OS_UNFAIR_LOCK_INIT;
+    return s;
+}
+static inline void gpu_sink_retain(UiGpuTraceSink *s) {
+    atomic_fetch_add_explicit(&s->refs, 1u, memory_order_relaxed);
+}
+static inline void gpu_sink_release(UiGpuTraceSink *s) {
+    if (s && atomic_fetch_sub_explicit(&s->refs, 1u, memory_order_acq_rel) == 1u) free(s);
+}
+static inline void gpu_sink_push(UiGpuTraceSink *s, uint32_t bi, uint64_t ns) {
+    os_unfair_lock_lock(&s->lock);
+    if (s->n[bi] < UI_METAL_TRACE_CAP) s->ns[bi][s->n[bi]++] = ns;
+    os_unfair_lock_unlock(&s->lock);
+}
+static uint32_t gpu_sink_drain(UiGpuTraceSink *s, uint32_t bi, uint64_t out[UI_METAL_TRACE_CAP]) {
+    if (!s) return 0u;
+    os_unfair_lock_lock(&s->lock);
+    uint32_t n = s->n[bi];
+    if (n > 0u) {
+        memcpy(out, s->ns[bi], (size_t)n * sizeof(uint64_t));
+        s->n[bi] = 0u;
+    }
+    os_unfair_lock_unlock(&s->lock);
+    return n;
+}
+
+static bool metal_startup_trace_enabled(void) {
+    static _Atomic int cached = -1;
+    int c = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (c < 0) {
+        const char *v = getenv("BLOOD_UI_STARTUP_TRACE");
+        c = (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+        atomic_store_explicit(&cached, c, memory_order_relaxed);
+    }
+    return c == 1;
+}
+
+void ui_metal_startup_trace(const UiMetal *m, UiMetalStartupTrace *out) {
+    if (!out) return;
+    if (!m) { *out = (UiMetalStartupTrace){ 0 }; return; }
+    *out = m->trace.startup;
+}
+
 // Opt-in via BLOOD_UI_METAL_TRACE=1 (interval 120) or <N> (clamped to UI_METAL_TRACE_CAP).
 static void trace_init(UiMetalTrace *t) {
     const char *v = getenv("BLOOD_UI_METAL_TRACE");
@@ -731,6 +791,7 @@ static void trace_init(UiMetalTrace *t) {
         : (n > UI_METAL_TRACE_CAP ? UI_METAL_TRACE_CAP : (uint32_t)n);
     t->win_id = (uint64_t)atomic_fetch_add_explicit(&g_trace_win_seq, 1uLL, memory_order_relaxed) + 1uLL;
     for (uint32_t i = 0u; i < TRACE_W_COUNT; i++) atomic_init(&t->width[i], 0uLL);
+    t->gpu_sink = gpu_sink_create();
 }
 
 static void trace_percentiles(const uint32_t *vals, uint32_t n, uint32_t out[4]) {
@@ -749,6 +810,20 @@ static void trace_percentiles(const uint32_t *vals, uint32_t n, uint32_t out[4])
     out[3] = tmp[n - 1u];
 }
 
+static void trace_percentiles_u64(uint64_t *vals, uint32_t n, uint64_t out[4]) {
+    if (n == 0u) { out[0] = out[1] = out[2] = out[3] = 0uLL; return; }
+    for (uint32_t i = 1u; i < n; i++) {
+        uint64_t v = vals[i];
+        uint32_t j = i;
+        while (j > 0u && vals[j - 1u] > v) { vals[j] = vals[j - 1u]; j--; }
+        vals[j] = v;
+    }
+    out[0] = vals[(uint32_t)(((uint64_t)n * 50uLL + 99uLL) / 100uLL - 1uLL)];
+    out[1] = vals[(uint32_t)(((uint64_t)n * 95uLL + 99uLL) / 100uLL - 1uLL)];
+    out[2] = vals[(uint32_t)(((uint64_t)n * 99uLL + 99uLL) / 100uLL - 1uLL)];
+    out[3] = vals[n - 1u];
+}
+
 static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
     UiMetalTrace *t = &m->trace;
     UiMetalTraceBucket *b = &t->bucket[bi];
@@ -764,7 +839,9 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
             if (w[i] != 0u) any_w = true;
         }
     }
-    if (b->n == 0u && b->sync_tx == 0u && !any_w) return;
+    uint64_t gpu_ns[UI_METAL_TRACE_CAP];
+    uint32_t gpu_n = gpu_sink_drain(t->gpu_sink, bi, gpu_ns);
+    if (b->n == 0u && b->sync_tx == 0u && !any_w && gpu_n == 0u) return;
     uint32_t p[TRACE_PH_COUNT][4], sp[4];
     for (uint32_t k = 0u; k < TRACE_PH_COUNT; k++) trace_percentiles(b->ph[k], b->n, p[k]);
     trace_percentiles(b->sync_us, b->sync_flush_n, sp);
@@ -780,6 +857,17 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
     } else {
         width_buf[0] = '\0';
     }
+    char gpu_buf[160];
+    if (gpu_n > 0u) {
+        uint64_t gp[4];
+        trace_percentiles_u64(gpu_ns, gpu_n, gp);
+        snprintf(gpu_buf, sizeof(gpu_buf),
+            " gpu_n=%u gpu_p50_ns=%llu gpu_p95_ns=%llu gpu_p99_ns=%llu gpu_max_ns=%llu",
+            gpu_n, (unsigned long long)gp[0], (unsigned long long)gp[1],
+            (unsigned long long)gp[2], (unsigned long long)gp[3]);
+    } else {
+        gpu_buf[0] = '\0';
+    }
     char line[2048];
     int len = snprintf(
         line, sizeof(line),
@@ -791,7 +879,7 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
         "base_runs=%llu overlay_runs=%llu emitted_glyphs=%llu "
         "line_builds=%llu frame_builds=%llu "
         "sync_tx=%llu sync_flush=%llu sync_reasons=%llu/%llu/%llu/%llu/%llu "
-        "sync_tx_us=%u/%u/%u/%u%s\n",
+        "sync_tx_us=%u/%u/%u/%u%s%s\n",
         (unsigned long long)t->win_id, (unsigned long long)t->seq, bi, b->n, b->drops,
         p[TRACE_PH_PRESENT][0], p[TRACE_PH_PRESENT][1], p[TRACE_PH_PRESENT][2], p[TRACE_PH_PRESENT][3],
         p[TRACE_PH_PERMIT][0], p[TRACE_PH_PERMIT][1], p[TRACE_PH_PERMIT][2], p[TRACE_PH_PERMIT][3],
@@ -812,7 +900,7 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
         (unsigned long long)b->sync_reasons[2], (unsigned long long)b->sync_reasons[3],
         (unsigned long long)b->sync_reasons[4],
         sp[0], sp[1], sp[2], sp[3],
-        width_buf
+        width_buf, gpu_buf
     );
     if (len > 0) {
         size_t nwrite = (size_t)len < sizeof(line) ? (size_t)len : sizeof(line) - 1u;
@@ -5691,8 +5779,9 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
 
 // No file or driver-cache prerequisite. A source edit made before regeneration, or
 // a device that rejects the offline library, takes the same MSL path as live reload.
-static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
+static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap, bool trace_startup) {
     UiMetalPipelines *p = &m->pipelines;
+    uint64_t t0 = trace_startup ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0uLL;
 #if TARGET_OS_OSX
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     _Static_assert(sizeof(ui_metallib_source_hash) == sizeof(digest) + 1, "Metal source digest size");
@@ -5701,7 +5790,18 @@ static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
         // Static bytes outlive the library; the empty destructor avoids a copy.
         dispatch_data_t data = dispatch_data_create(ui_metallib, sizeof(ui_metallib), NULL, ^{});
         if (data) p->library = [m->device newLibraryWithData:data error:NULL];
-        if (p->library && build_pipeline(p, PIPE_QUAD, diag, cap)) {
+        if (trace_startup) {
+            uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            m->trace.startup.library_ns += trace_ns_diff(t1, t0);
+            t0 = t1;
+        }
+        bool ok = p->library && build_pipeline(p, PIPE_QUAD, diag, cap);
+        if (trace_startup) {
+            uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            m->trace.startup.pso_ns += trace_ns_diff(t2, t0);
+            t0 = t2;
+        }
+        if (ok) {
 #ifdef UI_METAL_TEST
             m->used_metallib = true;
 #endif
@@ -5710,7 +5810,17 @@ static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
     }
 #endif
     p->library = source_library(m->device, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, cap);
-    return p->library && build_pipeline(p, PIPE_QUAD, diag, cap);
+    if (trace_startup) {
+        uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        m->trace.startup.library_ns += trace_ns_diff(t1, t0);
+        t0 = t1;
+    }
+    bool ok = p->library && build_pipeline(p, PIPE_QUAD, diag, cap);
+    if (trace_startup) {
+        uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        m->trace.startup.pso_ns += trace_ns_diff(t2, t0);
+    }
+    return ok;
 }
 
 // Reload validates all nine stages, including effects the current window hasn't used.
@@ -6101,13 +6211,14 @@ static id<MTLDevice> ui_default_device(void) {
 }
 
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
+    const bool trace_startup = __builtin_expect(metal_startup_trace_enabled(), 0);
+    const uint64_t st_t0 = trace_startup ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0uLL;
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
     if (mach_timebase_info(&m->tb) != KERN_SUCCESS || m->tb.numer == 0 || m->tb.denom == 0) {
         m->tb.numer = 1;
         m->tb.denom = 1;
     }
-    trace_init(&m->trace);
     m->width_pt = width_pt;
     m->height_pt = height_pt;
     m->scale = (isfinite(scale) && scale > 0.0f) ? scale : 2.0f;
@@ -6131,6 +6242,7 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     }
     m->icon_mu_init = true;
     m->pso_mu_init = true;
+    trace_init(&m->trace);
 
     m->device = ui_default_device();
     if (!m->device) { ui_metal_destroy(m); return NULL; }
@@ -6151,8 +6263,11 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->async_state = [UiMetalAsyncState new];
     if (!m->async_state) { ui_metal_destroy(m); return NULL; }
     atomic_init(&m->async_state->fail_bits, 0u);
+    if (trace_startup) {
+        m->trace.startup.device_ns = trace_ns_diff(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), st_t0);
+    }
     char init_diag[512] = { 0 };
-    if (!open_ui_pipelines(m, init_diag, sizeof(init_diag))) {
+    if (!open_ui_pipelines(m, init_diag, sizeof(init_diag), trace_startup)) {
         fprintf(stderr, "ui metal PSO error: %s\n", init_diag[0] ? init_diag : "unknown");
         ui_metal_destroy(m);
         return NULL;
@@ -7605,6 +7720,9 @@ uint64_t ui_metal_render_frame(
         dispatch_semaphore_t done_sem = use_offscreen ? dispatch_semaphore_create(0) : nil;
         dispatch_group_t slot_done = m->slot_done[ri];
         UiMetalAsyncState *astate = m->async_state;
+        UiGpuTraceSink *gpu_sink = tracing ? m->trace.gpu_sink : NULL;
+        const uint32_t gpu_bi = use_offscreen ? 1u : 0u;
+        if (gpu_sink) gpu_sink_retain(gpu_sink);
         dispatch_group_enter(slot_done);
         m->encode_pending = false;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull done) {
@@ -7615,7 +7733,13 @@ uint64_t ui_metal_render_frame(
                 NSError *cerr = done.error;
                 fprintf(stderr, "ui metal: command buffer failed (status=%lu): %s\n",
                         (unsigned long)done.status, cerr ? cerr.localizedDescription.UTF8String : "unknown");
+            } else if (gpu_sink) {
+                double dt = done.GPUEndTime - done.GPUStartTime;
+                if (isfinite(dt) && dt > 0.0 && dt < 60.0) {
+                    gpu_sink_push(gpu_sink, gpu_bi, (uint64_t)(dt * 1e9 + 0.5));
+                }
             }
+            if (gpu_sink) gpu_sink_release(gpu_sink);
             dispatch_group_leave(slot_done);
             dispatch_group_leave(gpu_done);
             if (done_sem) dispatch_semaphore_signal(done_sem);
@@ -7945,6 +8069,8 @@ void ui_metal_destroy(UiMetal *m) {
         trace_flush_bucket(m, 0u, false);
         trace_flush_bucket(m, 1u, false);
         trace_flush_bucket(m, m->headless ? 1u : 0u, true);
+        gpu_sink_release(m->trace.gpu_sink);
+        m->trace.gpu_sink = NULL;
     }
     // Every permit is back, so no frame is on the GPU and no completion handler can take the
     // post-pass lock: only now is destroying it safe.
