@@ -1,0 +1,1699 @@
+/// Driver orchestration for `Ffi { rust: [RustCrate { .. }] }`:
+///
+/// - Resolves and deduplicates authorized Rust dependencies from `PkgProgram.rust_deps`.
+/// - Locates `rustc`, `cargo`, and the optional `blood-rustc` extractor (sibling of the running
+///   `blood` executable first, then `PATH` via `find_host_tool`).
+/// - Materializes and seals the 3-key K2 snapshot under `$db/foreign-rust/snap-<universe_hex>/`,
+///   reusing a fresh snapshot via [[check_foreign_refresh]] with zero `cargo` or `blood-rustc`
+///   invocations on warm Blood-only edits.
+/// - Imports strictly semantic `blood.query.ForeignForm` definitions into K2 (with
+///   `foreign_method_bucket` companion buckets for inherent methods and `std.Option`/`std.Result`
+///   slot resolution) and pins `PkgMeta` + `foreign_artifact_input_key()` on `QueryRequest`.
+/// - Builds the single aggregated `blood_rs_bridge` `staticlib` on demand for link verbs (cached
+///   under `$snap_dir/lib-<mode>/link.k2`), supporting optional LLVM-only cross-language ThinLTO
+///   (`-C linker-plugin-lto` under `--lto thin`, failing loud on `llvm_version` mismatch).
+namespace blood.drive
+
+/// On-disk receipt version for a compiled `blood_rs_bridge` staticlib (`link.k2`).
+priv const FOREIGN_LINK_VERSION: u8 = 2u8
+priv const FOREIGN_LINK_NAME: str = "link.k2"
+priv const FOREIGN_LINK_LIMIT: u64 = 1024u64 * 1024u64
+/// Maximum single source file read while hashing a local `path` Rust crate (16 MiB).
+priv const FOREIGN_SRC_FILE_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+/// Maximum files walked inside one local `path` Rust crate.
+priv const FOREIGN_SRC_MAX_FILES: u64 = 20000u64
+
+/// Network and store-mutation policy for [[foreign_rust_prepare]].
+@derive(Eq, Copy)
+priv enum ForeignPrepareMode {
+    /// May write to the store and fall back to network if `--offline` fails.
+    Online
+    /// May write to the store; never accesses the network (`--offline`).
+    Offline
+    /// Read-only store (`--frozen` / `--read-only-store`); requires an existing fresh snapshot.
+    Frozen
+}
+
+/// Cargo build profile and ThinLTO setting affecting extracted Rust `cfg(debug_assertions)` and,
+/// under `-Z randomize-layout`, Cargo's `-C metadata` / `StableCrateId` layout-shuffle seed.
+@derive(Eq, Copy)
+priv struct ForeignProfile {
+    priv dev: bool = true
+    priv thin_lto: bool = false
+}
+
+/// Extraction options passed to [[fr_extract_snapshot]].
+@derive(Copy)
+priv struct FrExtractOpts {
+    priv rustc_flags: [str]
+    priv dev: bool
+    priv use_cargo_build: bool
+    priv key_thin: bool
+    priv offline: bool
+}
+
+/// Derive the [[ForeignProfile]] matching how `cmd` will compile the `blood_rs_bridge` staticlib.
+priv fn foreign_cmd_profile(cmd: Command) -> ForeignProfile {
+    match cmd {
+        .Build { dev, lto, .. } => ForeignProfile { dev, thin_lto: lto is .Some(.Thin) }
+        .Run { dev, .. } => ForeignProfile { dev, thin_lto: false }
+        .Test { req } => ForeignProfile { dev: !req.effective_release(), thin_lto: false }
+        .Bench { .. } => ForeignProfile { dev: false, thin_lto: false }
+        _ => ForeignProfile { dev: true, thin_lto: false }
+    }
+}
+
+/// Whether effective `rustc_flags` leave `-Z randomize-layout` enabled (last flag wins).
+priv fn fr_has_randomize_layout(flags: [str]) -> bool {
+    let enabled = false
+    let i: u64 = 0u64
+    while i < flags.len() {
+        let f = flags[i]
+        let val: Option<str> = if f.starts_with("-Z") && f.len() > 2u64 {
+            .Some(f[2u64..f.len()].clone())
+        } else if f == "-Z" && i + 1u64 < flags.len() {
+            i += 1u64
+            .Some(flags[i].clone())
+        } else {
+            .None
+        }
+        if val is .Some(v) {
+            if v == "randomize-layout" || v == "randomize-layout=yes" || v == "randomize-layout=true" || v == "randomize-layout=on" {
+                enabled = true
+            } else if v == "randomize-layout=no" || v == "randomize-layout=false" || v == "randomize-layout=off" {
+                enabled = false
+            }
+        }
+        i += 1u64
+    }
+    enabled
+}
+
+/// Active foreign Rust mount prepared for one CLI invocation.
+pub struct ForeignRustSession {
+    pub snap: ForeignSnapshot
+    pub snap_dir: str
+    pub bridge_dir: str
+    pub bridge_pkg: str
+    pub target_root: str
+    pub cargo_path: str
+    pub rust_target: str
+    pub deps: Vec<ResolvedRustDep>
+    pub offline: bool
+    pub frozen: bool
+}
+
+/// Compiled `blood_rs_bridge` staticlib and parsed `native-static-libs` ready to attach to
+/// `blood.emit.NativeLinkSpec`.
+@derive(Eq)
+pub struct ForeignBridgeLink {
+    pub staticlib: str
+    pub libs: Vec<str>
+    pub lib_dirs: Vec<str> = []
+    pub frameworks: Vec<str>
+}
+
+/// Sealed receipt written as `link.k2` beside a cached `blood_rs_bridge` staticlib.
+@derive(Eq, bind.Pack)
+priv struct ForeignLinkReceipt {
+    priv version: u8
+    priv artifact_key: blood_core.ContentDigest
+    priv thunk_src_digest: blood_core.ContentDigest
+    priv staticlib_name: str
+    priv staticlib_digest: blood_core.ContentDigest
+    priv libs: Vec<str>
+    priv lib_dirs: Vec<str>
+    priv frameworks: Vec<str>
+}
+
+/// Parsed `rustc -vV` metadata.
+priv struct FrRustcInfo {
+    priv commit: str
+    priv release: str
+    priv host: str
+    priv llvm_version: str
+}
+
+/// Subset of `cargo metadata --format-version=1` needed to map each mount alias to its exact
+/// resolved `package_id` (handles renamed packages and multiple versions of one crate).
+@derive(std.Json)
+priv struct FrCargoMetaDep {
+    priv name: str
+    priv pkg: str
+}
+
+@derive(std.Json)
+priv struct FrCargoMetaNode {
+    priv id: str
+    priv deps: Vec<FrCargoMetaDep> = []
+}
+
+@derive(std.Json)
+priv struct FrCargoMetaResolve {
+    priv root: Option<str> = .None
+    priv nodes: Vec<FrCargoMetaNode> = []
+}
+
+@derive(std.Json)
+priv struct FrCargoMetaPkg {
+    priv id: str
+    priv source: Option<str> = .None
+    priv manifest_path: str = ""
+}
+
+@derive(std.Json)
+priv struct FrCargoMetaDoc {
+    priv packages: Vec<FrCargoMetaPkg> = []
+    priv resolve: Option<FrCargoMetaResolve> = .None
+}
+
+/// Subset of one `cargo check --message-format=json` line.
+@derive(std.Json)
+priv struct FrCargoMsgTarget {
+    priv name: str
+    priv kind: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct FrCargoMsg {
+    priv reason: str
+    priv package_id: Option<str> = .None
+    priv target: Option<FrCargoMsgTarget> = .None
+    priv filenames: Vec<str> = []
+}
+
+/// Render a [[ForeignRustFault]] into a concise, user-facing refusal message.
+priv fn fr_fault_text(f: ForeignRustFault) -> str {
+    match f {
+        .TooLarge { what, len, limit } => "foreign Rust interop: $what is $len bytes (limit $limit)"
+        .InvalidJson { why } => "foreign Rust interop: invalid JSON: $why"
+        .CommitMismatch { expected, actual } =>
+            "foreign Rust interop: rustc commit mismatch (expected $expected, got $actual); rebuild blood-rustc against the active rustc toolchain"
+        .Invalid { why } => "foreign Rust interop: $why"
+        .StaleUniverse { expected, actual } =>
+            "foreign Rust interop: sealed snapshot is stale (expected $expected, got $actual)"
+        .Corrupt { what } => "foreign Rust interop: corrupt snapshot: $what"
+        .Io { path, why } => "foreign Rust interop: $path: $why"
+        .MountConflict { why } => "foreign Rust interop: mount conflict: $why"
+    }
+}
+
+priv fn fr_refusal(f: ForeignRustFault) -> HostRefusal {
+    HostRefusal { text: fr_fault_text(f), reason: .Workspace }
+}
+
+priv fn fr_io_err(path: str, e: std.sys.IoError) -> ForeignRustFault {
+    ForeignRustFault.Io { path: path.clone(), why: e.kind.message() }
+}
+
+/// Pure domain-separated digest helper (kept separate from sorting/collection for `cache_keys`).
+priv fn fr_bridge_digest(packed: [u8]) -> blood_core.ContentDigest {
+    blood_core.digest(blood.FOREIGN_BRIDGE_KEY_DOMAIN, packed)
+}
+
+/// Normalize a host path to forward slashes and strip a Windows `\\?\` verbatim prefix.
+priv fn fr_norm_slash(raw: str) -> str {
+    let s = if raw.starts_with("\\\\?\\") { raw[4u64..raw.len()].clone() } else { raw.clone() }
+    let out = std.text.with_capacity(s.len())
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == '\\' {
+            if i > start { out.push(s[start..i]) }
+            out.push("/")
+            start = i + 1u64
+        }
+    }
+    if s.len() > start { out.push(s[start..s.len()]) }
+    out
+}
+
+priv fn fr_join(a: str, b: str) -> str {
+    if a == "" || a == "." { return b.clone() }
+    if b == "" || b == "." { return a.clone() }
+    if a.ends_with("/") || a.ends_with("\\") { "$a$b" } else { "$a/$b" }
+}
+
+priv fn fr_is_windows_host() -> bool {
+    std.os.target_os() == 2u8
+}
+
+priv fn fr_is_macos_host() -> bool {
+    std.os.target_os() == 1u8
+}
+
+priv fn fr_is_msvc_target(triple: str) -> bool {
+    triple.ends_with("-windows-msvc")
+}
+
+/// Map a Blood target triple to the corresponding `rustc` target triple.
+priv fn fr_rust_target_triple(triple: str) -> str {
+    if triple == "arm64-apple-macosx" || triple.starts_with("arm64-apple-macosx") || triple.starts_with("aarch64-apple-macosx") {
+        return "aarch64-apple-darwin"
+    }
+    if triple.starts_with("x86_64-apple-macosx") {
+        return "x86_64-apple-darwin"
+    }
+    triple.clone()
+}
+
+priv fn fr_ascii_starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    std.text.eq_ignore_ascii_case(s[0u64..prefix.len()], prefix)
+}
+
+/// Copy the inherited environment and set or replace `(key, value)` (case-insensitive key match on
+/// Windows, exact match on POSIX).
+priv fn fr_env_with_overrides(overrides: [(str, str)]) -> Vec<str> needs { std.os.Libc } {
+    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let win = fr_is_windows_host()
+    let out: Vec<str> = Vec.with_capacity(inherited.len() + overrides.len())
+    for e in inherited {
+        let replaced = for (k, _) in overrides {
+            let pfx = "$k="
+            let hit = if win { fr_ascii_starts_with_ci(e, pfx) } else { e.starts_with(pfx) }
+            if hit { break true }
+        } else { false }
+        if !replaced { out.push(e.clone()) }
+    }
+    for (k, v) in overrides {
+        out.push("$k=$v")
+    }
+    out
+}
+
+/// Build an environment that prepends `rustc`'s sysroot shared-library directory so `blood-rustc`
+/// can load `rustc_driver` (no `RUSTC_BOOTSTRAP` needed).
+priv fn fr_extractor_env(sysroot: str) -> Vec<str> needs { std.os.Libc } {
+    if fr_is_windows_host() {
+        let bin = if sysroot.ends_with("\\") || sysroot.ends_with("/") { "${sysroot}bin" } else { "$sysroot\\bin" }
+        let cur = blood.drive_core.env_text("PATH")
+        let val = if cur == "" { bin } else { "$bin;$cur" }
+        fr_env_with_overrides([("PATH", val)])
+    } else if fr_is_macos_host() {
+        let lib = fr_join(sysroot, "lib")
+        let cur = blood.drive_core.env_text("DYLD_LIBRARY_PATH")
+        let val = if cur == "" { lib } else { "$lib:$cur" }
+        fr_env_with_overrides([("DYLD_LIBRARY_PATH", val)])
+    } else {
+        let lib = fr_join(sysroot, "lib")
+        let cur = blood.drive_core.env_text("LD_LIBRARY_PATH")
+        let val = if cur == "" { lib } else { "$lib:$cur" }
+        fr_env_with_overrides([("LD_LIBRARY_PATH", val)])
+    }
+}
+
+priv fn fr_run_cmd(
+    program: str,
+    args: [str],
+    cwd: str,
+    env: Option<Vec<str>>,
+) -> std.sys.Output needs { std.os.Libc } fails { ForeignRustFault } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if cwd != "" { std.sys.in_dir(mut cmd, cwd) }
+    if env is .Some(entries) { cmd.env = .Some(entries.clone()) }
+    try {
+        provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    } catch {
+        e => fail fr_io_err(program, e)
+    }
+}
+
+priv fn fr_cmd_ok(out: std.sys.Output) -> bool {
+    out.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn fr_trim_tail(s: str, max_bytes: u64) -> str {
+    let t = std.text.trim(s)
+    if t.len() <= max_bytes { return t }
+    let start = t.len() - max_bytes
+    while start < t.len() && (t.byte(start) & 0xC0u8) == 0x80u8 { start += 1u64 }
+    "...${t[start..t.len()]}"
+}
+
+priv fn fr_run_checked(
+    what: str,
+    program: str,
+    args: [str],
+    cwd: str,
+    env: Option<Vec<str>>,
+) -> std.sys.Output needs { std.os.Libc } fails { ForeignRustFault } {
+    let out = fr_run_cmd(program, args, cwd, env)?
+    if !fr_cmd_ok(out) {
+        let code = blood.drive_core.exit_code(out.status)
+        let detail = if std.text.trim(out.stderr) != "" {
+            fr_trim_tail(out.stderr, 2000u64)
+        } else {
+            fr_trim_tail(out.stdout, 2000u64)
+        }
+        fail fr_invalid("$what failed (exit $code): $detail")
+    }
+    out
+}
+
+/// Locate `blood-rustc`: check beside the running `blood` binary first, then `PATH`.
+priv fn fr_find_blood_rustc() -> str needs { std.os.Libc, std.sys.Fs } fails { ForeignRustFault } {
+    let leaf = if fr_is_windows_host() { "blood-rustc.exe" } else { "blood-rustc" }
+    if blood.drive_core.self_image_path() is .Some(exe) {
+        let dir = cli_dir_of(exe)
+        if dir != "" {
+            let cand = fr_join(dir, leaf)
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))).ok() is .Some(st)
+                && st.kind is .File
+            {
+                return cand
+            }
+        }
+    }
+    if blood.drive_core.find_host_tool("blood-rustc", .Plain) is .Some(found) {
+        return found
+    }
+    fail fr_invalid("cannot find `blood-rustc` (expected beside the `blood` executable or on PATH); build `tools/blood-rustc` to enable `ffi.rust`")
+}
+
+priv fn fr_find_tool(name: str) -> str needs { std.os.Libc } fails { ForeignRustFault } {
+    blood.drive_core.find_host_tool(name, .Plain)
+        ?? fail fr_invalid("cannot find `$name` on PATH (required for `ffi.rust` packages)")
+}
+
+/// Parse `rustc -vV` stdout into [[FrRustcInfo]].
+priv fn fr_parse_rustc_vv(text: str) -> FrRustcInfo fails { ForeignRustFault } {
+    let commit = ""
+    let release = ""
+    let host = ""
+    let llvm_version = ""
+    for raw_line in text.split("\n") {
+        let line = std.text.trim(raw_line)
+        if line.starts_with("commit-hash:") {
+            commit = std.text.trim(line[12u64..line.len()])
+        } else if line.starts_with("release:") {
+            release = std.text.trim(line[8u64..line.len()])
+        } else if line.starts_with("host:") {
+            host = std.text.trim(line[5u64..line.len()])
+        } else if line.starts_with("LLVM version:") {
+            llvm_version = std.text.trim(line[13u64..line.len()])
+        }
+    }
+    if !fr_is_lower_hex(commit, 40u64) || release == "" || host == "" || llvm_version == "" {
+        fail fr_invalid("could not parse `rustc -vV` output (commit-hash/release/host/LLVM version)")
+    }
+    FrRustcInfo { commit, release, host, llvm_version }
+}
+
+/// Resolve and deduplicate `PkgProgram.rust_deps` (strictly sorted by `alias`), refusing two
+/// authorized packages that claim the same `rust.<alias>` with conflicting specs.
+priv fn fr_resolve_deps(
+    checkout_root: str,
+    raw: [blood.drive_core.PkgRustDep],
+) -> Vec<ResolvedRustDep> needs { std.sys.Fs } fails { ForeignRustFault } {
+    let abs_root = try { std.sys.Fs.resolve(checkout_root)? } catch {
+        e => fail fr_io_err(checkout_root, e)
+    }
+    let by_alias: std.BTreeMap<str, ResolvedRustDep> = std.BTreeMap.new()
+    for item in raw {
+        let sp = item.spec
+        let abs_path = if sp.path == "" {
+            ""
+        } else {
+            let joined = if item.owner_dir == "" || item.owner_dir == "." {
+                fr_join(abs_root, sp.path)
+            } else {
+                fr_join(fr_join(abs_root, item.owner_dir), sp.path)
+            }
+            let resolved = try { std.sys.Fs.resolve(joined)? } catch {
+                e => fail fr_io_err(joined, e)
+            }
+            fr_norm_slash(resolved)
+        }
+        let dep = ResolvedRustDep {
+            name: sp.name.clone(),
+            alias: sp.alias.clone(),
+            version: sp.version.clone(),
+            abs_path,
+            features: sp.features.clone(),
+            default_features: sp.default_features,
+        }
+        match by_alias.get_cloned(dep.alias) {
+            .Some(prev) => {
+                if prev != dep {
+                    fail fr_invalid("conflicting `RustCrate` declarations for mount alias `rust.${dep.alias}`")
+                }
+            }
+            .None => { let _ = by_alias.insert(dep.alias.clone(), dep) }
+        }
+    }
+    let out: Vec<ResolvedRustDep> = Vec.with_capacity(by_alias.len())
+    for (_, v) in by_alias.entries_cloned() { out.push(v.clone()) }
+    out
+}
+
+/// Recursively collect sorted `(rel_path, blob_id)` rows for a local `path` Rust crate, skipping
+/// `target/` and `.git/` and refusing symlinks/oversized files so `sources_digest` is stat-free.
+priv fn fr_collect_crate_files(
+    alias: str,
+    root: str,
+    rel: str,
+    mut rows: Vec<(str, blood_core.ContentDigest)>,
+) needs { std.sys.Fs } fails { ForeignRustFault } {
+    let dir = if rel == "" { root.clone() } else { fr_join(root, rel) }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail fr_io_err(dir, e) }
+    let names: Vec<(str, bool)> = []
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        if rel == "" && (e.name == "target" || e.name == ".git") { continue }
+        match e.kind {
+            .Dir => names.push((e.name.clone(), true))
+            .File => names.push((e.name.clone(), false))
+            .Symlink => fail fr_invalid("symlink refused inside local Rust crate `$dir/${e.name}`")
+            .Other => ()
+        }
+    }
+    // cache-key: order-independent: filesystem directory entries have no semantic order; sort by unique leaf name
+    names.sort_by(|a: (str, bool), b: (str, bool)| -> Ordering { a.0.cmp(b.0) })
+    for (name, is_dir) in names {
+        let child_rel = if rel == "" { name.clone() } else { "$rel/$name" }
+        if is_dir {
+            fr_collect_crate_files(alias, root, child_rel, mut rows)?
+        } else {
+            if rows.len() >= FOREIGN_SRC_MAX_FILES {
+                fail fr_invalid("local Rust crate `$alias` exceeds $FOREIGN_SRC_MAX_FILES files")
+            }
+            let full = fr_join(root, child_rel)
+            let bytes = try { std.sys.Fs.read(full)? } catch { e => fail fr_io_err(full, e) }
+            if bytes.len() > FOREIGN_SRC_FILE_LIMIT {
+                fail ForeignRustFault.TooLarge { what: full, len: bytes.len(), limit: FOREIGN_SRC_FILE_LIMIT }
+            }
+            rows.push(("$alias/$child_rel", blood_core.blob_id(bytes.view_of())))
+        }
+    }
+}
+
+priv fn fr_sources_digest(cargo_toml: str, deps: [ResolvedRustDep], extra_dirs: [str]) -> blood_core.ContentDigest needs { std.sys.Fs } fails { ForeignRustFault } {
+    let rows: Vec<(str, blood_core.ContentDigest)> = []
+    rows.push(("Cargo.toml", blood_core.blob_id(std.bytes.of_str(cargo_toml))))
+    let seen_dirs: std.BTreeSet<str> = std.BTreeSet.new()
+    for d in deps {
+        if d.abs_path != "" {
+            let _ = seen_dirs.insert(fr_norm_slash(d.abs_path))
+            fr_collect_crate_files(d.alias, d.abs_path, "", mut rows)?
+        }
+    }
+    // Also hash every transitive local-path dependency discovered by `cargo metadata`.
+    let sorted_extra: Vec<str> = []
+    for ed in extra_dirs {
+        let norm = fr_norm_slash(ed)
+        if norm != "" && seen_dirs.insert(norm.clone()) { sorted_extra.push(norm) }
+    }
+    // cache-key: order-independent: transitive path-dep roots are deduplicated and keyed by path
+    sorted_extra.sort()
+    for ed in sorted_extra {
+        if (try std.sys.Fs.exists(ed)).ok() == .Some(true) {
+            fr_collect_crate_files("path:$ed", ed, "", mut rows)?
+        } else {
+            rows.push(("missing:$ed", blood_core.blob_id(std.bytes.of_str(ed))))
+        }
+    }
+    let packed = blood_core.packed(rows)
+    fr_bridge_digest(packed.view_of())
+}
+
+priv fn fr_write_if_changed(path: str, text: str) needs { std.sys.Fs } fails { ForeignRustFault } {
+    let want = std.bytes.of_str(text)
+    if (try std.sys.Fs.read(path)).ok() is .Some(cur) && cur == want {
+        return
+    }
+    try { std.sys.Fs.write(path, want)? } catch { e => fail fr_io_err(path, e) }
+}
+
+priv fn fr_read_file_digest(path: str) -> blood_core.ContentDigest needs { std.sys.Fs } fails { ForeignRustFault } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail fr_io_err(path, e) }
+    blood_core.blob_id(bytes.view_of())
+}
+
+/// Run a `cargo` command with `--offline` first (fast and network-free when crates are cached);
+/// retry without `--offline` only when `!offline` and the offline attempt failed.
+priv fn fr_run_cargo(
+    what: str,
+    cargo_path: str,
+    base_args: [str],
+    cwd: str,
+    env: Option<Vec<str>>,
+    offline: bool,
+) -> std.sys.Output needs { std.os.Libc } fails { ForeignRustFault } {
+    let off_args: Vec<str> = Vec.with_capacity(base_args.len() + 1u64)
+    for i in 0..base_args.len() {
+        off_args.push(base_args[i].clone())
+        if i == 0u64 { off_args.push("--offline") }
+    }
+    if base_args.len() == 0u64 { off_args.push("--offline") }
+    let first = fr_run_cmd(cargo_path, off_args.view_of(), cwd, env)?
+    if fr_cmd_ok(first) { return first }
+    if offline {
+        let code = blood.drive_core.exit_code(first.status)
+        fail fr_invalid("$what failed (exit $code, --offline): ${fr_trim_tail(first.stderr, 2000u64)}")
+    }
+    fr_run_checked(what, cargo_path, base_args, cwd, env)?
+}
+
+priv fn fr_lib_name_of(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if raw.byte(i) == '-' { out.push("_") } else { out.push(raw[i..i + 1u64]) }
+    }
+    out
+}
+
+priv fn fr_target_is_lib(kinds: [str]) -> bool {
+    for k in kinds {
+        if k == "lib" || k == "rlib" { return true }
+    }
+    false
+}
+
+/// Run `cargo metadata` + `cargo check --message-format=json` and invoke `blood-rustc extract` to
+/// produce a fresh, validated [[RustExtract]].
+priv fn fr_extract_snapshot(
+    cargo_path: str,
+    rustc_path: str,
+    extractor_path: str,
+    info: FrRustcInfo,
+    bridge_dir: str,
+    target_root: str,
+    rust_target: str,
+    deps: [ResolvedRustDep],
+    opts: FrExtractOpts,
+) -> (RustExtract, Vec<str>) needs { std.os.Libc, std.sys.Fs } fails { ForeignRustFault } {
+    let offline = opts.offline
+    let rustc_flags = opts.rustc_flags
+    let manifest_path = fr_join(bridge_dir, "Cargo.toml")
+    let probe_path = fr_join(bridge_dir, "src/lib.rs")
+    fr_write_if_changed(probe_path, render_bridge_probe_rs(deps))?
+
+    let sys_out = fr_run_checked("rustc --print sysroot", rustc_path, ["--print", "sysroot"], bridge_dir, .None)?
+    let sysroot = std.text.trim(sys_out.stdout)
+    if sysroot == "" { fail fr_invalid("`rustc --print sysroot` returned empty output") }
+
+    let meta_out = fr_run_cargo(
+        "cargo metadata",
+        cargo_path,
+        ["metadata", "--format-version=1", "--locked", "--manifest-path", manifest_path.clone()],
+        bridge_dir,
+        .None,
+        offline,
+    )?
+    let meta: FrCargoMetaDoc = try {
+        std.json.decode_bytes<FrCargoMetaDoc>(std.bytes.of_str(meta_out.stdout))?
+    } catch {
+        _ => fail fr_invalid("failed to decode `cargo metadata` JSON")
+    }
+    let .Some(resolve) = meta.resolve else { fail fr_invalid("`cargo metadata` missing `resolve`") }
+    let .Some(root_id) = resolve.root else { fail fr_invalid("`cargo metadata` missing `resolve.root`") }
+    let path_dep_set: std.BTreeSet<str> = std.BTreeSet.new()
+    let path_deps: Vec<str> = []
+    for pkg in meta.packages {
+        if pkg.id != root_id && pkg.source is .None && pkg.manifest_path != "" {
+            let dir = fr_parent_dir(pkg.manifest_path)
+            if path_dep_set.insert(dir.clone()) { path_deps.push(dir) }
+        }
+    }
+    // cache-key: order-independent: transitive path-dep roots are deduplicated and sorted by path
+    path_deps.sort()
+    fr_write_path_deps(bridge_dir, path_deps.view_of())?
+    let alias_to_pkg: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for node in resolve.nodes {
+        if node.id != root_id { continue }
+        for d in node.deps { let _ = alias_to_pkg.insert(d.name.clone(), d.pkg.clone()) }
+        break
+    }
+
+    // Release builds and `-Z randomize-layout` run `cargo build` against the exact target dir,
+    // profile, and `CARGO_ENCODED_RUSTFLAGS` used by `fr_ensure_staticlib_inner` so dependency
+    // `-C metadata` / `StableCrateId` (which seeds `rustc`'s layout shuffle) and
+    // `cfg(debug_assertions)` match the linked `.rlib` and Cargo reuses it as Fresh.
+    let tdir = if opts.key_thin { "$target_root-thinlto" } else { target_root.clone() }
+    let subcmd = if opts.use_cargo_build { "build" } else { "check" }
+    let cargo_args: Vec<str> = [
+        subcmd, "--lib", "--locked", "--message-format=json",
+        "--manifest-path", manifest_path.clone(),
+        "--target", rust_target.clone(),
+        "--target-dir", tdir.clone(),
+    ]
+    if !opts.dev { cargo_args.push("--release") }
+    let cargo_env: Option<Vec<str>> = if opts.key_thin {
+        .Some(fr_env_with_overrides([("CARGO_ENCODED_RUSTFLAGS", fr_encode_rustflags(rustc_flags, ""))]))
+    } else {
+        .None
+    }
+    let chk_out = fr_run_cargo(
+        if opts.use_cargo_build { "cargo build" } else { "cargo check" },
+        cargo_path,
+        cargo_args.view_of(),
+        bridge_dir,
+        cargo_env,
+        offline,
+    )?
+    // Map `package_id` -> `(lib_crate_name, rmeta_or_rlib_path)`.
+    let pkg_artifacts: std.BTreeMap<str, (str, str)> = std.BTreeMap.new()
+    for raw_line in chk_out.stdout.split("\n") {
+        let line = std.text.trim(raw_line)
+        if !line.starts_with("{") { continue }
+        let .Ok(msg) = (try std.json.decode_bytes<FrCargoMsg>(std.bytes.of_str(line))) else { continue }
+        if msg.reason != "compiler-artifact" { continue }
+        let .Some(pid) = msg.package_id else { continue }
+        let .Some(tgt) = msg.target else { continue }
+        if !fr_target_is_lib(tgt.kind.view_of()) { continue }
+        let chosen = ""
+        for fname in msg.filenames {
+            if fname.ends_with(".rmeta") { chosen = fname.clone(); break }
+            if fname.ends_with(".rlib") && chosen == "" { chosen = fname.clone() }
+        }
+        if chosen != "" {
+            let _ = pkg_artifacts.insert(pid, (fr_lib_name_of(tgt.name), chosen))
+        }
+    }
+
+    let out_json = fr_join(bridge_dir, "extract.json")
+    let prof_dir = if opts.dev { "debug" } else { "release" }
+    let deps_dir = fr_join(tdir, "$rust_target/$prof_dir/deps")
+    let host_deps_dir = fr_join(tdir, "$prof_dir/deps")
+    let args: Vec<str> = ["extract", "--expect-commit", info.commit.clone()]
+    let externs: Vec<str> = []
+    for d in deps {
+        let .Some(pid) = alias_to_pkg.get_cloned(d.alias) else {
+            fail fr_invalid("cargo metadata did not resolve dependency `${d.alias}`")
+        }
+        let .Some((lib_name, rmeta)) = pkg_artifacts.get_cloned(pid) else {
+            fail fr_invalid("cargo check produced no .rmeta/.rlib for `${d.alias}` ($pid)")
+        }
+        args.push("--crate")
+        args.push("$lib_name=${d.alias}")
+        externs.push("${d.alias}=$rmeta")
+    }
+    args.push("--out")
+    args.push(out_json.clone())
+    args.push("--")
+    args.push("--edition=2024")
+    args.push("--crate-type=lib")
+    args.push("--crate-name=blood_rs_probe")
+    args.push("--target")
+    args.push(rust_target.clone())
+    args.push("--sysroot")
+    args.push(sysroot.clone())
+    args.push("-L")
+    args.push("dependency=$deps_dir")
+    if (try std.sys.Fs.exists(host_deps_dir)).ok() == .Some(true) {
+        args.push("-L")
+        args.push("dependency=$host_deps_dir")
+    }
+    fr_append_extractor_flags(rustc_flags, mut args)
+    for ext in move externs {
+        args.push("--extern")
+        args.push(move ext)
+    }
+    args.push(probe_path)
+
+    let ext_env = fr_extractor_env(sysroot)
+    let _ = fr_run_checked("blood-rustc extract", extractor_path, args.view_of(), bridge_dir, .Some(ext_env))?
+    let raw = try { std.sys.Fs.read(out_json)? } catch { e => fail fr_io_err(out_json, e) }
+    (parse_rust_extract(raw.view_of(), info.commit)?, path_deps)
+}
+
+/// Prepare (or warmly reuse) the sealed 3-key [[ForeignRustSession]] for `program.rust_deps`.
+/// Returns `.None` immediately with zero tool lookups or syscalls when `rust_deps` is empty.
+priv fn foreign_rust_prepare(
+    db: str,
+    checkout_root: str,
+    blood_triple: str,
+    rust_deps: [blood.drive_core.PkgRustDep],
+    mode: ForeignPrepareMode,
+    profile: ForeignProfile = ForeignProfile {},
+) -> Option<ForeignRustSession> needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    if rust_deps.len() == 0u64 { return .None }
+    try {
+        .Some(fr_prepare_inner(db, checkout_root, blood_triple, rust_deps, mode, profile)?)
+    } catch {
+        f => fail fr_refusal(f)
+    }
+}
+
+priv fn fr_prepare_inner(
+    db: str,
+    checkout_root: str,
+    blood_triple: str,
+    rust_deps: [blood.drive_core.PkgRustDep],
+    mode: ForeignPrepareMode,
+    profile: ForeignProfile,
+) -> ForeignRustSession needs { std.os.Libc, std.sys.Fs } fails { ForeignRustFault } {
+    let frozen = mode is .Frozen
+    let offline = mode is .Offline | .Frozen
+    if db == "" {
+        fail fr_invalid("`ffi.rust` requires a workspace store directory (--db)")
+    }
+    let deps = fr_resolve_deps(checkout_root, rust_deps)?
+    let rust_target = fr_rust_target_triple(blood_triple)
+    let rustc_path = fr_find_tool("rustc")?
+    let cargo_path = fr_find_tool("cargo")?
+    let extractor_path = fr_find_blood_rustc()?
+
+    let vv_out = fr_run_checked("rustc -vV", rustc_path, ["-vV"], "", .None)?
+    let info = fr_parse_rustc_vv(vv_out.stdout)?
+    let extractor_digest = fr_read_file_digest(extractor_path)?
+
+    let rustc_flags = fr_effective_rustflags(rust_target)?
+    let rand_layout = fr_has_randomize_layout(rustc_flags.view_of())
+    let key_thin = rand_layout && profile.thin_lto
+    if key_thin && !rustc_flags.contains("-Clinker-plugin-lto") {
+        rustc_flags.push("-Clinker-plugin-lto")
+    }
+    let use_cargo_build = !profile.dev || rand_layout
+    let cfgs: Vec<str> = if profile.dev { ["debug_assertions"] } else { [] }
+    let spec_key = fr_bridge_digest(blood_core.packed((rust_target.clone(), deps.clone())).view_of())
+    let spec_hex = fr_digest_hex(spec_key)
+    // Spec-unique Cargo package/lib name avoids cross-spec archive clobbering and `cargo clean -p`
+    // races while still sharing compiled dependency artifacts inside `target_root`.
+    let bridge_pkg = "blood_rs_b_$spec_hex"
+    let cargo_toml = render_bridge_cargo_toml(deps.view_of(), bridge_pkg)?
+    let raw_bucket = fr_join(db, "foreign-rust")
+    if !frozen {
+        try { std.sys.Fs.make_dir_all(raw_bucket)? } catch { e => fail fr_io_err(raw_bucket, e) }
+    }
+    let bucket = match (try std.sys.Fs.resolve(raw_bucket)) {
+        .Ok(abs) => fr_norm_slash(abs)
+        .Err(_) => fr_norm_slash(raw_bucket)
+    }
+    let bridge_dir = fr_join(bucket, "bridge-${fr_digest_hex(spec_key)}")
+    let target_root = fr_join(bucket, "target")
+    let lock_path = fr_join(bridge_dir, "Cargo.lock")
+    let manifest_path = fr_join(bridge_dir, "Cargo.toml")
+    let has_lock = (try std.sys.Fs.exists(lock_path)).ok() == .Some(true)
+    if !has_lock {
+        if frozen {
+            fail fr_invalid("missing cached Rust bridge Cargo.lock under --frozen/--read-only-store")
+        }
+        let src_dir = fr_join(bridge_dir, "src")
+        try { std.sys.Fs.make_dir_all(src_dir)? } catch { e => fail fr_io_err(src_dir, e) }
+        fr_write_if_changed(manifest_path, cargo_toml)?
+        fr_write_if_changed(fr_join(src_dir, "lib.rs"), render_bridge_probe_rs(deps.view_of()))?
+        let _ = fr_run_cargo(
+            "cargo generate-lockfile",
+            cargo_path,
+            ["generate-lockfile", "--manifest-path", manifest_path.clone()],
+            bridge_dir,
+            .None,
+            offline,
+        )?
+    } else if !frozen {
+        let src_dir = fr_join(bridge_dir, "src")
+        try { std.sys.Fs.make_dir_all(src_dir)? } catch { e => fail fr_io_err(src_dir, e) }
+        fr_write_if_changed(manifest_path, cargo_toml)?
+    }
+
+    let cargo_lock_digest = fr_read_file_digest(lock_path)?
+    let cached_path_deps = fr_read_path_deps(bridge_dir)
+    let sources_digest = fr_sources_digest(cargo_toml, deps.view_of(), cached_path_deps.view_of())?
+    let features: Vec<str> = []
+    for d in deps {
+        if d.default_features { features.push("${d.alias}/default") }
+        for f in d.features {
+            if f != "default" || !d.default_features { features.push("${d.alias}/$f") }
+        }
+    }
+    // cache-key: order-independent: Cargo feature set is an unordered set of unique alias/feature names
+    features.sort()
+    let universe = ForeignUniverseInput {
+        rustc_commit: info.commit.clone(),
+        rustc_release: info.release.clone(),
+        llvm_version: info.llvm_version.clone(),
+        extractor_digest,
+        host: info.host.clone(),
+        target: rust_target.clone(),
+        cargo_lock_digest,
+        sources_digest,
+        features,
+        cfgs,
+        rustc_flags: rustc_flags.clone(),
+    }
+    let universe_key = foreign_universe_key(universe)?
+    let snap_dir = fr_join(bucket, "snap-${fr_digest_hex(universe_key)}")
+
+    // Warm path: authenticate `foreign.k2` via `check_foreign_refresh`, then open with zero
+    // `cargo` or `blood-rustc` invocations.
+    if (try open_foreign_manifest(snap_dir)).ok() is .Some(man) {
+        if (try check_foreign_refresh(man, universe)).ok() is .Some(.Fresh) {
+            if (try open_foreign_snapshot(snap_dir, .Some(universe_key))).ok() is .Some(snap) {
+                return ForeignRustSession {
+                    snap, snap_dir, bridge_dir, bridge_pkg, target_root, cargo_path, rust_target,
+                    deps, offline, frozen,
+                }
+            }
+        }
+    }
+
+    if frozen {
+        fail fr_invalid("foreign Rust snapshot is missing or stale under --frozen/--read-only-store")
+    }
+    // If a local path crate's `Cargo.toml` changed (adding/bumping a dep), refresh `Cargo.lock`
+    // only when `cargo metadata --locked` wouldn't accept it.
+    let ext_opts = FrExtractOpts {
+        rustc_flags: rustc_flags.view_of(),
+        dev: profile.dev,
+        use_cargo_build,
+        key_thin,
+        offline,
+    }
+    let (ex, discovered_paths) = try {
+        // cache-key: order-independent: extracted transitive path-dep roots are deduplicated and sorted by path
+        fr_extract_snapshot(
+            cargo_path, rustc_path, extractor_path, info, bridge_dir, target_root,
+            rust_target, deps.view_of(), ext_opts,
+        )?
+    } catch {
+        first_err => {
+            let has_path = for d in deps { if d.abs_path != "" { break true } } else { false }
+            if !has_path || !has_lock { fail first_err }
+            let _ = fr_run_cargo(
+                "cargo generate-lockfile",
+                cargo_path,
+                ["generate-lockfile", "--manifest-path", manifest_path.clone()],
+                bridge_dir,
+                .None,
+                offline,
+            )?
+            let new_lock = fr_read_file_digest(lock_path)?
+            if new_lock == universe.cargo_lock_digest { fail first_err }
+            universe.cargo_lock_digest = new_lock
+            let new_uk = foreign_universe_key(universe)?
+            snap_dir = fr_join(bucket, "snap-${fr_digest_hex(new_uk)}")
+            // cache-key: order-independent: extracted transitive path-dep roots are deduplicated and sorted by path
+            fr_extract_snapshot(
+                cargo_path, rustc_path, extractor_path, info, bridge_dir, target_root,
+                rust_target, deps.view_of(), ext_opts,
+            )?
+        }
+    }
+    // Re-key if `cargo metadata` discovered new transitive local-path crates so the next warm run
+    // hits the exact snapshot whose `sources_digest` covers the full transitive closure.
+    let new_src_digest = fr_sources_digest(cargo_toml, deps.view_of(), discovered_paths.view_of())?
+    if new_src_digest != universe.sources_digest {
+        universe.sources_digest = new_src_digest
+        let new_uk = foreign_universe_key(universe)?
+        snap_dir = fr_join(bucket, "snap-${fr_digest_hex(new_uk)}")
+    }
+    let snap = build_foreign_snapshot(ex, universe)?
+    let _ = seal_foreign_snapshot(snap_dir, snap)?
+    ForeignRustSession {
+        snap, snap_dir, bridge_dir, bridge_pkg, target_root, cargo_path, rust_target,
+        deps, offline, frozen,
+    }
+}
+
+/// Build the compact, `universe_key`-free [[blood.query.ForeignArtifactTable]] pinned under
+/// `foreign_artifact_input_key()`.
+priv fn foreign_artifact_table(art: ForeignArtifact) -> blood.query.ForeignArtifactTable {
+    let layouts: Vec<blood.link.ForeignLayoutEntry> = Vec.with_capacity(art.layouts.len())
+    for row in art.layouts {
+        layouts.push(blood.link.ForeignLayoutEntry {
+            origin: row.origin,
+            spec: row.spec.clone(),
+        })
+    }
+    let fn_thunks: Vec<blood.query.ForeignFnThunkEntry> = Vec.with_capacity(art.fn_thunks.len())
+    for ft in art.fn_thunks {
+        fn_thunks.push(blood.query.ForeignFnThunkEntry {
+            scid: ft.def.stable_crate_id,
+            local_hash: ft.def.local_hash,
+            thunk_sym: ft.thunk_sym.clone(),
+        })
+    }
+    blood.query.ForeignArtifactTable { layouts, fn_thunks }
+}
+
+/// Pin mounted `PackageTrust.Foreign` `PkgMeta` rows (and, when `pin_artifact` is true for
+/// `Instance`/`Unit`/`Close` verbs, `foreign_artifact_input_key()`) onto `request`.
+/// Omitting `foreign_artifact_input_key()` on `check`/`load` keeps `Contract`/`Check`/`Access`
+/// seals cached across layout-only Rust edits.
+priv fn foreign_rust_apply_request(
+    sess: ForeignRustSession,
+    mut request: blood.query.QueryRequest,
+    pin_artifact: bool,
+) {
+    for fp in sess.snap.interface.packages {
+        request.parameters.insert(blood.query.pkg_meta_key(fp.name), blood_core.packed(fp))
+    }
+    if pin_artifact {
+        let tbl = foreign_artifact_table(sess.snap.artifact)
+        request.parameters.insert(blood.query.foreign_artifact_input_key(), blood_core.packed(tbl))
+    }
+}
+
+/// Whether `cmd` may execute `Instance`/`Unit`/`Close` and therefore needs
+/// `foreign_artifact_input_key()` pinned.
+priv fn foreign_cmd_needs_artifact(cmd: Command) -> bool {
+    !(cmd is .Check { .. } | .Load { .. } | .Lint { .. } | .Show { .. } | .Query { .. })
+}
+
+/// Extract the LLVM `X.Y.Z` version from `clang --version` output, refusing Apple Clang (whose
+/// version numbering does not match upstream LLVM bitcode versions).
+priv fn fr_parse_clang_llvm_version(raw: str) -> Result<str, str> {
+    if raw.contains("Apple clang") {
+        return .Err("Apple clang does not guarantee matching upstream LLVM bitcode for `-C linker-plugin-lto`")
+    }
+    let marker = "clang version "
+    let .Ok(at) = (try raw.find(marker)) else {
+        return .Err("could not locate `clang version` in C compiler version output")
+    }
+    let start = at + marker.len()
+    let end = start
+    while end < raw.len() {
+        let b = raw.byte(end)
+        if (b >= '0' && b <= '9') || b == '.' { end += 1u64 } else { break }
+    }
+    if end == start { return .Err("empty clang LLVM version") }
+    .Ok(raw[start..end].clone())
+}
+
+/// Filename inside `bridge_dir` caching the sorted transitive local-`path` crate root directories
+/// discovered by `cargo metadata` (excluding the bridge crate itself) so warm runs hash the full
+/// transitive path-dependency closure without invoking `cargo`.
+priv const FOREIGN_PATH_DEPS_NAME: str = "path-deps.txt"
+
+/// Read effective caller `rustc` flags following Cargo's precedence:
+/// `CARGO_ENCODED_RUSTFLAGS` (`0x1f`-separated) > `RUSTFLAGS` > `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`
+/// > `CARGO_BUILD_RUSTFLAGS` (ASCII-whitespace-separated).
+priv fn fr_effective_rustflags(rust_target: str) -> Vec<str> needs { std.os.Libc } fails { ForeignRustFault } {
+    let encoded = blood.drive_core.env_text("CARGO_ENCODED_RUSTFLAGS")
+    if encoded != "" {
+        let out: Vec<str> = []
+        let start: u64 = 0u64
+        for i in 0..encoded.len() {
+            if encoded.byte(i) == 0x1fu8 {
+                if i > start {
+                    let tok = encoded[start..i].clone()
+                    if !fr_is_clean_text(tok) { fail fr_invalid("CARGO_ENCODED_RUSTFLAGS contains control bytes") }
+                    out.push(move tok)
+                }
+                start = i + 1u64
+            }
+        }
+        if encoded.len() > start {
+            let tok = encoded[start..encoded.len()].clone()
+            if !fr_is_clean_text(tok) { fail fr_invalid("CARGO_ENCODED_RUSTFLAGS contains control bytes") }
+            out.push(move tok)
+        }
+        return out
+    }
+    let raw = blood.drive_core.env_text("RUSTFLAGS")
+    if raw == "" {
+        let up = std.text.with_capacity(rust_target.len())
+        for i in 0..rust_target.len() {
+            let b = rust_target.byte(i)
+            if b == '-' || b == '.' { up.push("_") }
+            else if b >= 'a' && b <= 'z' { up.push_byte(b - 32u8) }
+            else if b < 128u8 { up.push_byte(b) }
+            else { fail fr_invalid("non-ASCII Rust target triple") }
+        }
+        raw = blood.drive_core.env_text("CARGO_TARGET_${up}_RUSTFLAGS")
+    }
+    if raw == "" {
+        raw = blood.drive_core.env_text("CARGO_BUILD_RUSTFLAGS")
+    }
+    let out: Vec<str> = []
+    if raw == "" { return out }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        while i < raw.len() && (raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == '\n' || raw.byte(i) == '\r') {
+            i += 1u64
+        }
+        let start = i
+        while i < raw.len() && !(raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == '\n' || raw.byte(i) == '\r') {
+            i += 1u64
+        }
+        if i > start {
+            let tok = raw[start..i].clone()
+            if !fr_is_clean_text(tok) { fail fr_invalid("RUSTFLAGS contains control bytes") }
+            out.push(move tok)
+        }
+    }
+    out
+}
+
+/// Encode `flags` (plus optional trailing `extra`) in Cargo's `0x1f`-delimited
+/// `CARGO_ENCODED_RUSTFLAGS` format, preserving caller flags when enabling ThinLTO.
+priv fn fr_encode_rustflags(flags: [str], extra: str) -> str {
+    let out = ""
+    for f in flags {
+        if out.len() > 0u64 { out.push_byte(0x1fu8) }
+        out.push(f)
+    }
+    if extra != "" {
+        if out.len() > 0u64 { out.push_byte(0x1fu8) }
+        out.push(extra)
+    }
+    out
+}
+
+/// Forward caller `rustc_flags` that affect extraction/layout (such as `--cfg` and
+/// `-Z randomize-layout -Z layout-seed=...`) to `blood-rustc`, omitting output/incremental flags
+/// that the read-only extractor refuses.
+priv fn fr_append_extractor_flags(flags: [str], mut args: Vec<str>) {
+    let i: u64 = 0u64
+    while i < flags.len() {
+        let f = flags[i]
+        if f == "-o" || f == "--emit" || f == "--out-dir" || f == "--sysroot" {
+            i += 2u64
+            continue
+        }
+        if f.starts_with("-o") || f.starts_with("--emit=") || f.starts_with("--out-dir=")
+            || f.starts_with("--sysroot=") || f.starts_with("-Cincremental=")
+            || f == "-Clinker-plugin-lto" || f.starts_with("-Clinker-plugin-lto=")
+        {
+            i += 1u64
+            continue
+        }
+        if f == "-C" && i + 1u64 < flags.len()
+            && (flags[i + 1u64].starts_with("incremental=") || flags[i + 1u64] == "linker-plugin-lto" || flags[i + 1u64].starts_with("linker-plugin-lto="))
+        {
+            i += 2u64
+            continue
+        }
+        args.push(f.clone())
+        i += 1u64
+    }
+}
+
+priv fn fr_parent_dir(path: str) -> str {
+    let norm = fr_norm_slash(path)
+    let sep: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == '/' { sep = .Some(i) }
+    }
+    match sep {
+        .Some(0u64) => "/"
+        .Some(at) => if at == 2u64 && norm.byte(1u64) == ':' { norm[0u64..3u64].clone() } else { norm[0u64..at].clone() }
+        .None => "."
+    }
+}
+
+priv fn fr_read_path_deps(bridge_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let p = fr_join(bridge_dir, FOREIGN_PATH_DEPS_NAME)
+    let .Ok(raw) = (try std.sys.Fs.read(p)) else { return [] }
+    let .Ok(text) = (try std.text.from_utf8(raw)) else { return [] }
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let t = std.text.trim(line)
+        if t != "" { out.push(t) }
+    }
+    out
+}
+
+priv fn fr_write_path_deps(bridge_dir: str, dirs: [str]) needs { std.sys.Fs } fails { ForeignRustFault } {
+    let out = ""
+    for d in dirs {
+        out.push(d)
+        out.push("\n")
+    }
+    fr_write_if_changed(fr_join(bridge_dir, FOREIGN_PATH_DEPS_NAME), out)?
+}
+
+/// Split a `native-static-libs:` line respecting single and double quotes (for paths with spaces
+/// and arbitrary UTF-8 directory names).
+priv fn fr_split_link_tokens(line: str) -> Vec<str> fails { ForeignRustFault } {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let in_tok = false
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            } else if quote == '"' && b == '\\' && i + 1u64 < line.len() && (line.byte(i + 1u64) == '"' || line.byte(i + 1u64) == '\\') {
+                cur.push(line.byte(i + 1u64))
+                i += 1u64
+            } else {
+                cur.push(b)
+            }
+            in_tok = true
+        } else if b == '"' || b == '\'' {
+            quote = b
+            in_tok = true
+        } else if b == ' ' || b == '\t' {
+            if in_tok {
+                if cur.len() > 0u64 {
+                    let .Ok(tok) = (try std.text.from_utf8(cur)) else {
+                        fail fr_invalid("invalid UTF-8 in native-static-libs")
+                    }
+                    out.push(move tok)
+                }
+                cur.clear()
+                in_tok = false
+            }
+        } else {
+            cur.push(b)
+            in_tok = true
+        }
+        i += 1u64
+    }
+    if quote != 0u8 { fail fr_invalid("unterminated quote in native-static-libs") }
+    if in_tok && cur.len() > 0u64 {
+        let .Ok(tok) = (try std.text.from_utf8(cur)) else {
+            fail fr_invalid("invalid UTF-8 in native-static-libs")
+        }
+        out.push(move tok)
+    }
+    out
+}
+
+/// Whether `name` is a safe GNU `-l:<filename>` verbatim single-leaf library filename.
+priv fn fr_verbatim_lib_ok(name: str) -> bool {
+    if name.len() == 0u64 || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == '+') {
+            return false
+        }
+    }
+    !name.contains("..")
+}
+
+/// Parsed `note: native-static-libs: ...` output from `rustc`.
+@derive(Eq)
+priv struct FrNativeLibs {
+    priv libs: Vec<str> = []
+    priv lib_dirs: Vec<str> = []
+    priv frameworks: Vec<str> = []
+}
+
+priv fn fr_parse_native_static_libs(stderr: str) -> FrNativeLibs fails { ForeignRustFault } {
+    let marker = "native-static-libs:"
+    let found_line = ""
+    for raw_line in stderr.split("\n") {
+        if (try raw_line.find(marker)) is .Ok(at) {
+            found_line = std.text.trim(raw_line[at + marker.len()..raw_line.len()])
+        }
+    }
+    let res = FrNativeLibs {}
+    if found_line == "" { return res }
+    let toks = fr_split_link_tokens(found_line)?
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let t = toks[i]
+        if t == "-framework" {
+            if i + 1u64 >= toks.len() { fail fr_invalid("dangling -framework in native-static-libs") }
+            let fw = toks[i + 1u64]
+            if !blood.drive_core.link_lib_name_ok(fw) {
+                fail fr_invalid("unsafe framework in native-static-libs: `$fw`")
+            }
+            if !res.frameworks.contains(fw) { res.frameworks.push(fw.clone()) }
+            i += 2u64
+            continue
+        }
+        if t == "-L" {
+            if i + 1u64 >= toks.len() { fail fr_invalid("dangling -L in native-static-libs") }
+            let dir = toks[i + 1u64]
+            if !fr_is_clean_text(dir) { fail fr_invalid("unsafe -L directory in native-static-libs") }
+            if !res.lib_dirs.contains(dir) { res.lib_dirs.push(dir.clone()) }
+            i += 2u64
+            continue
+        }
+        if t.starts_with("-L") && t.len() > 2u64 {
+            let dir = t[2u64..t.len()].clone()
+            if !fr_is_clean_text(dir) { fail fr_invalid("unsafe -L directory in native-static-libs") }
+            if !res.lib_dirs.contains(dir) { res.lib_dirs.push(dir) }
+            i += 1u64
+            continue
+        }
+        if fr_ascii_starts_with_ci(t, "/LIBPATH:") && t.len() > 9u64 {
+            let dir = t[9u64..t.len()].clone()
+            if !fr_is_clean_text(dir) { fail fr_invalid("unsafe /LIBPATH directory in native-static-libs") }
+            if !res.lib_dirs.contains(dir) { res.lib_dirs.push(dir) }
+            i += 1u64
+            continue
+        }
+        if t == "-l" {
+            if i + 1u64 >= toks.len() { fail fr_invalid("dangling -l in native-static-libs") }
+            let name = toks[i + 1u64]
+            let ok = if name.starts_with(":") {
+                fr_verbatim_lib_ok(name[1u64..name.len()].clone())
+            } else {
+                blood.drive_core.link_lib_name_ok(name)
+            }
+            if !ok { fail fr_invalid("unsafe library in native-static-libs: `$name`") }
+            res.libs.push(name.clone())
+            i += 2u64
+            continue
+        }
+        if t.starts_with("-l") && t.len() > 2u64 {
+            let name = t[2u64..t.len()].clone()
+            let ok = if name.starts_with(":") {
+                fr_verbatim_lib_ok(name[1u64..name.len()].clone())
+            } else {
+                blood.drive_core.link_lib_name_ok(name)
+            }
+            if !ok { fail fr_invalid("unsafe library in native-static-libs: `$t`") }
+            res.libs.push(name)
+            i += 1u64
+            continue
+        }
+        if t.len() > 4u64 && std.text.eq_ignore_ascii_case(t[t.len() - 4u64..t.len()], ".lib") {
+            let stem = t[0u64..t.len() - 4u64].clone()
+            if !blood.drive_core.link_lib_name_ok(stem) {
+                fail fr_invalid("unsafe MSVC library in native-static-libs: `$t`")
+            }
+            if !res.libs.contains(stem) { res.libs.push(stem) }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    res
+}
+
+priv fn fr_probe_clang_version(blood_triple: str) -> str needs { std.os.Libc } fails { ForeignRustFault } {
+    let target = try { blood.drive_core.Target.parse_or_host(blood_triple)? } catch {
+        _ => fail fr_invalid("unrecognized target triple `$blood_triple` for ThinLTO check")
+    }
+    let cc = blood.drive_core.cc_program_for(target)
+    let out = fr_run_checked("clang --version", cc, ["--version"], "", .None)?
+    match fr_parse_clang_llvm_version(out.stdout) {
+        .Ok(v) => v
+        .Err(why) => fail fr_invalid("cross-language ThinLTO (--lto thin) refused: $why")
+    }
+}
+
+priv fn fr_try_open_cached_link(
+    out_dir: str,
+    artifact_key: blood_core.ContentDigest,
+    thunk_src_digest: blood_core.ContentDigest,
+) -> Option<ForeignBridgeLink> needs { std.sys.Fs } {
+    let rcpt_path = fr_join(out_dir, FOREIGN_LINK_NAME)
+    let .Ok(raw) = (try std.sys.Fs.read(rcpt_path)) else { return .None }
+    if raw.len() > FOREIGN_LINK_LIMIT { return .None }
+    let .Ok(rcpt) = (try blood.store_v2.open_envelope<ForeignLinkReceipt>(blood.FOREIGN_LINK_ENV_DOMAIN, raw.view_of())) else {
+        return .None
+    }
+    if rcpt.version != FOREIGN_LINK_VERSION
+        || rcpt.artifact_key != artifact_key
+        || rcpt.thunk_src_digest != thunk_src_digest
+        || (rcpt.staticlib_name != "blood_rs_bridge.lib" && rcpt.staticlib_name != "libblood_rs_bridge.a")
+    {
+        return .None
+    }
+    let lib_path = fr_join(out_dir, rcpt.staticlib_name)
+    let .Ok(lib_bytes) = (try std.sys.Fs.read(lib_path)) else { return .None }
+    if blood_core.blob_id(lib_bytes.view_of()) != rcpt.staticlib_digest { return .None }
+    .Some(ForeignBridgeLink {
+        staticlib: lib_path,
+        libs: rcpt.libs,
+        lib_dirs: rcpt.lib_dirs,
+        frameworks: rcpt.frameworks,
+    })
+}
+
+/// Build (or warmly reuse) the aggregated `blood_rs_bridge` `staticlib` for `sess`.
+/// Under `LtoMode.Thin` (LLVM-only), verifies `clang`'s LLVM version matches `rustc`'s
+/// `llvm_version` and passes `-Clinker-plugin-lto` via `CARGO_ENCODED_RUSTFLAGS`.
+priv fn foreign_rust_ensure_staticlib(
+    sess: ForeignRustSession,
+    dev: bool,
+    lto: blood.drive_core.LtoMode,
+    blood_triple: str,
+) -> ForeignBridgeLink needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    try {
+        fr_ensure_staticlib_inner(sess, dev, lto, blood_triple)?
+    } catch {
+        f => fail fr_refusal(f)
+    }
+}
+
+priv fn fr_ensure_staticlib_inner(
+    sess: ForeignRustSession,
+    dev: bool,
+    lto: blood.drive_core.LtoMode,
+    blood_triple: str,
+) -> ForeignBridgeLink needs { std.os.Libc, std.sys.Fs } fails { ForeignRustFault } {
+    let thin_lto = lto is blood.drive_core.LtoMode.Thin
+    if thin_lto {
+        let clang_llvm = fr_probe_clang_version(blood_triple)?
+        let rustc_llvm = sess.snap.artifact.llvm_version
+        if clang_llvm != rustc_llvm {
+            fail fr_invalid(
+                "cross-language ThinLTO (--lto thin, LLVM-only) requires matching LLVM versions: rustc uses LLVM $rustc_llvm, clang uses LLVM $clang_llvm",
+            )
+        }
+    }
+    let profile_tag = if dev { "dev" } else { "release" }
+    let mode_tag = if thin_lto { "$profile_tag-thinlto" } else { profile_tag.clone() }
+    let out_dir = fr_join(sess.snap_dir, "lib-$mode_tag")
+    let lib_rs = render_bridge_lib_rs(sess.snap)?
+    let thunk_src_digest = blood_core.blob_id(std.bytes.of_str(lib_rs))
+
+    if fr_try_open_cached_link(out_dir, sess.snap.artifact_key, thunk_src_digest) is .Some(hit) {
+        return hit
+    }
+    if sess.frozen {
+        fail fr_invalid("cached Rust bridge staticlib ($mode_tag) is missing under --frozen/--read-only-store")
+    }
+
+    let manifest_path = fr_join(sess.bridge_dir, "Cargo.toml")
+    let src_dir = fr_join(sess.bridge_dir, "src")
+    try { std.sys.Fs.make_dir_all(src_dir)? } catch { e => fail fr_io_err(src_dir, e) }
+    fr_write_if_changed(manifest_path, render_bridge_cargo_toml(sess.deps.view_of(), sess.bridge_pkg)?)?
+    fr_write_if_changed(fr_join(src_dir, "lib.rs"), lib_rs)?
+
+    let tdir = if thin_lto { "${sess.target_root}-thinlto" } else { sess.target_root.clone() }
+    let args: Vec<str> = [
+        "rustc", "--lib", "--locked", "--crate-type=staticlib",
+        "--manifest-path", manifest_path.clone(),
+        "--target", sess.rust_target.clone(),
+        "--target-dir", tdir.clone(),
+    ]
+    if !dev { args.push("--release") }
+    args.push("--")
+    args.push("--print=native-static-libs")
+    let env: Option<Vec<str>> = if thin_lto {
+        let extra = if sess.snap.universe.rustc_flags.contains("-Clinker-plugin-lto") { "" } else { "-Clinker-plugin-lto" }
+        let merged = fr_encode_rustflags(sess.snap.universe.rustc_flags.view_of(), extra)
+        .Some(fr_env_with_overrides([("CARGO_ENCODED_RUSTFLAGS", merged)]))
+    } else {
+        .None
+    }
+    let build_out = fr_run_cargo("cargo rustc (blood_rs_bridge)", sess.cargo_path, args.view_of(), sess.bridge_dir, env, sess.offline)?
+    if !build_out.stderr.contains("native-static-libs:") {
+        // Cargo skipped re-invoking rustc because `blood_rs_bridge` was already fresh in the
+        // shared target dir; clean only the bridge package so `--print=native-static-libs` runs.
+        let clean_args: Vec<str> = [
+            "clean", "-p", sess.bridge_pkg.clone(),
+            "--manifest-path", manifest_path,
+            "--target", sess.rust_target.clone(),
+            "--target-dir", tdir.clone(),
+        ]
+        if !dev { clean_args.push("--release") }
+        let _ = fr_run_cargo("cargo clean (blood_rs_bridge)", sess.cargo_path, clean_args.view_of(), sess.bridge_dir, env, sess.offline)?
+        build_out = fr_run_cargo("cargo rustc (blood_rs_bridge)", sess.cargo_path, args.view_of(), sess.bridge_dir, env, sess.offline)?
+    }
+    let nlibs = fr_parse_native_static_libs(build_out.stderr)?
+
+    let is_msvc = fr_is_msvc_target(sess.rust_target)
+    let built_name = if is_msvc { "${sess.bridge_pkg}.lib" } else { "lib${sess.bridge_pkg}.a" }
+    let lib_name = if is_msvc { "blood_rs_bridge.lib" } else { "libblood_rs_bridge.a" }
+    let cargo_profile_dir = if dev { "debug" } else { "release" }
+    let built_path = fr_join(tdir, "${sess.rust_target}/$cargo_profile_dir/$built_name")
+    let lib_bytes = try { std.sys.Fs.read(built_path)? } catch { e => fail fr_io_err(built_path, e) }
+    let staticlib_digest = blood_core.blob_id(lib_bytes.view_of())
+
+    let rcpt = ForeignLinkReceipt {
+        version: FOREIGN_LINK_VERSION,
+        artifact_key: sess.snap.artifact_key,
+        thunk_src_digest,
+        staticlib_name: lib_name.clone(),
+        staticlib_digest,
+        libs: nlibs.libs.clone(),
+        lib_dirs: nlibs.lib_dirs.clone(),
+        frameworks: nlibs.frameworks.clone(),
+    }
+    let env_bytes = fr_pack_envelope(blood.FOREIGN_LINK_ENV_DOMAIN, blood_core.packed(rcpt).view_of(), FOREIGN_LINK_NAME)?
+    // Publish archive and receipt atomically (receipt last) via StageDir.
+    let open_opts = blood.host.StageDir.OpenOptions {
+        create: .CreateMissing,
+        ownership: .TrustedInstall { extra_uid: .None },
+    }
+    let sd = try { blood.host.StageDir.open(out_dir, open_opts)? } catch { e => fail fr_fs_fault(e) }
+    defer sd.close()
+    let write_opts = blood.host.StageDir.WriteOptions { mode: 0o600, durability: .File(.Ordered) }
+    try {
+        sd.write(lib_name, lib_bytes.view_of(), write_opts)?
+        sd.write(FOREIGN_LINK_NAME, env_bytes.view_of(), write_opts)?
+    } catch {
+        e => fail fr_fs_fault(e)
+    }
+    let dst_lib = fr_join(out_dir, lib_name)
+    ForeignBridgeLink { staticlib: dst_lib, libs: nlibs.libs, lib_dirs: nlibs.lib_dirs, frameworks: nlibs.frameworks }
+}
+
+/// Append a compiled `blood_rs_bridge` staticlib and its system libraries to `spec`.
+priv fn foreign_rust_attach_link(link: ForeignBridgeLink, mut spec: blood.emit.NativeLinkSpec) {
+    if !spec.inputs.native_objs.contains(link.staticlib) {
+        spec.inputs.native_objs.push(link.staticlib.clone())
+    }
+    for d in link.lib_dirs {
+        if !spec.inputs.lib_dirs.contains(d) {
+            spec.inputs.lib_dirs.push(d.clone())
+        }
+    }
+    for l in link.libs {
+        spec.inputs.libs.push(l.clone())
+    }
+    for f in link.frameworks {
+        if !spec.inputs.frameworks.contains(f) {
+            spec.inputs.frameworks.push(f.clone())
+        }
+    }
+}
+
+/// Planned K2 identity for one `ForeignItem` during `import_query_batch_profiled`.
+priv struct FrImportRow {
+    priv name: blood_core.DefName
+    priv bound: Option<blood_core.DefId>
+    priv target: blood_core.DraftTarget
+    priv primary_export_name: Option<str>
+}
+
+priv fn fr_pkg_name_for_crate(iface: ForeignInterface, scid: u64) -> str {
+    if fr_find_crate_meta(iface.crates.view_of(), scid) is .Some(ci) {
+        if iface.crates[ci].alias is .Some(alias) {
+            return "rust.$alias"
+        }
+    }
+    iface.packages[0u64].name.clone()
+}
+
+/// Assign K2 `DefName`s and `DraftTarget`s for every `ForeignItem` in `iface`, populate
+/// `line_target` for both primary and secondary `pub use` re-export lineages (so re-exports share
+/// the single canonical K2 `DefId`), mark kept base rows in `claimed`, and register foreign ADT
+/// origins in `index`.
+priv fn fr_plan_k2_import(
+    iface: ForeignInterface,
+    first_local_idx: u64,
+    keep_library: bool,
+    base_by_name: Map<blood_core.DefName, blood_core.DefId>,
+    retired: Set<blood_core.DefId>,
+    mut claimed: Set<blood_core.DefId>,
+    mut line_target: Map<blood.ingest.Lineage, blood_core.DraftTarget>,
+    mut index: blood.query.MethodIndex,
+) -> Vec<FrImportRow> fails { ImportFault } {
+    let primary_exp: std.BTreeMap<RustDefKey, u64> = std.BTreeMap.new()
+    for ei in 0..iface.exports.len() {
+        let e = iface.exports[ei]
+        if e.lineage == foreign_item_lineage(e.target) {
+            let _ = primary_exp.insert(e.target, ei)
+        }
+    }
+    let rows: Vec<FrImportRow> = Vec.with_capacity(iface.items.len())
+    let item_target: std.BTreeMap<RustDefKey, blood_core.DraftTarget> = std.BTreeMap.new()
+    for i in 0..iface.items.len() {
+        let it = iface.items[i]
+        let (name, exp_name): (blood_core.DefName, Option<str>) = match primary_exp.get_cloned(it.def) {
+            .Some(ei) => {
+                let e = iface.exports[ei]
+                let pkg = fr_pkg_name_for_crate(iface, e.crate_id)
+                (blood_core.DefName { pkg, ns: e.ns.clone(), label: e.name.clone() }, .Some(e.name.clone()))
+            }
+            .None => {
+                let pkg = fr_pkg_name_for_crate(iface, it.def.stable_crate_id)
+                let label = "d_${fr_hex16(it.def.stable_crate_id)}_${fr_hex16(it.def.local_hash)}"
+                (blood_core.DefName { pkg: pkg.clone(), ns: "$pkg.__item", label }, .None)
+            }
+        }
+        let pick: Option<blood_core.DefId> = match base_by_name.get_cloned(name) {
+            .Some(id) if !retired.contains(id) => .Some(id)
+            _ => .None
+        }
+        if keep_library && pick is .Some(id) && id.hi == blood.query.LIBRARY_WRITER {
+            fail ImportFault.Duplicate(name)
+        }
+        if pick is .Some(id) && !claimed.insert(id) {
+            fail ImportFault.Duplicate(name)
+        }
+        let target: blood_core.DraftTarget = match pick {
+            .Some(id) => .Bound(id)
+            .None => .Local(blood_core.DraftId { index: (first_local_idx + i).to_u32() })
+        }
+        line_target.insert(it.lineage, target)
+        let _ = item_target.insert(it.def, target)
+        if it.body is .Adt { .. } && it.origin is .Some(origin) {
+            index.register_foreign_owner(it.lineage, name, origin)
+        }
+        rows.push(FrImportRow { name, bound: pick, target, primary_export_name: exp_name })
+    }
+    // Map every secondary `pub use` re-export lineage to its canonical target item's `DraftTarget`.
+    for e in iface.exports {
+        let .Some(tgt) = item_target.get_cloned(e.target) else {
+            fail ImportFault.Query(.Invalid)
+        }
+        line_target.insert(e.lineage, tgt)
+    }
+    rows
+}
+
+/// Collapse duplicate `DraftSlot.Follow` targets inside one `SlotForm` when a single Blood
+/// definition names both a foreign Rust item and its secondary `pub use` re-export (both map to
+/// the same canonical K2 `DraftTarget`, while `slot_form_resolve` requires distinct slot handles).
+/// Fast-paths with zero allocations when all `Follow` targets are already distinct.
+priv fn fr_dedup_alias_slots(
+    move shape: blood.ingest.SlotForm,
+    move kept: Vec<blood.ingest.Target>,
+    move drafts: Vec<blood.query.DraftSlot>,
+    line_target: Map<blood.ingest.Lineage, blood_core.DraftTarget>,
+    frozen: blood.ingest.FrozenNames,
+) -> (blood.ingest.SlotForm, Vec<blood.query.DraftSlot>) fails { ImportFault } {
+    let n = drafts.len()
+    let has_dup = false
+    for i in 0..n {
+        let .Follow(ti) = drafts[i] else { continue }
+        for j in 0..i {
+            if drafts[j] is .Follow(tj) && tj == ti { has_dup = true; break }
+        }
+        if has_dup { break }
+    }
+    if !has_dup { return (move shape, move drafts) }
+    let remap: Map<blood.Hash, blood.Hash> = Map.new()
+    for i in 0..n {
+        let .Follow(ti) = drafts[i] else { continue }
+        for j in 0..i {
+            if drafts[j] is .Follow(tj) && tj == ti {
+                let from_h = blood.ingest.slot_target_handle(kept[i])
+                let to_h = blood.ingest.slot_target_handle(kept[j])
+                if from_h != to_h { remap.insert(from_h, to_h) }
+                break
+            }
+        }
+    }
+    if remap.len() == 0u64 { return (move shape, move drafts) }
+    let draft = try { blood.ingest.hydrate_slot_draft(move shape, kept)? } catch {
+        _ => fail ImportFault.Query(.Invalid)
+    }
+    for k in 0..draft.def.slots.len() {
+        if remap.get_cloned(draft.def.slots[k].target) is .Some(to_h) {
+            draft.def.slots[k].target = to_h
+        }
+    }
+    for k in 0..draft.dots.len() {
+        if remap.get_cloned(draft.dots[k].target) is .Some(to_h) {
+            draft.dots[k].target = to_h
+        }
+        if draft.dots[k].owner is .Nominal { hash } && remap.get_cloned(hash) is .Some(to_h) {
+            draft.dots[k].owner = .Nominal { hash: to_h }
+        }
+    }
+    let resealed = try { blood.ingest.seal_bound_draft(move draft)? } catch {
+        _ => fail ImportFault.Query(.Invalid)
+    }
+    let out_drafts: Vec<blood.query.DraftSlot> = Vec.with_capacity(resealed.targets.len())
+    for t in resealed.targets.view_of() {
+        match t {
+            .Pinned { def } => out_drafts.push(.Pinned(def))
+            .Follow { lineage } => {
+                let tgt = query_slot(line_target, frozen, lineage) ?? fail ImportFault.Query(.Invalid)
+                out_drafts.push(.Follow(tgt))
+            }
+        }
+    }
+    (move resealed.slot_form, move out_drafts)
+}
+
+/// Resolve `std.Option` or `std.Result` to its K2 `DraftTarget` across local declarations,
+/// the existing snapshot, and a frozen mounted `std-store`.
+priv fn fr_find_std_item(
+    label: str,
+    decls: [ImportDecl],
+    targets: [blood_core.DraftTarget],
+    base_by_name: Map<blood_core.DefName, blood_core.DefId>,
+    line_target: Map<blood.ingest.Lineage, blood_core.DraftTarget>,
+    frozen: blood.ingest.FrozenNames,
+) -> Option<blood_core.DraftTarget> {
+    let want = blood_core.DefName { pkg: "std", ns: "std", label: label.clone() }
+    for i in 0..decls.len() {
+        if decls[i].name == want { return .Some(targets[i]) }
+    }
+    if base_by_name.get_cloned(want) is .Some(id) { return .Some(.Bound(id)) }
+    let key = blood.ingest.BindKey.Item { scope: .Public, ns: "std", name: label.clone() }
+    if frozen.keys.probe(key) is .Some(lin) {
+        return query_slot(line_target, frozen, lin)
+    }
+    .None
+}
+
+/// Emit `CreateDef` / `UpdateDef` ops for `iface.items` (skipping unchanged rows so warm runs emit
+/// zero edits), resolving `ForeignEdge.StdOption` / `StdResult` to their K2 `DraftTarget`s.
+priv fn fr_emit_k2_edits(
+    iface: ForeignInterface,
+    move rows: Vec<FrImportRow>,
+    line_target: Map<blood.ingest.Lineage, blood_core.DraftTarget>,
+    std_option: Option<blood_core.DraftTarget>,
+    std_result: Option<blood_core.DraftTarget>,
+    base_by_id: Map<blood_core.DefId, u64>,
+    listed: [blood_core.DefEntry],
+    mut edits: Vec<blood_core.EditOp>,
+) fails { ImportFault } {
+    for i in 0..iface.items.len() {
+        let it = iface.items[i]
+        let row = rows[i]
+        let (kind, edges, buckets): (blood.query.ForeignFormKind, [ForeignEdge], Vec<blood_core.ContentDigest>) = match it.body {
+            .Adt { sig, edges, .. } => (.Adt { sig: sig.clone() }, edges.view_of(), [])
+            .Fn { sig, facts, edges, owner_adt, self_kind, .. } => {
+                let bs: Vec<blood_core.ContentDigest> = []
+                if owner_adt is .Some(ok) && self_kind is .Some(_) && row.primary_export_name is .Some(op) {
+                    bs.push(blood.query.foreign_method_bucket(foreign_nominal_origin(ok), op))
+                }
+                (
+                    .Fn { scid: it.def.stable_crate_id, local_hash: it.def.local_hash, sig: sig.clone(), facts: facts.clone() },
+                    edges.view_of(),
+                    bs,
+                )
+            }
+            .Refused { kind, reason } => (.Refused { is_adt: kind is .Adt, reason: reason.clone() }, [], [])
+        }
+        let slots: Vec<blood_core.DraftTarget> = Vec.with_capacity(edges.len())
+        for edge in edges {
+            let tgt: blood_core.DraftTarget = match edge {
+                .Rust(dk) => line_target.get_cloned(foreign_item_lineage(dk))
+                    ?? fail ImportFault.Malformed("missing K2 target for foreign Rust edge")
+                .StdOption => std_option
+                    ?? fail ImportFault.Malformed("foreign Rust function returns Option, but `std.Option` is not mounted")
+                .StdResult => std_result
+                    ?? fail ImportFault.Malformed("foreign Rust function returns Result, but `std.Result` is not mounted")
+            }
+            slots.push(tgt)
+        }
+        let form = blood.query.ForeignForm { kind }
+        let body = try {
+            blood.query.draft_foreign_definition(form, move slots, move buckets)?
+        } catch {
+            qf => fail ImportFault.Query(qf)
+        }
+        match row.bound {
+            .None => {
+                let .Local(tag) = row.target else { fail ImportFault.Query(.Invalid) }
+                edits.push(.CreateDef { birth: .Fresh(tag), name: row.name.clone(), body })
+            }
+            .Some(held) => {
+                let concrete: Vec<blood_core.DefId> = []
+                let settled = for s in body.slots {
+                    match s {
+                        .Bound(id) => concrete.push(id)
+                        .Local(_) => break false
+                    }
+                } else { true }
+                let same = if settled {
+                    match base_by_id.get_cloned(held) {
+                        .Some(bi) => blood_core.content_hash(blood_core.DefContent { form: body.form.clone(), slots: concrete }) == listed[bi].content
+                        .None => false
+                    }
+                } else { false }
+                if !same { edits.push(.UpdateDef { id: held, body }) }
+            }
+        }
+    }
+}
