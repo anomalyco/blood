@@ -8,7 +8,7 @@ normal loads and builds pay zero cost, with no dependencies, no FFI, and no comp
 
 For each scope (default: `std/`, `compiler/`, `pkg/`, `apps/`), `own-shadow` runs both binaries
 against separate `--db` stores (reused across scopes within one run, removed on exit unless
-`--keep-dbs` or caller-supplied stores are used) and compares `V2Report`:
+`--keep-dbs` or caller-supplied stores are used) and compares `QueryReport`:
 
 - **Verdict & diagnostics:** `ok`, `stage`, diagnostic multiset and order, and `causes`
   (`b2.query.diagnostics.v1` on check reports; `b2.query.load-faults.v1` on load refusals). Any
