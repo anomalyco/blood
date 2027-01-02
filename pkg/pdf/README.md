@@ -36,7 +36,7 @@ Callers own all file I/O; pass PDF bytes as `[u8]` and reuse `Writer` across mul
 | Lexer | Supported | Zero-copy PDF 1.4–1.7 tokenizer; literal, hex, and name escape decoding (`std.enc.HEX_VALUES`) |
 | Object model | Supported | Compact `Copy` arena (`ObjArena`) with mark/restore and byte spans |
 | Parser & xref/trailer | Supported | Classic xref tables, XRef streams, `/Prev` update chains (read-only), indirect objects, and `/Type /ObjStm` |
-| Stream decoding | Partial | `FlateDecode` (`/Fl`) via `std.compress.deflate` with PNG/TIFF predictors, `ASCIIHexDecode` (`/AHx`), chains up to 8 filters |
+| Stream decoding | Partial | `FlateDecode` (`/Fl`) via `std.compress.deflate` with PNG/TIFF predictors, `ASCIIHexDecode` (`/AHx`), `ASCII85Decode` (`/A85`), chains up to 8 filters |
 | Page tree traversal | Supported | `quick_page_count`, `collect_pages`, `collect_pages_strict`, inherited `/MediaBox`/`/CropBox`/`/Resources`/`/Rotate`, cycle guard, 1-based `parse_page_spec` |
 | Document metadata, boxes & outlines | Supported | `read_info` (`/Info` text fields; PDFDocEncoding, UTF-16BE/UTF-8 BOM), `page_box` (`/CropBox` clipped to `/MediaBox` with `/MediaBox` fallback + `/Rotate`), bounded `read_outlines` (`/Dest` arrays and `/A` `GoTo`; named destinations unresolved; resolved-object cycle keys and `(obj_num, gen)` page matching) |
 | Structural check | Supported | `check_doc` returns version, page, object, stream, and compressed-object counts with typed `Error` variants |
@@ -49,7 +49,7 @@ Callers own all file I/O; pass PDF bytes as `[u8]` and reuse `Writer` across mul
 | Full ToUnicode / CJK / subset font decoding | Missing | No CMap, `/ToUnicode`, CIDFont, or custom glyph-encoding translation |
 | PDF/A validation | Missing | No PDF/A, PDF/X, or PDF/UA conformance checks |
 | Streaming I/O | Missing | Operates strictly on full in-memory byte slices (`caps: []`) |
-| Other stream filters | Missing | `LZWDecode`, `ASCII85Decode`, `RunLengthDecode`, `DCTDecode`, `CCITTFaxDecode`, `JBIG2Decode`, `JPXDecode`, and `Crypt` fail with `Error.Unsupported` |
+| Other stream filters | Missing | `LZWDecode`, `RunLengthDecode`, `DCTDecode`, `CCITTFaxDecode`, `JBIG2Decode`, `JPXDecode`, and `Crypt` fail with `Error.Unsupported` |
 
 Both text extraction functions return `Error.Unsupported` when `Tf` or a graphics state (`gs`) selects a Type0, Type3, embedded or `/ToUnicode` font, even if no text follows. Unused font resources are ignored. Other fonts retain raw byte output (including bytes above 0x7F); missing font resources do not trigger decoding. On error, the output may contain earlier text.
 
