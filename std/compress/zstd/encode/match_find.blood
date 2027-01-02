@@ -586,6 +586,328 @@ priv fn find_sequences_nodict_fast(
     (lits_len, qi)
 }
 
+/// Immutable geometry for the bounded hash-chain matcher.
+@derive(Copy)
+priv struct ChainTable {
+    priv origin: u64,
+    priv hshift: u64,
+    priv hmask: u64,
+    priv rmask: u64,
+    priv ring_log: u64,
+    priv window: u64,
+}
+
+/// Immutable scalar inputs for [[find_sequences_nodict_chain]].
+@derive(Copy)
+priv struct ChainParams {
+    priv hash_log: u64,
+    priv ring_log: u64,
+    priv start: u64,
+    priv window: u64,
+    priv origin: u64,
+}
+
+/// Immutable inputs for the dictionary hash-chain matcher.
+@derive(Copy)
+priv struct DictParams {
+    priv start: u64,
+    priv window: u64,
+    priv dict_len: u64,
+    priv frame_before: u64,
+    priv tries_cap: u64,
+}
+
+/// Cost-aware match score used by deep levels: `len * 8` bits of gain minus the approximate
+/// offset cost, with repeat offsets treated as nearly free.
+@inline
+@overflow(wrap)
+priv fn match_score(len: u64, dist: u64, r0: u64, r1: u64, r2: u64) -> u64 {
+    let bits: u64 = if dist == r0 { 1u64 } else if dist == r1 { 2u64 } else if dist == r2 { 3u64 }
+        else { 4u64 + log2(dist) }
+    len * 8u64 - bits
+}
+
+/// Updates the current best candidate. Non-cost levels prefer longer matches, breaking ties by
+/// shorter distance; cost-aware levels compare `len * 8 - offset_bits`.
+@inline
+@overflow(wrap)
+priv fn chain_pick(
+    cfg: LevelConfig, len: u64, dist: u64, r0: u64, r1: u64, r2: u64,
+    best_len: u64, best_dist: u64, best_score: u64,
+) -> (u64, u64, u64) {
+    if len < 4u64 { return (best_len, best_dist, best_score) }
+    if cfg.cost_aware {
+        let score: u64 = match_score(len, dist, r0, r1, r2)
+        if score > best_score || (score == best_score && dist < best_dist) {
+            return (len, dist, score)
+        }
+        return (best_len, best_dist, best_score)
+    }
+    if len > best_len || (len == best_len && len > 0u64 && dist < best_dist) {
+        return (len, dist, len)
+    }
+    (best_len, best_dist, best_score)
+}
+
+/// Inserts `p` into the tagged hash table and records its predecessor in the power-of-two chain
+/// ring. The ring index uses the logical position `origin + p` so window compaction keeps links
+/// aligned; the predecessor is stored only when it is strictly older, inside the search window,
+/// and inside the ring span.
+@inline
+@overflow(wrap)
+priv fn chain_insert(
+    input: [u8], p: u64, origin: u64, hshift: u64, hmask: u64,
+    rmask: u64, max_dist: u64, mut hs: [u32], mut ch: [u32],
+) {
+    let w4: u32 = std.bytes.load_u32_le(input, p)
+    let (h, fp): (u64, u32) = hash4_tagged(w4, hshift, hmask)
+    let prev_entry: u32 = hs[h]
+    let org1: u64 = origin + 1u64
+    let prev: u64 = (prev_entry ^ fp).to_u64() - org1
+    let slot: u64 = (origin + p) & rmask
+    if prev < p && p - prev <= max_dist {
+        ch[slot] = (origin + prev + 1u64).to_u32()
+    } else {
+        ch[slot] = 0u32
+    }
+    hs[h] = fp | (org1 + p).to_u32()
+}
+
+/// Seeds the hash table and chain ring for a new/dirty table or the block boundary on a warm
+/// table. Every inserted position is validated by `chain_insert` before becoming a link.
+@overflow(wrap)
+priv fn chain_seed_history(
+    input: [u8], start: u64, window: u64, origin: u64,
+    hshift: u64, hmask: u64, rmask: u64, max_dist: u64,
+    phase: HeadsPhase, mut hs: [u32], mut ch: [u32],
+) {
+    if phase is HeadsPhase.Dirty {
+        for i in 0..hs.len() { hs[i] = 0u32 }
+        for i in 0..ch.len() { ch[i] = 0u32 }
+    }
+    if start == 0u64 { return }
+    let n: u64 = input.len
+    if n < 4u64 { return }
+    let lim4: u64 = n - 4u64
+    let history: u64 = if phase is HeadsPhase.Warm { 8u64 } else { window }
+    let span: u64 = min_u64(start, history)
+    let step: u64 = if span <= 131_072u64 { 1u64 } else { span >> 17u64 }
+    let stop: u64 = min_u64(start, lim4 + 1u64)
+    let p0: u64 = start - span
+    let p: u64 = p0
+    while p < stop {
+        chain_insert(input, p, origin, hshift, hmask, rmask, max_dist, mut hs, mut ch)
+        p = p + step
+    }
+}
+
+/// Searches repeat offsets and the bounded hash-chain ring at `at`. Every chain candidate must
+/// be strictly older, inside the actual frame window and ring span, and byte-equal for at least
+/// four bytes; links must strictly decrease and are capped by `chain_depth`.
+@overflow(wrap)
+priv fn chain_find_best(
+    input: [u8], at: u64, table: ChainTable, cfg: LevelConfig,
+    r0: u64, r1: u64, r2: u64, hs: [u32], ch: [u32],
+) -> (u64, u64) {
+    let n: u64 = input.len
+    let org1: u64 = table.origin + 1u64
+    let ring_size: u64 = 1u64 << table.ring_log
+    let max_dist: u64 = min_u64(table.window, ring_size - 1u64)
+    let best_len: u64 = 0u64
+    let best_dist: u64 = 0u64
+    let best_score: u64 = 0u64
+    let w4: u32 = std.bytes.load_u32_le(input, at)
+    let reps: [u64; 3] = [r0, r1, r2]
+    for ri in 0..3u64 {
+        let d: u64 = reps[ri]
+        if d > 0u64 && d <= at && d <= table.window {
+            let prev: u64 = at - d
+            if std.bytes.load_u32_le(input, prev) == w4 {
+                let len: u64 = extend_match_from(input, prev, at, 4u64)
+                let (bl, bd, bs): (u64, u64, u64) =
+                    chain_pick(cfg, len, d, r0, r1, r2, best_len, best_dist, best_score)
+                best_len = bl; best_dist = bd; best_score = bs
+            }
+        }
+    }
+    let (h, fp): (u64, u32) = hash4_tagged(w4, table.hshift, table.hmask)
+    let cand: u64 = (hs[h] ^ fp).to_u64() - org1
+    let valid_start: u64 = if at > max_dist { at - max_dist } else { 0u64 }
+    let tries: u64 = 0u64
+    while cand < at && cand >= valid_start && tries < cfg.chain_depth {
+        let dist: u64 = at - cand
+        if dist == 0u64 || dist > table.window || dist > max_dist { break }
+        let try_extend: bool = true
+        if best_len >= 4u64 {
+            let rem: u64 = n - at
+            if best_len >= rem {
+                if !cfg.cost_aware { break }
+            } else if cfg.cost_aware {
+                let probe: u64 = if best_len > 3u64 { best_len - 3u64 } else { 0u64 }
+                try_extend = input[cand + probe] == input[at + probe]
+            } else {
+                try_extend = input[cand + best_len] == input[at + best_len]
+            }
+        }
+        if try_extend && std.bytes.load_u32_le(input, cand) == w4 {
+            let len: u64 = extend_match_from(input, cand, at, 4u64)
+            let (bl, bd, bs): (u64, u64, u64) =
+                chain_pick(cfg, len, dist, r0, r1, r2, best_len, best_dist, best_score)
+            best_len = bl; best_dist = bd; best_score = bs
+            if best_len >= cfg.long_exit || (!cfg.cost_aware && best_len >= n - at) { break }
+        }
+        tries = tries + 1u64
+        if tries >= cfg.chain_depth { break }
+        let slot: u64 = (table.origin + cand) & table.rmask
+        let raw: u32 = ch[slot]
+        let next: u64 = raw.to_u64() - org1
+        if next >= cand { break }
+        cand = next
+    }
+    (best_len, best_dist)
+}
+
+/// Whether a match at `at + skipped` beats the current match enough to emit `skipped` literals
+/// first.
+@inline
+@overflow(wrap)
+priv fn lazy_better(
+    cfg: LevelConfig, next_len: u64, next_dist: u64, skipped: u64,
+    cur_len: u64, cur_dist: u64, r0: u64, r1: u64, r2: u64,
+) -> bool {
+    if next_len < 4u64 { return false }
+    if cfg.cost_aware {
+        let next_score: u64 = match_score(next_len, next_dist, r0, r1, r2)
+        let cur_score: u64 = match_score(cur_len, cur_dist, r0, r1, r2)
+        let cost: u64 = skipped * 8u64
+        next_score > cur_score + cost || (next_score == cur_score + cost && next_dist < cur_dist)
+    } else {
+        next_len > cur_len + skipped || (next_len > cur_len && next_dist < cur_dist)
+    }
+}
+
+/// Level-configurable LZ77 matcher: fast single-probe greedy at levels 1-2, bounded hash-chain
+/// ring with lazy1 at 4-9, lazy2 at 10-15, and lazy2 plus cost-aware scoring at 16-19. Uses the
+/// same repcodes, sequence encoding, literal copying, and incompressible-block bailout as the
+/// default matchers.
+@overflow(wrap)
+priv fn find_sequences_nodict_chain(
+    input: [u8], mut heads: buf<u32>, mut heads_phase: HeadsPhase,
+    mut chain: buf<u32>, mut lits: buf<u8>, mut seq_buf: buf<SeqCode>,
+    mut r0: u64, mut r1: u64, mut r2: u64, params: ChainParams, cfg: LevelConfig,
+) -> (u64, u64) {
+    seq_buf.clear()
+    let n: u64 = input.len
+    let hash_log: u64 = params.hash_log
+    let ring_log: u64 = params.ring_log
+    let start: u64 = params.start
+    let window: u64 = params.window
+    let origin: u64 = params.origin
+    if n < 4u64 || start >= n || hash_log < 10u64 || hash_log > 20u64
+        || ring_log < 10u64 || ring_log > 20u64 {
+        return (0u64, 0u64)
+    }
+    let span: u64 = n - start
+    let hsize: u64 = 1u64 << hash_log
+    let ring_size: u64 = 1u64 << ring_log
+    if heads.len() < hsize || chain.len() < ring_size || lits.len() < span {
+        return (0u64, 0u64)
+    }
+    let init_cap: u64 = min_u64(span / 4u64 + 1u64, SEQ_BUF_INIT_CAP)
+    let hmask: u64 = hsize - 1u64
+    let hshift: u64 = 64u64 - hash_log
+    let rmask: u64 = ring_size - 1u64
+    let max_dist: u64 = min_u64(window, ring_size - 1u64)
+    let table: ChainTable = ChainTable {
+        origin: origin, hshift: hshift, hmask: hmask,
+        rmask: rmask, ring_log: ring_log, window: window,
+    }
+    let hs: [u32] = heads.slice_mut(0u64, hsize)
+    let ch: [u32] = chain.slice_mut(0u64, ring_size)
+    let ldst: [u8] = lits.slice_u8_mut(0u64, span)
+    let lim4: u64 = n - 4u64
+    chain_seed_history(
+        input, start, window, origin, hshift, hmask, rmask, max_dist,
+        heads_phase, mut hs, mut ch,
+    )
+    heads_phase = HeadsPhase.Warm
+    let lr0: u64 = r0; let lr1: u64 = r1; let lr2: u64 = r2
+    let lits_len: u64 = 0u64; let qi: u64 = 0u64
+    let at: u64 = start; let anchor: u64 = start; let matched: u64 = 0u64
+    let bail_at: u64 = start + 16_384u64
+    while at <= lim4 {
+        let (bl0, bd0): (u64, u64) = chain_find_best(
+            input, at, table, cfg, lr0, lr1, lr2, hs, ch,
+        )
+        chain_insert(
+            input, at, origin, hshift, hmask, rmask, max_dist, mut hs, mut ch,
+        )
+        if bl0 >= 4u64 {
+            let moved: bool = false
+            if cfg.lazy > 0u8 && bl0 < cfg.long_exit {
+                if at + 1u64 <= lim4 {
+                    let (l1, d1): (u64, u64) = chain_find_best(
+                        input, at + 1u64, table, cfg, lr0, lr1, lr2, hs, ch,
+                    )
+                    if lazy_better(cfg, l1, d1, 1u64, bl0, bd0, lr0, lr1, lr2) {
+                        at = at + 1u64
+                        moved = true
+                    }
+                }
+                if !moved && cfg.lazy >= 2u8 && at + 2u64 <= lim4 {
+                    let (l2, d2): (u64, u64) = chain_find_best(
+                        input, at + 2u64, table, cfg, lr0, lr1, lr2, hs, ch,
+                    )
+                    if lazy_better(cfg, l2, d2, 2u64, bl0, bd0, lr0, lr1, lr2) {
+                        at = at + 2u64
+                        moved = true
+                    }
+                }
+            }
+            if moved { continue }
+            let use_len: u64 = bl0
+            let use_dist: u64 = bd0
+            let mstart: u64 = at
+            while mstart > anchor && mstart > use_dist
+                && input[mstart - 1u64] == input[mstart - use_dist - 1u64] {
+                mstart = mstart - 1u64
+            }
+            let end: u64 = at + use_len
+            let final_len: u64 = end - mstart
+            let ll: u64 = mstart - anchor
+            if ll > 0u64 {
+                copy_match_literals(mut ldst, lits_len, input, anchor, ll)
+                lits_len = lits_len + ll
+            }
+            let ov: u64 = encode_offset(use_dist, ll, mut lr0, mut lr1, mut lr2)
+            if qi == 0u64 { seq_buf.reserve(init_cap) }
+            seq_buf.push(SeqCode { a: ll.to_u32(), b: final_len.to_u32(), c: ov.to_u32(), pad: 0u32 })
+            qi = qi + 1u64
+            matched = matched + final_len
+            let pstart: u64 = at + 1u64
+            let plim: u64 = min_u64(end, lim4 + 1u64)
+            let p: u64 = pstart
+            while p < plim {
+                chain_insert(input, p, origin, hshift, hmask, rmask, max_dist, mut hs, mut ch)
+                p = p + 1u64
+            }
+            at = end
+            anchor = end
+        } else {
+            at = at + 1u64 + ((at - anchor) >> (cfg.skip_shift & 63u64))
+            if at >= bail_at && matched < ((at - start) >> 7u64) {
+                seq_buf.clear()
+                r0 = lr0; r1 = lr1; r2 = lr2
+                return (0u64, 0u64)
+            }
+        }
+    }
+    r0 = lr0; r1 = lr1; r2 = lr2
+    let tail: u64 = n - anchor
+    if tail > 0u64 { copy_slice_bytes(mut ldst, lits_len, input, anchor, tail); lits_len = lits_len + tail }
+    (lits_len, qi)
+}
+
 priv const DICT_SEED_SHIFT: u64 = 17u64
 priv const DICT_SEED_UNIT: u64 = 1u64 << DICT_SEED_SHIFT
 
@@ -643,21 +965,38 @@ priv impl DictChainIndex for CompactChain {
 /// `input[0..dict_len]` (reachable while `frame_before + (at - start) < window`).
 /// Uses identity indexing when `seed_step == 1` and `seed_count == start`; otherwise packs sampled
 /// seed links into `chain[0..seed_count]` and block links directly after them.
-@overflow(wrap)
 priv fn find_sequences_dict(
     input: [u8], mut heads: buf<u32>, mut heads_phase: HeadsPhase, mut chain: buf<u32>,
     mut lits: buf<u8>, mut seq_buf: buf<SeqCode>, mut r0: u64, mut r1: u64, mut r2: u64,
     start: u64, window: u64, dict_len: u64, frame_before: u64,
 ) -> (u64, u64) {
+    find_sequences_dict_tries(
+        input, mut heads, mut heads_phase, mut chain, mut lits, mut seq_buf,
+        mut r0, mut r1, mut r2,
+        DictParams {
+            start: start, window: window, dict_len: dict_len,
+            frame_before: frame_before, tries_cap: 8u64,
+        },
+    )
+}
+
+/// Level-configurable dictionary hash-chain LZ77 with a bounded `tries_cap` on chain visits.
+@overflow(wrap)
+priv fn find_sequences_dict_tries(
+    input: [u8], mut heads: buf<u32>, mut heads_phase: HeadsPhase, mut chain: buf<u32>,
+    mut lits: buf<u8>, mut seq_buf: buf<SeqCode>, mut r0: u64, mut r1: u64, mut r2: u64,
+    params: DictParams,
+) -> (u64, u64) {
     seq_buf.clear()
     let n: u64 = input.len
+    let start: u64 = params.start
     if n < 4u64 || start >= n || n >= std.u32.MAX.to_u64() { return (0u64, 0u64) }
     let seed_step: u64 = dict_seed_step(start)
     let seed_lim: u64 = min_u64(start, n - 3u64)
     if seed_step == 1u64 && seed_lim == start {
         return find_sequences_dict_with<DirectChain>(
             input, mut heads, mut heads_phase, mut chain, mut lits, mut seq_buf,
-            mut r0, mut r1, mut r2, start, window, dict_len, frame_before, DirectChain {},
+            mut r0, mut r1, mut r2, params, DirectChain {},
         )
     }
     let seed_count: u64 = if seed_lim == 0u64 {
@@ -672,7 +1011,7 @@ priv fn find_sequences_dict(
     }
     find_sequences_dict_with<CompactChain>(
         input, mut heads, mut heads_phase, mut chain, mut lits, mut seq_buf,
-        mut r0, mut r1, mut r2, start, window, dict_len, frame_before, idx,
+        mut r0, mut r1, mut r2, params, idx,
     )
 }
 
@@ -680,9 +1019,14 @@ priv fn find_sequences_dict(
 priv fn find_sequences_dict_with<I: DictChainIndex>(
     input: [u8], mut heads: buf<u32>, mut heads_phase: HeadsPhase, mut chain: buf<u32>,
     mut lits: buf<u8>, mut seq_buf: buf<SeqCode>, mut r0: u64, mut r1: u64, mut r2: u64,
-    start: u64, window: u64, dict_len: u64, frame_before: u64, idx: I,
+    params: DictParams, idx: I,
 ) -> (u64, u64) {
     let n: u64 = input.len
+    let start: u64 = params.start
+    let window: u64 = params.window
+    let dict_len: u64 = params.dict_len
+    let frame_before: u64 = params.frame_before
+    let step1_tries: u64 = max_u64(params.tries_cap, 1u64)
     if n < 4u64 || start >= n || n >= std.u32.MAX.to_u64() { return (0u64, 0u64) }
     let span: u64 = n - start
     let lim4: u64 = n - 4u64
@@ -719,7 +1063,7 @@ priv fn find_sequences_dict_with<I: DictChainIndex>(
         let step: u64 = min_u64((miss >> 6u64) + 1u64, 32u64)
         ch[DictChainIndex.block_slot(idx, at)] = cand.to_u32()
         hs[h] = (at + 1u64).to_u32()
-        let max_tries: u64 = if step == 1u64 { 8u64 } else { 1u64 }
+        let max_tries: u64 = if step == 1u64 { step1_tries } else { 1u64 }
         let best: u64 = 0; let dist: u64 = 0; let tries: u64 = 0
         let max_len: u64 = n - at
         let dict_ok: bool = frame_before + (at - start) < window

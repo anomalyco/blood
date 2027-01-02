@@ -1,0 +1,932 @@
+/// Tests for the streaming DEFLATE encoder and decoder: one-shot parity across levels and data
+/// shapes, chunk and step-cap boundaries, exact byte accounting, trailing-byte handling, prefix
+/// recovery at output caps, block limits, malformed framing, sync flush, bounded steps and reset
+/// reuse.
+namespace std.compress.deflate
+
+priv const STREAM_TEXT_FRAGMENTS: u64 = 7
+
+priv fn decode_hex_fixture(text: str) -> Vec<u8> needs { std.r#test.Asserts } {
+    match (try std.enc.hex_decode_vec(text)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.r#test.fail_msg("invalid hex fixture: ${text}")
+            []
+        },
+    }
+}
+
+priv fn assert_stream_error(label: str, got: Option<Error>, want: Error) needs { std.r#test.Asserts } {
+    std.r#test.assert_eq_str(label, match got { .Some(err) => std.text.show(err), .None => "Ok" }, std.text.show(want))
+}
+
+priv fn stream_push_decimal(mut out: Vec<u8>, value: u64) {
+    if value == 0u64 {
+        out.push(48u8)
+        return
+    }
+    let digits: [u8; 20] = [0; 20]
+    let n: u64 = 0
+    let x: u64 = value
+    while x > 0u64 {
+        digits[n] = (48u64 + x % 10u64).to_u8()
+        x /= 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push(digits[n])
+    }
+}
+
+priv fn stream_byte_pattern(seed: u64, n: u64) -> Vec<u8> {
+    let (out, x) = (Vec.with_capacity_u8(n), seed)
+    for _ in 0..n {
+        x ^= x >> 12
+        x ^= x << 25
+        x ^= x >> 27
+        out.push((x.wrapping_mul(0x2545_f491_4f6c_dd1du64) >> 56).to_u8())
+    }
+    out
+}
+
+/// 100 KiB with a long distance-1 run followed by a repeating distance-3 pattern.
+priv fn stream_rle_payload(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve_u8(n)
+    for i in 0..n {
+        if i < 40_000u64 {
+            out.push(0x41u8)
+        } else {
+            let k = (i + 2u64) % 3u64
+            out.push(if k == 0u64 { 0x61u8 } else if k == 1u64 { 0x62u8 } else { 0x63u8 })
+        }
+    }
+    out
+}
+
+/// Structured text-like bytes with repeated phrases, varying line records and cross-window matches.
+priv fn stream_text_payload(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve_u8(n + 128u64)
+    let line: u64 = 0
+    while out.len() < n {
+        let k = line % STREAM_TEXT_FRAGMENTS
+        if k == 0u64 {
+            out.push_bytes(b"the quick brown fox jumps over the lazy dog ")
+        } else if k == 1u64 {
+            out.push_bytes(b"streaming deflate keeps block boundaries exact across chunks\n")
+        } else if k == 2u64 {
+            out.push_bytes(b"0123456789abcdefghijklmnopqrstuvwxyz ")
+        } else if k == 3u64 {
+            out.push_bytes(b"compression ratio depends on repeated phrases and window offsets ")
+        } else if k == 4u64 {
+            out.push_bytes(b"chunk boundaries must not alter the decoded bytes\n")
+        } else if k == 5u64 {
+            out.push_bytes(b"adler32 trailer covers every output byte ")
+        } else {
+            out.push_bytes(b"footer record: ")
+        }
+        stream_push_decimal(mut out, (line * 37u64 + 11u64) % 100_000u64)
+        out.push(10u8)
+        let filler = (line * 13u64 + 5u64) % 29u64
+        for j in 0..filler {
+            out.push((32u64 + ((line * 7u64 + j * 11u64) % 90u64)).to_u8())
+        }
+        if (line % 5u64) == 0u64 {
+            out.push(10u8)
+        }
+        line += 1u64
+    }
+    out.truncate(n)
+    out
+}
+
+priv fn encode_with_format(format: Format, level: u8, src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let e = Encoder.new(format, EncodeOptions { level })
+    e.push(src, mut out)
+    e.finish_reuse(mut out)
+    out
+}
+
+/// Decodes with repeated `push` calls, then `finish` at EOF, returning `(bytes_in, bytes_out)`.
+priv fn chunked_push_probe(
+    format: Format, wire: [u8], chunk: u64, opts: Options, mut out: Vec<u8>,
+) -> (u64, u64) fails { Error } {
+    assert chunk > 0u64
+    let d = Decoder.new(format, opts)
+    let at: u64 = 0
+    while at < wire.len() && !d.is_done() {
+        let stop = std.num.min<u64>(at + chunk, wire.len())
+        let before = out.len()
+        let step = d.push(wire[at..stop], mut out)?
+        assert step.produced == out.len() - before
+        at += step.consumed
+        assert at <= stop
+        if step.status is .Done {
+            assert d.is_done()
+            break
+        }
+        assert step.status is .NeedInput
+        assert at == stop
+    }
+    if !d.is_done() {
+        d.finish(mut out)?
+    }
+    assert d.is_done()
+    (d.bytes_in(), d.bytes_out())
+}
+
+/// Drives an existing decoder through `push_bounded` and `finish_bounded` from `start_at`.
+priv fn drive_bounded_decoder(
+    mut d: Decoder, wire: [u8], start_at: u64, chunk: u64, cap: u64, mut out: Vec<u8>,
+) -> (u64, u64) fails { Error } {
+    assert cap > 0u64
+    assert chunk > 0u64
+    let at: u64 = start_at
+    let guard: u64 = 0
+    let finishing: bool = false
+    while !d.is_done() {
+        guard += 1
+        assert guard < 100_000_000u64
+        if finishing || at >= wire.len() {
+            finishing = true
+            let before = out.len()
+            let step = d.finish_bounded(cap, mut out)?
+            assert step.produced == out.len() - before
+            assert step.produced <= cap
+            if step.status is .Done {
+                assert d.is_done()
+                break
+            }
+            assert step.status is .OutputFull
+            assert step.produced > 0u64
+            continue
+        }
+        let stop = std.num.min<u64>(at + chunk, wire.len())
+        let before_at = at
+        let before_len = out.len()
+        let step = d.push_bounded(wire[at..stop], cap, mut out)?
+        assert step.produced == out.len() - before_len
+        assert step.produced <= cap
+        at += step.consumed
+        assert at <= stop
+        if step.status is .Done {
+            assert d.is_done()
+            break
+        }
+        if step.status is .OutputFull {
+            assert step.produced > 0u64
+            continue
+        }
+        assert step.status is .NeedInput
+        assert step.consumed > 0u64 || step.produced > 0u64
+        assert at > before_at || step.produced > 0u64
+    }
+    assert d.is_done()
+    (d.bytes_in(), d.bytes_out())
+}
+
+priv fn bounded_decode_probe(
+    format: Format, wire: [u8], chunk: u64, cap: u64, opts: Options, mut out: Vec<u8>,
+) -> (u64, u64) fails { Error } {
+    let d = Decoder.new(format, opts)
+    drive_bounded_decoder(mut d, wire, 0u64, chunk, cap, mut out)?
+}
+
+priv fn push_error_probe(
+    format: Format, wire: [u8], chunk: u64, opts: Options, mut out: Vec<u8>,
+) -> Option<Error> {
+    try {
+        let _ = chunked_push_probe(format, wire, chunk, opts, mut out)?
+        .None
+    } catch { err => .Some(err) }
+}
+
+priv fn bounded_error_probe(
+    format: Format, wire: [u8], chunk: u64, cap: u64, opts: Options, mut out: Vec<u8>,
+) -> Option<Error> {
+    try {
+        let _ = bounded_decode_probe(format, wire, chunk, cap, opts, mut out)?
+        .None
+    } catch { err => .Some(err) }
+}
+
+priv fn decoder_push_error_probe(mut d: Decoder, wire: [u8], mut out: Vec<u8>) -> Option<Error> {
+    try {
+        let at: u64 = 0
+        while at < wire.len() && !d.is_done() {
+            let before_at = at
+            let before_len = out.len()
+            let step = d.push(wire[at..wire.len()], mut out)?
+            assert step.produced == out.len() - before_len
+            at += step.consumed
+            if step.status is .Done {
+                assert d.is_done()
+                break
+            }
+            assert step.status is .NeedInput
+            assert step.consumed > 0u64 || step.produced > 0u64
+            assert at > before_at || step.produced > 0u64
+        }
+        if !d.is_done() {
+            d.finish(mut out)?
+        }
+        assert d.is_done()
+        .None
+    } catch { err => .Some(err) }
+}
+
+priv fn expect_push_decode(
+    format: Format, wire: [u8], want: [u8], chunk: u64, opts: Options,
+) fails { Error } {
+    let out: Vec<u8> = []
+    let (bi, bo) = chunked_push_probe(format, wire, chunk, opts, mut out)?
+    assert std.bytes.eq(out.view_of(), want)
+    assert bi == wire.len()
+    assert bo == want.len()
+}
+
+priv fn expect_bounded_decode(
+    format: Format, wire: [u8], want: [u8], chunk: u64, cap: u64, opts: Options,
+) fails { Error } {
+    let out: Vec<u8> = []
+    let (bi, bo) = bounded_decode_probe(format, wire, chunk, cap, opts, mut out)?
+    assert std.bytes.eq(out.view_of(), want)
+    assert bi == wire.len()
+    assert bo == want.len()
+}
+
+priv fn expect_both_decoders_match(
+    format: Format, wire: [u8], want: [u8],
+) fails { Error } {
+    let oneshot = match format {
+        .Raw => inflate(wire, Options { max_out: want.len() })?,
+        .Zlib => inflate_zlib(wire, Options { max_out: want.len() })?,
+    }
+    assert std.bytes.eq(oneshot.view_of(), want)
+    expect_push_decode(format, wire, want, std.num.max<u64>(wire.len(), 1u64), Options.default())?
+    expect_bounded_decode(format, wire, want, 13u64, 65_536u64, Options.default())?
+}
+
+priv fn check_level_roundtrip(format: Format, level: u8, src: [u8]) fails { Error } {
+    let wire = match format {
+        .Raw => deflate_level(src, level),
+        .Zlib => deflate_zlib_level(src, level),
+    }
+    expect_both_decoders_match(format, wire.view_of(), src)?
+}
+
+priv fn chunked_encode_probe(
+    format: Format, eopts: EncodeOptions, input: [u8], chunk: u64, mut out: Vec<u8>,
+) -> (u64, u64) {
+    assert chunk > 0u64
+    let e = Encoder.new(format, eopts)
+    let at: u64 = 0
+    while at < input.len() {
+        let stop = std.num.min<u64>(at + chunk, input.len())
+        e.push(input[at..stop], mut out)
+        at = stop
+    }
+    e.finish_reuse(mut out)
+    (e.bytes_in(), e.bytes_out())
+}
+
+priv fn bounded_encode_probe(
+    format: Format, eopts: EncodeOptions, input: [u8], chunk: u64, cap: u64, mut out: Vec<u8>,
+) -> (u64, u64) {
+    assert cap > 0u64
+    assert chunk > 0u64
+    let e = Encoder.new(format, eopts)
+    let at: u64 = 0
+    let guard: u64 = 0
+    while at < input.len() {
+        let stop = std.num.min<u64>(at + chunk, input.len())
+        let pos: u64 = at
+        while pos < stop {
+            guard += 1
+            assert guard < 100_000_000u64
+            let before = out.len()
+            let step = e.push_bounded(input[pos..stop], cap, mut out)
+            assert step.produced == out.len() - before
+            assert step.produced <= cap
+            pos += step.consumed
+            assert pos <= stop
+            assert step.consumed > 0u64 || step.produced > 0u64
+            assert (step.status is .NeedInput) || (step.status is .OutputFull)
+        }
+        at = stop
+    }
+    let draining: bool = true
+    while draining {
+        guard += 1
+        assert guard < 100_000_000u64
+        let before = out.len()
+        let step = e.push_bounded(input[0..0], cap, mut out)
+        assert step.produced == out.len() - before
+        assert step.produced <= cap
+        if step.status is .OutputFull {
+            assert step.produced > 0u64
+        } else {
+            draining = false
+        }
+    }
+    while true {
+        guard += 1
+        assert guard < 100_000_000u64
+        let before = out.len()
+        let step = e.finish_bounded(cap, mut out)
+        assert step.produced == out.len() - before
+        assert step.produced <= cap
+        if step.status is .Done {
+            break
+        }
+        assert step.status is .OutputFull
+        assert step.produced > 0u64
+    }
+    (e.bytes_in(), e.bytes_out())
+}
+
+priv fn expect_hex_stream_failure(
+    label: str, format: Format, hex_text: str, want: Error,
+) needs { std.r#test.Asserts } {
+    let wire = decode_hex_fixture(hex_text)
+    let out: Vec<u8> = []
+    let push_err = push_error_probe(format, wire.view_of(), 1u64, Options.default(), mut out)
+    assert_stream_error(label, push_err, want)
+    out.clear()
+    let bounded_err = bounded_error_probe(format, wire.view_of(), 7u64, 5u64, Options.default(), mut out)
+    assert_stream_error(label, bounded_err, want)
+}
+
+priv fn check_truncated_stream(format: Format, level: u8, src: [u8]) needs { std.r#test.Asserts } {
+    let wire = encode_with_format(format, level, src)
+    let w = wire.view_of()
+    assert w.len() > 0u64
+    for cut in 0..w.len() {
+        let out: Vec<u8> = []
+        let push_err = push_error_probe(format, w[0..cut], 1u64, Options.default(), mut out)
+        assert_stream_error("truncated push", push_err, .Truncated)
+        out.clear()
+        let bounded_err = bounded_error_probe(format, w[0..cut], 13u64, 7u64, Options.default(), mut out)
+        assert_stream_error("truncated bounded", bounded_err, .Truncated)
+    }
+}
+
+priv fn check_boundaries_for_stream(format: Format, level: u8, src: [u8]) fails { Error } {
+    let wire = match format {
+        .Raw => deflate_level(src, level),
+        .Zlib => deflate_zlib_level(src, level),
+    }
+    let w = wire.view_of()
+    let full = std.num.max<u64>(w.len(), 1u64)
+    for chunk in [1u64, 2, 3, 7, 13, 64, 4_096] {
+        expect_push_decode(format, w, src, chunk, Options.default())?
+        expect_bounded_decode(format, w, src, chunk, 65_536u64, Options.default())?
+    }
+    expect_push_decode(format, w, src, full, Options.default())?
+    expect_bounded_decode(format, w, src, full, 65_536u64, Options.default())?
+    let step_chunk = std.num.max<u64>(std.num.min<u64>(full, 4_096u64), 1u64)
+    for cap in [1u64, 2, 3, 5, 17, 1_024, 65_536] {
+        expect_bounded_decode(format, w, src, step_chunk, cap, Options.default())?
+    }
+}
+
+test "streaming decoder matches one-shot deflate for raw and zlib across levels and data shapes" {
+    let empty: Vec<u8> = []
+    let one: [u8] = [0x41]
+    let short: [u8] = b"the quick brown fox jumps over the lazy dog; streaming deflate keeps chunks exact."
+    let rle = stream_rle_payload(100_000)
+    let random = stream_byte_pattern(0x9e37_79b9_7f4a_7c15, 65_536)
+    let text = stream_text_payload(140_000)
+    for level in [0u8, 1, 2, 4, 6, 9] {
+        for format in [Format.Raw, Format.Zlib] {
+            check_level_roundtrip(format, level, empty.view_of())?
+            check_level_roundtrip(format, level, one)?
+            check_level_roundtrip(format, level, short)?
+            check_level_roundtrip(format, level, rle.view_of())?
+            check_level_roundtrip(format, level, random.view_of())?
+            check_level_roundtrip(format, level, text.view_of())?
+        }
+    }
+}
+
+test "streaming decoder honors every chunk size and output step cap" {
+    let empty: Vec<u8> = []
+    let one: [u8] = [0x5a]
+    let short: [u8] = b"chunk boundaries and output caps together"
+    let rle = stream_rle_payload(100_000)
+    let random = stream_byte_pattern(0x1234_5678_9abc_def0, 65_536)
+    let text = stream_text_payload(140_000)
+    for level in [0u8, 1, 2, 4, 6, 9] {
+        for format in [Format.Raw, Format.Zlib] {
+            check_boundaries_for_stream(format, level, empty.view_of())?
+            check_boundaries_for_stream(format, level, one)?
+            check_boundaries_for_stream(format, level, short)?
+            check_boundaries_for_stream(format, level, rle.view_of())?
+            check_boundaries_for_stream(format, level, random.view_of())?
+            check_boundaries_for_stream(format, level, text.view_of())?
+        }
+    }
+}
+
+test "streaming decoder treats zero output step cap as uncapped and one as a one-byte cap" {
+    let src = stream_text_payload(4_000)
+    let empty: [u8] = b""
+    for level in [0u8, 1, 2, 4, 6, 9] {
+        for format in [Format.Raw, Format.Zlib] {
+            let wire = encode_with_format(format, level, src.view_of())
+            let d = Decoder.new(format, Options.default())
+            let out: Vec<u8> = []
+            let step = d.push_bounded(wire.view_of(), 0u64, mut out)?
+            assert step.produced == src.len()
+            assert out.len() == src.len()
+            assert step.status is .Done
+            assert d.is_done()
+            assert std.bytes.eq(out.view_of(), src.view_of())
+            assert d.bytes_in() == wire.len()
+            assert d.bytes_out() == src.len()
+            let d1 = Decoder.new(format, Options.default())
+            let out1: Vec<u8> = []
+            let step1 = d1.push_bounded(wire.view_of(), 1u64, mut out1)?
+            assert step1.produced == 1u64
+            assert out1.len() == 1u64
+            assert step1.status is .OutputFull
+            assert !d1.is_done()
+            let (bi, bo) = drive_bounded_decoder(mut d1, wire.view_of(), step1.consumed, 7u64, 17u64, mut out1)?
+            assert std.bytes.eq(out1.view_of(), src.view_of())
+            assert bi == wire.len()
+            assert bo == src.len()
+            let empty_wire = encode_with_format(format, level, empty)
+            let de = Decoder.new(format)
+            let oe: Vec<u8> = []
+            let se = de.push_bounded(empty_wire.view_of(), 0u64, mut oe)?
+            assert se.produced == 0u64
+            assert oe.len() == 0u64
+            assert se.status is .Done
+            assert de.is_done()
+            assert de.bytes_in() == empty_wire.len()
+        }
+    }
+}
+
+test "streaming decoder stops at the exact stream end and keeps trailing bytes untouched" {
+    let src = stream_text_payload(5_000)
+    let trailing: [u8] = [0x00, 0xff, 0xde, 0xad, 0xbe, 0xef, 0x03, 0x00]
+    for level in [0u8, 1, 6, 9] {
+        for format in [Format.Raw, Format.Zlib] {
+            let wire = encode_with_format(format, level, src.view_of())
+            let combined: Vec<u8> = []
+            combined.push_bytes(wire.view_of())
+            combined.push_bytes(trailing)
+            let out: Vec<u8> = []
+            let (bi, bo) = chunked_push_probe(format, combined.view_of(), 1u64, Options.default(), mut out)?
+            assert std.bytes.eq(out.view_of(), src.view_of())
+            assert bi == wire.len()
+            assert bo == src.len()
+            let out2: Vec<u8> = []
+            let (bi2, bo2) = bounded_decode_probe(format, combined.view_of(), 7u64, 5u64, Options.default(), mut out2)?
+            assert std.bytes.eq(out2.view_of(), src.view_of())
+            assert bi2 == wire.len()
+            assert bo2 == src.len()
+            let d = Decoder.new(format)
+            let out3: Vec<u8> = []
+            let step = d.push(combined.view_of(), mut out3)?
+            assert std.bytes.eq(out3.view_of(), src.view_of())
+            assert step.status is .Done
+            assert step.consumed == wire.len()
+            assert d.bytes_in() == wire.len()
+            assert d.bytes_out() == src.len()
+            let step2 = d.push(trailing, mut out3)?
+            assert step2.consumed == 0u64
+            assert step2.produced == 0u64
+            assert step2.status is .Done
+            let step3 = d.push_bounded(trailing, 4u64, mut out3)?
+            assert step3.consumed == 0u64
+            assert step3.produced == 0u64
+            assert step3.status is .Done
+            d.finish(mut out3)?
+            assert d.is_done()
+            assert d.bytes_in() == wire.len()
+            assert d.bytes_out() == src.len()
+        }
+    }
+}
+
+test "streaming decoder emits the exact prefix before failing on max_out" {
+    let src = stream_text_payload(10_000)
+    let want = src.view_of()
+    for format in [Format.Raw, Format.Zlib] {
+        let wire = encode_with_format(format, 6u8, want)
+        let w = wire.view_of()
+        for cap in [0u64, 1, 100, 4_096, 9_999] {
+            let out: Vec<u8> = []
+            let push_err = push_error_probe(format, w, w.len(), Options { max_out: cap }, mut out)
+            assert_stream_error("push prefix", push_err, .OutputTooLarge)
+            assert std.bytes.eq(out.view_of(), want[0..cap])
+            for step_cap in [1u64, 7, 64] {
+                out.clear()
+                let bounded_err = bounded_error_probe(format, w, 13u64, step_cap, Options { max_out: cap }, mut out)
+                assert_stream_error("bounded prefix", bounded_err, .OutputTooLarge)
+                assert std.bytes.eq(out.view_of(), want[0..cap])
+            }
+        }
+        let edge_decoder = Decoder.new(format, Options { max_out: 10_000 })
+        let edge_out: Vec<u8> = []
+        let edge_step = edge_decoder.push(w, mut edge_out)?
+        assert edge_step.status is .Done
+        assert edge_decoder.is_done()
+        assert std.bytes.eq(edge_out.view_of(), want)
+        for step_cap in [1u64, 7, 64, 65_536] {
+            let b_out: Vec<u8> = []
+            let (bi, bo) = bounded_decode_probe(format, w, 13u64, step_cap, Options { max_out: 10_000 }, mut b_out)?
+            assert std.bytes.eq(b_out.view_of(), want)
+            assert bi == w.len()
+            assert bo == 10_000u64
+        }
+    }
+}
+
+test "streaming decoder enforces block limits and accepts exact block budgets" {
+    let data = Vec.filled<u8>(70_000, 0x5a)
+    assert stored_block_count(70_000) == 2u64
+    for format in [Format.Raw, Format.Zlib] {
+        let wire = match format {
+            .Raw => deflate_level(data.view_of(), 0u8),
+            .Zlib => deflate_zlib_level(data.view_of(), 0u8),
+        }
+        let w = wire.view_of()
+        let out: Vec<u8> = []
+        let zero_err = push_error_probe(format, w, 1u64, Options { max_blocks: 0 }, mut out)
+        assert_stream_error("zero blocks", zero_err, .BlockLimit)
+        out.clear()
+        let one_err = push_error_probe(format, w, 1u64, Options { max_blocks: 1 }, mut out)
+        assert_stream_error("one block", one_err, .BlockLimit)
+        out.clear()
+        let bound_err = bounded_error_probe(format, w, 13u64, 17u64, Options { max_blocks: 1 }, mut out)
+        assert_stream_error("bounded one block", bound_err, .BlockLimit)
+        let ok_out: Vec<u8> = []
+        let (bi, bo) = bounded_decode_probe(format, w, 4_096u64, 65_536u64, Options { max_blocks: 2 }, mut ok_out)?
+        assert std.bytes.eq(ok_out.view_of(), data.view_of())
+        assert bi == w.len()
+        assert bo == data.len()
+    }
+    let text = stream_text_payload(140_000)
+    let compressed = deflate_level(text.view_of(), 6u8)
+    let cout: Vec<u8> = []
+    let compressed_err = push_error_probe(Format.Raw, compressed.view_of(), 4_096u64, Options { max_blocks: 1 }, mut cout)
+    assert_stream_error("compressed block limit", compressed_err, .BlockLimit)
+    expect_bounded_decode(Format.Raw, compressed.view_of(), text.view_of(), 1_024u64, 3_000u64, Options.default())?
+}
+
+test "streaming decoder rejects malformed headers, blocks, tables and trailers" {
+    expect_hex_stream_failure("reserved block type", Format.Raw, "0700", .Malformed)
+    expect_hex_stream_failure("bad stored nlen", Format.Raw, "010500000068656c6c6f", .Malformed)
+    expect_hex_stream_failure("distance past start", Format.Raw, "030200", .Malformed)
+    expect_hex_stream_failure("incomplete distance tree", Format.Raw, "05c12108853010005038e38fc28ad1683b61c568340a2b46a35158b19dd128ac188d4661c568340a2b46a3ed8415cbffffff", .Malformed)
+    expect_hex_stream_failure("too many literal lengths", Format.Raw, "f5caa10d00300804c0555e31400740215e561314fac3feb27334e1f4e1b283530a4f0fd5309a17b24ab4fcd08cc7d5c83261f3e6cd3fe607", .Malformed)
+    expect_hex_stream_failure("too many distance lengths", Format.Raw, "eddea10d00300804c0555e31400740215e561314fac3feb27334e1f4e1b283530a4f0fd5309a17b24ab4fcd08cc7d5c83261f3e6cd3fe607", .Malformed)
+    expect_hex_stream_failure("zlib bad compression method", Format.Zlib, "7918030000000001", .Malformed)
+    expect_hex_stream_failure("zlib bad window size", Format.Zlib, "881c030000000001", .Malformed)
+    expect_hex_stream_failure("zlib bad header check", Format.Zlib, "789d030000000001", .Malformed)
+    expect_hex_stream_failure("zlib preset dictionary", Format.Zlib, "78bb030000000001", .UnsupportedDictionary)
+    let plain: [u8] = b"corrupted trailer still emits the decoded bytes first"
+    let good = deflate_zlib_level(plain, 6u8)
+    for flip in 0..4u64 {
+        let bad: Vec<u8> = []
+        bad.push_bytes(good.view_of())
+        let index = bad.len() - 4u64 + flip
+        bad[index] = bad[index] ^ 0x5au8
+        let out: Vec<u8> = []
+        let push_err = push_error_probe(Format.Zlib, bad.view_of(), 1u64, Options.default(), mut out)
+        assert_stream_error("corrupted adler push", push_err, .ChecksumMismatch)
+        assert std.bytes.eq(out.view_of(), plain)
+        out.clear()
+        let bounded_err = bounded_error_probe(Format.Zlib, bad.view_of(), 7u64, 3u64, Options.default(), mut out)
+        assert_stream_error("corrupted adler bounded", bounded_err, .ChecksumMismatch)
+        assert std.bytes.eq(out.view_of(), plain)
+    }
+}
+
+test "streaming decoder records failures and updates bytes_in on error" {
+    let src = stream_text_payload(2_000)
+    for format in [Format.Raw, Format.Zlib] {
+        let wire = encode_with_format(format, 6u8, src.view_of())
+        let d = Decoder.new(format, Options { max_out: 10u64 })
+        let out: Vec<u8> = []
+        let err: Option<Error> = try {
+            let _ = d.push(wire.view_of(), mut out)?
+            .None
+        } catch { e => .Some(e) }
+        assert_stream_error("max_out bytes_in", err, .OutputTooLarge)
+        assert d.bytes_in() > 0u64
+        assert d.bytes_out() == 10u64
+    }
+    let first: [u8] = [0x78, 0x01, 0x00, 0x02, 0x00, 0xfd, 0xff, 0x41, 0x42, 0x06]
+    let second: [u8] = [0x00, 0x00, 0xff, 0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]
+    let d = Decoder.new(Format.Zlib, Options.default())
+    let out: Vec<u8> = []
+    let err1: Option<Error> = try {
+        let _ = d.push(first, mut out)?
+        .None
+    } catch { e => .Some(e) }
+    assert_stream_error("malformed bytes_in", err1, .Malformed)
+    assert d.bytes_in() == 10u64
+    assert std.bytes.eq(out.view_of(), b"AB")
+    let out2: Vec<u8> = []
+    let err2: Option<Error> = try {
+        let _ = d.push(second, mut out2)?
+        .None
+    } catch { e => .Some(e) }
+    assert_stream_error("sticky malformed push", err2, .Malformed)
+    d.reset()
+    let out3: Vec<u8> = []
+    let valid = encode_with_format(Format.Zlib, 6u8, b"reset clears failure")
+    let step3 = d.push(valid.view_of(), mut out3)?
+    assert step3.status is .Done
+    assert std.bytes.eq(out3.view_of(), b"reset clears failure")
+}
+
+test "streaming decoder rejects every truncated raw and zlib cut" {
+    let short: [u8] = b"truncation probe with enough bytes to span a header and payload"
+    let block: Vec<u8> = []
+    for _ in 0..7u64 {
+        block.push_bytes(b"streaming deflate truncation block ")
+    }
+    for level in [0u8, 6] {
+        for format in [Format.Raw, Format.Zlib] {
+            check_truncated_stream(format, level, short)
+            check_truncated_stream(format, level, block.view_of())
+        }
+    }
+}
+
+test "streaming encoder round-trips across levels and clamps high levels" {
+    assert EncodeOptions {}.level == 6u8
+    let prose: Vec<u8> = []
+    for _ in 0..1_400u64 {
+        prose.push_bytes(b"the quick brown fox jumps over the lazy dog; ")
+    }
+    for format in [Format.Raw, Format.Zlib] {
+        let level_zero_len: u64 = 0
+        let level_nine_wire: Vec<u8> = []
+        for level in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+            let out: Vec<u8> = []
+            let e = Encoder.new(format, EncodeOptions { level })
+            e.push(prose.view_of(), mut out)
+            e.finish_reuse(mut out)
+            assert e.bytes_in() == prose.len()
+            assert e.bytes_out() == out.len()
+            if level == 0u8 {
+                level_zero_len = out.len()
+            } else {
+                assert out.len() * 4u64 < level_zero_len
+            }
+            if level == 9u8 {
+                level_nine_wire.push_bytes(out.view_of())
+            }
+            expect_both_decoders_match(format, out.view_of(), prose.view_of())?
+        }
+        for high_level in [99u8, 255] {
+            let out: Vec<u8> = []
+            let e = Encoder.new(format, EncodeOptions { level: high_level })
+            e.push(prose.view_of(), mut out)
+            e.finish_reuse(mut out)
+            assert std.bytes.eq(out.view_of(), level_nine_wire.view_of())
+            expect_both_decoders_match(format, out.view_of(), prose.view_of())?
+        }
+        let default_out: Vec<u8> = []
+        let default_e = Encoder.new(format)
+        default_e.push(prose.view_of(), mut default_out)
+        default_e.finish_reuse(mut default_out)
+        let explicit_out = encode_with_format(format, 6u8, prose.view_of())
+        assert std.bytes.eq(default_out.view_of(), explicit_out.view_of())
+    }
+}
+
+test "streaming encoder handles empty, tiny, odd-chunk and multi-block inputs" {
+    let empty: [u8] = b""
+    let one: [u8] = [0x2a]
+    let short: [u8] = b"hello streaming encoder"
+    let medium = stream_text_payload(4_096)
+    let big = stream_text_payload(220_000)
+    for format in [Format.Raw, Format.Zlib] {
+        for level in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 99] {
+            let eopts = EncodeOptions { level }
+            let empty_out: Vec<u8> = []
+            let (ebi, ebo) = chunked_encode_probe(format, eopts, empty, 1u64, mut empty_out)
+            assert ebi == 0u64
+            assert ebo == empty_out.len()
+            expect_both_decoders_match(format, empty_out.view_of(), empty)?
+            let one_out: Vec<u8> = []
+            let (obi, obo) = chunked_encode_probe(format, eopts, one, 1u64, mut one_out)
+            assert obi == 1u64
+            assert obo == one_out.len()
+            expect_both_decoders_match(format, one_out.view_of(), one)?
+            let short_out: Vec<u8> = []
+            let (sbi, sbo) = chunked_encode_probe(format, eopts, short, 1u64, mut short_out)
+            assert sbi == short.len()
+            assert sbo == short_out.len()
+            expect_both_decoders_match(format, short_out.view_of(), short)?
+            let medium_out: Vec<u8> = []
+            let (mbi, mbo) = chunked_encode_probe(format, eopts, medium.view_of(), 7u64, mut medium_out)
+            assert mbi == medium.len()
+            assert mbo == medium_out.len()
+            expect_both_decoders_match(format, medium_out.view_of(), medium.view_of())?
+        }
+        for level in [0u8, 1, 6, 9] {
+            let big_out: Vec<u8> = []
+            let (bbi, bbo) = chunked_encode_probe(format, EncodeOptions { level }, big.view_of(), 4_099u64, mut big_out)
+            assert bbi == big.len()
+            assert bbo == big_out.len()
+            expect_both_decoders_match(format, big_out.view_of(), big.view_of())?
+            let decoded_big: Vec<u8> = []
+            let (dbi, dbo) = bounded_decode_probe(format, big_out.view_of(), 8_191u64, 9_973u64, Options.default(), mut decoded_big)?
+            assert std.bytes.eq(decoded_big.view_of(), big.view_of())
+            assert dbi == big_out.len()
+            assert dbo == big.len()
+        }
+    }
+}
+
+test "streaming encoder bounded steps preserve bytes and exact accounting" {
+    let text = stream_text_payload(8_000)
+    let random = stream_byte_pattern(0xfeed_face_cafe_beef, 2_000)
+    let mixed: Vec<u8> = []
+    mixed.push_bytes(text.view_of())
+    mixed.push_bytes(random.view_of())
+    for format in [Format.Raw, Format.Zlib] {
+        for level in [0u8, 1, 6, 9] {
+            for cap in [1u64, 7, 64] {
+                let out: Vec<u8> = []
+                let (bi, bo) = bounded_encode_probe(format, EncodeOptions { level }, mixed.view_of(), 13u64, cap, mut out)
+                assert bi == mixed.len()
+                assert bo == out.len()
+                expect_both_decoders_match(format, out.view_of(), mixed.view_of())?
+            }
+        }
+        let empty_out: Vec<u8> = []
+        let (ebi, ebo) = bounded_encode_probe(format, EncodeOptions { level: 6 }, b"", 13u64, 1u64, mut empty_out)
+        assert ebi == 0u64
+        assert ebo == empty_out.len()
+        expect_both_decoders_match(format, empty_out.view_of(), b"")?
+    }
+}
+
+test "streaming encoder drains staged bytes after finish when pushed again" {
+    let src = stream_text_payload(500)
+    for format in [Format.Raw, Format.Zlib] {
+        for level in [0u8, 1, 6, 9] {
+            let e = Encoder.new(format, EncodeOptions { level })
+            let out: Vec<u8> = []
+            e.push(src.view_of(), mut out)
+            let first = e.finish_bounded(1u64, mut out)
+            assert first.consumed == 0u64
+            assert first.produced == 1u64
+            assert first.status is .OutputFull
+            let guard: u64 = 0u64
+            while true {
+                guard += 1u64
+                assert guard < 1_000_000u64
+                let before = out.len()
+                let step = e.push_bounded(b"", 16u64, mut out)
+                assert step.consumed == 0u64
+                assert step.produced == out.len() - before
+                assert step.produced <= 16u64
+                if step.status is .Done { break }
+                assert step.status is .OutputFull
+            }
+            let extra: Vec<u8> = []
+            let done = e.push_bounded(b"ignored", 16u64, mut extra)
+            assert done.consumed == 0u64
+            assert done.produced == 0u64
+            assert done.status is .Done
+            assert extra.len() == 0u64
+            assert e.bytes_in() == src.len()
+            assert e.bytes_out() == out.len()
+            expect_both_decoders_match(format, out.view_of(), src.view_of())?
+        }
+    }
+}
+
+test "streaming encoder flush emits a sync point decoded before later input" {
+    let part1 = stream_text_payload(6_000)
+    let part2 = stream_byte_pattern(0xabc_def0_1234_5678, 3_000)
+    let combined: Vec<u8> = []
+    combined.push_bytes(part1.view_of())
+    combined.push_bytes(part2.view_of())
+    let sync_tail: [u8] = [0x00, 0x00, 0xff, 0xff]
+    for format in [Format.Raw, Format.Zlib] {
+        for level in [0u8, 1, 6, 9] {
+            let e = Encoder.new(format, EncodeOptions { level })
+            let wire: Vec<u8> = []
+            e.push(part1.view_of(), mut wire)
+            e.flush(mut wire)
+            let flushed_len = wire.len()
+            assert flushed_len >= 4u64
+            assert std.bytes.eq(wire.view_of()[flushed_len - 4u64..flushed_len], sync_tail)
+            let d = Decoder.new(format)
+            let decoded: Vec<u8> = []
+            let step1 = d.push(wire.view_of(), mut decoded)?
+            assert step1.status is .NeedInput
+            assert step1.consumed == flushed_len
+            assert !d.is_done()
+            assert d.bytes_in() == flushed_len
+            assert d.bytes_out() == part1.len()
+            assert std.bytes.eq(decoded.view_of(), part1.view_of())
+            e.push(part2.view_of(), mut wire)
+            e.finish_reuse(mut wire)
+            let rest = wire.view_of()[flushed_len..wire.len()]
+            let step2 = d.push(rest, mut decoded)?
+            assert step2.status is .Done
+            assert step2.consumed == rest.len()
+            assert d.is_done()
+            assert d.bytes_in() == wire.len()
+            assert d.bytes_out() == combined.len()
+            assert e.bytes_in() == combined.len()
+            assert e.bytes_out() == wire.len()
+            assert std.bytes.eq(decoded.view_of(), combined.view_of())
+        }
+    }
+}
+
+test "streaming encoder and decoder reset reuse state across streams" {
+    let first = stream_text_payload(3_000)
+    let second = stream_byte_pattern(0x0f1e_2d3c_4b5a_6978, 2_000)
+    let third = stream_text_payload(1_500)
+    for format in [Format.Raw, Format.Zlib] {
+        let e = Encoder.new(format, EncodeOptions { level: 0 })
+        let out1: Vec<u8> = []
+        e.push(first.view_of(), mut out1)
+        e.finish_reuse(mut out1)
+        assert e.bytes_in() == first.len()
+        assert e.bytes_out() == out1.len()
+        e.reset()
+        assert e.bytes_in() == 0u64
+        assert e.bytes_out() == 0u64
+        let out2: Vec<u8> = []
+        e.push(second.view_of(), mut out2)
+        e.finish_reuse(mut out2)
+        assert e.bytes_in() == second.len()
+        assert e.bytes_out() == out2.len()
+        let fresh_second = encode_with_format(format, 0u8, second.view_of())
+        assert std.bytes.eq(out2.view_of(), fresh_second.view_of())
+        expect_both_decoders_match(format, out1.view_of(), first.view_of())?
+        expect_both_decoders_match(format, out2.view_of(), second.view_of())?
+        let partial_out: Vec<u8> = []
+        e.push(first.view_of()[0..123], mut partial_out)
+        e.reset()
+        let out4: Vec<u8> = []
+        e.push(third.view_of(), mut out4)
+        e.finish_reuse(mut out4)
+        expect_both_decoders_match(format, out4.view_of(), third.view_of())?
+        let wire1 = encode_with_format(format, 6u8, first.view_of())
+        let wire2 = encode_with_format(format, 6u8, second.view_of())
+        let d = Decoder.new(format, Options.default())
+        let dout1: Vec<u8> = []
+        let err1 = decoder_push_error_probe(mut d, wire1.view_of(), mut dout1)
+        assert err1 is .None
+        assert d.is_done()
+        assert std.bytes.eq(dout1.view_of(), first.view_of())
+        assert d.bytes_in() == wire1.len()
+        assert d.bytes_out() == first.len()
+        d.reset()
+        assert !d.is_done()
+        assert d.bytes_in() == 0u64
+        assert d.bytes_out() == 0u64
+        let dout2: Vec<u8> = []
+        let (dbi2, dbo2) = drive_bounded_decoder(mut d, wire2.view_of(), 0u64, 13u64, 17u64, mut dout2)?
+        assert std.bytes.eq(dout2.view_of(), second.view_of())
+        assert dbi2 == wire2.len()
+        assert dbo2 == second.len()
+        let dt = Decoder.new(format)
+        let trunc_out: Vec<u8> = []
+        let trunc_err = decoder_push_error_probe(mut dt, wire1.view_of()[0..wire1.len() - 2u64], mut trunc_out)
+        assert_stream_error("truncated before reset", trunc_err, .Truncated)
+        dt.reset()
+        let recovered: Vec<u8> = []
+        let recovered_err = decoder_push_error_probe(mut dt, wire2.view_of(), mut recovered)
+        assert recovered_err is .None
+        assert std.bytes.eq(recovered.view_of(), second.view_of())
+        let limited = Decoder.new(format, Options { max_out: 5 })
+        let hello_wire = encode_with_format(format, 6u8, b"hello")
+        let five: Vec<u8> = []
+        let five_err = decoder_push_error_probe(mut limited, hello_wire.view_of(), mut five)
+        assert five_err is .None
+        assert five.len() == 5u64
+        assert limited.is_done()
+        limited.reset()
+        assert !limited.is_done()
+        let six_wire = encode_with_format(format, 6u8, b"hello!")
+        let six: Vec<u8> = []
+        let six_err = decoder_push_error_probe(mut limited, six_wire.view_of(), mut six)
+        assert_stream_error("reset keeps max_out", six_err, .OutputTooLarge)
+        assert std.bytes.eq(six.view_of(), b"hello")
+        limited.reset()
+        let seven: Vec<u8> = []
+        let seven_err = decoder_push_error_probe(mut limited, hello_wire.view_of(), mut seven)
+        assert seven_err is .None
+        assert std.bytes.eq(seven.view_of(), b"hello")
+    }
+}
