@@ -388,7 +388,7 @@ priv fn lower_refined_span_law(sigs: blood.Sigs, row: u32) -> Option<RefinedSpan
 
 priv fn lower_is_unsigned_scalar_ty(env: WriteEnv, ty: blood.TyId, bits: u8) -> bool {
     let .Some(bir_ty) = env_bir_ty(env, ty) else { return false }
-    let compiler.BirTypeNode.Scalar { scalar } = env.module.types[bir_ty.to_u64()] else {
+    let compiler.BirTypeNode.Scalar { scalar, .. } = env.module.types[bir_ty.to_u64()] else {
         return false
     }
     compiler.is_int(scalar)
@@ -465,28 +465,53 @@ priv fn lower_emit_or_replace(
     }
 }
 
+/// Returns `(raw_ty, widened)`: when `ty` maps to a ranged `BirTypeNode.Scalar`, interns its
+/// unrefined `Scalar { scalar }` counterpart so emitted bound literals and comparisons never carry
+/// a narrower range than the bound being tested.
+priv fn lower_refined_raw_ty(mut env: WriteEnv, ty: blood.TyId) -> (blood.TyId, bool) {
+    let .Some(bir_ty) = env_bir_ty(env, ty) else { return (ty, false) }
+    match env.module.types[bir_ty.to_u64()] {
+        compiler.BirTypeNode.Scalar { scalar, range: .Some(_) } =>
+            (lower_env_ty(mut env, compiler.BirTypeNode.Scalar { scalar }), true)
+        _ => (ty, false)
+    }
+}
+
 priv fn lower_refined_operand(
     mut g: Cfg,
+    mut env: WriteEnv,
     input: RefinedInput,
     mut replace: Option<OpId>,
     span: Option<u32>,
     mut ops: Vec<OpId>,
 ) -> RefinedOperand fails { blood.Unsupported } {
-    match input {
-        .Temp { temp, ty } => RefinedOperand { val: temp, ty, span }
+    let (place, raw_ty) = match input {
+        .Temp { temp, ty } => {
+            let (raw_ty, widened) = lower_refined_raw_ty(mut env, ty)
+            if !widened { return RefinedOperand { val: temp, ty, span } }
+            let path = blood.push_id(mut g.paths, Path {
+                root: .Temp { temp }, steps: [], up: .None,
+            })
+            let place = blood.push_id(mut g.places, Place {
+                root: .Temp { temp }, steps: [], ty: raw_ty, path, up: .None,
+            })
+            (place, raw_ty)
+        }
         .Local { place, ty } => {
-            let read_op: OpId = match replace {
-                .Some(oi) => oi
-                .None => blood.Ordinal.of(g.ops.rows.len())
-            }
-            // Fresh `Use.Copy` site guarantees a non-consuming `LoadPlace` in `plan_releases`.
-            let copy_site = blood.push_id(mut g.uses, UseSite { place, how: Use.Copy, op: read_op })
-            let val: TempId = blood.push_id(mut g.temps, ty)
-            let read = Op.Read { dst: val, site: copy_site }
-            lower_emit_or_replace(mut g, mut replace, move read, span, mut ops)?
-            RefinedOperand { val, ty, span }
+            let (raw_ty, _) = lower_refined_raw_ty(mut env, ty)
+            (place, raw_ty)
         }
     }
+    let read_op: OpId = match replace {
+        .Some(oi) => oi
+        .None => blood.Ordinal.of(g.ops.rows.len())
+    }
+    // Fresh `Use.Copy` site guarantees a non-consuming read in `plan_releases`.
+    let copy_site = blood.push_id(mut g.uses, UseSite { place, how: Use.Copy, op: read_op })
+    let val: TempId = blood.push_id(mut g.temps, raw_ty)
+    let read = Op.Read { dst: val, site: copy_site }
+    lower_emit_or_replace(mut g, mut replace, move read, span, mut ops)?
+    RefinedOperand { val, ty: raw_ty, span }
 }
 
 priv fn lower_refined_emit_cmp(
@@ -610,7 +635,7 @@ priv fn lower_refined_checks(
         let term_span = g.blocks.rows[bi].term_span
         let ops = g.blocks.rows[bi].ops.clone()
         let replace: Option<OpId> = .Some(oi)
-        let operand = lower_refined_operand(mut g, input, mut replace, span, mut ops)?
+        let operand = lower_refined_operand(mut g, mut env, input, mut replace, span, mut ops)?
         lower_refined_emit_cmp(mut g, operand, first, dst, mut replace, mut ops)?
         let target = match second {
             .Some(check2) => {
@@ -623,4 +648,73 @@ priv fn lower_refined_checks(
         let _ = env.call_refs.remove(oi)
         lower_set_block(mut g, head, move ops, Term.Branch { cond: dst, yes: target, no })?
     }
+}
+
+/// Whether `env.module.types` contains any `BirTypeNode.Scalar` carrying a `range`.
+priv fn env_has_ranged_scalar(env: WriteEnv) -> bool {
+    for node in env.module.types {
+        if node is compiler.BirTypeNode.Scalar { range: .Some(_), .. } { return true }
+    }
+    false
+}
+
+@inline
+priv fn lower_bir_is_ranged_scalar(env: WriteEnv, bir_ty: u32) -> bool {
+    let bi = bir_ty.to_u64()
+    bi < env.module.types.len()
+        && env.module.types[bi] is compiler.BirTypeNode.Scalar { range: .Some(_), .. }
+}
+
+/// Peels `view^k T` call arguments when monomorphization instantiated a non-view formal `T` to a
+/// ranged unsigned scalar. Because BIR erases `Scalar.range` under `View`, leaving `view^k T`
+/// unpeeled would pass `View(uN)` where the callee expects a ranged `uN`; peeling to a `Step.Deref`
+/// site typed `T` lets `lower_control_registers` load it and `write_scalar_range_crossings` insert
+/// `RangeChecked`.
+priv fn lower_refined_view_call_args(
+    source: Cfg,
+    sigs: blood.Sigs,
+    extern_sigs: Map<OpId, compiler.CSignature>,
+    mut g: Cfg,
+    mut env: WriteEnv,
+) {
+    if !env_has_ranged_scalar(env) { return }
+    let place_ix: Option<PlaceIndex> = .None
+    let orows = blood.Column.take_rows(mut g.ops)
+    for oidx in 0..orows.len() {
+        let call_oi: OpId = blood.Ordinal.of(oidx)
+        if extern_sigs.contains(call_oi) { continue }
+        if oidx < env.ops.len() && env.ops[oidx].extern_call is .Some { continue }
+        let Op.Call { .. } = orows[oidx] else { continue }
+        let prev = std.mem.replace<Op>(mut orows[oidx], .Enter { arena: blood.Ordinal.of(0) })
+        let Op.Call { dst, callee, args, type_args, evidence, conventions } = move prev else {
+            continue
+        }
+        let n = std.num.min(args.len(), conventions.len())
+        for k in 0..n {
+            if !(conventions[k] is blood.Binder.View) { continue }
+            let .Some(arg_ty) = g.arg_ty(args[k]) else { continue }
+            let .Some((inner, depth)) = blood.ty_peel_view(g.types, arg_ty) else { continue }
+            if depth == 0 { continue }
+            let .Some(inner_bir) = env_bir_ty(env, inner) else { continue }
+            if !lower_bir_is_ranged_scalar(env, inner_bir) { continue }
+            let .Some(want_ty) = blood.own.callee_bare_formal_ty(
+                source, sigs, callee, type_args, k,
+            ) else { continue }
+            let .Some(want_bir) = env_bir_ty(env, want_ty) else { continue }
+            if !lower_bir_is_ranged_scalar(env, want_bir) { continue }
+            if !write_same_or_scalar_crossing(env.module, inner_bir, want_bir) { continue }
+            let .Some(elems) = cfg_view_deref_elems(g.types, arg_ty, depth, .Some(want_ty)) else {
+                continue
+            }
+            // Fresh `Use.Copy` gives `Release.Copy` (not `Take`) in `plan_releases`.
+            let spec = CallArgDeref {
+                call_oi, index: k, arg_ty, how: .KeepOwned { fresh: Use.Copy },
+            }
+            let _ = cfg_project_call_arg_derefs(
+                mut g, mut place_ix, orows, mut args, spec, elems.view_of(),
+            )
+        }
+        orows[oidx] = Op.Call { dst, callee, args, type_args, evidence, conventions }
+    }
+    g.ops = blood.Column.from_rows(move orows)
 }
