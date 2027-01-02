@@ -4,6 +4,10 @@
 /// budget so recursive or diamond-shaped local `$ref`s never amplify clones.
 namespace jsonschema.gen
 
+/// Internal ceilings on recursive lowering depth and local `$ref` chains.
+priv const MAX_LOWER_DEPTH: u64 = 256
+priv const MAX_REF_HOPS: u64 = 256
+
 priv fn gerr(a: SchemaSet, kind: Error.Kind, ptr_id: u32, message: str) -> Error {
     Error { kind, pointer: a.ptrs.format(ptr_id), message: message.clone() }
 }
@@ -58,13 +62,45 @@ priv fn clone_str_view(
     .Some(sv.to_owned())
 }
 
+priv fn obj_find_index(
+    mut a: SchemaSet,
+    obj: std.json.Value,
+    ptr_id: u32,
+    key: str,
+) -> Option<u64> fails { Error } {
+    let .Object { keys, values } = obj else { return .None }
+    match jsonschema.internal.find_object_index(
+        keys.view_of(), values.len(), key, ptr_id.to_u64(),
+        mut a.obj_index, mut a.steps_left,
+    ) {
+        .Found { index } => .Some(index),
+        .Missing => .None,
+        .BudgetExceeded => fail gerr(
+            a, .LimitExceeded, ptr_id, "schema lowering exceeded max_steps",
+        ),
+    }
+}
+
+priv fn obj_get_view(
+    mut a: SchemaSet,
+    obj: std.json.Value,
+    ptr_id: u32,
+    key: str,
+) -> Option<view std.json.Value> fails { Error } {
+    let .Some(idx) = obj_find_index(mut a, obj, ptr_id, key)? else { return .None }
+    match obj {
+        .Object { values, .. } => .Some(values.get(idx)),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .None,
+    }
+}
+
 priv fn get_str(
     mut a: SchemaSet,
     obj: std.json.Value,
     key: str,
     ptr_id: u32,
 ) -> Option<str> fails { Error } {
-    match obj.get_view(key) {
+    match obj_get_view(mut a, obj, ptr_id, key)? {
         .Some(v) => clone_str_view(mut a, ptr_id, v)?,
         .None => .None,
     }
@@ -132,9 +168,64 @@ priv fn named_ref_key(
     }
 }
 
+priv fn record_peak(mut a: SchemaSet, depth: u64, ref_hops: u64) {
+    a.peak_depth = std.num.max<u64>(a.peak_depth, depth)
+    a.peak_hops = std.num.max<u64>(a.peak_hops, ref_hops)
+}
+
+priv fn begin_cost(mut a: SchemaSet, depth: u64, ref_hops: u64) -> (u64, u64) {
+    let saved = (a.peak_depth, a.peak_hops)
+    a.peak_depth = depth
+    a.peak_hops = ref_hops
+    saved
+}
+
+priv fn end_cost(mut a: SchemaSet, saved: (u64, u64), depth: u64, ref_hops: u64) -> RefCost {
+    let cost = RefCost {
+        extra_depth: a.peak_depth.saturating_sub(depth),
+        extra_hops: a.peak_hops.saturating_sub(ref_hops),
+    }
+    record_peak(mut a, saved.0, saved.1)
+    cost
+}
+
+priv fn check_and_record_cost(
+    mut a: SchemaSet,
+    cost: RefCost,
+    depth: u64,
+    ref_hops: u64,
+    ptr_id: u32,
+) fails { Error } {
+    let depth_cap = std.num.min<u64>(a.options.max_depth, MAX_LOWER_DEPTH)
+    if depth > depth_cap || cost.extra_depth > depth_cap - depth {
+        fail gerr(a, .LimitExceeded, ptr_id, "schema nesting exceeds limit ${depth_cap}")
+    }
+    let hop_cap = std.num.min<u64>(a.options.max_ref_hops, MAX_REF_HOPS)
+    if ref_hops > hop_cap || cost.extra_hops > hop_cap - ref_hops {
+        fail gerr(a, .LimitExceeded, ptr_id, "$$ref chain exceeds limit ${hop_cap}")
+    }
+    record_peak(mut a, depth + cost.extra_depth, ref_hops + cost.extra_hops)
+}
+
+priv fn lower_and_cache(
+    mut a: SchemaSet,
+    root: std.json.Value,
+    val: std.json.Value,
+    ptr_id: u32,
+    depth: u64,
+    ref_hops: u64,
+) -> TypeId fails { Error } {
+    let saved = begin_cost(mut a, depth, ref_hops)
+    let id = lower_schema(mut a, root, val, ptr_id, depth, ref_hops)?
+    let cost = end_cost(mut a, saved, depth, ref_hops)
+    a.ref_cache.insert(ptr_id, CachedRef { id, cost })
+    id
+}
+
 priv struct AllOfAcc {
     priv merged: std.BTreeMap<str, Property>
     priv req: std.BTreeSet<str>
+    priv seen_refs: std.BTreeMap<u32, RefCost>
     priv additional: Option<TypeId>
     priv closed: bool
     priv bytes: u64
@@ -144,6 +235,7 @@ priv fn empty_all_of_acc() -> AllOfAcc {
     AllOfAcc {
         merged: std.BTreeMap.new<str, Property>(),
         req: std.BTreeSet.new<str>(),
+        seen_refs: std.BTreeMap.new<u32, RefCost>(),
         additional: .None,
         closed: false,
         bytes: 0,
@@ -172,72 +264,86 @@ priv struct RefWalk {
 priv fn walk_ref_at(
     mut a: SchemaSet,
     root: std.json.Value,
-    cur: std.json.Value,
-    cur_ptr: u32,
     tokens: [str],
-    idx: u64,
     ref_str: str,
     ctx: RefWalk,
     mut acc: AllOfAcc,
 ) -> Option<TypeId> fails { Error } {
-    if idx >= tokens.len() {
-        match ctx.action {
-            .Lower => {
-                if a.ref_cache.get_cloned(cur_ptr) is .Some(cached) {
-                    charge(mut a, ctx.err_ptr, 1)?
-                    return .Some(cached)
+    let cur: view std.json.Value = root
+    let cur_ptr: u32 = 0u32
+    for idx in 0..tokens.len() {
+        charge(mut a, ctx.err_ptr, 1)?
+        let tok = tokens[idx]
+        match cur {
+            .Object { keys, values } => {
+                let oi = match jsonschema.internal.find_object_index(
+                    keys.view_of(), values.len(), tok, cur_ptr.to_u64(),
+                    mut a.obj_index, mut a.steps_left,
+                ) {
+                    .Found { index } => index,
+                    .Missing => fail gerr(
+                        a, .InvalidRef, ctx.err_ptr, "unresolved $$ref '${ref_str}'",
+                    ),
+                    .BudgetExceeded => fail gerr(
+                        a, .LimitExceeded, ctx.err_ptr, "schema lowering exceeded max_steps",
+                    ),
                 }
-                if !a.active_refs.insert(cur_ptr) {
-                    return .Some(a.any_id)
-                }
-                let id = lower_schema(mut a, root, cur, cur_ptr, ctx.depth + 1, ctx.ref_hops + 1)?
-                let _ = a.active_refs.remove(cur_ptr)
-                a.ref_cache.insert(cur_ptr, id)
-                return .Some(id)
+                cur_ptr = a.ptrs.intern(cur_ptr, tok)
+                cur = values.get(oi)
             },
-            .MergeAllOf => {
-                if !a.active_refs.insert(cur_ptr) {
-                    return .None
+            .List { items } => {
+                let ai = std.json.pointer_array_index(tok)
+                    ?? fail gerr(a, .InvalidRef, ctx.err_ptr, "unresolved $$ref '${ref_str}'")
+                if ai >= items.len() {
+                    fail gerr(a, .InvalidRef, ctx.err_ptr, "unresolved $$ref '${ref_str}'")
                 }
-                let ok = merge_all_of_branch(
-                    mut a, root, cur, cur_ptr, ctx.depth + 1, ctx.ref_hops + 1, mut acc,
-                )?
-                let _ = a.active_refs.remove(cur_ptr)
-                return if ok { .Some(a.any_id) } else { .None }
+                cur_ptr = a.ptrs.intern(cur_ptr, tok)
+                cur = items.get(ai)
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {
+                fail gerr(a, .InvalidRef, ctx.err_ptr, "unresolved $$ref '${ref_str}'")
             },
         }
     }
-    charge(mut a, ctx.err_ptr, 1)?
-    let tok = tokens[idx]
-    let next_ptr = a.ptrs.intern(cur_ptr, tok)
-    match cur {
-        .Object { keys, values } => {
-            let oi = match jsonschema.internal.find_object_index(
-                keys.view_of(), values.len(), tok, cur_ptr.to_u64(),
-                mut a.obj_index, mut a.steps_left,
-            ) {
-                .Found { index } => index,
-                .Missing => fail gerr(a, .InvalidRef, ctx.err_ptr, "unresolved $$ref '${ref_str}'"),
-                .BudgetExceeded => fail gerr(
-                    a, .LimitExceeded, ctx.err_ptr, "schema lowering exceeded max_steps",
-                ),
+    let next_depth = ctx.depth + 1
+    let next_hops = ctx.ref_hops + 1
+    match ctx.action {
+        .Lower => {
+            if a.ref_cache.get_cloned(cur_ptr) is .Some(cached) {
+                charge(mut a, ctx.err_ptr, 1)?
+                check_and_record_cost(mut a, cached.cost, next_depth, next_hops, cur_ptr)?
+                return .Some(cached.id)
             }
-            walk_ref_at(
-                mut a, root, values.get(oi), next_ptr, tokens, idx + 1, ref_str, ctx, mut acc,
-            )?
-        },
-        .List { items } => {
-            let ai = std.json.pointer_array_index(tok)
-                ?? fail gerr(a, .InvalidRef, ctx.err_ptr, "unresolved $$ref '${ref_str}'")
-            if ai >= items.len() {
-                fail gerr(a, .InvalidRef, ctx.err_ptr, "unresolved $$ref '${ref_str}'")
+            if !a.active_refs.insert(cur_ptr) {
+                record_peak(mut a, ctx.depth, next_hops)
+                return .Some(a.any_id)
             }
-            walk_ref_at(
-                mut a, root, items.get(ai), next_ptr, tokens, idx + 1, ref_str, ctx, mut acc,
-            )?
+            let id = lower_and_cache(mut a, root, cur, cur_ptr, next_depth, next_hops)?
+            let _ = a.active_refs.remove(cur_ptr)
+            .Some(id)
         },
-        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {
-            fail gerr(a, .InvalidRef, ctx.err_ptr, "unresolved $$ref '${ref_str}'")
+        .MergeAllOf => {
+            if acc.seen_refs.get_cloned(cur_ptr) is .Some(cost) {
+                charge(mut a, ctx.err_ptr, 1)?
+                check_and_record_cost(mut a, cost, next_depth, next_hops, cur_ptr)?
+                return .Some(a.any_id)
+            }
+            if !a.active_refs.insert(cur_ptr) {
+                record_peak(mut a, next_depth, next_hops)
+                return .None
+            }
+            let saved = begin_cost(mut a, next_depth, next_hops)
+            let ok = merge_all_of_branch(
+                mut a, root, cur, cur_ptr, next_depth, next_hops, mut acc,
+            )?
+            let cost = end_cost(mut a, saved, next_depth, next_hops)
+            let _ = a.active_refs.remove(cur_ptr)
+            if ok {
+                acc.seen_refs.insert(cur_ptr, cost)
+                .Some(a.any_id)
+            } else {
+                .None
+            }
         },
     }
 }
@@ -261,10 +367,11 @@ priv fn parse_type_keyword(
     val: std.json.Value,
     ptr_id: u32,
 ) -> ParsedType fails { Error } {
-    let .Some(tv) = val.get_view("type") else { return .Omitted }
+    let .Some(tv) = obj_get_view(mut a, val, ptr_id, "type")? else { return .Omitted }
     if tv.as_str_view() is .Some(ts) {
         if !is_known_schema_type(ts) {
-            fail gerr(a, .InvalidSchema, ptr_id, "unknown schema type '${ts}'")
+            let shown = truncate_echo(ts)
+            fail gerr(a, .InvalidSchema, ptr_id, "unknown schema type '${shown}'")
         }
         if ts == "null" { return .OnlyNull }
         charge(mut a, ptr_id, ts.len())?
@@ -289,7 +396,8 @@ priv fn parse_type_keyword(
             fail gerr(a, .InvalidSchema, ptr_id, "'type' array elements must be strings")
         }
         if !is_known_schema_type(tsv) {
-            fail gerr(a, .InvalidSchema, ptr_id, "unknown schema type '${tsv}'")
+            let shown = truncate_echo(tsv)
+            fail gerr(a, .InvalidSchema, ptr_id, "unknown schema type '${shown}'")
         }
         charge(mut a, ptr_id, tsv.len())?
         let ts = tsv.to_owned()
@@ -311,23 +419,37 @@ priv fn parse_type_keyword(
     }
 }
 
-priv fn has_any_key(val: std.json.Value, keys: [str]) -> bool {
+priv fn has_any_key(
+    mut a: SchemaSet,
+    val: std.json.Value,
+    ptr_id: u32,
+    keys: [str],
+) -> bool fails { Error } {
     for i in 0..keys.len() {
-        if val.get_view(keys[i]) is .Some(_) { return true }
+        if obj_find_index(mut a, val, ptr_id, keys[i])? is .Some(_) { return true }
     }
     false
 }
 
-priv fn has_ref_siblings(val: std.json.Value) -> bool {
-    has_any_key(val, [
+priv fn has_ref_siblings(
+    mut a: SchemaSet,
+    val: std.json.Value,
+    ptr_id: u32,
+) -> bool fails { Error } {
+    has_any_key(mut a, val, ptr_id, [
         "properties", "additionalProperties", "required", "items",
         "allOf", "oneOf", "anyOf", "type", "enum", "const",
-    ])
+    ])?
 }
 
-priv fn has_union_siblings(val: std.json.Value) -> bool {
-    let both = (val.get_view("oneOf") is .Some(_)) && (val.get_view("anyOf") is .Some(_))
-    both || has_any_key(val, ["properties", "additionalProperties", "required"])
+priv fn has_union_siblings(
+    mut a: SchemaSet,
+    val: std.json.Value,
+    ptr_id: u32,
+) -> bool fails { Error } {
+    let both = (obj_find_index(mut a, val, ptr_id, "oneOf")? is .Some(_))
+        && (obj_find_index(mut a, val, ptr_id, "anyOf")? is .Some(_))
+    both || has_any_key(mut a, val, ptr_id, ["properties", "additionalProperties", "required"])?
 }
 
 priv fn parse_discriminator(
@@ -335,12 +457,13 @@ priv fn parse_discriminator(
     val: std.json.Value,
     ptr_id: u32,
 ) -> Option<Discriminator> fails { Error } {
-    let .Some(dv) = val.get_view("discriminator") else { return .None }
+    let .Some(dv) = obj_get_view(mut a, val, ptr_id, "discriminator")? else { return .None }
     if !dv.is_object() { return .None }
-    let prop = get_str(mut a, dv, "propertyName", ptr_id)? ?? return .None
+    let dptr = a.ptrs.intern(ptr_id, "discriminator")
+    let prop = get_str(mut a, dv, "propertyName", dptr)? ?? return .None
     if prop.len() == 0 { return .None }
     let mapping: Vec<(str, str)> = []
-    if dv.get_view("mapping") is .Some(mv) {
+    if obj_get_view(mut a, dv, dptr, "mapping")? is .Some(mv) {
         if mv is .Object { keys, values } {
             charge_keys(mut a, ptr_id, keys.view_of(), values.len())?
             let entries = jsonschema.internal.sorted_object_indices(keys.view_of(), values.len())
@@ -376,9 +499,11 @@ priv fn lower_schema(
     ref_hops: u64,
 ) -> TypeId fails { Error } {
     charge(mut a, ptr_id, 1)?
-    if depth > a.options.max_depth {
-        fail gerr(a, .LimitExceeded, ptr_id, "schema nesting exceeds limit ${a.options.max_depth}")
+    let depth_cap = std.num.min<u64>(a.options.max_depth, MAX_LOWER_DEPTH)
+    if depth > depth_cap {
+        fail gerr(a, .LimitExceeded, ptr_id, "schema nesting exceeds limit ${depth_cap}")
     }
+    record_peak(mut a, depth, ref_hops)
     if val.is_bool() {
         if a.options.dialect is .OpenApi3_0 {
             fail gerr(
@@ -393,13 +518,16 @@ priv fn lower_schema(
     }
 
     let desc = get_str(mut a, val, "description", ptr_id)? ?? ""
-    let nullable_30 = (a.options.dialect is .OpenApi3_0)
-        && match val.get_view("nullable") {
+    let nullable_30 = if a.options.dialect is .OpenApi3_0 {
+        match obj_get_view(mut a, val, ptr_id, "nullable")? {
             .Some(v) => v.as_bool() ?? false,
             .None => false,
         }
+    } else {
+        false
+    }
 
-    if val.get_view("$$ref") is .Some(rv) {
+    if obj_get_view(mut a, val, ptr_id, "$$ref")? is .Some(rv) {
         let ref_str = clone_str_view(mut a, ptr_id, rv)?
             ?? fail gerr(a, .InvalidRef, ptr_id, "'$$ref' must be a string")
         let tokens = parse_ref_tokens(mut a, ref_str, ptr_id)?
@@ -409,27 +537,23 @@ priv fn lower_schema(
             }
             alloc_node(mut a, .Ref { name }, desc, ptr_id)?
         } else {
-            if ref_hops >= a.options.max_ref_hops {
-                fail gerr(
-                    a, .LimitExceeded, ptr_id,
-                    "$$ref chain exceeds limit ${a.options.max_ref_hops}",
-                )
+            let hop_cap = std.num.min<u64>(a.options.max_ref_hops, MAX_REF_HOPS)
+            if ref_hops >= hop_cap {
+                fail gerr(a, .LimitExceeded, ptr_id, "$$ref chain exceeds limit ${hop_cap}")
             }
             let ctx = RefWalk { err_ptr: ptr_id, depth, ref_hops, action: .Lower }
             let dummy = empty_all_of_acc()
-            walk_ref_at(
-                mut a, root, root, 0u32, tokens.view_of(), 0, ref_str, ctx, mut dummy,
-            )? ?? a.any_id
+            walk_ref_at(mut a, root, tokens.view_of(), ref_str, ctx, mut dummy)? ?? a.any_id
         }
         // In Draft 2020-12 / OpenAPI 3.1, sibling schema keywords apply alongside
         // `$ref`; fall back to `std.json.Value` instead of silently dropping them.
-        if !(a.options.dialect is .OpenApi3_0) && has_ref_siblings(val) {
+        if !(a.options.dialect is .OpenApi3_0) && has_ref_siblings(mut a, val, ptr_id)? {
             return a.any_id
         }
         return maybe_nullable(mut a, target_id, nullable_30, ptr_id)?
     }
 
-    if val.get_view("enum") is .Some(ev) {
+    if obj_get_view(mut a, val, ptr_id, "enum")? is .Some(ev) {
         let .List { items } = ev else {
             fail gerr(a, .InvalidSchema, ptr_id, "'enum' must be an array")
         }
@@ -447,7 +571,7 @@ priv fn lower_schema(
         }
     }
 
-    if val.get_view("const") is .Some(cv) {
+    if obj_get_view(mut a, val, ptr_id, "const")? is .Some(cv) {
         let id = match cv {
             .Null => a.null_id,
             .Bool { .. } => alloc_node(mut a, .Primitive { kind: .Bool }, desc, ptr_id)?,
@@ -464,7 +588,7 @@ priv fn lower_schema(
         return maybe_nullable(mut a, id, nullable_30, ptr_id)?
     }
 
-    if val.get_view("allOf") is .Some(av) {
+    if obj_get_view(mut a, val, ptr_id, "allOf")? is .Some(av) {
         if av is .List { items } {
             if items.len() > 0 {
                 let id = lower_all_of(
@@ -476,10 +600,10 @@ priv fn lower_schema(
     }
 
     for kw in ["oneOf", "anyOf"] {
-        if val.get_view(kw) is .Some(uv) {
+        if obj_get_view(mut a, val, ptr_id, kw)? is .Some(uv) {
             if uv is .List { items } {
                 if items.len() > 0 {
-                    if has_union_siblings(val) {
+                    if has_union_siblings(mut a, val, ptr_id)? {
                         return a.any_id
                     }
                     let disc = parse_discriminator(mut a, val, ptr_id)?
@@ -523,11 +647,11 @@ priv fn lower_schema(
             _ => fail gerr(a, .InvalidSchema, ptr_id, "unknown schema type '${t}'"),
         },
         .None => {
-            if val.get_view("properties") is .Some(_)
-                || val.get_view("additionalProperties") is .Some(_)
+            if (obj_find_index(mut a, val, ptr_id, "properties")? is .Some(_))
+                || (obj_find_index(mut a, val, ptr_id, "additionalProperties")? is .Some(_))
             {
                 lower_object(mut a, root, val, desc, ptr_id, depth, ref_hops)?
-            } else if val.get_view("items") is .Some(_) {
+            } else if obj_find_index(mut a, val, ptr_id, "items")? is .Some(_) {
                 lower_array(mut a, root, val, desc, ptr_id, depth, ref_hops)?
             } else {
                 a.any_id
@@ -570,7 +694,7 @@ priv fn collect_required(
     ptr_id: u32,
     mut req: std.BTreeSet<str>,
 ) fails { Error } {
-    if val.get_view("required") is .Some(rv) {
+    if obj_get_view(mut a, val, ptr_id, "required")? is .Some(rv) {
         if rv is .List { items } {
             charge(mut a, ptr_id, items.len())?
             for i in 0..items.len() {
@@ -582,8 +706,12 @@ priv fn collect_required(
     }
 }
 
-priv fn is_additional_false(val: std.json.Value) -> bool {
-    match val.get_view("additionalProperties") {
+priv fn is_additional_false(
+    mut a: SchemaSet,
+    val: std.json.Value,
+    ptr_id: u32,
+) -> bool fails { Error } {
+    match obj_get_view(mut a, val, ptr_id, "additionalProperties")? {
         .Some(ap) => match ap.as_bool() {
             .Some(flag) => !flag,
             .None => false,
@@ -600,7 +728,7 @@ priv fn lower_additional(
     depth: u64,
     ref_hops: u64,
 ) -> Option<TypeId> fails { Error } {
-    let .Some(ap) = val.get_view("additionalProperties") else { return .None }
+    let .Some(ap) = obj_get_view(mut a, val, ptr_id, "additionalProperties")? else { return .None }
     if ap.as_bool() is .Some(flag) {
         return if flag { .Some(a.any_id) } else { .None }
     }
@@ -620,7 +748,7 @@ priv fn lower_array(
     depth: u64,
     ref_hops: u64,
 ) -> TypeId fails { Error } {
-    let item = match val.get_view("items") {
+    let item = match obj_get_view(mut a, val, ptr_id, "items")? {
         .Some(iv) => {
             let iptr = a.ptrs.intern(ptr_id, "items")
             lower_schema(mut a, root, iv, iptr, depth + 1, ref_hops)?
@@ -642,7 +770,7 @@ priv fn lower_object(
     let req = std.BTreeSet.new<str>()
     collect_required(mut a, val, ptr_id, mut req)?
     let props: Vec<Property> = []
-    if val.get_view("properties") is .Some(pv) {
+    if obj_get_view(mut a, val, ptr_id, "properties")? is .Some(pv) {
         if pv is .Object { keys, values } {
             charge_keys(mut a, ptr_id, keys.view_of(), values.len())?
             let entries = jsonschema.internal.sorted_object_indices(keys.view_of(), values.len())
@@ -650,12 +778,12 @@ priv fn lower_object(
             for i in 0..entries.len() {
                 let (k, vi) = entries[i]
                 let sv = values.get(vi)
+                let kptr = a.ptrs.intern(props_ptr, k)
                 let pdesc = if sv.is_object() {
-                    get_str(mut a, sv, "description", ptr_id)? ?? ""
+                    get_str(mut a, sv, "description", kptr)? ?? ""
                 } else {
                     ""
                 }
-                let kptr = a.ptrs.intern(props_ptr, k)
                 let sid = lower_schema(mut a, root, sv, kptr, depth + 1, ref_hops)?
                 let presence: Presence = if req.contains(k) { .Required } else { .Optional }
                 charge(mut a, ptr_id, k.len())?
@@ -738,9 +866,66 @@ priv fn lower_union(
     maybe_nullable(mut a, id, has_null, ptr_id)?
 }
 
-priv fn merge_additional(a: SchemaSet, vid: TypeId, mut acc: AllOfAcc) -> bool {
+priv fn add_within(acc: u64, delta: u64, limit: u64) -> Option<u64> {
+    let next = acc.checked_add(delta) ?? return .None
+    if next > limit { .None } else { .Some(next) }
+}
+
+priv fn type_kind_cost(kind: TypeKind, limit: u64) -> Option<u64> {
+    let cost = add_within(0, 1, limit) ?? return .None
+    match kind {
+        .Any | .Null | .Primitive { .. } | .Array { .. } | .Map { .. } | .Nullable { .. } => {
+            .Some(cost)
+        },
+        .Ref { name } => add_within(cost, name.len(), limit),
+        .StringEnum { values } => {
+            cost = add_within(cost, values.len(), limit) ?? return .None
+            for i in 0..values.len() {
+                cost = add_within(cost, values[i].len(), limit) ?? return .None
+            }
+            .Some(cost)
+        },
+        .Object { properties, .. } => {
+            cost = add_within(cost, properties.len(), limit) ?? return .None
+            for i in 0..properties.len() {
+                let pr = properties[i]
+                cost = add_within(cost, pr.wire_name.len(), limit) ?? return .None
+                cost = add_within(cost, pr.description.len(), limit) ?? return .None
+            }
+            .Some(cost)
+        },
+        .Union { variants, discriminator } => {
+            cost = add_within(cost, variants.len(), limit) ?? return .None
+            if discriminator is .Some(d) {
+                cost = add_within(cost, d.property.len(), limit) ?? return .None
+                cost = add_within(cost, d.mapping.len(), limit) ?? return .None
+                for i in 0..d.mapping.len() {
+                    let (tag, target) = d.mapping[i]
+                    cost = add_within(cost, tag.len(), limit) ?? return .None
+                    cost = add_within(cost, target.len(), limit) ?? return .None
+                }
+            }
+            .Some(cost)
+        },
+    }
+}
+
+priv fn merge_additional(
+    mut a: SchemaSet,
+    vid: TypeId,
+    ptr_id: u32,
+    mut acc: AllOfAcc,
+) -> bool fails { Error } {
     if acc.closed { return false }
     if acc.additional is .Some(prev) {
+        if prev == vid { return true }
+        for id in [prev, vid] {
+            let cost = type_kind_cost(a.nodes[id.raw.to_u64()].kind, a.steps_left) ?? {
+                a.steps_left = 0
+                fail gerr(a, .LimitExceeded, ptr_id, "schema lowering exceeded max_steps")
+            }
+            charge(mut a, ptr_id, cost)?
+        }
         return a.nodes[prev.raw.to_u64()].kind == a.nodes[vid.raw.to_u64()].kind
     }
     acc.additional = .Some(vid)
@@ -759,39 +944,56 @@ priv fn merge_all_of_branch(
     ref_hops: u64,
     mut acc: AllOfAcc,
 ) -> bool fails { Error } {
+    charge(mut a, ptr_id, 1)?
+    let depth_cap = std.num.min<u64>(a.options.max_depth, MAX_LOWER_DEPTH)
+    if depth > depth_cap {
+        fail gerr(a, .LimitExceeded, ptr_id, "schema nesting exceeds limit ${depth_cap}")
+    }
+    record_peak(mut a, depth, ref_hops)
     if val.is_object() {
-        if val.get_view("$$ref") is .Some(rv) {
+        if obj_get_view(mut a, val, ptr_id, "$$ref")? is .Some(rv) {
             let ref_str = clone_str_view(mut a, ptr_id, rv)?
                 ?? fail gerr(a, .InvalidRef, ptr_id, "'$$ref' must be a string")
-            if !(a.options.dialect is .OpenApi3_0) && has_ref_siblings(val) {
+            if !(a.options.dialect is .OpenApi3_0) && has_ref_siblings(mut a, val, ptr_id)? {
                 return false
             }
-            if ref_hops >= a.options.max_ref_hops {
-                fail gerr(
-                    a, .LimitExceeded, ptr_id,
-                    "$$ref chain exceeds limit ${a.options.max_ref_hops}",
-                )
+            if depth >= depth_cap {
+                fail gerr(a, .LimitExceeded, ptr_id, "schema nesting exceeds limit ${depth_cap}")
+            }
+            let hop_cap = std.num.min<u64>(a.options.max_ref_hops, MAX_REF_HOPS)
+            if ref_hops >= hop_cap {
+                fail gerr(a, .LimitExceeded, ptr_id, "$$ref chain exceeds limit ${hop_cap}")
             }
             let tokens = parse_ref_tokens(mut a, ref_str, ptr_id)?
             let ctx = RefWalk { err_ptr: ptr_id, depth, ref_hops, action: .MergeAllOf }
-            return walk_ref_at(
-                mut a, root, root, 0u32, tokens.view_of(), 0, ref_str, ctx, mut acc,
-            )? is .Some(_)
+            return walk_ref_at(mut a, root, tokens.view_of(), ref_str, ctx, mut acc)? is .Some(_)
         }
-        if is_additional_false(val) {
+        if is_additional_false(mut a, val, ptr_id)? {
             if acc.additional is .Some(_) { return false }
             acc.closed = true
         }
         collect_required(mut a, val, ptr_id, mut acc.req)?
-        if val.get_view("required") is .Some(_)
-            && !has_any_key(val, [
+        if (obj_find_index(mut a, val, ptr_id, "required")? is .Some(_))
+            && !has_any_key(mut a, val, ptr_id, [
                 "properties", "additionalProperties", "type", "allOf", "oneOf", "anyOf",
-            ])
+            ])?
         {
             return true
         }
     }
-    let sid = lower_schema(mut a, root, val, ptr_id, depth + 1, ref_hops)?
+    if depth >= depth_cap {
+        fail gerr(a, .LimitExceeded, ptr_id, "schema nesting exceeds limit ${depth_cap}")
+    }
+    let entry_depth = depth + 1
+    let sid = if a.ref_cache.get_cloned(ptr_id) is .Some(cached) {
+        charge(mut a, ptr_id, 1)?
+        check_and_record_cost(mut a, cached.cost, entry_depth, ref_hops, ptr_id)?
+        cached.id
+    } else if a.active_refs.contains(ptr_id) {
+        lower_and_cache(mut a, root, val, ptr_id, entry_depth, ref_hops)?
+    } else {
+        lower_schema(mut a, root, val, ptr_id, entry_depth, ref_hops)?
+    }
     merge_lowered_object(mut a, sid, ptr_id, mut acc)?
 }
 
@@ -814,7 +1016,7 @@ priv fn merge_lowered_object(
         }
     }
     charge(mut a, ptr_id, cost)?
-    match a.nodes[sid.raw.to_u64()].kind {
+    let add_id: Option<TypeId> = match a.nodes[sid.raw.to_u64()].kind {
         .Object { properties, additional } => {
             for j in 0..properties.len() {
                 let prop = properties[j]
@@ -824,14 +1026,15 @@ priv fn merge_lowered_object(
                 acc.bytes = acc.bytes.checked_add(prop.wire_name.len()) ?? std.u64.MAX
                 acc.merged.insert(prop.wire_name.clone(), prop.clone())
             }
-            if additional is .Some(vid) {
-                if !merge_additional(a, vid, mut acc) { return false }
-            }
-            true
+            additional
         },
-        .Map { value } => merge_additional(a, value, mut acc),
+        .Map { value } => .Some(value),
         .Any | .Null | .Primitive { .. } | .StringEnum { .. } | .Array { .. }
-        | .Ref { .. } | .Nullable { .. } | .Union { .. } => false,
+        | .Ref { .. } | .Nullable { .. } | .Union { .. } => return false,
+    }
+    match add_id {
+        .Some(vid) => merge_additional(mut a, vid, ptr_id, mut acc)?,
+        .None => true,
     }
 }
 
@@ -846,10 +1049,10 @@ priv fn lower_all_of(
     ref_hops: u64,
 ) -> TypeId fails { Error } {
     charge(mut a, ptr_id, items.len())?
-    let has_own_props = owner.get_view("properties") is .Some(_)
-    let has_own_req = owner.get_view("required") is .Some(_)
-    let has_own_add = owner.get_view("additionalProperties") is .Some(_)
-    let has_own_union = has_any_key(owner, ["oneOf", "anyOf"])
+    let has_own_props = obj_find_index(mut a, owner, ptr_id, "properties")? is .Some(_)
+    let has_own_req = obj_find_index(mut a, owner, ptr_id, "required")? is .Some(_)
+    let has_own_add = obj_find_index(mut a, owner, ptr_id, "additionalProperties")? is .Some(_)
+    let has_own_union = has_any_key(mut a, owner, ptr_id, ["oneOf", "anyOf"])?
     if has_own_union { return a.any_id }
     let all_ptr = a.ptrs.intern(ptr_id, "allOf")
     if items.len() == 1 && !has_own_props && !has_own_req && !has_own_add {
@@ -857,7 +1060,7 @@ priv fn lower_all_of(
         return lower_schema(mut a, root, items[0], bptr, depth + 1, ref_hops)?
     }
     let acc = empty_all_of_acc()
-    if is_additional_false(owner) { acc.closed = true }
+    if is_additional_false(mut a, owner, ptr_id)? { acc.closed = true }
     collect_required(mut a, owner, ptr_id, mut acc.req)?
     for i in 0..items.len() {
         let bptr = a.ptrs.intern(all_ptr, "${i}")
