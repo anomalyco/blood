@@ -58,6 +58,10 @@ priv struct WrapLineEntry {
     priv space_w: Option<f32> = .None
     /// Cached unwrapped `(w, h)` for 1-line, near-fitting 2-line, or contracted-height nodes.
     priv single_line: Option<(f32, f32)> = .None
+    /// Cached `fit_w` `ink.w` lower-bound state for `core.text` (see `layout_fit_bound.blood`).
+    priv nat_w: NatWState = .Unchecked
+    /// `(pass_gen, node)` already prefix- and tail-verified by `lookup_text_fit_w_lb` this pass.
+    priv nat_w_verified: Option<(u64, u32)> = .None
 }
 
 /// LRU visual-line cache stored on `Laid` for `HostText`-measured `Kind.Text` nodes.
@@ -78,6 +82,8 @@ priv struct WrapLineCache {
         max_lines: WRAP_CACHE_MAX_LINES,
     }
     priv source: EditorLineSource = .Pure
+    /// Clamped root viewport width for the active layout pass, when known.
+    priv root_w: Option<f32> = .None
     priv active_pass: bool = false
     priv applied: bool = false
     priv had_uncacheable: bool = false
@@ -291,17 +297,33 @@ priv fn wrap_pass_begin(mut cache: WrapLineCache) needs { EditorWrapOps } {
     cache.active.clear()
     cache.gen = cache.gen.wrapping_add(1u64)
     if cache.gen == 0u64 {
-        for k in 0u64..cache.entries.len() { cache.entries[k].active_gen = 0u64 }
+        for k in 0u64..cache.entries.len() {
+            cache.entries[k].active_gen = 0u64
+            cache.entries[k].nat_w_verified = .None
+        }
         cache.gen = 1u64
     }
     cache.source = src
+    cache.root_w = .None
     cache.had_uncacheable = false
     cache.active_pass = true
+}
+
+/// Records the clamped root viewport width (`root_assigned_w`) for `nat_w` `fit_w` skip checks.
+@inline(always)
+priv fn wrap_pass_set_root_w(mut cache: WrapLineCache, decl: Decl, vw: f32) {
+    cache.root_w = if cache.active_pass && decl.len() > 0u64 {
+        let rw = root_assigned_w(decl, vw)
+        if std.f32.is_finite(rw) { .Some(rw) } else { .None }
+    } else {
+        .None
+    }
 }
 
 /// Finishes an active `WrapLineCache` pass, keeping unvisited entries warm for LRU reuse.
 priv fn wrap_pass_end(mut cache: WrapLineCache) {
     if !cache.active_pass { return }
+    cache.root_w = .None
     cache.active_pass = false
     cache.applied = true
 }
@@ -309,6 +331,7 @@ priv fn wrap_pass_end(mut cache: WrapLineCache) {
 /// Clears the active-frame list when a layout pass runs without a `.Host` wrap source or text.
 priv fn clear_wrap_lines_if_inactive(mut cache: WrapLineCache) {
     cache.active.clear()
+    cache.root_w = .None
     cache.had_uncacheable = false
     cache.active_pass = false
     cache.source = .Pure
@@ -418,6 +441,7 @@ priv fn visit_wrap_text<T: TextSystem>(
             && editor_entry_reusable(cache.entries[ix].core, key, span, cache.caps.max_lines)
         {
             cache.entries[ix].core.node = i.to_u32()
+            cache.entries[ix].nat_w_verified = .None
             wrap_mark_active(mut cache, ix)
             return .Some(wrap_outcome_of(cache.entries[ix], font, .Cacheable, .Hit, .Some(ix.to_u32())))
         }
@@ -439,10 +463,15 @@ priv fn visit_wrap_text<T: TextSystem>(
         (WrapLineEntry { core: wrap_empty_core() }, Option<u64>.None)
     }
     entry.single_line = .None
-    let keep_space = entry.core.cacheable
-        && entry.core.key.source == key.source
+    let same_font_src = entry.core.key.source == key.source
         && font_bits_eq(entry.core.key.font, key.font)
-    if !keep_space { entry.space_w = .None }
+    if !(entry.core.cacheable && same_font_src) { entry.space_w = .None }
+    if entry.core.key.id == key.id && same_font_src {
+        refresh_wrap_nat_w_lb(mut entry, span, cache.gen, i.to_u32())
+    } else {
+        entry.nat_w = .Unchecked
+        entry.nat_w_verified = .None
+    }
     let req = RetainedWrapReq {
         node: i.to_u32(), base, len, max_lines: cache.caps.max_lines, mode: .TextSpans,
     }
@@ -587,25 +616,33 @@ priv fn fill_width_ignores_nat(decl: Decl, widths: Vec<ui.Sizing>, i: u64) -> bo
     }
 }
 
-/// Conservative `fit_w` `line_ink` skip gate for `Kind.Text` node `i`.
-/// Restricts to keyed, unclamped `h == .Hug` nodes with `text_len > HOST_MEMO_MAX_BYTES` so
-/// `HostMemo`/`MemoLayout` (`<= 96 B`) and `.ContentOverflow` layout lint stay intact;
-/// `grow_skipped_text_w` re-checks 2-line single-paragraph wraps within `0.5 * effective_pt()`
-/// for negative cross-space kerning.
-priv fn can_skip_text_fit_w(
-    decl: Decl, widths: Vec<ui.Sizing>, heights: Vec<ui.Sizing>, i: u64, laid: Laid,
-) -> bool {
-    if !laid.wrap_lines.active_pass { return false }
-    if !(heights[i] is ui.Sizing.Hug) { return false }
-    if i >= decl.id.len() || decl.id[i].is_none() { return false }
+/// Conservative `fit_w` `line_ink` skip gate for `Kind.Text` node `i`. Returns `.Some(0.0)` when
+/// `laid.nat[i].w` is ignored (unpadded `.Fill` or `.Fixed`), or `.Some(ink_lb)` from
+/// `lookup_text_fit_w_lb` when the cached `NatWBound` keeps every ancestor's `unnarrowed_w` false
+/// (exact for newline-terminated prefixes; `4 em` shaping-shrink margin otherwise, see
+/// `NatWBound`). Restricts to keyed, unclamped `h == .Hug` nodes with
+/// `text_len > HOST_MEMO_MAX_BYTES` so `HostMemo`/`MemoLayout` (`<= 96 B`) and `.ContentOverflow`
+/// layout lint stay intact; `grow_skipped_text_w` re-checks 2-line single-paragraph wraps within
+/// `0.5 * effective_pt()` for negative cross-space kerning.
+priv fn text_fit_w_skip_lb(
+    decl: Decl, widths: Vec<ui.Sizing>, heights: Vec<ui.Sizing>, i: u64, mut laid: Laid,
+) -> Option<f32> {
+    if !laid.wrap_lines.active_pass { return .None }
+    if !(heights[i] is ui.Sizing.Hug) { return .None }
+    if i >= decl.id.len() || decl.id[i].is_none() { return .None }
     let (_, max_h) = effective_bounds_axis(decl, i, false)
-    if max_h > 0.0 { return false }
-    if decl.text_len[i].to_u64() <= HOST_MEMO_MAX_BYTES { return false }
-    if decl.styles[decl.style[i].to_u64()].text_trim == ui.TextTrim.Cap { return false }
+    if max_h > 0.0 { return .None }
+    if decl.text_len[i].to_u64() <= HOST_MEMO_MAX_BYTES { return .None }
+    if decl.styles[decl.style[i].to_u64()].text_trim == ui.TextTrim.Cap { return .None }
     match widths[i] {
-        ui.Sizing.Fixed { pt: _ } => true
-        ui.Sizing.Fill => pad_x(pad_of(decl, i)) == 0.0 && fill_width_ignores_nat(decl, widths, i)
-        ui.Sizing.Hug => false
+        ui.Sizing.Fixed { pt: _ } => .Some(0.0)
+        ui.Sizing.Fill => {
+            if pad_x(pad_of(decl, i)) == 0.0 && fill_width_ignores_nat(decl, widths, i) {
+                return .Some(0.0)
+            }
+            lookup_text_fit_w_lb(decl, widths, i, mut laid)
+        }
+        ui.Sizing.Hug => .None
     }
 }
 
@@ -700,11 +737,23 @@ priv fn grow_skipped_text_w<T: TextSystem>(
 /// Wraps a `Kind.Text` node through `WrapLineCache` (falling back to `measure_ink` without touching
 /// `laid.memo.next` so `MemoLayout` wrap-slot accounting stays exact).
 priv fn grow_cached_text_wrap<T: TextSystem>(
-    decl: Decl, i: u64, inner_w: f32, t: T, mut laid: Laid,
+    decl: Decl, width: ui.Sizing, i: u64, inner_w: f32, t: T, mut laid: Laid,
 ) -> f32 needs { HostTextOps, EditorWrapOps } {
+    let fit_ok = !(laid.probe_status[i] is .WidthFallback)
+    let fit_w_ink = laid.line[i]
     if visit_wrap_text(mut laid.wrap_lines, decl, i, inner_w, t) is .Some(out) {
         merge_probe_status(mut laid, i, out.status)
         if out.probed && laid.probes[i] < 2u8 { laid.probes[i] += 1u8 }
+        if out.entry_ix is .Some(eix_u32) {
+            let eix = eix_u32.to_u64()
+            if !fit_ok {
+                if eix < laid.wrap_lines.entries.len() {
+                    laid.wrap_lines.entries[eix].nat_w = .Unchecked
+                }
+            } else if width is .Fill {
+                record_wrap_nat_w_lb(mut laid.wrap_lines, eix, decl, i, fit_w_ink)
+            }
+        }
         return out.height
     }
     measure_ink(decl, i, layout_font(decl, i), t, mut laid, .Some(inner_w)).ink.h
