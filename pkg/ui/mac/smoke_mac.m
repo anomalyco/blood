@@ -358,6 +358,31 @@ extern uint32_t ui_metal_test_size_milli(float size_pt);
 extern bool ui_metal_test_mono_postscript_name(UiMetal *m, float size_pt, char *out, size_t out_cap);
 extern bool ui_metal_test_tabular_colon(UiMetal *m, float size_pt, float *colon_center, float *zero_center);
 extern uint32_t ui_metal_test_overlay_state(UiMetal *m);
+extern void ui_metal_test_persist_enable(UiMetal *m, bool enabled);
+extern void ui_metal_test_persist_set_force_fallback(UiMetal *m, bool force);
+extern void ui_metal_test_persist_reset_stats(UiMetal *m);
+extern uint64_t ui_metal_test_persist_frames(UiMetal *m);
+extern uint64_t ui_metal_test_persist_skips(UiMetal *m);
+extern uint64_t ui_metal_test_persist_full(UiMetal *m);
+extern uint64_t ui_metal_test_persist_partial(UiMetal *m);
+extern uint64_t ui_metal_test_persist_scroll(UiMetal *m);
+extern uint64_t ui_metal_test_persist_fallbacks(UiMetal *m);
+extern uint64_t ui_metal_test_persist_replay_hits(UiMetal *m);
+extern uint64_t ui_metal_test_persist_blit_copies(UiMetal *m);
+extern double ui_metal_test_persist_last_dirty_ratio(UiMetal *m);
+extern uint32_t ui_metal_test_persist_last_dirty_rects(UiMetal *m);
+extern uint32_t ui_metal_test_persist_last_rects(UiMetal *m, int32_t *out, uint32_t cap);
+extern bool ui_metal_test_persist_read_pixels(UiMetal *m, uint8_t *dst, uint64_t cap);
+extern bool ui_metal_test_persist_read_slot(UiMetal *m, uint32_t slot, uint8_t *dst, uint64_t cap);
+extern bool ui_metal_test_persist_surface_size(UiMetal *m, uint32_t *pw, uint32_t *ph);
+extern uint32_t ui_metal_test_persist_surface_count(UiMetal *m);
+extern uint64_t ui_metal_test_persist_slot_seq(UiMetal *m, uint32_t slot);
+extern int32_t ui_metal_test_persist_displayed_slot(UiMetal *m);
+extern uint32_t ui_metal_test_persist_layer_state(UiMetal *m);
+extern uint32_t ui_metal_test_live_surfaces(void);
+extern bool ui_metal_test_persist_ring_props(UiMetal *m, uint32_t *count, uint32_t *pw, uint32_t *ph, bool *srgb_tagged, bool *format_ok);
+extern bool ui_metal_test_persist_save_png(UiMetal *m, const char *path);
+extern bool ui_metal_test_write_bgra_png(const uint8_t *px, uint32_t w, uint32_t h, const char *path);
 
 static void signal_reload(void *ctx) {
     dispatch_semaphore_signal((__bridge dispatch_semaphore_t)ctx);
@@ -5828,6 +5853,750 @@ static bool verify_growable_hotkeys(void) {
     return ok && close_a == 0uLL && close_b == 0uLL;
 }
 
+#ifdef UI_METAL_TEST
+#define PD_W 320u
+#define PD_H 200u
+#define PD_SCALE 2.0f
+
+typedef struct {
+    QuadInst quads[160];
+    uint32_t qn;
+    TriInst tris[16];
+    uint32_t tn;
+    IconRun icons[8];
+    uint32_t icn;
+    TextRun runs[8];
+    uint32_t rn;
+    StrokeInst strokes[8];
+    uint32_t sn;
+    ImageInst images[8];
+    uint32_t imn;
+    ClipRect clips[8];
+    uint32_t cn;
+    const uint8_t *text;
+    uint64_t text_len;
+    uint32_t flags;
+    float sidebar;
+} PdFrame;
+
+static QuadInst pd_quad(float x, float y, float w, float h, float r, float g, float b, uint32_t flags) {
+    QuadInst q;
+    memset(&q, 0, sizeof(q));
+    q.rect = (blood_f32x4){ x, y, w, h };
+    q.fill = (blood_f16x4){ (_Float16)r, (_Float16)g, (_Float16)b, (_Float16)1.0f };
+    q.flags = flags;
+    return q;
+}
+
+static TextRun pd_text(float x, float y, float w, float h, uint32_t off, uint32_t len, float size) {
+    TextRun t;
+    memset(&t, 0, sizeof(t));
+    t.rect = (blood_f32x4){ x, y, w, h };
+    t.byte_off = off;
+    t.byte_len = len;
+    t.size_milli = (uint16_t)(size * 64.0f);
+    t.face = 0;
+    t.rgba[0] = 255; t.rgba[1] = 255; t.rgba[2] = 255; t.rgba[3] = 255;
+    return t;
+}
+
+static void pd_clear(PdFrame *f) {
+    memset(f, 0, sizeof(*f));
+    f->flags = UI_METAL_FRAME_OFFSCREEN;
+}
+
+static uint64_t pd_present_flags(UiMetal *m, const PdFrame *f, uint32_t flags) {
+    return ui_metal_render_frame(
+        m, f->quads, f->qn, f->tris, f->tn, f->icons, f->icn,
+        f->runs, f->rn, f->text, f->text_len, f->strokes, f->sn,
+        f->images, f->imn, f->clips, f->cn, f->sidebar, flags);
+}
+
+static bool pd_parity(const char *tag, UiMetal *m, UiMetal *ref, const PdFrame *f,
+                      uint8_t *pa, uint8_t *pb, uint32_t pw, uint32_t ph, bool persist_read) {
+    pd_present_flags(ref, f, UI_METAL_FRAME_OFFSCREEN);
+    uint64_t total = (uint64_t)pw * (uint64_t)ph * 4uLL;
+    uint64_t got = ui_metal_read_pixels(ref, pb, total);
+    bool ok = got == total;
+    if (ok) {
+        if (persist_read) ok = ui_metal_test_persist_read_pixels(m, pa, total);
+        else ok = ui_metal_read_pixels(m, pa, total) == total;
+    }
+    int diff = 0;
+    if (ok) {
+        for (size_t i = 0; i < (size_t)total; i += 4u) {
+            if (memcmp(pa + i, pb + i, 4u) != 0) diff++;
+        }
+    }
+    if (!ok || diff != 0) {
+        printf("persist_damage parity %s failed: read=%d diff=%d\n", tag, ok ? 1 : 0, diff);
+        return false;
+    }
+    return true;
+}
+
+static bool pd_save_proof_pair(const char *dir, const char *name, const uint8_t *full, const uint8_t *after,
+                               uint32_t w, uint32_t h) {
+    if (!dir || !dir[0]) return true;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s-full.png", dir, name);
+    if (!ui_metal_test_write_bgra_png(full, w, h, path)) return false;
+    snprintf(path, sizeof(path), "%s/%s-after.png", dir, name);
+    return ui_metal_test_write_bgra_png(after, w, h, path);
+}
+
+static bool pd_save_proof_rects(const char *dir, const char *name, UiMetal *m, const uint8_t *base,
+                                uint32_t w, uint32_t h) {
+    if (!dir || !dir[0]) return true;
+    size_t total = (size_t)w * (size_t)h * 4u;
+    uint8_t *px = (uint8_t *)malloc(total);
+    if (!px) return false;
+    memcpy(px, base, total);
+    int32_t rects[32];
+    uint32_t n = ui_metal_test_persist_last_rects(m, rects, 8u);
+    if (n > 8u) n = 8u;
+    for (uint32_t k = 0u; k < n; k++) {
+        int32_t x0 = rects[k * 4u + 0u], y0 = rects[k * 4u + 1u];
+        int32_t x1 = rects[k * 4u + 2u], y1 = rects[k * 4u + 3u];
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > (int32_t)w) x1 = (int32_t)w;
+        if (y1 > (int32_t)h) y1 = (int32_t)h;
+        for (int32_t t = 0; t < 2; t++) {
+            for (int32_t x = x0; x < x1; x++) {
+                int32_t ys[2] = { y0 + t, y1 - 1 - t };
+                for (int32_t yy = 0; yy < 2; yy++) {
+                    if (ys[yy] < y0 || ys[yy] >= y1 || ys[yy] < 0 || ys[yy] >= (int32_t)h || x < 0 || x >= (int32_t)w) continue;
+                    uint8_t *c = px + ((size_t)ys[yy] * w + (size_t)x) * 4u;
+                    c[0] = 0; c[1] = 0; c[2] = 255; c[3] = 255;
+                }
+            }
+            for (int32_t y = y0; y < y1; y++) {
+                int32_t xs[2] = { x0 + t, x1 - 1 - t };
+                for (int32_t xx = 0; xx < 2; xx++) {
+                    if (xs[xx] < x0 || xs[xx] >= x1 || xs[xx] < 0 || xs[xx] >= (int32_t)w || y < 0 || y >= (int32_t)h) continue;
+                    uint8_t *c = px + ((size_t)y * w + (size_t)xs[xx]) * 4u;
+                    c[0] = 0; c[1] = 0; c[2] = 255; c[3] = 255;
+                }
+            }
+        }
+    }
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s-rects.png", dir, name);
+    bool ok = ui_metal_test_write_bgra_png(px, w, h, path);
+    free(px);
+    return ok;
+}
+
+static void pd_post_pass_noop(void *ctx, void *dev, void *cb, void *tex, uint32_t w, uint32_t h, float scale) {
+    (void)ctx; (void)dev; (void)cb; (void)tex; (void)w; (void)h; (void)scale;
+}
+
+static bool verify_persistent_damage(const char *proof_dir) {
+    bool ok = true;
+    bool proof_ok = true;
+    if (proof_dir && proof_dir[0]) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:proof_dir]
+                                  withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    UiMetal *m = ui_metal_create(NULL, PD_W, PD_H, PD_SCALE, true);
+    UiMetal *ref = ui_metal_create(NULL, PD_W, PD_H, PD_SCALE, true);
+    if (!m || !ref) {
+        if (m) ui_metal_destroy(m);
+        if (ref) ui_metal_destroy(ref);
+        return false;
+    }
+    ui_metal_test_persist_enable(m, true);
+    uint32_t pw = PD_W * 2u, ph = PD_H * 2u;
+    size_t total = (size_t)pw * (size_t)ph * 4u;
+    uint8_t *pa = (uint8_t *)malloc(total);
+    uint8_t *pb = (uint8_t *)malloc(total);
+    if (!pa || !pb) {
+        free(pa); free(pb);
+        ui_metal_destroy(m); ui_metal_destroy(ref);
+        return false;
+    }
+    static const char stream_text[] = "Streaming tokens 0123456789 abcdefghijklmnopqrstuvwxyz";
+    uint64_t text_len_full = (uint64_t)strlen(stream_text);
+
+    PdFrame f;
+    pd_clear(&f);
+    f.text = (const uint8_t *)stream_text;
+    f.text_len = text_len_full;
+    f.quads[f.qn++] = pd_quad(0, 0, PD_W, PD_H, 0.05f, 0.06f, 0.07f, 0);
+    QuadInst card = pd_quad(24, 60, 140, 70, 0.15f, 0.2f, 0.25f, 0);
+    card.radii = (blood_f16x4){ 12, 12, 12, 12 };
+    card.shadow = (blood_f16x4){ 6, 4, 0, 0.6f };
+    f.quads[f.qn++] = card;
+    f.quads[f.qn++] = pd_quad(210, 22, 50, 30, 0.8f, 0.3f, 0.2f, 0);
+    f.clips[0].rect = (blood_f32x4){ 24, 140, 140, 32 };
+    f.clips[0].radii = (blood_f32x4){ 0, 0, 0, 0 };
+    f.cn = 1u;
+    f.quads[f.qn++] = pd_quad(30, 146, 100, 20, 0.9f, 0.7f, 0.1f, UI_FLAG_CLIP_INDEX);
+    f.runs[f.rn++] = pd_text(16, 16, 290, 36, 0, 12, 16.0f);
+    f.flags = UI_METAL_FRAME_OFFSCREEN;
+
+    uint64_t r0 = pd_present_flags(m, &f, f.flags);
+    bool first_ok = r0 != 0uLL &&
+        ui_metal_test_persist_frames(m) == 1uLL &&
+        ui_metal_test_persist_full(m) == 1uLL &&
+        ui_metal_test_persist_fallbacks(m) == 0uLL &&
+        ui_metal_test_persist_surface_count(m) == 3u &&
+        ui_metal_test_live_surfaces() == 3u;
+    uint32_t rc = 0u, rw = 0u, rh = 0u;
+    bool rtag = false, rfmt = false;
+    bool rprops = ui_metal_test_persist_ring_props(m, &rc, &rw, &rh, &rtag, &rfmt) &&
+        rc == 3u && rw == pw && rh == ph && rtag && rfmt;
+    first_ok = first_ok && rprops && pd_parity("first", m, ref, &f, pa, pb, pw, ph, true);
+    if (!first_ok) { printf("persist_damage first failed r0=%llu frames=%llu full=%llu surf=%u live=%u props=%d/%u/%u/%u/%d/%d\n",
+        (unsigned long long)r0, (unsigned long long)ui_metal_test_persist_frames(m), (unsigned long long)ui_metal_test_persist_full(m),
+        ui_metal_test_persist_surface_count(m), ui_metal_test_live_surfaces(), rprops ? 1 : 0, rc, rw, rh, rtag ? 1 : 0, rfmt ? 1 : 0); }
+    ok = ok && first_ok;
+
+    // Unchanged frame: zero GPU submissions, skip counter increments, pixels identical.
+    uint64_t skips_before = ui_metal_test_persist_skips(m);
+    uint64_t frames_before = ui_metal_test_persist_frames(m);
+    uint64_t skip_ret = pd_present_flags(m, &f, f.flags);
+    bool skip_ok = skip_ret == 0uLL &&
+        ui_metal_test_persist_skips(m) == skips_before + 1uLL &&
+        ui_metal_test_persist_frames(m) == frames_before &&
+        pd_parity("skip", m, ref, &f, pa, pb, pw, ph, true);
+    if (!skip_ok) printf("persist_damage skip failed ret=%llu skips=%llu frames=%llu\n",
+        (unsigned long long)skip_ret, (unsigned long long)ui_metal_test_persist_skips(m), (unsigned long long)ui_metal_test_persist_frames(m));
+    ok = ok && skip_ok;
+
+    // Small incremental updates across 8 frames, wrapping the whole 3-slot ring.
+    bool small_ok = true;
+    for (int step = 0; step < 8 && small_ok; step++) {
+        PdFrame sf;
+        pd_clear(&sf);
+        sf.text = (const uint8_t *)stream_text;
+        sf.text_len = text_len_full;
+        float bg[3] = { 0.05f, 0.06f, 0.07f };
+        sf.quads[sf.qn++] = pd_quad(0, 0, PD_W, PD_H, bg[0], bg[1], bg[2], 0);
+        QuadInst scard = pd_quad(24, 60, 140, 70, 0.15f, 0.2f, 0.25f, 0);
+        scard.radii = (blood_f16x4){ 12, 12, 12, 12 };
+        float bl = step == 4 ? 10.0f : 6.0f;
+        scard.shadow = (blood_f16x4){ (_Float16)bl, 4, 0, 0.6f };
+        sf.quads[sf.qn++] = scard;
+        float mx = 200.0f + (float)(step % 3) * 4.0f;
+        float my = 20.0f + (float)(step / 3) * 3.0f;
+        sf.quads[sf.qn++] = pd_quad(mx, my, 50, 30, 0.8f, 0.3f, 0.2f, 0);
+        if (step < 6) sf.quads[sf.qn++] = pd_quad(230, 120, 40, 20, 0.2f, 0.7f, 0.5f, 0);
+        if (step >= 2) sf.quads[sf.qn++] = pd_quad(200, 160, 80, 24, 0.4f, 0.4f, 0.8f, 0);
+        sf.clips[0].rect = (blood_f32x4){ 24, 140, 140, 32 };
+        sf.clips[0].radii = (blood_f32x4){ step == 5 ? 8.0f : 0.0f, step == 5 ? 8.0f : 0.0f,
+                                           step == 5 ? 8.0f : 0.0f, step == 5 ? 8.0f : 0.0f };
+        sf.cn = 1u;
+        sf.quads[sf.qn++] = pd_quad(30, 146, 100, 20, 0.9f, 0.7f, 0.1f, UI_FLAG_CLIP_INDEX);
+        uint64_t slen = 12u + (uint64_t)(step % 4) * 5u;
+        if (slen > text_len_full) slen = text_len_full;
+        sf.runs[sf.rn++] = pd_text(16, 16, 290, 36, 0, (uint32_t)slen, 16.0f);
+        if (step == 3 || step >= 6) sf.runs[sf.rn++] = pd_text(16, 110, 200, 24, 0, 10u, 13.0f);
+        sf.flags = UI_METAL_FRAME_OFFSCREEN;
+        uint64_t part0 = ui_metal_test_persist_partial(m);
+        uint64_t full0 = ui_metal_test_persist_full(m);
+        (void)pd_present_flags(m, &sf, sf.flags);
+        double ratio = ui_metal_test_persist_last_dirty_ratio(m);
+        bool step_ok = ui_metal_test_persist_partial(m) == part0 + 1uLL &&
+            ui_metal_test_persist_full(m) == full0 &&
+            ratio > 0.0 && ratio < 0.65 &&
+            pd_parity("partial", m, ref, &sf, pa, pb, pw, ph, true);
+        if (step == 1 && proof_dir) {
+            proof_ok = pd_save_proof_pair(proof_dir, "partial", pb, pa, pw, ph) &&
+                       pd_save_proof_rects(proof_dir, "partial", m, pa, pw, ph) && proof_ok;
+        }
+        if (!step_ok) {
+            printf("persist_damage partial step %d failed part=%llu/%llu full=%llu/%llu ratio=%.4f\n",
+                step, (unsigned long long)ui_metal_test_persist_partial(m), (unsigned long long)part0,
+                (unsigned long long)ui_metal_test_persist_full(m), (unsigned long long)full0, ratio);
+        }
+        small_ok = small_ok && step_ok;
+    }
+    bool ring_ok = true;
+    for (uint32_t s = 0u; s < 3u; s++) if (ui_metal_test_persist_slot_seq(m, s) == 0uLL) ring_ok = false;
+    int32_t disp = ui_metal_test_persist_displayed_slot(m);
+    ring_ok = ring_ok && disp >= 0 && disp < 3;
+    if (!ring_ok) printf("persist_damage ring wrap failed seq=%llu/%llu/%llu disp=%d\n",
+        (unsigned long long)ui_metal_test_persist_slot_seq(m, 0u), (unsigned long long)ui_metal_test_persist_slot_seq(m, 1u),
+        (unsigned long long)ui_metal_test_persist_slot_seq(m, 2u), disp);
+    ok = ok && small_ok && ring_ok;
+
+    // Translucent primitives over a transparent clear also clear and redraw exactly.
+    {
+        PdFrame af;
+        pd_clear(&af);
+        af.text = (const uint8_t *)stream_text;
+        af.text_len = text_len_full;
+        QuadInst tq = pd_quad(40, 40, 100, 60, 0.8f, 0.2f, 0.3f, 0);
+        tq.fill[3] = (_Float16)0.6f;
+        tq.radii = (blood_f16x4){ 8, 8, 8, 8 };
+        af.quads[af.qn++] = tq;
+        af.runs[af.rn++] = pd_text(40, 120, 200, 30, 0, 10u, 16.0f);
+        af.flags = UI_METAL_FRAME_OFFSCREEN;
+        (void)pd_present_flags(m, &af, af.flags);
+        bool alpha_ok = pd_parity("alpha-anchor", m, ref, &af, pa, pb, pw, ph, true);
+        af.quads[0].rect[0] = 48;
+        uint64_t ap0 = ui_metal_test_persist_partial(m);
+        uint64_t af0 = ui_metal_test_persist_full(m);
+        (void)pd_present_flags(m, &af, af.flags);
+        double aratio = ui_metal_test_persist_last_dirty_ratio(m);
+        alpha_ok = alpha_ok && ui_metal_test_persist_partial(m) == ap0 + 1uLL &&
+            ui_metal_test_persist_full(m) == af0 && aratio > 0.0 && aratio < 0.65 &&
+            pd_parity("alpha-partial", m, ref, &af, pa, pb, pw, ph, true);
+        if (!alpha_ok) printf("persist_damage alpha partial failed part=%llu/%llu full=%llu/%llu ratio=%.4f\n",
+            (unsigned long long)ui_metal_test_persist_partial(m), (unsigned long long)ap0,
+            (unsigned long long)ui_metal_test_persist_full(m), (unsigned long long)af0, aratio);
+        small_ok = small_ok && alpha_ok;
+    }
+
+    // Clear color change (full-surface redraw).
+    pd_clear(&f);
+    f.text = (const uint8_t *)stream_text;
+    f.text_len = text_len_full;
+    f.quads[f.qn++] = pd_quad(0, 0, PD_W, PD_H, 0.22f, 0.05f, 0.11f, 0);
+    f.quads[f.qn++] = pd_quad(210, 22, 50, 30, 0.8f, 0.3f, 0.2f, 0);
+    f.runs[f.rn++] = pd_text(16, 16, 290, 36, 0, 24u, 16.0f);
+    f.flags = UI_METAL_FRAME_OFFSCREEN;
+    uint64_t full_before = ui_metal_test_persist_full(m);
+    (void)pd_present_flags(m, &f, f.flags);
+    bool bg_ok = ui_metal_test_persist_full(m) == full_before + 1uLL &&
+        ui_metal_test_persist_last_dirty_ratio(m) >= 0.65 &&
+        pd_parity("bg-change", m, ref, &f, pa, pb, pw, ph, true);
+    if (!bg_ok) printf("persist_damage bg-change failed full=%llu/%llu ratio=%.4f\n",
+        (unsigned long long)ui_metal_test_persist_full(m), (unsigned long long)full_before, ui_metal_test_persist_last_dirty_ratio(m));
+    ok = ok && bg_ok;
+
+    // Integer-pixel vertical scroll, both directions, sticky header, scrollbar and a changed row.
+    bool scroll_ok = true;
+    float scroll_pt = 0.0f;
+    for (int si = 0; si < 10 && scroll_ok; si++) {
+        if (si == 0) scroll_pt = 0.0f;
+        else if (si <= 4) scroll_pt -= 1.0f;
+        else scroll_pt += 1.0f;
+        bool row_changed = si >= 3;
+        PdFrame sf;
+        pd_clear(&sf);
+        sf.quads[sf.qn++] = pd_quad(0, 0, PD_W, PD_H, 0.05f, 0.06f, 0.07f, 0);
+        ClipRect cr;
+        cr.rect = (blood_f32x4){ 40, 30, 180, 110 };
+        cr.radii = (blood_f32x4){ 0, 0, 0, 0 };
+        sf.clips[0] = cr;
+        sf.cn = 1u;
+        for (int rr = -5; rr < 24; rr++) {
+            float y = 30.0f + (float)rr * 12.0f - scroll_pt;
+            if (y > 152.0f || y + 8.0f < 12.0f) continue;
+            float cr_v = (float)((rr * 37) & 255) / 255.0f;
+            float cg_v = (float)((rr * 91) & 255) / 255.0f;
+            float cb_v = (float)((rr * 53) & 255) / 255.0f;
+            if (rr == 5 && row_changed) { cr_v = 0.95f; cg_v = 0.1f; cb_v = 0.85f; }
+            sf.quads[sf.qn++] = pd_quad(44.0f, y, 150.0f, 8.0f, cr_v, cg_v, cb_v, UI_FLAG_CLIP_INDEX);
+        }
+        sf.quads[sf.qn++] = pd_quad(40, 30, 180, 10, 0.85f, 0.82f, 0.2f, UI_FLAG_CLIP_INDEX);
+        sf.quads[sf.qn++] = pd_quad(212, 36, 4, 78, 0.9f, 0.9f, 0.9f, UI_FLAG_CLIP_INDEX);
+        sf.flags = UI_METAL_FRAME_OFFSCREEN;
+        uint64_t scroll0 = ui_metal_test_persist_scroll(m);
+        uint64_t full0 = ui_metal_test_persist_full(m);
+        (void)pd_present_flags(m, &sf, sf.flags);
+        double ratio = ui_metal_test_persist_last_dirty_ratio(m);
+        bool this_ok;
+        if (si == 0) {
+            this_ok = pd_parity("scroll-anchor", m, ref, &sf, pa, pb, pw, ph, true);
+        } else {
+            this_ok = ui_metal_test_persist_scroll(m) == scroll0 + 1uLL &&
+                ui_metal_test_persist_full(m) == full0 &&
+                ratio > 0.0 && ratio < 0.5 &&
+                pd_parity("scroll", m, ref, &sf, pa, pb, pw, ph, true);
+            if (si == 3 && proof_dir) {
+                proof_ok = pd_save_proof_pair(proof_dir, "scroll", pb, pa, pw, ph) &&
+                           pd_save_proof_rects(proof_dir, "scroll", m, pa, pw, ph) && proof_ok;
+            }
+        }
+        if (!this_ok) {
+            printf("persist_damage scroll step %d failed scroll=%llu/%llu full=%llu/%llu ratio=%.4f\n",
+                si, (unsigned long long)ui_metal_test_persist_scroll(m), (unsigned long long)scroll0,
+                (unsigned long long)ui_metal_test_persist_full(m), (unsigned long long)full0, ratio);
+        }
+        scroll_ok = scroll_ok && this_ok;
+    }
+    // Fractional-pixel scroll must not scroll-blit, still pixel-identical.
+    if (scroll_ok) {
+        scroll_pt += 0.25f;
+        PdFrame sf;
+        pd_clear(&sf);
+        sf.quads[sf.qn++] = pd_quad(0, 0, PD_W, PD_H, 0.05f, 0.06f, 0.07f, 0);
+        sf.clips[0].rect = (blood_f32x4){ 40, 30, 180, 110 };
+        sf.clips[0].radii = (blood_f32x4){ 0, 0, 0, 0 };
+        sf.cn = 1u;
+        for (int rr = -5; rr < 24; rr++) {
+            float y = 30.0f + (float)rr * 12.0f - scroll_pt;
+            if (y > 152.0f || y + 8.0f < 12.0f) continue;
+            float cr_v = (float)((rr * 37) & 255) / 255.0f;
+            float cg_v = (float)((rr * 91) & 255) / 255.0f;
+            float cb_v = (float)((rr * 53) & 255) / 255.0f;
+            if (rr == 5) { cr_v = 0.95f; cg_v = 0.1f; cb_v = 0.85f; }
+            sf.quads[sf.qn++] = pd_quad(44.0f, y, 150.0f, 8.0f, cr_v, cg_v, cb_v, UI_FLAG_CLIP_INDEX);
+        }
+        sf.quads[sf.qn++] = pd_quad(40, 30, 180, 10, 0.85f, 0.82f, 0.2f, UI_FLAG_CLIP_INDEX);
+        sf.quads[sf.qn++] = pd_quad(212, 36, 4, 78, 0.9f, 0.9f, 0.9f, UI_FLAG_CLIP_INDEX);
+        sf.flags = UI_METAL_FRAME_OFFSCREEN;
+        uint64_t scroll0 = ui_metal_test_persist_scroll(m);
+        (void)pd_present_flags(m, &sf, sf.flags);
+        bool frac_ok = ui_metal_test_persist_scroll(m) == scroll0 &&
+            pd_parity("fractional-scroll", m, ref, &sf, pa, pb, pw, ph, true);
+        if (!frac_ok) printf("persist_damage fractional scroll failed scroll=%llu/%llu\n",
+            (unsigned long long)ui_metal_test_persist_scroll(m), (unsigned long long)scroll0);
+        scroll_ok = scroll_ok && frac_ok;
+    }
+    ok = ok && scroll_ok;
+
+    // Large dirty area (> 65%) falls back to a full clear + full draw.
+    pd_clear(&f);
+    f.quads[f.qn++] = pd_quad(0, 0, PD_W, PD_H, 0.05f, 0.06f, 0.07f, 0);
+    f.quads[f.qn++] = pd_quad(10, 10, PD_W - 20, PD_H - 20, 0.3f, 0.3f, 0.3f, 0);
+    f.flags = UI_METAL_FRAME_OFFSCREEN;
+    uint64_t large_full0 = ui_metal_test_persist_full(m);
+    (void)pd_present_flags(m, &f, f.flags);
+    bool large_ok = ui_metal_test_persist_full(m) == large_full0 + 1uLL &&
+        ui_metal_test_persist_last_dirty_ratio(m) >= 0.65 &&
+        pd_parity("large-dirty", m, ref, &f, pa, pb, pw, ph, true);
+    if (!large_ok) printf("persist_damage large-dirty failed full=%llu/%llu ratio=%.4f\n",
+        (unsigned long long)ui_metal_test_persist_full(m), (unsigned long long)large_full0, ui_metal_test_persist_last_dirty_ratio(m));
+    ok = ok && large_ok;
+
+    // QUAD_FROST guard: fallback to the existing offscreen/full path, then recover.
+    bool frost_ok = true;
+    {
+        PdFrame ff;
+        pd_clear(&ff);
+        ff.quads[ff.qn++] = pd_quad(0, 0, PD_W, PD_H, 0.05f, 0.06f, 0.07f, 0);
+        ff.quads[ff.qn++] = pd_quad(40, 40, 120, 80, 0.6f, 0.2f, 0.1f, 0);
+        QuadInst frost = pd_quad(120, 60, 100, 60, 0.0f, 0.0f, 0.0f, UI_FLAG_OVERLAY | 16u);
+        frost.fill = (blood_f16x4){ 0, 0, 0, 0 };
+        frost.border = (blood_f16x4){ 0, 0, 0, 1 };
+        ff.quads[ff.qn++] = frost;
+        ff.flags = UI_METAL_FRAME_OFFSCREEN;
+        uint64_t fb0 = ui_metal_test_persist_fallbacks(m);
+        (void)pd_present_flags(m, &ff, ff.flags);
+        frost_ok = ui_metal_test_persist_fallbacks(m) == fb0 + 1uLL &&
+            ui_metal_test_persist_surface_count(m) == 0u &&
+            ui_metal_test_live_surfaces() == 0u &&
+            pd_parity("frost-fallback", m, ref, &ff, pa, pb, pw, ph, false);
+        if (frost_ok) {
+            pd_clear(&f);
+            f.quads[f.qn++] = pd_quad(0, 0, PD_W, PD_H, 0.05f, 0.06f, 0.07f, 0);
+            f.quads[f.qn++] = pd_quad(40, 40, 120, 80, 0.6f, 0.2f, 0.1f, 0);
+            f.flags = UI_METAL_FRAME_OFFSCREEN;
+            uint64_t full0 = ui_metal_test_persist_full(m);
+            uint64_t fb1 = ui_metal_test_persist_fallbacks(m);
+            (void)pd_present_flags(m, &f, f.flags);
+            frost_ok = ui_metal_test_persist_surface_count(m) == 3u &&
+                ui_metal_test_persist_fallbacks(m) == fb1 &&
+                ui_metal_test_persist_full(m) == full0 + 1uLL &&
+                pd_parity("frost-recover", m, ref, &f, pa, pb, pw, ph, true);
+        }
+        if (!frost_ok) printf("persist_damage frost fallback failed fb=%llu surf=%u live=%u\n",
+            (unsigned long long)ui_metal_test_persist_fallbacks(m), ui_metal_test_persist_surface_count(m),
+            ui_metal_test_live_surfaces());
+    }
+    ok = ok && frost_ok;
+
+    // post_pass hook guard.
+    bool post_ok = true;
+    {
+        ui_metal_set_post_pass(m, pd_post_pass_noop, NULL);
+        pd_clear(&f);
+        f.quads[f.qn++] = pd_quad(0, 0, PD_W, PD_H, 0.07f, 0.05f, 0.08f, 0);
+        f.quads[f.qn++] = pd_quad(60, 60, 80, 60, 0.3f, 0.7f, 0.2f, 0);
+        f.flags = UI_METAL_FRAME_OFFSCREEN;
+        uint64_t fb0 = ui_metal_test_persist_fallbacks(m);
+        (void)pd_present_flags(m, &f, f.flags);
+        // Reference renders without a post-pass hook; the no-op hook does not change pixels.
+        post_ok = ui_metal_test_persist_fallbacks(m) == fb0 + 1uLL &&
+            ui_metal_test_persist_surface_count(m) == 0u &&
+            pd_parity("postpass-fallback", m, ref, &f, pa, pb, pw, ph, false);
+        ui_metal_set_post_pass(m, NULL, NULL);
+        if (post_ok) {
+            uint64_t full0 = ui_metal_test_persist_full(m);
+            (void)pd_present_flags(m, &f, f.flags);
+            post_ok = ui_metal_test_persist_surface_count(m) == 3u &&
+                ui_metal_test_persist_full(m) == full0 + 1uLL &&
+                pd_parity("postpass-recover", m, ref, &f, pa, pb, pw, ph, true);
+        }
+        if (!post_ok) printf("persist_damage post-pass fallback failed fb=%llu surf=%u\n",
+            (unsigned long long)ui_metal_test_persist_fallbacks(m), ui_metal_test_persist_surface_count(m));
+    }
+    ok = ok && post_ok;
+
+    // ImageId.external guard.
+    bool ext_ok = true;
+    {
+        static uint8_t ext_px[8 * 8 * 4];
+        for (uint32_t y = 0; y < 8; y++) for (uint32_t x = 0; x < 8; x++) {
+            uint8_t *c = ext_px + (y * 8 + x) * 4;
+            c[0] = 0; c[1] = 255; c[2] = 255; c[3] = 255;
+        }
+        bool bind_m = ui_metal_upload_external(m, 1u, ext_px, sizeof(ext_px), 8u, 8u, 32u, PixelOrder_Bgra8);
+        bool bind_r = ui_metal_upload_external(ref, 1u, ext_px, sizeof(ext_px), 8u, 8u, 32u, PixelOrder_Bgra8);
+        pd_clear(&f);
+        f.quads[f.qn++] = pd_quad(0, 0, PD_W, PD_H, 0.05f, 0.06f, 0.07f, 0);
+        ImageInst im;
+        memset(&im, 0, sizeof(im));
+        im.rect = (blood_f32x4){ 160, 80, 48, 48 };
+        im.uv = (blood_f32x4){ 0, 0, 1, 1 };
+        im.tint = (blood_f16x4){ 1, 1, 1, 1 };
+        im.image = UI_IMAGE_EXTERNAL | 1u;
+        f.images[f.imn++] = im;
+        f.flags = UI_METAL_FRAME_OFFSCREEN;
+        uint64_t fb0 = ui_metal_test_persist_fallbacks(m);
+        (void)pd_present_flags(m, &f, f.flags);
+        ext_ok = bind_m && bind_r &&
+            ui_metal_test_persist_fallbacks(m) == fb0 + 1uLL &&
+            ui_metal_test_persist_surface_count(m) == 0u &&
+            pd_parity("external-fallback", m, ref, &f, pa, pb, pw, ph, false);
+        (void)ui_metal_clear_external(m, 1u);
+        (void)ui_metal_clear_external(ref, 1u);
+        if (ext_ok) {
+            f.imn = 0u;
+            uint64_t full0 = ui_metal_test_persist_full(m);
+            (void)pd_present_flags(m, &f, f.flags);
+            ext_ok = ui_metal_test_persist_surface_count(m) == 3u &&
+                ui_metal_test_persist_full(m) == full0 + 1uLL &&
+                pd_parity("external-recover", m, ref, &f, pa, pb, pw, ph, true);
+        }
+        if (!ext_ok) printf("persist_damage external fallback failed bind=%d/%d fb=%llu surf=%u\n",
+            bind_m ? 1 : 0, bind_r ? 1 : 0, (unsigned long long)ui_metal_test_persist_fallbacks(m),
+            ui_metal_test_persist_surface_count(m));
+    }
+    ok = ok && ext_ok;
+
+    // Atlas reset / overflow guards (generation bump -> full redraw, pixel-identical).
+    bool atlas_ok = true;
+    {
+        ui_metal_test_mark_atlas_other(m);
+        uint64_t full0 = ui_metal_test_persist_full(m);
+        (void)pd_present_flags(m, &f, f.flags);
+        bool other_ok = ui_metal_test_persist_full(m) == full0 + 1uLL &&
+            pd_parity("atlas-other", m, ref, &f, pa, pb, pw, ph, true);
+        ui_metal_test_mark_atlas_overflow(m);
+        uint64_t full1 = ui_metal_test_persist_full(m);
+        (void)pd_present_flags(m, &f, f.flags);
+        bool ovf_ok = ui_metal_test_persist_full(m) == full1 + 1uLL &&
+            pd_parity("atlas-overflow", m, ref, &f, pa, pb, pw, ph, true);
+        if (!other_ok || !ovf_ok) printf("persist_damage atlas reset failed other=%d overflow=%d\n",
+            other_ok ? 1 : 0, ovf_ok ? 1 : 0);
+        atlas_ok = other_ok && ovf_ok;
+    }
+    ok = ok && atlas_ok;
+
+    // Icon eviction (re-rasterized into a different atlas slot; pixels stay identical).
+    bool icon_ok = true;
+    {
+        static const char sym[] = "star.fill";
+        static const char sym_txt[] = "star.fill";
+        pd_clear(&f);
+        f.text = (const uint8_t *)sym_txt;
+        f.text_len = sizeof(sym_txt) - 1u;
+        f.quads[f.qn++] = pd_quad(0, 0, PD_W, PD_H, 0.05f, 0.06f, 0.07f, 0);
+        IconRun ir;
+        memset(&ir, 0, sizeof(ir));
+        ir.rect = (blood_f32x4){ 40, 40, 32, 32 };
+        ir.byte_off = 0;
+        ir.byte_len = (uint32_t)(sizeof(sym) - 1u);
+        ir.size_milli = (uint16_t)(24u * 64u);
+        ir.kind = UI_ICON_SYMBOL;
+        ir.weight = 2;
+        ir.rgba[0] = 255; ir.rgba[1] = 220; ir.rgba[2] = 40; ir.rgba[3] = 255;
+        f.icons[f.icn++] = ir;
+        f.flags = UI_METAL_FRAME_OFFSCREEN;
+        (void)pd_present_flags(m, &f, f.flags);
+        icon_ok = pd_parity("icon-anchor", m, ref, &f, pa, pb, pw, ph, true);
+        uint64_t evicted = ui_metal_evict_icon(m, (const uint8_t *)sym, sizeof(sym) - 1u);
+        (void)pd_present_flags(m, &f, f.flags);
+        icon_ok = icon_ok && evicted >= 1uLL &&
+            pd_parity("icon-evicted", m, ref, &f, pa, pb, pw, ph, true);
+        if (!icon_ok) printf("persist_damage icon evict failed evicted=%llu\n", (unsigned long long)evicted);
+    }
+    ok = ok && icon_ok;
+
+    // Teardown: release ring cleanly, no IOSurface leaks.
+    ui_metal_test_persist_enable(m, false);
+    bool teardown_ok = ui_metal_test_persist_surface_count(m) == 0u && ui_metal_test_live_surfaces() == 0u;
+    ui_metal_destroy(m);
+    ui_metal_destroy(ref);
+    m = NULL;
+    ref = NULL;
+    teardown_ok = teardown_ok && ui_metal_test_live_surfaces() == 0u;
+    if (!teardown_ok) printf("persist_damage teardown failed live=%u\n", ui_metal_test_live_surfaces());
+    ok = ok && teardown_ok;
+
+    // Resize and scale changes release and recreate the ring with exact parity.
+    bool resize_ok = true;
+    {
+        UiMetal *ms = ui_metal_create(NULL, 200, 120, 2.0f, true);
+        UiMetal *rs = ui_metal_create(NULL, 200, 120, 2.0f, true);
+        if (!ms || !rs) {
+            if (ms) ui_metal_destroy(ms);
+            if (rs) ui_metal_destroy(rs);
+            resize_ok = false;
+        } else {
+            ui_metal_test_persist_enable(ms, true);
+            PdFrame sf;
+            pd_clear(&sf);
+            sf.quads[sf.qn++] = pd_quad(0, 0, 200, 120, 0.05f, 0.06f, 0.07f, 0);
+            sf.quads[sf.qn++] = pd_quad(20, 20, 60, 40, 0.8f, 0.2f, 0.2f, 0);
+            sf.flags = UI_METAL_FRAME_OFFSCREEN;
+            (void)pd_present_flags(ms, &sf, sf.flags);
+            uint32_t rpw = 0u, rph = 0u;
+            resize_ok = pd_parity("resize-before", ms, rs, &sf, pa, pb, 400u, 240u, true);
+            ui_metal_resize(ms, 240, 140, 1.0f);
+            ui_metal_resize(rs, 240, 140, 1.0f);
+            resize_ok = resize_ok && ui_metal_test_persist_surface_count(ms) == 0u &&
+                ui_metal_test_live_surfaces() == 0u;
+            pd_clear(&sf);
+            sf.quads[sf.qn++] = pd_quad(0, 0, 240, 140, 0.07f, 0.05f, 0.09f, 0);
+            sf.quads[sf.qn++] = pd_quad(30, 30, 70, 44, 0.2f, 0.8f, 0.3f, 0);
+            sf.flags = UI_METAL_FRAME_OFFSCREEN;
+            uint64_t full0 = ui_metal_test_persist_full(ms);
+            (void)pd_present_flags(ms, &sf, sf.flags);
+            uint32_t rc2 = 0u, rw2 = 0u, rh2 = 0u;
+            bool tag2 = false, fmt2 = false;
+            bool props2 = ui_metal_test_persist_ring_props(ms, &rc2, &rw2, &rh2, &tag2, &fmt2);
+            resize_ok = resize_ok && props2 && rc2 == 3u && rw2 == 240u && rh2 == 140u &&
+                ui_metal_test_persist_full(ms) == full0 + 1uLL &&
+                pd_parity("resize-1x", ms, rs, &sf, pa, pb, 240u, 140u, true);
+            ui_metal_resize(ms, 240, 140, 2.0f);
+            ui_metal_resize(rs, 240, 140, 2.0f);
+            resize_ok = resize_ok && ui_metal_test_persist_surface_count(ms) == 0u &&
+                ui_metal_test_live_surfaces() == 0u;
+            sf.quads[sf.qn++] = pd_quad(120, 50, 40, 30, 0.9f, 0.8f, 0.1f, 0);
+            uint64_t full1 = ui_metal_test_persist_full(ms);
+            (void)pd_present_flags(ms, &sf, sf.flags);
+            uint32_t rc3 = 0u, rw3 = 0u, rh3 = 0u;
+            bool tag3 = false, fmt3 = false;
+            bool props3 = ui_metal_test_persist_ring_props(ms, &rc3, &rw3, &rh3, &tag3, &fmt3);
+            resize_ok = resize_ok && props3 && rc3 == 3u && rw3 == 480u && rh3 == 280u &&
+                ui_metal_test_persist_full(ms) == full1 + 1uLL &&
+                pd_parity("resize-2x", ms, rs, &sf, pa, pb, 480u, 280u, true);
+            (void)rpw; (void)rph;
+            ui_metal_test_persist_enable(ms, false);
+            resize_ok = resize_ok && ui_metal_test_live_surfaces() == 0u;
+            ui_metal_destroy(ms);
+            ui_metal_destroy(rs);
+            resize_ok = resize_ok && ui_metal_test_live_surfaces() == 0u;
+        }
+    }
+    if (!resize_ok) printf("persist_damage resize failed\n");
+    ok = ok && resize_ok;
+
+    // Live CAMetalLayer <-> IOSurface layer switching (no window, standalone layers).
+    bool live_ok = true;
+    {
+        const uint32_t lw = 240u, lh = 140u;
+        CALayer *root = [CALayer layer];
+        root.bounds = CGRectMake(0.0, 0.0, lw, lh);
+        SmokeTrackingMetalLayer *ml = (SmokeTrackingMetalLayer *)[SmokeTrackingMetalLayer layer];
+        ml.frame = CGRectMake(0.0, 0.0, lw, lh);
+        ml.bounds = CGRectMake(0.0, 0.0, lw, lh);
+        [root addSublayer:ml];
+        UiMetal *lm = ui_metal_create((__bridge void *)ml, lw, lh, 2.0f, false);
+        UiMetal *lr = ui_metal_create(NULL, lw, lh, 2.0f, true);
+        if (!lm || !lr) {
+            if (lm) ui_metal_destroy(lm);
+            if (lr) ui_metal_destroy(lr);
+            live_ok = false;
+        } else {
+            uint32_t lpw = lw * 2u, lph = lh * 2u;
+            size_t lbytes = (size_t)lpw * (size_t)lph * 4u;
+            uint8_t *lpa = (uint8_t *)malloc(lbytes);
+            uint8_t *lpb = (uint8_t *)malloc(lbytes);
+            PdFrame lf;
+            pd_clear(&lf);
+            lf.quads[lf.qn++] = pd_quad(0, 0, lw, lh, 0.05f, 0.06f, 0.07f, 0);
+            lf.quads[lf.qn++] = pd_quad(30, 30, 90, 50, 0.7f, 0.3f, 0.2f, 0);
+            lf.flags = UI_METAL_FRAME_OFFSCREEN;
+            (void)pd_present_flags(lm, &lf, UI_METAL_FRAME_OPAQUE | UI_METAL_FRAME_SYNC);
+            bool l1 = lpa && lpb &&
+                ui_metal_test_persist_layer_state(lm) == 31u &&
+                ui_metal_test_persist_surface_count(lm) == 3u &&
+                ui_metal_test_live_surfaces() == 3u &&
+                ui_metal_test_persist_ring_props(lm, &rc, &rw, &rh, &rtag, &rfmt) &&
+                rc == 3u && rw == lpw && rh == lph && rtag && rfmt &&
+                pd_parity("live-first", lm, lr, &lf, lpa, lpb, lpw, lph, true) &&
+                ml.nilContentsCount == 0u;
+            // Non-opaque (OPAQUE flag cleared) -> CAMetalLayer fallback, ring/layer released.
+            uint64_t fb0 = ui_metal_test_persist_fallbacks(lm);
+            (void)pd_present_flags(lm, &lf, UI_METAL_FRAME_SYNC);
+            bool l2 = ui_metal_test_persist_fallbacks(lm) == fb0 + 1uLL &&
+                ui_metal_test_persist_surface_count(lm) == 0u &&
+                ui_metal_test_live_surfaces() == 0u &&
+                (ui_metal_test_persist_layer_state(lm) & (4u | 8u)) == 0u &&
+                ml.nilContentsCount == 0u;
+            // Back to persistent: stale CAMetalLayer drawable cleared once, layer shown, parity exact.
+            uint64_t full0 = ui_metal_test_persist_full(lm);
+            uint64_t fb1 = ui_metal_test_persist_fallbacks(lm);
+            (void)pd_present_flags(lm, &lf, UI_METAL_FRAME_OPAQUE | UI_METAL_FRAME_SYNC);
+            bool l3 = ui_metal_test_persist_layer_state(lm) == 31u &&
+                ui_metal_test_persist_surface_count(lm) == 3u &&
+                ui_metal_test_persist_full(lm) == full0 + 1uLL &&
+                ui_metal_test_persist_fallbacks(lm) == fb1 &&
+                pd_parity("live-back", lm, lr, &lf, lpa, lpb, lpw, lph, true) &&
+                ml.nilContentsCount == 0u;
+            // QUAD_FROST guard on live path falls back to CAMetalLayer and recovers.
+            PdFrame ff;
+            pd_clear(&ff);
+            ff.quads[ff.qn++] = pd_quad(0, 0, lw, lh, 0.05f, 0.06f, 0.07f, 0);
+            ff.quads[ff.qn++] = pd_quad(30, 30, 90, 50, 0.7f, 0.3f, 0.2f, 0);
+            QuadInst fr = pd_quad(80, 40, 80, 50, 0.0f, 0.0f, 0.0f, UI_FLAG_OVERLAY | 16u);
+            fr.fill = (blood_f16x4){ 0, 0, 0, 0 };
+            fr.border = (blood_f16x4){ 0, 0, 0, 1 };
+            ff.quads[ff.qn++] = fr;
+            uint64_t fb2 = ui_metal_test_persist_fallbacks(lm);
+            (void)pd_present_flags(lm, &ff, UI_METAL_FRAME_OPAQUE | UI_METAL_FRAME_SYNC);
+            bool l4 = ui_metal_test_persist_fallbacks(lm) == fb2 + 1uLL &&
+                ui_metal_test_persist_surface_count(lm) == 0u &&
+                (ui_metal_test_persist_layer_state(lm) & (4u | 8u)) == 0u &&
+                ml.nilContentsCount == 0u;
+            uint64_t full1 = ui_metal_test_persist_full(lm);
+            (void)pd_present_flags(lm, &lf, UI_METAL_FRAME_OPAQUE | UI_METAL_FRAME_SYNC);
+            bool l5 = ui_metal_test_persist_layer_state(lm) == 31u &&
+                ui_metal_test_persist_full(lm) == full1 + 1uLL &&
+                pd_parity("live-recover", lm, lr, &lf, lpa, lpb, lpw, lph, true) &&
+                ml.nilContentsCount == 0u;
+            if (!(l1 && l2 && l3 && l4 && l5)) {
+                printf("persist_damage live layer failed flags=%d%d%d%d%d layer=%u surf=%u live=%u nil=%u\n",
+                    l1 ? 1 : 0, l2 ? 1 : 0, l3 ? 1 : 0, l4 ? 1 : 0, l5 ? 1 : 0,
+                    ui_metal_test_persist_layer_state(lm), ui_metal_test_persist_surface_count(lm),
+                    ui_metal_test_live_surfaces(), ml.nilContentsCount);
+            }
+            live_ok = l1 && l2 && l3 && l4 && l5;
+            free(lpa);
+            free(lpb);
+            ui_metal_destroy(lm);
+            ui_metal_destroy(lr);
+            live_ok = live_ok && ui_metal_test_live_surfaces() == 0u && ml.sublayers.count == 0u &&
+                ml.nilContentsCount == 0u;
+        }
+    }
+    if (!live_ok) printf("persist_damage live layer teardown failed live=%u sublayers=%lu\n",
+        ui_metal_test_live_surfaces(), 0ul);
+    ok = ok && live_ok;
+
+    free(pa);
+    free(pb);
+    if (!proof_dir || !proof_dir[0]) proof_ok = true;
+    if (!proof_ok) printf("persist_damage proof png write failed\n");
+    printf("persist_damage: skip=%s partial=%s ring=%s scroll=%s large=%s frost=%s post=%s ext=%s atlas=%s icon=%s resize=%s live=%s teardown=%s proof=%s\n",
+        skip_ok ? "ok" : "FAILED", small_ok ? "ok" : "FAILED", ring_ok ? "ok" : "FAILED",
+        scroll_ok ? "ok" : "FAILED", large_ok ? "ok" : "FAILED", frost_ok ? "ok" : "FAILED",
+        post_ok ? "ok" : "FAILED", ext_ok ? "ok" : "FAILED", atlas_ok ? "ok" : "FAILED",
+        icon_ok ? "ok" : "FAILED", resize_ok ? "ok" : "FAILED", live_ok ? "ok" : "FAILED",
+        teardown_ok ? "ok" : "FAILED", proof_ok ? "ok" : "FAILED");
+    printf("persist_damage=%s\n", ok && proof_ok ? "ok" : "FAILED");
+    return ok && proof_ok;
+}
+#endif
+
 int main(int argc, char **argv) {
 #ifdef UI_METAL_TEST
     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
@@ -5862,6 +6631,17 @@ int main(int argc, char **argv) {
                    ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
                    color_emoji ? "ok" : "FAILED");
             return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
+        }
+    }
+#endif
+#ifdef UI_METAL_TEST
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--persist-damage") == 0) {
+            const char *proof_dir = NULL;
+            for (int j = 1; j + 1 < argc; j++) {
+                if (strcmp(argv[j], "--proof-dir") == 0) proof_dir = argv[j + 1];
+            }
+            return verify_persistent_damage(proof_dir) ? 0 : 1;
         }
     }
 #endif

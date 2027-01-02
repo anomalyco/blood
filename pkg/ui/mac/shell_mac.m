@@ -4502,9 +4502,15 @@ uint64_t blood_ui_present_frame(
         s->sync_next_present = false;
     }
 
+    bool opaque_window = !offscreen_only && !s->headless && !s->is_panel && !s->is_overlay &&
+        !s->glass_was_active && !(s->glass.glass_opacity > 0.002f) &&
+        !(s->glass.frost_opacity > 0.002f) && s->side_w <= 0.0f &&
+        !(s->vibrancy && !s->vibrancy.hidden) && s->window != nil &&
+        [s->window isOpaque] && s->metal_view != nil && s->overlay_metal_view == nil;
     uint32_t frame_flags = (sync_tx ? UI_METAL_FRAME_SYNC : 0u) |
                            (offscreen_only ? UI_METAL_FRAME_OFFSCREEN : 0u) |
-                           (modal_cb ? UI_METAL_FRAME_NO_GLYPH_BUDGET : 0u);
+                           (modal_cb ? UI_METAL_FRAME_NO_GLYPH_BUDGET : 0u) |
+                           (opaque_window ? UI_METAL_FRAME_OPAQUE : 0u);
 #ifdef UI_METAL_TEST
     tl_test_last_present_flags = frame_flags;
     tl_test_last_present_sync_tx = sync_tx;

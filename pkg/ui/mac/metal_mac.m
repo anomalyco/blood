@@ -44,6 +44,13 @@
 #endif
 
 #define RING_COUNT        3
+// Persistent IOSurface presentation ring for opaque windows (damage redraw + scroll blit).
+#define UI_SURF_RING      3u
+#define UI_PERSIST_MAX_RECTS 8u
+#define UI_PERSIST_HIST_CAP  16u
+#ifdef UI_METAL_TEST
+static _Atomic uint32_t g_test_live_surfaces = 0u;
+#endif
 // The longest a frame waits for the GPU to finish an earlier one (or to idle for an atlas reset)
 // before dropping itself. A submitted command buffer signals a permit on completion, so a wait
 // that times out means the GPU stalled, never that the caller is early.
@@ -213,6 +220,25 @@ enum {
 @end
 
 @implementation UiMetalAsyncState
+@end
+
+// Completion/presentation state shared between the renderer and Metal command-buffer blocks.
+// Blocks retain this object (never UiMetal *m, which a racing destroy may free), and all fields
+// touched off the render thread are atomics.
+@interface UiSurfState : NSObject {
+@public
+    _Atomic bool cancelled;
+    _Atomic bool gpu_failed;
+    _Atomic bool in_flight[UI_SURF_RING];
+    _Atomic uint_fast64_t slot_token[UI_SURF_RING];
+    _Atomic int displayed_slot;
+    _Atomic uint_fast64_t presented_seq;
+    _Atomic uint_fast64_t present_gen;
+    CALayer *layer;
+}
+@end
+
+@implementation UiSurfState
 @end
 
 typedef struct {
@@ -437,6 +463,85 @@ typedef struct {
     uint16_t next_sx, next_sy, next_sh;
 } AtlasSlot;
 
+typedef struct {
+    int32_t x0, y0, x1, y1;
+} UiPxRect;
+
+typedef struct {
+    bool        has_clip;
+    ClipRect    rect;
+    UiPxRect    px;
+    uint64_t    hash;
+} UiClipRef;
+
+enum {
+    UI_ITEM_QUAD = 0,
+    UI_ITEM_TRI,
+    UI_ITEM_IMAGE,
+    UI_ITEM_STROKE,
+    UI_ITEM_ICON,
+    UI_ITEM_GLYPH,
+};
+
+typedef struct {
+    uint8_t   kind;
+    uint8_t   layer;
+    uint8_t   band;
+    uint8_t   flags;
+    uint32_t  index;
+    UiPxRect  geom;
+    UiPxRect  eff;
+    uint32_t  clip_ref;
+    uint64_t  full_hash;
+    uint64_t  shape_hash;
+} UiFrameItem;
+
+typedef struct {
+    bool       valid;
+    uint32_t   pw, ph;
+    float      scale;
+    uint32_t   width_pt, height_pt;
+    uint32_t   slot;
+    uint32_t   surf_slot;
+    uint64_t   seq;
+    uint64_t   raw_hash;
+    uint64_t   glyph_gen, icon_gen, image_gen, shader_gen;
+    bool       had_external;
+    bool       skip_ok;
+    UiClipRef *clip_refs;
+    uint32_t   clip_n, clip_cap;
+    UiFrameItem *items;
+    uint32_t   item_n, item_cap;
+    UiPxRect  *q_bounds; uint32_t q_n, q_cap;
+    UiPxRect  *t_bounds; uint32_t t_n, t_cap;
+    UiPxRect  *im_bounds; uint32_t im_n, im_cap;
+    UiPxRect  *s_bounds; uint32_t s_n, s_cap;
+    UiPxRect  *ic_bounds; uint32_t ic_n, ic_cap;
+    UiPxRect  *g_bounds; uint32_t g_n, g_cap;
+    UiPxRect  *delta_rects;
+    uint32_t   delta_n, delta_cap;
+} UiFrameGeom;
+
+enum {
+    UI_DASH_NONE = 0,
+    UI_DASH_PARTIAL,
+    UI_DASH_SCROLL,
+    UI_DASH_FULL,
+};
+
+typedef struct {
+    uint64_t  seq;
+    uint8_t   kind;
+    uint8_t   rect_n;
+    UiPxRect  rects[UI_PERSIST_MAX_RECTS];
+} UiDashHistEntry;
+
+typedef struct {
+    IOSurfaceRef   surf;
+    id<MTLTexture> tex;
+    uint64_t       seq;
+} UiSurfSlot;
+
 struct UiMetal {
     id<MTLDevice>              device;
     id<MTLCommandQueue>        queue;
@@ -541,6 +646,63 @@ struct UiMetal {
     atomic_bool                offscreen_fresh;
     bool                       capturing_offscreen;
     UiLastFrame                last_frame;
+
+    // Persistent IOSurface presentation ring, scene diffing and scroll-blit state.
+    UiSurfState               *surf_state;
+    id<MTLTexture>             persist_zero_tex;
+    UiSurfSlot                 surf[UI_SURF_RING];
+    CALayer                   *persist_layer;
+    uint32_t                   surf_w, surf_h;
+    float                      surf_scale;
+    uint32_t                   surf_rr;
+    int32_t                    surf_last_slot;
+    uint64_t                   surf_last_seq;
+    uint64_t                   persist_seq;
+    bool                       persist_prev_valid;
+    bool                       persist_need_clear_cametal;
+    uint64_t                   persist_prev_raw_hash;
+    uint64_t                   persist_prev_glyph_gen;
+    uint64_t                   persist_prev_icon_gen;
+    uint64_t                   persist_prev_image_gen;
+    uint64_t                   persist_prev_shader_gen;
+    uint32_t                   persist_prev_w, persist_prev_h;
+    float                      persist_prev_scale;
+    uint64_t                   glyph_gen;
+    uint64_t                   icon_gen;
+    uint64_t                   image_gen;
+    uint64_t                   shader_gen;
+    UiFrameGeom                geom[2];
+    uint32_t                   geom_ix;
+    UiDashHistEntry            hist[UI_PERSIST_HIST_CAP];
+    int32_t                   *hash_head;
+    int32_t                   *hash_next;
+    uint64_t                  *hash_keys;
+    uint32_t                   hash_cap;
+    uint32_t                  *clip_slot_map;
+    uint32_t                   clip_slot_map_cap;
+    UiPxRect                  *scratch_rects;
+    uint32_t                   scratch_rect_cap;
+    uint8_t                   *scratch_old_used;
+    uint32_t                   scratch_old_used_cap;
+    uint8_t                   *scratch_new_used;
+    uint32_t                   scratch_new_used_cap;
+    uint64_t                   persist_frames;
+    uint64_t                   persist_skips;
+    uint64_t                   persist_full;
+    uint64_t                   persist_partial;
+    uint64_t                   persist_scroll;
+    uint64_t                   persist_fallbacks;
+    double                     persist_last_dirty_ratio;
+    uint32_t                   persist_last_dirty_rects;
+    uint32_t                   persist_last_read_slot;
+    UiPxRect                   persist_last_draw_rects[UI_PERSIST_MAX_RECTS];
+    uint32_t                   persist_last_draw_n;
+#ifdef UI_METAL_TEST
+    bool                       test_persist_enabled;
+    bool                       test_persist_force_fallback;
+    uint64_t                   test_persist_replay_hits;
+    uint64_t                   test_persist_blit_copies;
+#endif
 
     // One permit per frame in flight: a ring slot's CPU writes wait until the command buffer
     // that last read that slot has completed, so an upload never lands under a running GPU pass.
@@ -2050,12 +2212,14 @@ uint32_t ui_metal_upload_image(UiMetal *m, uint32_t image, const uint8_t *rgba, 
     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba bytesPerRow:(NSUInteger)w * 4u];
     invalidate_last_frame_for_image(m, slot + 1u);
     m->images[slot] = tex;
+    m->image_gen++;
     return slot + 1;
 }
 
 void ui_metal_release_image(UiMetal *m, uint32_t image) {
     if (!m || image == 0 || image > MAX_IMAGES || !m->images[image - 1]) return;
     invalidate_last_frame_for_image(m, image);
+    m->image_gen++;
     uint32_t slot = image - 1u;
     m->images[slot] = nil;
     for (uint32_t k = 0u; k < RING_COUNT; k++) {
@@ -2928,6 +3092,8 @@ static bool install_grown_atlas(UiMetal *m, id<MTLTexture> __strong *tex,
     atomic_store(&m->offscreen_fresh, false);
     *tex = next;
     *size_io = new_size;
+    m->glyph_gen++;
+    m->icon_gen++;
     return true;
 }
 
@@ -5022,6 +5188,7 @@ uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len) {
             }
         }
         if (m->icon_atlas_tex) atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
+        m->icon_gen++;
         if (m->icon_mu_init) {
             pthread_mutex_lock(&m->icon_mu);
             for (uint32_t i = 0; i < m->ready_count; i++) {
@@ -5036,6 +5203,7 @@ uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len) {
         return evicted;
     }
     if (!key) return 0;
+    m->icon_gen++;
     uint64_t khash = fnv1a_bytes(key, (uint32_t)key_len);
     for (uint32_t i = 0; i < ICON_HASH_SIZE; i++) {
         if (m->icon_map[i].used && !m->icon_map[i].evicted && m->icon_key_hashes[i] == khash) {
@@ -5724,7 +5892,7 @@ static bool build_ui_pipelines(id<MTLDevice> dev, const char *src, size_t len,
     return true;
 }
 
-static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMetalPipelines *out) {
+static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, bool need_clear, UiMetalPipelines *out) {
     const bool needed[PIPE_COUNT] = {
         [PIPE_TRI] = f->base_t_count || f->ov_t_count,
         [PIPE_GLYPH] = f->has_mono_glyphs,
@@ -5732,7 +5900,7 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
         [PIPE_ICON] = f->base_ic_count || f->ov_ic_count,
         [PIPE_STROKE] = f->base_s_count || f->ov_s_count,
         [PIPE_IMAGE] = f->base_i_count || f->ov_i_count,
-        [PIPE_BLUR] = frost,
+        [PIPE_BLUR] = frost || need_clear,
         [PIPE_FROST] = frost,
     };
     pthread_mutex_lock(&m->pso_mu);
@@ -5779,6 +5947,7 @@ static void apply_compiled_ui_pipelines_locked(
         strlcpy(m->shader_reload_msg, err_msg && err_msg[0] ? err_msg : "shader compile error", sizeof(m->shader_reload_msg));
     }
     m->shader_reload_gen++;
+    if (ok && cand) m->shader_gen++;
 }
 
 // Windowed callers must invoke on the main thread (matches AppKit/CoreAnimation layer ownership).
@@ -5838,6 +6007,7 @@ bool ui_metal_register_material(
         }
         m->materials.any = any;
         atomic_store(&m->offscreen_fresh, false);
+        m->shader_gen++;
         pthread_mutex_unlock(&m->pso_mu);
         return true;
     }
@@ -5911,6 +6081,7 @@ bool ui_metal_register_material(
         m->materials.state[slot - 1u] = pso;
         m->materials.any = true;
         atomic_store(&m->offscreen_fresh, false);
+        m->shader_gen++;
         pthread_mutex_unlock(&m->pso_mu);
         return true;
     }
@@ -6100,6 +6271,250 @@ static id<MTLDevice> ui_default_device(void) {
     return MTLCreateSystemDefaultDevice();
 }
 
+// ---- Persistent IOSurface presentation ring ------------------------------------------------
+
+static void persist_hide_layer(UiMetal *m) {
+    if (!m || !m->persist_layer) return;
+    if (![NSThread isMainThread]) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    m->persist_layer.hidden = YES;
+    m->persist_layer.contents = nil;
+    [CATransaction commit];
+}
+
+static void persist_clear_history(UiMetal *m) {
+    memset(m->hist, 0, sizeof(m->hist));
+}
+
+static void persist_release_surfaces(UiMetal *m) {
+    if (!m) return;
+    if (m->surf_state) atomic_fetch_add(&m->surf_state->present_gen, 1);
+    for (uint32_t i = 0; i < UI_SURF_RING; i++) {
+        m->surf[i].tex = nil;
+        if (m->surf[i].surf) {
+#ifdef UI_METAL_TEST
+            atomic_fetch_sub(&g_test_live_surfaces, 1u);
+#endif
+            CFRelease(m->surf[i].surf);
+            m->surf[i].surf = NULL;
+        }
+        m->surf[i].seq = 0;
+        if (m->surf_state) {
+            atomic_fetch_add(&m->surf_state->slot_token[i], 1);
+            atomic_store(&m->surf_state->in_flight[i], false);
+        }
+    }
+    m->surf_w = 0u;
+    m->surf_h = 0u;
+    m->surf_scale = 0.0f;
+    m->surf_rr = 0u;
+    m->surf_last_slot = -1;
+    m->surf_last_seq = 0uLL;
+    m->persist_seq = 0uLL;
+    m->persist_prev_valid = false;
+    m->persist_prev_raw_hash = 0uLL;
+    persist_clear_history(m);
+    persist_hide_layer(m);
+    if (m->surf_state) {
+        atomic_store(&m->surf_state->displayed_slot, -1);
+        atomic_store(&m->surf_state->presented_seq, 0uLL);
+    }
+}
+
+static void persist_pixel_dims(UiMetal *m, uint32_t *out_w, uint32_t *out_h) {
+    uint32_t pw = 0u, ph = 0u;
+    if (!m->headless && m->layer) {
+        double lw = (double)m->layer.drawableSize.width;
+        double lh = (double)m->layer.drawableSize.height;
+        if (isfinite(lw) && isfinite(lh) && lw >= 1.0 && lh >= 1.0 &&
+            lw <= (double)OFFSCREEN_MAX_TEX_DIM && lh <= (double)OFFSCREEN_MAX_TEX_DIM) {
+            pw = (uint32_t)llround(lw);
+            ph = (uint32_t)llround(lh);
+        }
+    }
+    if (pw == 0u || ph == 0u) offscreen_target_dims(m, &pw, &ph);
+    if (pw == 0u) pw = 1u;
+    if (ph == 0u) ph = 1u;
+    *out_w = pw;
+    *out_h = ph;
+}
+
+static id<MTLTexture> persist_zero_texture(UiMetal *m) {
+    if (m->persist_zero_tex) return m->persist_zero_tex;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:1u height:1u mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = cpu_tex_storage_mode(m->device);
+    id<MTLTexture> tex = [m->device newTextureWithDescriptor:td];
+    if (!tex) return nil;
+    uint8_t zero[4] = { 0u, 0u, 0u, 0u };
+    [tex replaceRegion:MTLRegionMake2D(0u, 0u, 1u, 1u) mipmapLevel:0 withBytes:zero bytesPerRow:4u];
+    m->persist_zero_tex = tex;
+    return tex;
+}
+
+static bool persist_ensure_surfaces(UiMetal *m) {
+    uint32_t pw = 0u, ph = 0u;
+    persist_pixel_dims(m, &pw, &ph);
+    if (m->surf_w == pw && m->surf_h == ph && m->surf_scale == m->scale &&
+        m->surf[0].tex && m->surf[1].tex && m->surf[2].tex) {
+        return true;
+    }
+    persist_release_surfaces(m);
+    if (!m->device) return false;
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CFPropertyListRef cs_pl = srgb ? CGColorSpaceCopyPropertyList(srgb) : NULL;
+    if (srgb) CGColorSpaceRelease(srgb);
+    bool ok = true;
+    for (uint32_t i = 0; i < UI_SURF_RING && ok; i++) {
+        NSMutableDictionary *props = [NSMutableDictionary dictionary];
+        props[(id)kIOSurfaceWidth] = @(pw);
+        props[(id)kIOSurfaceHeight] = @(ph);
+        props[(id)kIOSurfaceBytesPerElement] = @4;
+        props[(id)kIOSurfacePixelFormat] = @((uint32_t)kCVPixelFormatType_32BGRA);
+        if (cs_pl) props[(id)kIOSurfaceColorSpace] = (__bridge id)cs_pl;
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!surf) { ok = false; break; }
+        if (cs_pl) IOSurfaceSetValue(surf, kIOSurfaceColorSpace, cs_pl);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:pw height:ph mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = cpu_tex_storage_mode(m->device);
+        id<MTLTexture> tex = [m->device newTextureWithDescriptor:td iosurface:surf plane:0];
+        if (!tex) {
+            CFRelease(surf);
+            ok = false;
+            break;
+        }
+        m->surf[i].surf = surf;
+        m->surf[i].tex = tex;
+        m->surf[i].seq = 0uLL;
+#ifdef UI_METAL_TEST
+        atomic_fetch_add(&g_test_live_surfaces, 1u);
+#endif
+    }
+    if (cs_pl) CFRelease(cs_pl);
+    if (!ok) {
+        persist_release_surfaces(m);
+        return false;
+    }
+    for (uint32_t i = 0; i < UI_SURF_RING; i++) {
+        if (m->surf_state) {
+            atomic_fetch_add(&m->surf_state->slot_token[i], 1);
+            atomic_store(&m->surf_state->in_flight[i], false);
+        }
+    }
+    if (m->surf_state) {
+        atomic_fetch_add(&m->surf_state->present_gen, 1);
+        atomic_store(&m->surf_state->displayed_slot, -1);
+        atomic_store(&m->surf_state->presented_seq, 0uLL);
+    }
+    m->surf_w = pw;
+    m->surf_h = ph;
+    m->surf_scale = m->scale;
+    m->surf_rr = 0u;
+    m->surf_last_slot = -1;
+    m->surf_last_seq = 0uLL;
+    m->persist_seq = 0uLL;
+    m->persist_prev_valid = false;
+    m->persist_prev_raw_hash = 0uLL;
+    persist_clear_history(m);
+    if (!m->headless && m->layer && [NSThread isMainThread]) {
+        CALayer *l = m->persist_layer;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (!l) {
+            l = [CALayer layer];
+            l.opaque = NO;
+            l.backgroundColor = NULL;
+            l.contentsGravity = kCAGravityResize;
+            l.masksToBounds = YES;
+            [m->layer insertSublayer:l atIndex:0];
+            m->persist_layer = l;
+        }
+        l.frame = CGRectMake(0.0, 0.0, m->layer.bounds.size.width, m->layer.bounds.size.height);
+        l.contentsScale = (CGFloat)m->scale;
+        l.hidden = YES;
+        l.contents = nil;
+        [CATransaction commit];
+        if (m->surf_state) m->surf_state->layer = l;
+    }
+    return true;
+}
+
+static bool persist_clear_cametal_stale(UiMetal *m) {
+    if (!m || m->headless || !m->layer || !m->persist_need_clear_cametal) return true;
+    if (![NSThread isMainThread]) return false;
+    id<CAMetalDrawable> d = [m->layer nextDrawable];
+    if (!d) return false;
+    id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+    if (!cb) return false;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = d.texture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!e) return false;
+    [e endEncoding];
+    if (m->layer.presentsWithTransaction) {
+        [cb commit];
+        [cb waitUntilScheduled];
+        [d present];
+        [cb waitUntilCompleted];
+    } else {
+        [cb presentDrawable:d];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+    m->persist_need_clear_cametal = false;
+    return true;
+}
+
+static bool persist_sync_pending_present(const UiMetal *m) {
+    if (!m || !m->surf_state) return false;
+    if (atomic_load(&m->surf_state->cancelled)) return false;
+    return atomic_load(&m->surf_state->presented_seq) < m->surf_last_seq;
+}
+
+static void persist_present_on_main(UiMetal *m, uint32_t slot, uint64_t seq) {
+    if (!m || !m->surf_state || atomic_load(&m->surf_state->cancelled)) return;
+    if (seq <= atomic_load(&m->surf_state->presented_seq)) return;
+    if (m->persist_layer && slot < UI_SURF_RING && m->surf[slot].surf) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (m->layer) m->persist_layer.frame = CGRectMake(0.0, 0.0, m->layer.bounds.size.width, m->layer.bounds.size.height);
+        m->persist_layer.contentsScale = (CGFloat)m->scale;
+        m->persist_layer.hidden = NO;
+        m->persist_layer.contents = (__bridge id)m->surf[slot].surf;
+        [CATransaction commit];
+    }
+    atomic_store(&m->surf_state->displayed_slot, (int)slot);
+    atomic_store(&m->surf_state->presented_seq, seq);
+}
+
+static void persist_schedule_present(UiSurfState *state, uint32_t slot, uint64_t seq, uint64_t gen, id surf_obj, float scale) {
+    if (!state || !surf_obj) return;
+    if (atomic_load(&state->cancelled)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (atomic_load(&state->cancelled)) return;
+        if (atomic_load(&state->present_gen) != gen) return;
+        if (seq <= atomic_load(&state->presented_seq)) return;
+        CALayer *layer = state->layer;
+        if (layer) {
+            CALayer *sup = layer.superlayer;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            if (sup) layer.frame = CGRectMake(0.0, 0.0, sup.bounds.size.width, sup.bounds.size.height);
+            layer.contentsScale = (CGFloat)scale;
+            layer.hidden = NO;
+            layer.contents = surf_obj;
+            [CATransaction commit];
+        }
+        atomic_store(&state->displayed_slot, (int)slot);
+        atomic_store(&state->presented_seq, seq);
+    });
+}
+
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
@@ -6151,6 +6566,18 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->async_state = [UiMetalAsyncState new];
     if (!m->async_state) { ui_metal_destroy(m); return NULL; }
     atomic_init(&m->async_state->fail_bits, 0u);
+    m->surf_state = [UiSurfState new];
+    if (!m->surf_state) { ui_metal_destroy(m); return NULL; }
+    atomic_init(&m->surf_state->cancelled, false);
+    atomic_init(&m->surf_state->gpu_failed, false);
+    for (uint32_t i = 0u; i < UI_SURF_RING; i++) {
+        atomic_init(&m->surf_state->in_flight[i], false);
+        atomic_init(&m->surf_state->slot_token[i], 0uLL);
+    }
+    atomic_init(&m->surf_state->displayed_slot, -1);
+    atomic_init(&m->surf_state->presented_seq, 0uLL);
+    atomic_init(&m->surf_state->present_gen, 0uLL);
+    m->surf_last_slot = -1;
     char init_diag[512] = { 0 };
     if (!open_ui_pipelines(m, init_diag, sizeof(init_diag))) {
         fprintf(stderr, "ui metal PSO error: %s\n", init_diag[0] ? init_diag : "unknown");
@@ -6202,6 +6629,7 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
     m->height_pt = height_pt;
     atomic_store(&m->offscreen_fresh, false);
     m->last_frame.valid = false;
+    persist_release_surfaces(m);
     m->offscreen_tex = nil;
     m->blur_tex_a = nil;
     m->blur_tex_b = nil;
@@ -6450,7 +6878,7 @@ static bool encode_frame_passes(
     bool split_overlay = overlay_tex != nil;
     // Skip cross-view blur when the overlay renders into its own transparent layer above sibling NSViews.
     bool frost = !split_overlay && !skip_overlay && f->frost_n && !target_tex.framebufferOnly;
-    if (!frame_pipelines(m, f, frost, &psos)) return false;
+    if (!frame_pipelines(m, f, frost, false, &psos)) return false;
     if (m->pso_mu_init) {
         pthread_mutex_lock(&m->pso_mu);
         mats = m->materials;
@@ -6563,6 +6991,2117 @@ static bool encode_frame_passes(
     }
 #pragma clang diagnostic pop
 #endif
+    return true;
+}
+
+// ---- Frame snapshot, dirty-rect diff and vertical scroll-blit detection --------------------
+
+static inline UiPxRect ui_px_empty(void) {
+    UiPxRect r = { 0, 0, 0, 0 };
+    return r;
+}
+
+static inline bool ui_px_valid(UiPxRect r) {
+    return r.x0 < r.x1 && r.y0 < r.y1;
+}
+
+static inline UiPxRect ui_px_clamp(UiPxRect r, uint32_t pw, uint32_t ph) {
+    int64_t x0 = r.x0 < 0 ? 0 : (int64_t)r.x0;
+    int64_t y0 = r.y0 < 0 ? 0 : (int64_t)r.y0;
+    int64_t x1 = r.x1 > (int32_t)pw ? (int64_t)pw : (int64_t)r.x1;
+    int64_t y1 = r.y1 > (int32_t)ph ? (int64_t)ph : (int64_t)r.y1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int64_t)pw) x1 = pw;
+    if (y1 > (int64_t)ph) y1 = ph;
+    if (x0 >= x1 || y0 >= y1) return ui_px_empty();
+    UiPxRect o = { (int32_t)x0, (int32_t)y0, (int32_t)x1, (int32_t)y1 };
+    return o;
+}
+
+static inline bool ui_px_intersects(UiPxRect a, UiPxRect b) {
+    return a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+}
+
+static inline UiPxRect ui_px_intersect(UiPxRect a, UiPxRect b) {
+    UiPxRect o = { a.x0 > b.x0 ? a.x0 : b.x0, a.y0 > b.y0 ? a.y0 : b.y0,
+                   a.x1 < b.x1 ? a.x1 : b.x1, a.y1 < b.y1 ? a.y1 : b.y1 };
+    if (!ui_px_valid(o)) return ui_px_empty();
+    return o;
+}
+
+static inline UiPxRect ui_px_union(UiPxRect a, UiPxRect b) {
+    if (!ui_px_valid(a)) return b;
+    if (!ui_px_valid(b)) return a;
+    UiPxRect o = { a.x0 < b.x0 ? a.x0 : b.x0, a.y0 < b.y0 ? a.y0 : b.y0,
+                   a.x1 > b.x1 ? a.x1 : b.x1, a.y1 > b.y1 ? a.y1 : b.y1 };
+    return o;
+}
+
+static inline uint64_t ui_px_area(UiPxRect r) {
+    if (!ui_px_valid(r)) return 0uLL;
+    return (uint64_t)(r.x1 - r.x0) * (uint64_t)(r.y1 - r.y0);
+}
+
+static inline UiPxRect ui_px_shift_y(UiPxRect r, int32_t dy) {
+    if (!ui_px_valid(r)) return r;
+    UiPxRect o = { r.x0, r.y0 + dy, r.x1, r.y1 + dy };
+    return o;
+}
+
+static inline uint64_t ui_h_fnv(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0u; i < n; i++) h = (h ^ (uint64_t)b[i]) * 1099511628211uLL;
+    return h;
+}
+
+static inline uint64_t ui_h_u32(uint64_t h, uint32_t v) {
+    uint8_t b[4] = { (uint8_t)(v & 0xFFu), (uint8_t)((v >> 8) & 0xFFu),
+                     (uint8_t)((v >> 16) & 0xFFu), (uint8_t)((v >> 24) & 0xFFu) };
+    return ui_h_fnv(h, b, 4u);
+}
+
+static inline uint64_t ui_h_u64(uint64_t h, uint64_t v) {
+    h = ui_h_u32(h, (uint32_t)(v & 0xFFFFFFFFuLL));
+    return ui_h_u32(h, (uint32_t)(v >> 32));
+}
+
+static inline uint64_t ui_h_f32_norm(uint64_t h, float f) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &f, 4u);
+    if (bits == 0x80000000u) bits = 0u;
+    return ui_h_u32(h, bits);
+}
+
+static inline uint64_t ui_h_clip_mix(uint64_t h, uint32_t has_clip, uint64_t clip_hash) {
+    h = ui_h_u32(h, has_clip);
+    if (has_clip) h = ui_h_u64(h, clip_hash);
+    return h;
+}
+
+static inline uint64_t ui_h_clip_rect(const ClipRect *cr) {
+    uint64_t h = 1469598103934665603uLL ^ 0x9E3779B97F4A7C15uLL;
+    for (uint32_t i = 0u; i < 4u; i++) h = ui_h_f32_norm(h, cr->rect[i]);
+    for (uint32_t i = 0u; i < 4u; i++) h = ui_h_f32_norm(h, cr->radii[i]);
+    return h;
+}
+
+static inline bool ui_clip_all_zero(const ClipRect *cr) {
+    return cr->rect[0] == 0.0f && cr->rect[1] == 0.0f &&
+           cr->rect[2] == 0.0f && cr->rect[3] == 0.0f;
+}
+
+static UiPxRect ui_px_from_points(double x0, double y0, double x1, double y1,
+                                  double sc, uint32_t pw, uint32_t ph) {
+    if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && isfinite(sc) && sc > 0.0)) {
+        return ui_px_empty();
+    }
+    double px0 = floor(x0 * sc) - 1.0;
+    double px1 = ceil(x1 * sc) + 1.0;
+    double py0 = floor(y0 * sc) - 1.0;
+    double py1 = ceil(y1 * sc) + 1.0;
+    if (px0 > (double)INT32_MAX || py0 > (double)INT32_MAX ||
+        px1 < (double)INT32_MIN || py1 < (double)INT32_MIN) {
+        return ui_px_empty();
+    }
+    UiPxRect r = { (int32_t)px0, (int32_t)py0, (int32_t)px1, (int32_t)py1 };
+    return ui_px_clamp(r, pw, ph);
+}
+
+static UiPxRect ui_px_from_pixel_box(double x0, double y0, double x1, double y1,
+                                     uint32_t pw, uint32_t ph) {
+    if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1))) return ui_px_empty();
+    double px0 = ceil(x0 - 0.5);
+    double py0 = ceil(y0 - 0.5);
+    double px1 = ceil(x1 - 0.5);
+    double py1 = ceil(y1 - 0.5);
+    UiPxRect r = { (int32_t)px0, (int32_t)py0, (int32_t)px1, (int32_t)py1 };
+    return ui_px_clamp(r, pw, ph);
+}
+
+static UiPxRect ui_px_from_clip_rect(const ClipRect *cr, double sc, uint32_t pw, uint32_t ph) {
+    double x0 = (double)cr->rect[0] * sc;
+    double y0 = (double)cr->rect[1] * sc;
+    double x1 = ((double)cr->rect[0] + (double)cr->rect[2]) * sc;
+    double y1 = ((double)cr->rect[1] + (double)cr->rect[3]) * sc;
+    if (!(isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1))) return ui_px_empty();
+    double px0 = ceil(x0 - 0.5);
+    double py0 = ceil(y0 - 0.5);
+    double px1 = ceil(x1 - 0.5);
+    double py1 = ceil(y1 - 0.5);
+    bool rounded = false;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        float r = cr->radii[i];
+        if (r > 0.01f && r < 1e9f) { rounded = true; break; }
+    }
+    if (rounded) {
+        px0 -= 1.0; py0 -= 1.0; px1 += 1.0; py1 += 1.0;
+    }
+    UiPxRect r = { (int32_t)px0, (int32_t)py0, (int32_t)px1, (int32_t)py1 };
+    return ui_px_clamp(r, pw, ph);
+}
+
+static inline bool ui_y_shift_ok(float old_v, float new_v, double sc, int32_t dy) {
+    return ((double)new_v * sc) == (((double)old_v * sc) + (double)dy);
+}
+
+static inline bool ui_px_y_shift_ok(float old_v, float new_v, int32_t dy) {
+    return (double)new_v == ((double)old_v + (double)dy);
+}
+
+static uint64_t ui_hash_quad(const QuadInst *q, uint8_t layer, uint8_t band,
+                             uint32_t has_clip, uint64_t ch, bool shape) {
+    uint64_t h = 1469598103934665603uLL;
+    h = ui_h_u32(h, UI_ITEM_QUAD);
+    h = ui_h_u32(h, layer);
+    h = ui_h_u32(h, band);
+    const uint8_t *p = (const uint8_t *)q;
+    if (!shape) {
+        h = ui_h_fnv(h, p, sizeof(QuadInst));
+    } else {
+        h = ui_h_fnv(h, p, 4u);
+        h = ui_h_fnv(h, p + 8u, sizeof(QuadInst) - 8u);
+    }
+    return ui_h_clip_mix(h, has_clip, ch);
+}
+
+static uint64_t ui_hash_tri(const TriInst *t, uint8_t layer, uint8_t band,
+                            uint32_t has_clip, uint64_t ch, bool shape) {
+    uint64_t h = 1469598103934665603uLL;
+    h = ui_h_u32(h, UI_ITEM_TRI);
+    h = ui_h_u32(h, layer);
+    h = ui_h_u32(h, band);
+    const uint8_t *p = (const uint8_t *)t;
+    if (!shape) {
+        h = ui_h_fnv(h, p, sizeof(TriInst));
+    } else {
+        h = ui_h_fnv(h, p, 4u);
+        h = ui_h_fnv(h, p + 8u, 4u);
+        h = ui_h_fnv(h, p + 16u, 4u);
+        h = ui_h_fnv(h, p + 24u, sizeof(TriInst) - 24u);
+    }
+    return ui_h_clip_mix(h, has_clip, ch);
+}
+
+static uint64_t ui_hash_image(const ImageInst *im, uint8_t layer, uint8_t band,
+                              uint32_t has_clip, uint64_t ch, uint32_t premul, bool shape) {
+    uint64_t h = 1469598103934665603uLL;
+    h = ui_h_u32(h, UI_ITEM_IMAGE);
+    h = ui_h_u32(h, layer);
+    h = ui_h_u32(h, band);
+    const uint8_t *p = (const uint8_t *)im;
+    if (!shape) {
+        h = ui_h_fnv(h, p, sizeof(ImageInst));
+    } else {
+        h = ui_h_fnv(h, p, 4u);
+        h = ui_h_fnv(h, p + 8u, sizeof(ImageInst) - 8u);
+    }
+    h = ui_h_u32(h, premul);
+    return ui_h_clip_mix(h, has_clip, ch);
+}
+
+static uint64_t ui_hash_stroke(const StrokeInst *s, uint8_t layer, uint8_t band,
+                               uint32_t has_clip, uint64_t ch, bool shape) {
+    uint64_t h = 1469598103934665603uLL;
+    h = ui_h_u32(h, UI_ITEM_STROKE);
+    h = ui_h_u32(h, layer);
+    h = ui_h_u32(h, band);
+    const uint8_t *p = (const uint8_t *)s;
+    bool is_arc = s->meta[3] == 2u;
+    if (!shape) {
+        h = ui_h_fnv(h, p, sizeof(StrokeInst));
+    } else {
+        h = ui_h_fnv(h, p, 4u);
+        h = ui_h_fnv(h, p + 8u, 4u);
+        if (is_arc) h = ui_h_fnv(h, p + 12u, 4u);
+        h = ui_h_fnv(h, p + 16u, 4u);
+        h = ui_h_fnv(h, p + 24u, sizeof(StrokeInst) - 24u);
+    }
+    return ui_h_clip_mix(h, has_clip, ch);
+}
+
+static uint64_t ui_hash_glyph(const GlyphInst *gi, uint8_t kind, uint8_t layer, uint8_t band,
+                              uint16_t selector, uint32_t has_clip, uint64_t ch, bool shape) {
+    uint64_t h = 1469598103934665603uLL;
+    h = ui_h_u32(h, kind);
+    h = ui_h_u32(h, layer);
+    h = ui_h_u32(h, band);
+    const uint8_t *p = (const uint8_t *)gi;
+    if (!shape) {
+        h = ui_h_fnv(h, p, 28u);
+    } else {
+        h = ui_h_fnv(h, p, 4u);
+        h = ui_h_fnv(h, p + 8u, 20u);
+    }
+    if (kind == UI_ITEM_GLYPH) {
+        h = ui_h_u32(h, selector);
+        h = ui_h_u32(h, gi->clip_ix >> 16u);
+    }
+    return ui_h_clip_mix(h, has_clip, ch);
+}
+
+static bool ui_quad_translated_equal(const QuadInst *a, const QuadInst *b, int32_t dy, double sc) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    if (memcmp(pa, pb, 4u) != 0) return false;
+    if (memcmp(pa + 8u, pb + 8u, sizeof(QuadInst) - 8u) != 0) return false;
+    return ui_y_shift_ok(a->rect[1], b->rect[1], sc, dy);
+}
+
+static bool ui_tri_translated_equal(const TriInst *a, const TriInst *b, int32_t dy, double sc) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    if (memcmp(pa, pb, 4u) != 0) return false;
+    if (memcmp(pa + 8u, pb + 8u, 4u) != 0) return false;
+    if (memcmp(pa + 16u, pb + 16u, 4u) != 0) return false;
+    if (memcmp(pa + 24u, pb + 24u, sizeof(TriInst) - 24u) != 0) return false;
+    return ui_y_shift_ok(a->a[1], b->a[1], sc, dy) &&
+           ui_y_shift_ok(a->b[1], b->b[1], sc, dy) &&
+           ui_y_shift_ok(a->c[1], b->c[1], sc, dy);
+}
+
+static bool ui_image_translated_equal(const ImageInst *a, const ImageInst *b, int32_t dy, double sc) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    if (memcmp(pa, pb, 4u) != 0) return false;
+    if (memcmp(pa + 8u, pb + 8u, sizeof(ImageInst) - 8u) != 0) return false;
+    return ui_y_shift_ok(a->rect[1], b->rect[1], sc, dy);
+}
+
+static bool ui_stroke_translated_equal(const StrokeInst *a, const StrokeInst *b, int32_t dy, double sc) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    bool is_arc = a->meta[3] == 2u;
+    if ((b->meta[3] == 2u) != is_arc) return false;
+    if (memcmp(pa, pb, 4u) != 0) return false;
+    if (memcmp(pa + 8u, pb + 8u, 4u) != 0) return false;
+    if (is_arc && memcmp(pa + 12u, pb + 12u, 4u) != 0) return false;
+    if (memcmp(pa + 16u, pb + 16u, 4u) != 0) return false;
+    if (memcmp(pa + 24u, pb + 24u, sizeof(StrokeInst) - 24u) != 0) return false;
+    if (!ui_y_shift_ok(a->ctrl[1], b->ctrl[1], sc, dy)) return false;
+    if (!is_arc) {
+        if (!ui_y_shift_ok(a->ctrl[3], b->ctrl[3], sc, dy)) return false;
+        if (!ui_y_shift_ok(a->end_w[1], b->end_w[1], sc, dy)) return false;
+    }
+    return true;
+}
+
+static bool ui_glyph_translated_equal(const GlyphInst *a, const GlyphInst *b, int32_t dy) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    if (memcmp(pa, pb, 4u) != 0) return false;
+    if (memcmp(pa + 8u, pb + 8u, 20u) != 0) return false;
+    return ui_px_y_shift_ok(a->pos[1], b->pos[1], dy);
+}
+
+static bool geom_grow_clips(UiFrameGeom *g, uint32_t need) {
+    if (need <= g->clip_cap) return true;
+    uint32_t cap = g->clip_cap ? g->clip_cap : 32u;
+    while (cap < need) cap *= 2u;
+    UiClipRef *p = (UiClipRef *)realloc(g->clip_refs, (size_t)cap * sizeof(UiClipRef));
+    if (!p) return false;
+    g->clip_refs = p;
+    g->clip_cap = cap;
+    return true;
+}
+
+static bool geom_grow_items(UiFrameGeom *g, uint32_t need) {
+    if (need <= g->item_cap) return true;
+    uint32_t cap = g->item_cap ? g->item_cap : 64u;
+    while (cap < need) cap *= 2u;
+    UiFrameItem *p = (UiFrameItem *)realloc(g->items, (size_t)cap * sizeof(UiFrameItem));
+    if (!p) return false;
+    g->items = p;
+    g->item_cap = cap;
+    return true;
+}
+
+static bool geom_grow_bounds(UiPxRect **arr, uint32_t *cap, uint32_t need) {
+    if (need <= *cap) return true;
+    uint32_t nc = *cap ? *cap : 32u;
+    while (nc < need) nc *= 2u;
+    UiPxRect *p = (UiPxRect *)realloc(*arr, (size_t)nc * sizeof(UiPxRect));
+    if (!p) return false;
+    *arr = p;
+    *cap = nc;
+    return true;
+}
+
+static bool geom_grow_delta(UiFrameGeom *g, uint32_t need) {
+    if (need <= g->delta_cap) return true;
+    uint32_t cap = g->delta_cap ? g->delta_cap : 16u;
+    while (cap < need) cap *= 2u;
+    UiPxRect *p = (UiPxRect *)realloc(g->delta_rects, (size_t)cap * sizeof(UiPxRect));
+    if (!p) return false;
+    g->delta_rects = p;
+    g->delta_cap = cap;
+    return true;
+}
+
+static bool geom_clip_ref_add(UiFrameGeom *g, const ClipRect *cr, uint32_t *out_ref, uint32_t *out_hash_lo, uint64_t *out_hash) {
+    uint64_t h = ui_h_clip_rect(cr);
+    for (uint32_t i = 0u; i < g->clip_n; i++) {
+        if (g->clip_refs[i].hash == h && clip_rect_eq(&g->clip_refs[i].rect, cr)) {
+            *out_ref = i;
+            if (out_hash) *out_hash = h;
+            (void)out_hash_lo;
+            return true;
+        }
+    }
+    if (!geom_grow_clips(g, g->clip_n + 1u)) return false;
+    UiClipRef *ref = &g->clip_refs[g->clip_n];
+    ref->has_clip = true;
+    ref->rect = *cr;
+    ref->px = ui_px_from_clip_rect(cr, (double)g->scale, g->pw, g->ph);
+    ref->hash = h;
+    *out_ref = g->clip_n;
+    if (out_hash) *out_hash = h;
+    g->clip_n++;
+    return true;
+}
+
+// Resolves a clip-table slot. Returns false when malformed clips hide the primitive.
+static bool geom_resolve_slot_clip(UiMetal *m, UiFrameGeom *g, const ClipRect *clips, uint32_t cn,
+                                   uint32_t cslot, uint32_t *out_ref, bool *out_has, uint64_t *out_hash) {
+    *out_ref = UINT32_MAX;
+    *out_has = false;
+    *out_hash = 0uLL;
+    if (cslot >= cn || !clips) return true;
+    if (cslot >= m->clip_slot_map_cap) {
+        uint32_t nc = m->clip_slot_map_cap ? m->clip_slot_map_cap : 64u;
+        while (nc <= cslot) nc *= 2u;
+        uint32_t *p = (uint32_t *)realloc(m->clip_slot_map, (size_t)nc * sizeof(uint32_t));
+        if (!p) return false;
+        m->clip_slot_map = p;
+        m->clip_slot_map_cap = nc;
+        for (uint32_t i = 0u; i < nc; i++) m->clip_slot_map[i] = UINT32_MAX;
+    }
+    if (m->clip_slot_map[cslot] != UINT32_MAX) {
+        uint32_t ref = m->clip_slot_map[cslot];
+        if (ref == UINT32_MAX - 1u) return true; // cached as unclipped
+        *out_ref = ref;
+        *out_has = true;
+        *out_hash = g->clip_refs[ref].hash;
+        return true;
+    }
+    ClipRect cr = clips[cslot];
+    if (ui_clip_all_zero(&cr)) {
+        m->clip_slot_map[cslot] = UINT32_MAX - 1u;
+        return true;
+    }
+    if (!(isfinite(cr.rect[0]) && isfinite(cr.rect[1]) && isfinite(cr.rect[2]) && isfinite(cr.rect[3]) &&
+          cr.rect[2] > 0.0f && cr.rect[3] > 0.0f && cr.rect[2] < 1e9f && cr.rect[3] < 1e9f)) {
+        return false;
+    }
+    uint32_t ref = 0u;
+    uint64_t ch = 0uLL;
+    if (!geom_clip_ref_add(g, &cr, &ref, NULL, &ch)) return false;
+    m->clip_slot_map[cslot] = ref;
+    *out_ref = ref;
+    *out_has = true;
+    *out_hash = ch;
+    return true;
+}
+
+static bool geom_resolve_inline_clip(UiFrameGeom *g, const blood_f32x4 c,
+                                     uint32_t *out_ref, bool *out_has, uint64_t *out_hash, bool *out_hidden) {
+    *out_ref = UINT32_MAX;
+    *out_has = false;
+    *out_hash = 0uLL;
+    *out_hidden = false;
+    if (c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f && c[3] == 0.0f) return true;
+    if (!(isfinite(c[0]) && isfinite(c[1]) && isfinite(c[2]) && isfinite(c[3]) &&
+          c[2] > 0.0f && c[3] > 0.0f)) {
+        *out_hidden = true;
+        return true;
+    }
+    ClipRect cr;
+    cr.rect = c;
+    cr.radii = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
+    uint32_t ref = 0u;
+    uint64_t ch = 0uLL;
+    if (!geom_clip_ref_add(g, &cr, &ref, NULL, &ch)) return false;
+    *out_ref = ref;
+    *out_has = true;
+    *out_hash = ch;
+    return true;
+}
+
+static bool geom_append_item(UiFrameGeom *g, const UiFrameItem *it) {
+    if (!geom_grow_items(g, g->item_n + 1u)) return false;
+    g->items[g->item_n++] = *it;
+    return true;
+}
+
+static bool geom_item_clip_equal(const UiFrameGeom *ga, uint32_t ra, const UiFrameGeom *gb, uint32_t rb) {
+    if (ra == UINT32_MAX || rb == UINT32_MAX) return ra == rb;
+    if (ra >= ga->clip_n || rb >= gb->clip_n) return false;
+    return clip_rect_eq(&ga->clip_refs[ra].rect, &gb->clip_refs[rb].rect);
+}
+
+static UiPxRect geom_glyph_box(const GlyphInst *gi, uint32_t pw, uint32_t ph) {
+    float px = gi->pos[0];
+    float py = gi->pos[1];
+    float sx = (float)gi->size[0];
+    float sy = (float)gi->size[1];
+    if (!(isfinite(px) && isfinite(py) && isfinite(sx) && isfinite(sy))) return ui_px_empty();
+    double x0 = floor((double)px);
+    double y0 = floor((double)py);
+    double fx = (double)px - x0;
+    double fy = (double)py - y0;
+    double x1 = x0 + (double)sx + ceil(fx);
+    double y1 = y0 + (double)sy + ceil(fy);
+    return ui_px_from_pixel_box(x0, y0, x1, y1, pw, ph);
+}
+
+static bool geom_add_quad(UiMetal *m, UiFrameGeom *g, const InstanceSlot *slot, const ClipRect *clips, uint32_t cn,
+                          uint32_t idx, uint8_t layer, uint8_t band) {
+    const QuadInst *qdst = (const QuadInst *)slot->quads.items;
+    if (!qdst) return true;
+    const QuadInst *q = &qdst[idx];
+    uint32_t ref = UINT32_MAX;
+    bool has_clip = false;
+    uint64_t ch = 0uLL;
+    if ((q->flags & UI_FLAG_CLIP_INDEX) != 0u) {
+        if (!geom_resolve_slot_clip(m, g, clips, cn, q->flags >> 16u, &ref, &has_clip, &ch)) return false;
+    } else {
+        bool hidden = false;
+        if (!geom_resolve_inline_clip(g, q->clip, &ref, &has_clip, &ch, &hidden)) return false;
+        if (hidden) return true;
+    }
+    float blur = (float)q->shadow[0];
+    float sdy = (float)q->shadow[1];
+    float salpha = (float)q->shadow[3];
+    float pad = (q->kind == 0u && blur > 0.01f && salpha > 0.001f) ? (blur * 2.4f + fabsf(sdy) + 2.0f) : 1.5f;
+    double x0 = (double)q->rect[0] - (double)pad;
+    double y0 = (double)q->rect[1] - (double)pad;
+    double x1 = (double)q->rect[0] + (double)q->rect[2] + (double)pad;
+    double y1 = (double)q->rect[1] + (double)q->rect[3] + (double)pad;
+    UiPxRect geom = ui_px_from_points(x0, y0, x1, y1, (double)g->scale, g->pw, g->ph);
+    if (!ui_px_valid(geom)) return true;
+    UiPxRect eff = has_clip && ref != UINT32_MAX ? ui_px_intersect(geom, g->clip_refs[ref].px) : geom;
+    if (!ui_px_valid(eff)) return true;
+    UiFrameItem it;
+    memset(&it, 0, sizeof(it));
+    it.kind = UI_ITEM_QUAD;
+    it.layer = layer;
+    it.band = band;
+    it.index = idx;
+    it.geom = geom;
+    it.eff = eff;
+    it.clip_ref = ref;
+    it.full_hash = ui_hash_quad(q, layer, band, has_clip ? 1u : 0u, ch, false);
+    it.shape_hash = ui_hash_quad(q, layer, band, has_clip ? 1u : 0u, ch, true);
+    g->q_bounds[idx] = eff;
+    return geom_append_item(g, &it);
+}
+
+static bool geom_add_tri(UiMetal *m, UiFrameGeom *g, const InstanceSlot *slot, const ClipRect *clips, uint32_t cn,
+                         uint32_t idx, uint8_t layer, uint8_t band) {
+    const TriInst *tdst = (const TriInst *)slot->tris.items;
+    if (!tdst) return true;
+    const TriInst *t = &tdst[idx];
+    uint32_t ref = UINT32_MAX;
+    bool has_clip = false;
+    uint64_t ch = 0uLL;
+    uint32_t cix = t->meta[0];
+    if (cix != UI_NO_CLIP) {
+        if (!geom_resolve_slot_clip(m, g, clips, cn, cix, &ref, &has_clip, &ch)) return false;
+    }
+    double lox = fmin((double)t->a[0], fmin((double)t->b[0], (double)t->c[0])) - 1.5;
+    double loy = fmin((double)t->a[1], fmin((double)t->b[1], (double)t->c[1])) - 1.5;
+    double hix = fmax((double)t->a[0], fmax((double)t->b[0], (double)t->c[0])) + 1.5;
+    double hiy = fmax((double)t->a[1], fmax((double)t->b[1], (double)t->c[1])) + 1.5;
+    UiPxRect geom = ui_px_from_points(lox, loy, hix, hiy, (double)g->scale, g->pw, g->ph);
+    if (!ui_px_valid(geom)) return true;
+    UiPxRect eff = has_clip && ref != UINT32_MAX ? ui_px_intersect(geom, g->clip_refs[ref].px) : geom;
+    if (!ui_px_valid(eff)) return true;
+    UiFrameItem it;
+    memset(&it, 0, sizeof(it));
+    it.kind = UI_ITEM_TRI;
+    it.layer = layer;
+    it.band = band;
+    it.index = idx;
+    it.geom = geom;
+    it.eff = eff;
+    it.clip_ref = ref;
+    it.full_hash = ui_hash_tri(t, layer, band, has_clip ? 1u : 0u, ch, false);
+    it.shape_hash = ui_hash_tri(t, layer, band, has_clip ? 1u : 0u, ch, true);
+    g->t_bounds[idx] = eff;
+    return geom_append_item(g, &it);
+}
+
+static bool geom_add_image(UiMetal *m, UiFrameGeom *g, const InstanceSlot *slot, const ClipRect *clips, uint32_t cn,
+                           uint32_t idx, uint8_t layer, uint8_t band) {
+    const ImageInst *idst = (const ImageInst *)slot->images.items;
+    if (!idst) return true;
+    const ImageInst *im = &idst[idx];
+    if ((im->image & UI_IMAGE_EXTERNAL) != 0u) g->had_external = true;
+    uint32_t premul = 0u;
+    id<MTLTexture> tex = image_texture(m, im->image, &premul);
+    if (!tex) return true;
+    uint32_t ref = UINT32_MAX;
+    bool has_clip = false;
+    uint64_t ch = 0uLL;
+    if ((im->flags & UI_FLAG_CLIP_INDEX) != 0u) {
+        if (!geom_resolve_slot_clip(m, g, clips, cn, im->flags >> 16u, &ref, &has_clip, &ch)) return false;
+    } else {
+        bool hidden = false;
+        blood_f32x4 ic = { im->clip[0], im->clip[1], im->clip[2], im->clip[3] };
+        if (!geom_resolve_inline_clip(g, ic, &ref, &has_clip, &ch, &hidden)) return false;
+        if (hidden) return true;
+    }
+    double x0 = (double)im->rect[0];
+    double y0 = (double)im->rect[1];
+    double x1 = x0 + (double)im->rect[2];
+    double y1 = y0 + (double)im->rect[3];
+    UiPxRect geom = ui_px_from_points(x0, y0, x1, y1, (double)g->scale, g->pw, g->ph);
+    if (!ui_px_valid(geom)) return true;
+    UiPxRect eff = has_clip && ref != UINT32_MAX ? ui_px_intersect(geom, g->clip_refs[ref].px) : geom;
+    if (!ui_px_valid(eff)) return true;
+    UiFrameItem it;
+    memset(&it, 0, sizeof(it));
+    it.kind = UI_ITEM_IMAGE;
+    it.layer = layer;
+    it.band = band;
+    it.index = idx;
+    it.geom = geom;
+    it.eff = eff;
+    it.clip_ref = ref;
+    it.full_hash = ui_hash_image(im, layer, band, has_clip ? 1u : 0u, ch, premul, false);
+    it.shape_hash = ui_hash_image(im, layer, band, has_clip ? 1u : 0u, ch, premul, true);
+    g->im_bounds[idx] = eff;
+    return geom_append_item(g, &it);
+}
+
+static bool geom_add_stroke(UiMetal *m, UiFrameGeom *g, const InstanceSlot *slot, const ClipRect *clips, uint32_t cn,
+                            uint32_t idx, uint8_t layer, uint8_t band) {
+    const StrokeInst *sdst = (const StrokeInst *)slot->strokes.items;
+    if (!sdst) return true;
+    const StrokeInst *s = &sdst[idx];
+    uint32_t ref = UINT32_MAX;
+    bool has_clip = false;
+    uint64_t ch = 0uLL;
+    uint32_t cix = s->meta[0];
+    if (cix != UI_NO_CLIP) {
+        if (!geom_resolve_slot_clip(m, g, clips, cn, cix, &ref, &has_clip, &ch)) return false;
+    }
+    bool is_arc = s->meta[3] == 2u;
+    double pad = (double)(float)s->end_w[2] + 2.0;
+    double lox, loy, hix, hiy;
+    if (is_arc) {
+        double cx = (double)s->ctrl[0];
+        double cy = (double)s->ctrl[1];
+        double r = (double)(float)s->end_w[0] + pad;
+        lox = cx - r; hix = cx + r;
+        loy = cy - r; hiy = cy + r;
+    } else {
+        double x0 = (double)s->ctrl[0], y0 = (double)s->ctrl[1];
+        double x1 = (double)s->ctrl[2], y1 = (double)s->ctrl[3];
+        double x2 = (double)s->end_w[0], y2 = (double)s->end_w[1];
+        lox = fmin(x0, fmin(x1, x2)) - pad;
+        hix = fmax(x0, fmax(x1, x2)) + pad;
+        loy = fmin(y0, fmin(y1, y2)) - pad;
+        hiy = fmax(y0, fmax(y1, y2)) + pad;
+    }
+    UiPxRect geom = ui_px_from_points(lox, loy, hix, hiy, (double)g->scale, g->pw, g->ph);
+    if (!ui_px_valid(geom)) return true;
+    UiPxRect eff = has_clip && ref != UINT32_MAX ? ui_px_intersect(geom, g->clip_refs[ref].px) : geom;
+    if (!ui_px_valid(eff)) return true;
+    UiFrameItem it;
+    memset(&it, 0, sizeof(it));
+    it.kind = UI_ITEM_STROKE;
+    it.layer = layer;
+    it.band = band;
+    it.index = idx;
+    it.geom = geom;
+    it.eff = eff;
+    it.clip_ref = ref;
+    it.full_hash = ui_hash_stroke(s, layer, band, has_clip ? 1u : 0u, ch, false);
+    it.shape_hash = ui_hash_stroke(s, layer, band, has_clip ? 1u : 0u, ch, true);
+    g->s_bounds[idx] = eff;
+    return geom_append_item(g, &it);
+}
+
+static bool geom_add_icon(UiMetal *m, UiFrameGeom *g, const InstanceSlot *slot, const ClipRect *clips, uint32_t cn,
+                          uint32_t idx, uint8_t layer, uint8_t band) {
+    const GlyphInst *idst = (const GlyphInst *)slot->icons.items;
+    if (!idst || !m->icon_atlas_tex) return true;
+    const GlyphInst *gi = &idst[idx];
+    uint32_t ref = UINT32_MAX;
+    bool has_clip = false;
+    uint64_t ch = 0uLL;
+    uint32_t cix = gi->clip_ix;
+    if (cix != UI_NO_CLIP && cix < 16384u) {
+        if (!geom_resolve_slot_clip(m, g, clips, cn, cix, &ref, &has_clip, &ch)) return false;
+    }
+    UiPxRect geom = geom_glyph_box(gi, g->pw, g->ph);
+    if (!ui_px_valid(geom)) return true;
+    UiPxRect eff = has_clip && ref != UINT32_MAX ? ui_px_intersect(geom, g->clip_refs[ref].px) : geom;
+    if (!ui_px_valid(eff)) return true;
+    UiFrameItem it;
+    memset(&it, 0, sizeof(it));
+    it.kind = UI_ITEM_ICON;
+    it.layer = layer;
+    it.band = band;
+    it.index = idx;
+    it.geom = geom;
+    it.eff = eff;
+    it.clip_ref = ref;
+    it.full_hash = ui_hash_glyph(gi, UI_ITEM_ICON, layer, band, 0u, has_clip ? 1u : 0u, ch, false);
+    it.shape_hash = ui_hash_glyph(gi, UI_ITEM_ICON, layer, band, 0u, has_clip ? 1u : 0u, ch, true);
+    g->ic_bounds[idx] = eff;
+    return geom_append_item(g, &it);
+}
+
+static bool geom_add_glyph(UiMetal *m, UiFrameGeom *g, const InstanceSlot *slot, const ClipRect *clips, uint32_t cn,
+                           uint32_t idx, uint8_t layer, uint8_t band) {
+    const GlyphInst *gdst = (const GlyphInst *)slot->glyphs.items;
+    if (!gdst) return true;
+    const GlyphInst *gi = &gdst[idx];
+    const uint16_t *texs = glyph_textures(&slot->glyphs);
+    uint16_t selector = texs ? texs[idx] : 0u;
+    id<MTLTexture> tex = glyph_texture(m, selector);
+    if (!tex) return true;
+    uint32_t ref = UINT32_MAX;
+    bool has_clip = false;
+    uint64_t ch = 0uLL;
+    uint32_t slot16 = gi->clip_ix & 0xFFFFu;
+    if (slot16 < 16384u) {
+        if (!geom_resolve_slot_clip(m, g, clips, cn, slot16, &ref, &has_clip, &ch)) return false;
+    }
+    UiPxRect geom = geom_glyph_box(gi, g->pw, g->ph);
+    if (!ui_px_valid(geom)) return true;
+    UiPxRect eff = has_clip && ref != UINT32_MAX ? ui_px_intersect(geom, g->clip_refs[ref].px) : geom;
+    if (!ui_px_valid(eff)) return true;
+    UiFrameItem it;
+    memset(&it, 0, sizeof(it));
+    it.kind = UI_ITEM_GLYPH;
+    it.layer = layer;
+    it.band = band;
+    it.index = idx;
+    it.geom = geom;
+    it.eff = eff;
+    it.clip_ref = ref;
+    it.full_hash = ui_hash_glyph(gi, UI_ITEM_GLYPH, layer, band, selector, has_clip ? 1u : 0u, ch, false);
+    it.shape_hash = ui_hash_glyph(gi, UI_ITEM_GLYPH, layer, band, selector, has_clip ? 1u : 0u, ch, true);
+    g->g_bounds[idx] = eff;
+    return geom_append_item(g, &it);
+}
+
+static bool build_layer_items(
+    UiMetal *m, UiFrameGeom *g, const InstanceSlot *slot,
+    const ClipRect *clips, uint32_t cn,
+    uint8_t layer, bool banded,
+    uint32_t q_start, uint32_t q_count,
+    uint32_t t_start, uint32_t t_count,
+    uint32_t i_start, uint32_t i_count,
+    uint32_t s_start, uint32_t s_count,
+    uint32_t ic_start, uint32_t ic_count,
+    uint32_t g_start, uint32_t g_count,
+    const uint32_t band_mask[UI_BAND_MASK_WORDS],
+    const UiLayerBands *bands
+) {
+    const QuadInst *qdst = (const QuadInst *)slot->quads.items;
+    const TriInst *tdst = (const TriInst *)slot->tris.items;
+    if (!banded) {
+        for (uint32_t k = 0u; k < q_count; k++) {
+            if (!geom_add_quad(m, g, slot, clips, cn, q_start + k, layer, 0u)) return false;
+        }
+        for (uint32_t k = 0u; k < t_count; k++) {
+            if (!geom_add_tri(m, g, slot, clips, cn, t_start + k, layer, 0u)) return false;
+        }
+        for (uint32_t k = 0u; k < i_count; k++) {
+            if (!geom_add_image(m, g, slot, clips, cn, i_start + k, layer, 0u)) return false;
+        }
+        for (uint32_t k = 0u; k < s_count; k++) {
+            if (!geom_add_stroke(m, g, slot, clips, cn, s_start + k, layer, 0u)) return false;
+        }
+        for (uint32_t k = 0u; k < ic_count; k++) {
+            if (!geom_add_icon(m, g, slot, clips, cn, ic_start + k, layer, 0u)) return false;
+        }
+        for (uint32_t k = 0u; k < g_count; k++) {
+            if (!geom_add_glyph(m, g, slot, clips, cn, g_start + k, layer, 0u)) return false;
+        }
+        return true;
+    }
+    uint32_t qi = q_start, qe = q_start + q_count;
+    uint32_t ti = t_start, te = t_start + t_count;
+    uint32_t ii = i_start, ie = i_start + i_count;
+    uint32_t si = s_start, se = s_start + s_count;
+    for (uint32_t b = ui_band_mask_next(band_mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(band_mask, b + 1u)) {
+        if (qi < qe && qdst) {
+            uint32_t q_end = ui_quad_band_end(qdst, qi, qe, b);
+            while (qi < q_end) {
+                if (!geom_add_quad(m, g, slot, clips, cn, qi, layer, (uint8_t)b)) return false;
+                qi++;
+            }
+        }
+        if (ti < te && tdst) {
+            uint32_t t_end = ui_tri_band_end(tdst, ti, te, b);
+            while (ti < t_end) {
+                if (!geom_add_tri(m, g, slot, clips, cn, ti, layer, (uint8_t)b)) return false;
+                ti++;
+            }
+        }
+        const ImageInst *idst = (const ImageInst *)slot->images.items;
+        if (ii < ie && idst) {
+            uint32_t i_end = ui_image_band_end(idst, ii, ie, b);
+            while (ii < i_end) {
+                if (!geom_add_image(m, g, slot, clips, cn, ii, layer, (uint8_t)b)) return false;
+                ii++;
+            }
+        }
+        const StrokeInst *sdst = (const StrokeInst *)slot->strokes.items;
+        if (si < se && sdst) {
+            uint32_t s_end = ui_stroke_band_end(sdst, si, se, b);
+            while (si < s_end) {
+                if (!geom_add_stroke(m, g, slot, clips, cn, si, layer, (uint8_t)b)) return false;
+                si++;
+            }
+        }
+        if (bands && bands->icons.count[b] > 0u) {
+            uint32_t s0 = bands->icons.start[b];
+            for (uint32_t k = 0u; k < bands->icons.count[b]; k++) {
+                if (!geom_add_icon(m, g, slot, clips, cn, s0 + k, layer, (uint8_t)b)) return false;
+            }
+        }
+        if (bands && bands->glyphs.count[b] > 0u) {
+            uint32_t s0 = bands->glyphs.start[b];
+            for (uint32_t k = 0u; k < bands->glyphs.count[b]; k++) {
+                if (!geom_add_glyph(m, g, slot, clips, cn, s0 + k, layer, (uint8_t)b)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool build_frame_geom(
+    UiMetal *m, UiFrameGeom *g, uint32_t ri, const UiLastFrame *lf,
+    const ClipRect *clips, uint32_t cn,
+    uint32_t pw, uint32_t ph, float scale, uint32_t width_pt, uint32_t height_pt,
+    uint64_t raw_hash
+) {
+    g->valid = false;
+    g->clip_n = 0u;
+    g->item_n = 0u;
+    g->delta_n = 0u;
+    g->pw = pw;
+    g->ph = ph;
+    g->scale = scale;
+    g->width_pt = width_pt;
+    g->height_pt = height_pt;
+    g->slot = ri;
+    g->surf_slot = UINT32_MAX;
+    g->seq = 0uLL;
+    g->raw_hash = raw_hash;
+    g->glyph_gen = m->glyph_gen;
+    g->icon_gen = m->icon_gen;
+    g->image_gen = m->image_gen;
+    g->shader_gen = m->shader_gen;
+    g->had_external = false;
+    g->skip_ok = false;
+    if (cn > 0u) {
+        if (cn > m->clip_slot_map_cap) {
+            uint32_t nc = m->clip_slot_map_cap ? m->clip_slot_map_cap : 64u;
+            while (nc < cn) nc *= 2u;
+            uint32_t *p = (uint32_t *)realloc(m->clip_slot_map, (size_t)nc * sizeof(uint32_t));
+            if (!p) return false;
+            m->clip_slot_map = p;
+            m->clip_slot_map_cap = nc;
+        }
+        for (uint32_t k = 0u; k < cn; k++) m->clip_slot_map[k] = UINT32_MAX;
+    }
+    const InstanceSlot *slot = &m->slots[ri];
+    uint32_t qn = lf->base_q_end + lf->ov_q_count;
+    uint32_t tn = lf->base_t_count + lf->ov_t_count;
+    uint32_t imn = lf->base_i_count + lf->ov_i_count;
+    uint32_t sn = lf->base_s_count + lf->ov_s_count;
+    uint32_t icn = lf->ov_ic_start + lf->ov_ic_count;
+    uint32_t gn = lf->ov_g_start + lf->ov_g_count;
+    if (!geom_grow_bounds(&g->q_bounds, &g->q_cap, qn) ||
+        !geom_grow_bounds(&g->t_bounds, &g->t_cap, tn) ||
+        !geom_grow_bounds(&g->im_bounds, &g->im_cap, imn) ||
+        !geom_grow_bounds(&g->s_bounds, &g->s_cap, sn) ||
+        !geom_grow_bounds(&g->ic_bounds, &g->ic_cap, icn) ||
+        !geom_grow_bounds(&g->g_bounds, &g->g_cap, gn)) {
+        return false;
+    }
+    if (qn) memset(g->q_bounds, 0, (size_t)qn * sizeof(UiPxRect));
+    if (tn) memset(g->t_bounds, 0, (size_t)tn * sizeof(UiPxRect));
+    if (imn) memset(g->im_bounds, 0, (size_t)imn * sizeof(UiPxRect));
+    if (sn) memset(g->s_bounds, 0, (size_t)sn * sizeof(UiPxRect));
+    if (icn) memset(g->ic_bounds, 0, (size_t)icn * sizeof(UiPxRect));
+    if (gn) memset(g->g_bounds, 0, (size_t)gn * sizeof(UiPxRect));
+    g->q_n = qn;
+    g->t_n = tn;
+    g->im_n = imn;
+    g->s_n = sn;
+    g->ic_n = icn;
+    g->g_n = gn;
+    // Sidebar quads are inserted by the headless path in front of the frame's quads; treat them
+    // as ordinary band-0 base quads (they are only present in headless captures).
+    if (!build_layer_items(m, g, slot, clips, cn, 0u, lf->base_max_band > 0u,
+                           0u, lf->base_q_end,
+                           0u, lf->base_t_count,
+                           0u, lf->base_i_count,
+                           0u, lf->base_s_count,
+                           0u, lf->base_ic_count,
+                           0u, lf->base_g_count,
+                           lf->base_band_mask, &slot->base_bands)) return false;
+    if (!build_layer_items(m, g, slot, clips, cn, 1u, lf->ov_max_band > 0u,
+                           lf->ov_q_start, lf->ov_q_count,
+                           lf->base_t_count, lf->ov_t_count,
+                           lf->base_i_count, lf->ov_i_count,
+                           lf->ov_s_start, lf->ov_s_count,
+                           lf->ov_ic_start, lf->ov_ic_count,
+                           lf->ov_g_start, lf->ov_g_count,
+                           lf->ov_band_mask, &slot->ov_bands)) return false;
+    g->valid = true;
+    return true;
+}
+
+static void persist_free_geom(UiFrameGeom *g) {
+    if (!g) return;
+    free(g->clip_refs);
+    free(g->items);
+    free(g->q_bounds);
+    free(g->t_bounds);
+    free(g->im_bounds);
+    free(g->s_bounds);
+    free(g->ic_bounds);
+    free(g->g_bounds);
+    free(g->delta_rects);
+    memset(g, 0, sizeof(*g));
+}
+
+static bool persist_hash_ensure(UiMetal *m, uint32_t count) {
+    uint32_t need = 16u;
+    while (need < count * 2u + 1u) {
+        if (need > (1u << 30)) return false;
+        need *= 2u;
+    }
+    if (need > m->hash_cap) {
+        int32_t *head = (int32_t *)realloc(m->hash_head, (size_t)need * sizeof(int32_t));
+        if (!head) return false;
+        m->hash_head = head;
+        int32_t *next = (int32_t *)realloc(m->hash_next, (size_t)need * sizeof(int32_t));
+        if (!next) return false;
+        m->hash_next = next;
+        uint64_t *keys = (uint64_t *)realloc(m->hash_keys, (size_t)need * sizeof(uint64_t));
+        if (!keys) return false;
+        m->hash_keys = keys;
+        m->hash_cap = need;
+    }
+    memset(m->hash_head, 0xFF, (size_t)m->hash_cap * sizeof(int32_t));
+    return true;
+}
+
+static inline void persist_hash_insert(UiMetal *m, uint64_t key, int32_t idx) {
+    uint32_t mask = m->hash_cap - 1u;
+    uint32_t b = (uint32_t)(key ^ (key >> 32)) & mask;
+    m->hash_keys[idx] = key;
+    m->hash_next[idx] = m->hash_head[b];
+    m->hash_head[b] = idx;
+}
+
+static inline int32_t persist_hash_head(const UiMetal *m, uint64_t key) {
+    uint32_t mask = m->hash_cap - 1u;
+    uint32_t b = (uint32_t)(key ^ (key >> 32)) & mask;
+    return m->hash_head[b];
+}
+
+static inline uint64_t ui_key_y(uint64_t shape_hash, int32_t y0) {
+    return ui_h_u64(shape_hash, (uint32_t)y0);
+}
+
+static bool persist_scratch_rect_reserve(UiMetal *m, uint32_t need) {
+    if (need <= m->scratch_rect_cap) return true;
+    uint32_t cap = m->scratch_rect_cap ? m->scratch_rect_cap : 32u;
+    while (cap < need) cap *= 2u;
+    UiPxRect *p = (UiPxRect *)realloc(m->scratch_rects, (size_t)cap * sizeof(UiPxRect));
+    if (!p) return false;
+    m->scratch_rects = p;
+    m->scratch_rect_cap = cap;
+    return true;
+}
+
+static bool persist_used_ensure(UiMetal *m, uint32_t old_n, uint32_t new_n) {
+    if (old_n > m->scratch_old_used_cap) {
+        uint8_t *p = (uint8_t *)realloc(m->scratch_old_used, (size_t)(old_n ? old_n : 1u));
+        if (!p) return false;
+        m->scratch_old_used = p;
+        m->scratch_old_used_cap = old_n ? old_n : 1u;
+    }
+    if (new_n > m->scratch_new_used_cap) {
+        uint8_t *p = (uint8_t *)realloc(m->scratch_new_used, (size_t)(new_n ? new_n : 1u));
+        if (!p) return false;
+        m->scratch_new_used = p;
+        m->scratch_new_used_cap = new_n ? new_n : 1u;
+    }
+    return true;
+}
+
+static bool persist_items_shifted_equal(
+    UiMetal *m, const UiFrameGeom *ga, const UiFrameItem *a,
+    const UiFrameGeom *gb, const UiFrameItem *b, int32_t dy
+) {
+    if (a->kind != b->kind || a->layer != b->layer || a->band != b->band) return false;
+    if (!geom_item_clip_equal(ga, a->clip_ref, gb, b->clip_ref)) return false;
+    const InstanceSlot *sa = &m->slots[ga->slot];
+    const InstanceSlot *sb = &m->slots[gb->slot];
+    double sc = (double)ga->scale;
+    switch (a->kind) {
+        case UI_ITEM_QUAD: {
+            const QuadInst *qa = (const QuadInst *)sa->quads.items + a->index;
+            const QuadInst *qb = (const QuadInst *)sb->quads.items + b->index;
+            return ui_quad_translated_equal(qa, qb, dy, sc);
+        }
+        case UI_ITEM_TRI: {
+            const TriInst *ta = (const TriInst *)sa->tris.items + a->index;
+            const TriInst *tb = (const TriInst *)sb->tris.items + b->index;
+            return ui_tri_translated_equal(ta, tb, dy, sc);
+        }
+        case UI_ITEM_IMAGE: {
+            const ImageInst *ia = (const ImageInst *)sa->images.items + a->index;
+            const ImageInst *ib = (const ImageInst *)sb->images.items + b->index;
+            return ui_image_translated_equal(ia, ib, dy, sc);
+        }
+        case UI_ITEM_STROKE: {
+            const StrokeInst *sta = (const StrokeInst *)sa->strokes.items + a->index;
+            const StrokeInst *stb = (const StrokeInst *)sb->strokes.items + b->index;
+            return ui_stroke_translated_equal(sta, stb, dy, sc);
+        }
+        case UI_ITEM_ICON: {
+            const GlyphInst *ga_i = (const GlyphInst *)sa->icons.items + a->index;
+            const GlyphInst *gb_i = (const GlyphInst *)sb->icons.items + b->index;
+            return ui_glyph_translated_equal(ga_i, gb_i, dy);
+        }
+        case UI_ITEM_GLYPH: {
+            const GlyphInst *ga_i = (const GlyphInst *)sa->glyphs.items + a->index;
+            const GlyphInst *gb_i = (const GlyphInst *)sb->glyphs.items + b->index;
+            if (!ui_glyph_translated_equal(ga_i, gb_i, dy)) return false;
+            if ((ga_i->clip_ix >> 16u) != (gb_i->clip_ix >> 16u)) return false;
+            const uint16_t *texa = glyph_textures(&sa->glyphs);
+            const uint16_t *texb = glyph_textures(&sb->glyphs);
+            uint16_t sela = texa ? texa[a->index] : 0u;
+            uint16_t selb = texb ? texb[b->index] : 0u;
+            return sela == selb;
+        }
+        default:
+            return false;
+    }
+}
+
+static bool persist_delta_push(UiFrameGeom *g, UiPxRect r) {
+    r = ui_px_clamp(r, g->pw, g->ph);
+    if (!ui_px_valid(r)) return true;
+    if (g->delta_n >= 64u) return false;
+    if (!geom_grow_delta(g, g->delta_n + 1u)) return false;
+    g->delta_rects[g->delta_n++] = r;
+    return true;
+}
+
+static bool persist_diff_frames(UiMetal *m, const UiFrameGeom *oldg, UiFrameGeom *newg, bool *out_overflow) {
+    *out_overflow = false;
+    newg->delta_n = 0u;
+    if (oldg->slot == newg->slot) {
+        *out_overflow = true;
+        return true;
+    }
+    if (!persist_hash_ensure(m, oldg->item_n)) return false;
+    for (uint32_t i = 0u; i < oldg->item_n; i++) {
+        persist_hash_insert(m, oldg->items[i].full_hash, (int32_t)i);
+    }
+    if (!persist_used_ensure(m, oldg->item_n, newg->item_n)) return false;
+    if (oldg->item_n) memset(m->scratch_old_used, 0, (size_t)oldg->item_n);
+    int32_t last_old = -1;
+    for (uint32_t ni = 0u; ni < newg->item_n; ni++) {
+        const UiFrameItem *nb = &newg->items[ni];
+        int32_t head = persist_hash_head(m, nb->full_hash);
+        int32_t best = -1;
+        uint32_t steps = 0u;
+        for (int32_t oi = head; oi >= 0 && steps < 256u; oi = m->hash_next[oi], steps++) {
+            if (oi <= last_old) break;
+            if (m->scratch_old_used[oi]) continue;
+            if (!persist_items_shifted_equal(m, oldg, &oldg->items[oi], newg, nb, 0)) continue;
+            if (best < 0 || oi < best) best = oi;
+        }
+        if (best >= 0) {
+            m->scratch_old_used[best] = 1u;
+            last_old = best;
+        } else if (!*out_overflow) {
+            if (!persist_delta_push(newg, nb->eff)) *out_overflow = true;
+        }
+    }
+    for (uint32_t oi = 0u; oi < oldg->item_n && !*out_overflow; oi++) {
+        if (m->scratch_old_used[oi]) continue;
+        if (!persist_delta_push(newg, oldg->items[oi].eff)) *out_overflow = true;
+    }
+    return true;
+}
+
+static uint32_t persist_coalesce(UiPxRect *rects, uint32_t n, uint32_t pw, uint32_t ph, uint32_t max_rects) {
+    uint32_t w = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        UiPxRect r = ui_px_clamp(rects[i], pw, ph);
+        if (!ui_px_valid(r)) continue;
+        bool dup = false;
+        for (uint32_t k = 0u; k < w; k++) {
+            if (rects[k].x0 == r.x0 && rects[k].y0 == r.y0 &&
+                rects[k].x1 == r.x1 && rects[k].y1 == r.y1) { dup = true; break; }
+        }
+        if (!dup) rects[w++] = r;
+    }
+    n = w;
+    while (n > 1u) {
+        int32_t bi = -1, bj = -1;
+        bool merged_overlap = false;
+        uint64_t best_inc = UINT64_MAX;
+        for (uint32_t i = 0u; i < n && !merged_overlap; i++) {
+            for (uint32_t j = i + 1u; j < n; j++) {
+                UiPxRect u = ui_px_union(rects[i], rects[j]);
+                uint64_t ua = ui_px_area(u);
+                uint64_t sa = ui_px_area(rects[i]) + ui_px_area(rects[j]);
+                if (ua <= sa) {
+                    bi = (int32_t)i;
+                    bj = (int32_t)j;
+                    merged_overlap = true;
+                    break;
+                }
+                if (n > max_rects) {
+                    uint64_t inc = ua > sa ? ua - sa : 0uLL;
+                    if (inc < best_inc) {
+                        best_inc = inc;
+                        bi = (int32_t)i;
+                        bj = (int32_t)j;
+                    }
+                }
+            }
+        }
+        if (!merged_overlap && n <= max_rects) break;
+        if (bi < 0 || bj < 0) break;
+        rects[bi] = ui_px_union(rects[bi], rects[bj]);
+        rects[bj] = rects[n - 1u];
+        n--;
+    }
+    return n;
+}
+
+static double persist_rects_ratio(const UiPxRect *rects, uint32_t n, uint32_t pw, uint32_t ph) {
+    uint64_t total = 0uLL;
+    for (uint32_t i = 0u; i < n; i++) total += ui_px_area(rects[i]);
+    uint64_t vp = (uint64_t)pw * (uint64_t)ph;
+    if (vp == 0uLL) return 1.0;
+    double ratio = (double)total / (double)vp;
+    return ratio > 1.0 ? 1.0 : ratio;
+}
+
+typedef struct {
+    UiPxRect px;
+    bool     has_clip;
+    ClipRect clip;
+} UiScrollRegion;
+
+typedef struct {
+    bool      ok;
+    int32_t   dy;
+    UiPxRect  region;
+    uint32_t  matched;
+    uint64_t  matched_area;
+    UiPxRect  draw_rects[UI_PERSIST_MAX_RECTS];
+    uint32_t  draw_n;
+    double    ratio;
+} UiScrollResult;
+
+typedef struct {
+    int32_t  dy;
+    uint32_t votes;
+} UiDyVote;
+
+static bool scroll_item_eligible(const UiFrameGeom *g, const UiFrameItem *it, const UiScrollRegion *rg) {
+    if (it->clip_ref == UINT32_MAX) {
+        return it->geom.x0 >= rg->px.x0 && it->geom.y0 >= rg->px.y0 &&
+               it->geom.x1 <= rg->px.x1 && it->geom.y1 <= rg->px.y1;
+    }
+    if (!rg->has_clip || it->clip_ref >= g->clip_n) return false;
+    return clip_rect_eq(&g->clip_refs[it->clip_ref].rect, &rg->clip);
+}
+
+static bool scroll_push_rect(UiMetal *m, uint32_t *rn, UiPxRect r, uint32_t pw, uint32_t ph) {
+    r = ui_px_clamp(r, pw, ph);
+    if (!ui_px_valid(r)) return true;
+    if (*rn >= 64u) return false;
+    if (!persist_scratch_rect_reserve(m, *rn + 1u)) return false;
+    m->scratch_rects[(*rn)++] = r;
+    return true;
+}
+
+static bool scroll_push_outside(UiMetal *m, uint32_t *rn, UiPxRect r, UiPxRect reg, uint32_t pw, uint32_t ph) {
+    r = ui_px_clamp(r, pw, ph);
+    if (!ui_px_valid(r)) return true;
+    UiPxRect top = { r.x0, r.y0, r.x1, reg.y0 < r.y1 ? reg.y0 : r.y1 };
+    UiPxRect bot = { r.x0, reg.y1 > r.y0 ? reg.y1 : r.y0, r.x1, r.y1 };
+    int32_t y0 = r.y0 > reg.y0 ? r.y0 : reg.y0;
+    int32_t y1 = r.y1 < reg.y1 ? r.y1 : reg.y1;
+    UiPxRect left = { r.x0, y0, reg.x0 < r.x1 ? reg.x0 : r.x1, y1 };
+    UiPxRect right = { reg.x1 > r.x0 ? reg.x1 : r.x0, y0, r.x1, y1 };
+    if (!scroll_push_rect(m, rn, top, pw, ph)) return false;
+    if (!scroll_push_rect(m, rn, bot, pw, ph)) return false;
+    if (!scroll_push_rect(m, rn, left, pw, ph)) return false;
+    if (!scroll_push_rect(m, rn, right, pw, ph)) return false;
+    return true;
+}
+
+static bool scroll_clip_rectangular(const ClipRect *cr) {
+    for (uint32_t i = 0u; i < 4u; i++) {
+        float r = cr->radii[i];
+        if (r > 0.01f && r < 1e9f) return false;
+    }
+    return true;
+}
+
+static bool scroll_rect_covers_region(const ClipRect *cr, UiPxRect reg, double sc) {
+    double minx = ((double)reg.x0 + 0.5) / sc;
+    double maxx = ((double)reg.x1 - 0.5) / sc;
+    double miny = ((double)reg.y0 + 0.5) / sc;
+    double maxy = ((double)reg.y1 - 0.5) / sc;
+    double x0 = (double)cr->rect[0];
+    double y0 = (double)cr->rect[1];
+    double x1 = x0 + (double)cr->rect[2];
+    double y1 = y0 + (double)cr->rect[3];
+    return x0 <= minx && x1 >= maxx + 1e-3 && y0 <= miny && y1 >= maxy + 1e-3;
+}
+
+static bool scroll_item_invariant_solid(
+    UiMetal *m, const UiFrameGeom *g, const UiFrameItem *it, UiPxRect reg, const QuadInst **out_q
+) {
+    if (it->kind != UI_ITEM_QUAD) return false;
+    const InstanceSlot *slot = &m->slots[g->slot];
+    const QuadInst *qdst = (const QuadInst *)slot->quads.items;
+    if (!qdst) return false;
+    const QuadInst *q = &qdst[it->index];
+    if (q->kind != 0u) return false;
+    if ((float)q->fill[3] != 1.0f) return false;
+    if ((float)q->border[0] > 0.01f && (float)q->second_ink[3] > 0.001f) return false;
+    for (uint32_t k = 0u; k < 4u; k++) {
+        float r = (float)q->radii[k];
+        if (r > 0.01f && r < 1e9f) return false;
+    }
+    double sc = (double)g->scale;
+    double minx = ((double)reg.x0 + 0.5) / sc;
+    double maxx = ((double)reg.x1 - 0.5) / sc;
+    double miny = ((double)reg.y0 + 0.5) / sc;
+    double maxy = ((double)reg.y1 - 0.5) / sc;
+    double rx0 = (double)q->rect[0];
+    double ry0 = (double)q->rect[1];
+    double rx1 = rx0 + (double)q->rect[2];
+    double ry1 = ry0 + (double)q->rect[3];
+    if (!(rx0 <= minx && rx1 >= maxx + 1e-3 && ry0 <= miny && ry1 >= maxy + 1e-3)) return false;
+    if (it->clip_ref != UINT32_MAX) {
+        if (it->clip_ref >= g->clip_n) return false;
+        const ClipRect *cr = &g->clip_refs[it->clip_ref].rect;
+        if (!scroll_clip_rectangular(cr)) return false;
+        if (!scroll_rect_covers_region(cr, reg, sc)) return false;
+    }
+    if (out_q) *out_q = q;
+    return true;
+}
+
+static uint32_t scroll_find_dys(UiMetal *m, const UiFrameGeom *oldg, const UiFrameGeom *newg,
+                                const UiScrollRegion *rg, int32_t out_dy[4]) {
+    if (!persist_hash_ensure(m, oldg->item_n)) return 0u;
+    for (uint32_t oi = 0u; oi < oldg->item_n; oi++) {
+        const UiFrameItem *ob = &oldg->items[oi];
+        if (!scroll_item_eligible(oldg, ob, rg)) continue;
+        persist_hash_insert(m, ob->shape_hash, (int32_t)oi);
+    }
+    UiDyVote votes[16];
+    uint32_t vn = 0u;
+    int32_t region_h = rg->px.y1 - rg->px.y0;
+    for (uint32_t ni = 0u; ni < newg->item_n; ni++) {
+        const UiFrameItem *nb = &newg->items[ni];
+        if (!scroll_item_eligible(newg, nb, rg)) continue;
+        int32_t head = persist_hash_head(m, nb->shape_hash);
+        if (head < 0) continue;
+        int32_t chain_len = 0;
+        for (int32_t oi = head; oi >= 0 && chain_len <= 8; oi = m->hash_next[oi]) chain_len++;
+        if (chain_len > 8) continue;
+        uint32_t weight = chain_len == 1 ? 4u : 1u;
+        for (int32_t oi = head; oi >= 0; oi = m->hash_next[oi]) {
+            const UiFrameItem *ob = &oldg->items[oi];
+            if (ob->geom.x0 != nb->geom.x0 || ob->geom.y0 == nb->geom.y0) continue;
+            int64_t dy64 = (int64_t)nb->geom.y0 - (int64_t)ob->geom.y0;
+            if (dy64 == 0 || dy64 <= (int64_t)-region_h || dy64 >= (int64_t)region_h) continue;
+            if ((int64_t)nb->geom.y1 - (int64_t)ob->geom.y1 != dy64) continue;
+            int32_t dy = (int32_t)dy64;
+            bool found = false;
+            uint32_t min_ix = 0u;
+            for (uint32_t k = 0u; k < vn; k++) {
+                if (votes[k].dy == dy) {
+                    votes[k].votes += weight;
+                    found = true;
+                    break;
+                }
+                if (votes[k].votes < votes[min_ix].votes) min_ix = k;
+            }
+            if (!found) {
+                if (vn < 16u) {
+                    votes[vn].dy = dy;
+                    votes[vn].votes = weight;
+                    vn++;
+                } else if (votes[min_ix].votes < weight) {
+                    votes[min_ix].dy = dy;
+                    votes[min_ix].votes = weight;
+                }
+            }
+        }
+    }
+    uint32_t out_n = 0u;
+    uint8_t used[16] = { 0 };
+    while (out_n < 4u) {
+        int32_t best = -1;
+        uint32_t best_v = 0u;
+        for (uint32_t k = 0u; k < vn; k++) {
+            if (used[k]) continue;
+            if (best < 0 || votes[k].votes > best_v) {
+                best = (int32_t)k;
+                best_v = votes[k].votes;
+            }
+        }
+        if (best < 0 || best_v == 0u) break;
+        used[best] = 1u;
+        out_dy[out_n++] = votes[best].dy;
+    }
+    return out_n;
+}
+
+static bool scroll_validate(
+    UiMetal *m, const UiFrameGeom *oldg, const UiFrameGeom *newg,
+    const UiScrollRegion *rg, int32_t dy, UiScrollResult *out
+) {
+    memset(out, 0, sizeof(*out));
+    if (oldg->slot == newg->slot) return false;
+    if (!persist_used_ensure(m, oldg->item_n, newg->item_n)) return false;
+    if (oldg->item_n) memset(m->scratch_old_used, 0, (size_t)oldg->item_n);
+    if (newg->item_n) memset(m->scratch_new_used, 0, (size_t)newg->item_n);
+    if (!persist_hash_ensure(m, oldg->item_n)) return false;
+    for (uint32_t oi = 0u; oi < oldg->item_n; oi++) {
+        const UiFrameItem *ob = &oldg->items[oi];
+        if (!scroll_item_eligible(oldg, ob, rg)) continue;
+        persist_hash_insert(m, ui_key_y(ob->shape_hash, ob->geom.y0 + dy), (int32_t)oi);
+    }
+    int32_t last_old = -1;
+    uint32_t matched = 0u;
+    uint64_t matched_area = 0uLL;
+    int32_t min_old = INT32_MAX, max_old = -1;
+    int32_t min_new = INT32_MAX, max_new = -1;
+    for (uint32_t ni = 0u; ni < newg->item_n; ni++) {
+        const UiFrameItem *nb = &newg->items[ni];
+        if (!scroll_item_eligible(newg, nb, rg)) continue;
+        int32_t head = persist_hash_head(m, ui_key_y(nb->shape_hash, nb->geom.y0));
+        int32_t best = -1;
+        uint32_t steps = 0u;
+        for (int32_t oi = head; oi >= 0 && steps < 64u; oi = m->hash_next[oi], steps++) {
+            if (oi <= last_old || m->scratch_old_used[oi]) continue;
+            const UiFrameItem *ob = &oldg->items[oi];
+            if (!scroll_item_eligible(oldg, ob, rg)) continue;
+            if (!persist_items_shifted_equal(m, oldg, ob, newg, nb, dy)) continue;
+            if (best < 0 || oi < best) best = oi;
+        }
+        if (best >= 0) {
+            m->scratch_old_used[best] = 1u;
+            m->scratch_new_used[ni] = 1u;
+            last_old = best;
+            matched++;
+            matched_area += ui_px_area(nb->eff);
+            if (best < min_old) min_old = best;
+            if (best > max_old) max_old = best;
+            if ((int32_t)ni < min_new) min_new = (int32_t)ni;
+            if ((int32_t)ni > max_new) max_new = (int32_t)ni;
+        }
+    }
+    if (matched == 0u) return false;
+    uint32_t rn = 0u;
+    UiPxRect reg = rg->px;
+    if (dy > 0) {
+        UiPxRect strip = { reg.x0, reg.y0, reg.x1, reg.y0 + dy };
+        if (!scroll_push_rect(m, &rn, strip, newg->pw, newg->ph)) return false;
+    } else {
+        UiPxRect strip = { reg.x0, reg.y1 + dy, reg.x1, reg.y1 };
+        if (!scroll_push_rect(m, &rn, strip, newg->pw, newg->ph)) return false;
+    }
+    // Pair translation-invariant opaque backgrounds covering the region, preserving their
+    // relative order and their position versus scrolled content in both frames.
+    int32_t last_inv_old = -1;
+    for (uint32_t ni = 0u; ni < newg->item_n; ni++) {
+        if (m->scratch_new_used[ni] != 0u) continue;
+        const UiFrameItem *nb = &newg->items[ni];
+        const QuadInst *nq = NULL;
+        if (!scroll_item_invariant_solid(m, newg, nb, reg, &nq)) continue;
+        int32_t found_old = -1;
+        for (uint32_t oi = 0u; oi < oldg->item_n; oi++) {
+            if ((int32_t)oi <= last_inv_old || m->scratch_old_used[oi] != 0u) continue;
+            const UiFrameItem *ob = &oldg->items[oi];
+            const QuadInst *oq = NULL;
+            if (!scroll_item_invariant_solid(m, oldg, ob, reg, &oq)) continue;
+            if (memcmp(&oq->fill, &nq->fill, sizeof(nq->fill)) != 0) continue;
+            if (found_old < 0 || (int32_t)oi < found_old) found_old = (int32_t)oi;
+        }
+        if (found_old >= 0) {
+            const UiFrameItem *ob = &oldg->items[found_old];
+            bool below = (found_old < min_old) && ((int32_t)ni < min_new);
+            bool above = (found_old > max_old) && ((int32_t)ni > max_new);
+            if (!below && !above) return false;
+            if (ob->full_hash != nb->full_hash) {
+                if (!scroll_push_outside(m, &rn, ob->eff, reg, newg->pw, newg->ph)) return false;
+                if (!scroll_push_outside(m, &rn, nb->eff, reg, newg->pw, newg->ph)) return false;
+            }
+            m->scratch_old_used[found_old] |= 2u;
+            m->scratch_new_used[ni] |= 2u;
+            last_inv_old = found_old;
+        }
+    }
+    // Unmatched new items intersecting the region, and old pixels shifted out of their
+    // original place, must be cleared and redrawn.
+    for (uint32_t ni = 0u; ni < newg->item_n; ni++) {
+        if ((m->scratch_new_used[ni] & 1u) != 0u) continue;
+        const UiFrameItem *nb = &newg->items[ni];
+        if (!ui_px_intersects(nb->eff, reg)) continue;
+        if ((m->scratch_new_used[ni] & 2u) != 0u) continue;
+        if (!scroll_push_rect(m, &rn, nb->eff, newg->pw, newg->ph)) return false;
+    }
+    for (uint32_t oi = 0u; oi < oldg->item_n; oi++) {
+        if (m->scratch_old_used[oi] != 0u) continue;
+        const UiFrameItem *ob = &oldg->items[oi];
+        if (ui_px_intersects(ob->eff, reg)) {
+            UiPxRect sh = ui_px_intersect(ui_px_shift_y(ob->eff, dy), reg);
+            if (!scroll_push_rect(m, &rn, sh, newg->pw, newg->ph)) return false;
+            if (!scroll_push_outside(m, &rn, ob->eff, reg, newg->pw, newg->ph)) return false;
+        }
+    }
+    // Outside the scrolled region the frame must still be diffed exactly.
+    if (!persist_hash_ensure(m, oldg->item_n)) return false;
+    for (uint32_t oi = 0u; oi < oldg->item_n; oi++) {
+        const UiFrameItem *ob = &oldg->items[oi];
+        if (m->scratch_old_used[oi] != 0u) continue;
+        if (ui_px_intersects(ob->eff, reg)) continue;
+        persist_hash_insert(m, ob->full_hash, (int32_t)oi);
+    }
+    int32_t last_out_old = -1;
+    for (uint32_t ni = 0u; ni < newg->item_n; ni++) {
+        const UiFrameItem *nb = &newg->items[ni];
+        if (m->scratch_new_used[ni] != 0u) continue;
+        if (ui_px_intersects(nb->eff, reg)) continue;
+        int32_t head = persist_hash_head(m, nb->full_hash);
+        int32_t best = -1;
+        uint32_t steps = 0u;
+        for (int32_t oi = head; oi >= 0 && steps < 256u; oi = m->hash_next[oi], steps++) {
+            if (oi <= last_out_old || m->scratch_old_used[oi] != 0u) continue;
+            if (!persist_items_shifted_equal(m, oldg, &oldg->items[oi], newg, nb, 0)) continue;
+            if (best < 0 || oi < best) best = oi;
+        }
+        if (best >= 0) {
+            m->scratch_old_used[best] |= 4u;
+            last_out_old = best;
+        } else {
+            if (!scroll_push_rect(m, &rn, nb->eff, newg->pw, newg->ph)) return false;
+        }
+    }
+    for (uint32_t oi = 0u; oi < oldg->item_n; oi++) {
+        if (m->scratch_old_used[oi] != 0u) continue;
+        const UiFrameItem *ob = &oldg->items[oi];
+        if (ui_px_intersects(ob->eff, reg)) continue;
+        if (!scroll_push_rect(m, &rn, ob->eff, newg->pw, newg->ph)) return false;
+    }
+    uint32_t final_n = persist_coalesce(m->scratch_rects, rn, newg->pw, newg->ph, UI_PERSIST_MAX_RECTS);
+    out->ok = true;
+    out->dy = dy;
+    out->region = reg;
+    out->matched = matched;
+    out->matched_area = matched_area;
+    out->draw_n = final_n;
+    for (uint32_t k = 0u; k < final_n; k++) out->draw_rects[k] = m->scratch_rects[k];
+    out->ratio = persist_rects_ratio(out->draw_rects, final_n, newg->pw, newg->ph);
+    return true;
+}
+
+static bool persist_try_scroll(UiMetal *m, const UiFrameGeom *oldg, const UiFrameGeom *newg, UiScrollResult *best_out) {
+    uint64_t vp_area = (uint64_t)newg->pw * (uint64_t)newg->ph;
+    if (vp_area == 0uLL) return false;
+    UiScrollRegion cands[8];
+    uint32_t cn = 0u;
+    uint64_t areas[8];
+    for (uint32_t r = 0u; r < newg->clip_n && cn < 6u; r++) {
+        const UiClipRef *ref = &newg->clip_refs[r];
+        if (!ref->has_clip || !scroll_clip_rectangular(&ref->rect)) continue;
+        UiPxRect px = ref->px;
+        if (!ui_px_valid(px)) continue;
+        uint64_t area = ui_px_area(px);
+        if (area < vp_area / 20u || (px.x1 - px.x0) < 8 || (px.y1 - px.y0) < 8) continue;
+        bool dup = false;
+        for (uint32_t k = 0u; k < cn; k++) {
+            if (cands[k].px.x0 == px.x0 && cands[k].px.y0 == px.y0 &&
+                cands[k].px.x1 == px.x1 && cands[k].px.y1 == px.y1 &&
+                clip_rect_eq(&cands[k].clip, &ref->rect)) { dup = true; break; }
+        }
+        if (dup) continue;
+        cands[cn].px = px;
+        cands[cn].has_clip = true;
+        cands[cn].clip = ref->rect;
+        areas[cn] = area;
+        cn++;
+    }
+    UiScrollRegion full;
+    full.px = (UiPxRect){ 0, 0, (int32_t)newg->pw, (int32_t)newg->ph };
+    full.has_clip = false;
+    memset(&full.clip, 0, sizeof(full.clip));
+    if (cn < 8u) {
+        cands[cn] = full;
+        areas[cn] = vp_area;
+        cn++;
+    }
+    // Try largest regions first.
+    for (uint32_t i = 0u; i < cn; i++) {
+        for (uint32_t j = i + 1u; j < cn; j++) {
+            if (areas[j] > areas[i]) {
+                UiScrollRegion tr = cands[i]; cands[i] = cands[j]; cands[j] = tr;
+                uint64_t ta = areas[i]; areas[i] = areas[j]; areas[j] = ta;
+            }
+        }
+    }
+    bool found = false;
+    UiScrollResult best;
+    memset(&best, 0, sizeof(best));
+    uint32_t tried_regions = cn < 4u ? cn : 4u;
+    for (uint32_t ci = 0u; ci < tried_regions; ci++) {
+        int32_t dys[4] = { 0, 0, 0, 0 };
+        uint32_t dn = scroll_find_dys(m, oldg, newg, &cands[ci], dys);
+        if (dn > 2u) dn = 2u;
+        for (uint32_t di = 0u; di < dn; di++) {
+            UiScrollResult cur;
+            if (!scroll_validate(m, oldg, newg, &cands[ci], dys[di], &cur)) continue;
+            if (!cur.ok) continue;
+            if (!found || cur.ratio < best.ratio ||
+                (cur.ratio == best.ratio && cur.matched_area > best.matched_area)) {
+                best = cur;
+                found = true;
+            }
+        }
+    }
+    if (found) *best_out = best;
+    return found;
+}
+
+static void draw_instance_runs(id<MTLRenderCommandEncoder> enc, const UiPxRect *bounds,
+                               uint32_t start, uint32_t end, UiPxRect rect) {
+    uint32_t i = start;
+    while (i < end) {
+        while (i < end && !ui_px_intersects(bounds[i], rect)) i++;
+        if (i >= end) break;
+        uint32_t j = i + 1u;
+        while (j < end && ui_px_intersects(bounds[j], rect)) j++;
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:j - i baseInstance:i];
+        i = j;
+    }
+}
+
+static void draw_quads_range_partial(
+    id<MTLRenderCommandEncoder> enc,
+    const QuadInst *quads,
+    id<MTLBuffer> quad_buf,
+    id<MTLBuffer> clip_buf,
+    const FrameUniforms *u,
+    id<MTLRenderPipelineState> default_pso,
+    const UiMaterialPipelines *mats,
+    uint32_t start, uint32_t count,
+    const UiPxRect *bounds, UiPxRect rect
+) {
+    if (count == 0u) return;
+    [enc setVertexBuffer:quad_buf offset:0 atIndex:0];
+    [enc setVertexBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentBuffer:quad_buf offset:0 atIndex:0];
+    [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentBuffer:clip_buf offset:0 atIndex:2];
+    if (!mats || !mats->any) {
+        [enc setRenderPipelineState:default_pso];
+        draw_instance_runs(enc, bounds, start, start + count, rect);
+        return;
+    }
+    id<MTLRenderPipelineState> bound = nil;
+    uint32_t run_start = start;
+    uint32_t limit = start + count;
+    while (run_start < limit) {
+        uint32_t s0 = quad_material_slot(quads[run_start].kind);
+        id<MTLRenderPipelineState> pso = (s0 > 0u && mats->state[s0 - 1u]) ? mats->state[s0 - 1u] : default_pso;
+        uint32_t run_end = run_start + 1u;
+        while (run_end < limit) {
+            uint32_t sn = quad_material_slot(quads[run_end].kind);
+            id<MTLRenderPipelineState> npso = (sn > 0u && mats->state[sn - 1u]) ? mats->state[sn - 1u] : default_pso;
+            if (npso != pso) break;
+            run_end++;
+        }
+        if (pso != bound) {
+            [enc setRenderPipelineState:pso];
+            bound = pso;
+        }
+        draw_instance_runs(enc, bounds, run_start, run_end, rect);
+        run_start = run_end;
+    }
+}
+
+static void draw_tris_partial(
+    UiMetal *m, id<MTLRenderPipelineState> tri_pso, id<MTLRenderCommandEncoder> enc,
+    uint32_t ri, uint32_t start, uint32_t count, const FrameUniforms *u,
+    const UiPxRect *bounds, UiPxRect rect
+) {
+    if (count == 0u) return;
+    [enc setRenderPipelineState:tri_pso];
+    [enc setVertexBuffer:m->slots[ri].tris.buffer offset:0 atIndex:0];
+    [enc setVertexBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentBuffer:m->slots[ri].tris.buffer offset:0 atIndex:0];
+    [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
+    draw_instance_runs(enc, bounds, start, start + count, rect);
+}
+
+static void draw_strokes_partial(
+    UiMetal *m, id<MTLRenderPipelineState> stroke_pso, id<MTLRenderCommandEncoder> enc,
+    uint32_t ri, uint32_t start, uint32_t count, const FrameUniforms *u,
+    const UiPxRect *bounds, UiPxRect rect
+) {
+    if (count == 0u) return;
+    [enc setRenderPipelineState:stroke_pso];
+    [enc setVertexBuffer:m->slots[ri].strokes.buffer offset:0 atIndex:0];
+    [enc setVertexBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentBuffer:m->slots[ri].strokes.buffer offset:0 atIndex:0];
+    [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
+    draw_instance_runs(enc, bounds, start, start + count, rect);
+}
+
+static void draw_images_partial(
+    UiMetal *m, id<MTLRenderPipelineState> image_pso, id<MTLRenderCommandEncoder> enc,
+    uint32_t ri, uint32_t start, uint32_t count, const FrameUniforms *u,
+    const UiPxRect *bounds, UiPxRect rect
+) {
+    if (count == 0u) return;
+    const InstanceSlot *slot = &m->slots[ri];
+    const ImageInst *insts = (const ImageInst *)slot->images.items;
+    if (!insts) return;
+    [enc setRenderPipelineState:image_pso];
+    [enc setVertexBuffer:slot->images.buffer offset:0 atIndex:0];
+    [enc setVertexBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentBuffer:slot->images.buffer offset:0 atIndex:0];
+    [enc setFragmentBuffer:slot->clips.buffer offset:0 atIndex:2];
+    [enc setFragmentBytes:u length:sizeof(*u) atIndex:3];
+    uint32_t i = start;
+    uint32_t end = start + count;
+    while (i < end) {
+        uint32_t img = insts[i].image;
+        uint32_t j = i + 1u;
+        while (j < end && insts[j].image == img) j++;
+        uint32_t premul = 0u;
+        id<MTLTexture> tex = image_texture(m, img, &premul);
+        if (tex) {
+            bool any_hit = false;
+            for (uint32_t k = i; k < j; k++) {
+                if (ui_px_intersects(bounds[k], rect)) { any_hit = true; break; }
+            }
+            if (any_hit) {
+                if (img >= 1u && img <= MAX_IMAGES) {
+                    uint32_t slot_ix = img - 1u;
+                    uint8_t ak = m->image_active[slot_ix];
+                    if (ak < RING_COUNT && m->image_ring[slot_ix][ak] == tex) {
+                        if (m->replay_pending) {
+                            m->image_ring_mask[slot_ix][ak] |= IMAGE_RING_REPLAY_BIT;
+                        } else if (m->encode_ri < RING_COUNT) {
+                            m->image_ring_mask[slot_ix][ak] |= (uint8_t)(1u << m->encode_ri);
+                        }
+                    }
+                }
+                [enc setFragmentTexture:tex atIndex:0];
+                [enc setFragmentBytes:&premul length:sizeof(premul) atIndex:1];
+                draw_instance_runs(enc, bounds, i, j, rect);
+            }
+        }
+        i = j;
+    }
+}
+
+static void draw_icons_range_partial(
+    UiMetal *m, id<MTLRenderPipelineState> icon_pso, id<MTLRenderCommandEncoder> enc,
+    uint32_t ri, uint32_t start, uint32_t count, const FrameUniforms *u,
+    const UiPxRect *bounds, UiPxRect rect
+) {
+    if (count == 0u || !m->icon_atlas_tex) return;
+    [enc setRenderPipelineState:icon_pso];
+    [enc setVertexBuffer:m->slots[ri].icons.buffer offset:0 atIndex:0];
+    [enc setVertexBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentTexture:m->icon_atlas_tex atIndex:0];
+    [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
+    draw_instance_runs(enc, bounds, start, start + count, rect);
+}
+
+static void draw_glyphs_range_partial(
+    UiMetal *m, id<MTLRenderPipelineState> glyph_pso, id<MTLRenderPipelineState> color_glyph_pso,
+    id<MTLRenderCommandEncoder> enc, uint32_t ri, uint32_t start, uint32_t count,
+    const FrameUniforms *u, const UiPxRect *bounds, UiPxRect rect
+) {
+    if (count == 0u || (!m->atlas_tex && !m->color_atlas_tex && m->large_glyph_count == 0u)) return;
+    const InstanceSlot *slot = &m->slots[ri];
+    [enc setVertexBuffer:slot->glyphs.buffer offset:0 atIndex:0];
+    [enc setVertexBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
+    [enc setFragmentBuffer:slot->clips.buffer offset:0 atIndex:2];
+    const uint16_t *textures = glyph_textures(&slot->glyphs);
+    uint32_t end = start + count;
+    id<MTLRenderPipelineState> bound_pso = nil;
+    while (start < end) {
+        uint16_t texture = textures ? textures[start] : 0u;
+        uint32_t next = start + 1u;
+        while (next < end && (textures ? textures[next] : 0u) == texture) next++;
+        bool is_color = (texture & GLYPH_COLOR_BIT) != 0u;
+        id<MTLRenderPipelineState> want_pso = is_color ? color_glyph_pso : glyph_pso;
+        id<MTLTexture> tex = glyph_texture(m, texture);
+        if (want_pso && tex) {
+            if (bound_pso != want_pso) {
+                [enc setRenderPipelineState:want_pso];
+                bound_pso = want_pso;
+            }
+            [enc setFragmentTexture:tex atIndex:0];
+            draw_instance_runs(enc, bounds, start, next, rect);
+        }
+        start = next;
+    }
+}
+
+static void draw_layer_partial(
+    UiMetal *m, id<MTLRenderCommandEncoder> enc, uint32_t ri,
+    const FrameUniforms *u, const UiMetalPipelines *psos, const UiMaterialPipelines *mats,
+    uint32_t q_start, uint32_t q_count,
+    uint32_t t_start, uint32_t t_count,
+    uint32_t i_start, uint32_t i_count,
+    uint32_t s_start, uint32_t s_count,
+    uint32_t ic_start, uint32_t ic_count,
+    uint32_t g_start, uint32_t g_count,
+    uint32_t max_band, const uint32_t band_mask[UI_BAND_MASK_WORDS],
+    const UiLayerBands *bands, const UiFrameGeom *geom, UiPxRect rect
+) {
+    const InstanceSlot *slot = &m->slots[ri];
+    const QuadInst *qdst = (const QuadInst *)slot->quads.items;
+    const TriInst *tdst = (const TriInst *)slot->tris.items;
+    const ImageInst *idst = (const ImageInst *)slot->images.items;
+    const StrokeInst *sdst = (const StrokeInst *)slot->strokes.items;
+    if (max_band == 0u) {
+        if (qdst) draw_quads_range_partial(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, q_start, q_count, geom->q_bounds, rect);
+        draw_tris_partial(m, psos->state[PIPE_TRI], enc, ri, t_start, t_count, u, geom->t_bounds, rect);
+        draw_images_partial(m, psos->state[PIPE_IMAGE], enc, ri, i_start, i_count, u, geom->im_bounds, rect);
+        draw_strokes_partial(m, psos->state[PIPE_STROKE], enc, ri, s_start, s_count, u, geom->s_bounds, rect);
+        draw_icons_range_partial(m, psos->state[PIPE_ICON], enc, ri, ic_start, ic_count, u, geom->ic_bounds, rect);
+        draw_glyphs_range_partial(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, g_start, g_count, u, geom->g_bounds, rect);
+        return;
+    }
+    uint32_t qi = q_start, qe = q_start + q_count;
+    uint32_t ti = t_start, te = t_start + t_count;
+    uint32_t ii = i_start, ie = i_start + i_count;
+    uint32_t si = s_start, se = s_start + s_count;
+    for (uint32_t b = ui_band_mask_next(band_mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(band_mask, b + 1u)) {
+        if (qi < qe && qdst) {
+            uint32_t q_end = ui_quad_band_end(qdst, qi, qe, b);
+            if (q_end > qi) {
+                draw_quads_range_partial(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, qi, q_end - qi, geom->q_bounds, rect);
+                qi = q_end;
+            }
+        }
+        if (ti < te && tdst) {
+            uint32_t t_end = ui_tri_band_end(tdst, ti, te, b);
+            if (t_end > ti) {
+                draw_tris_partial(m, psos->state[PIPE_TRI], enc, ri, ti, t_end - ti, u, geom->t_bounds, rect);
+                ti = t_end;
+            }
+        }
+        if (ii < ie && idst) {
+            uint32_t i_end = ui_image_band_end(idst, ii, ie, b);
+            if (i_end > ii) {
+                draw_images_partial(m, psos->state[PIPE_IMAGE], enc, ri, ii, i_end - ii, u, geom->im_bounds, rect);
+                ii = i_end;
+            }
+        }
+        if (si < se && sdst) {
+            uint32_t s_end = ui_stroke_band_end(sdst, si, se, b);
+            if (s_end > si) {
+                draw_strokes_partial(m, psos->state[PIPE_STROKE], enc, ri, si, s_end - si, u, geom->s_bounds, rect);
+                si = s_end;
+            }
+        }
+        if (bands && bands->icons.count[b] > 0u) {
+            draw_icons_range_partial(m, psos->state[PIPE_ICON], enc, ri, bands->icons.start[b], bands->icons.count[b], u, geom->ic_bounds, rect);
+        }
+        if (bands && bands->glyphs.count[b] > 0u) {
+            draw_glyphs_range_partial(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, bands->glyphs.start[b], bands->glyphs.count[b], u, geom->g_bounds, rect);
+        }
+    }
+}
+
+static bool encode_persist_partial(
+    UiMetal *m, id<MTLCommandBuffer> cb, id<MTLTexture> target_tex,
+    const UiLastFrame *f, const UiFrameGeom *geom,
+    const UiPxRect *rects, uint32_t rect_n
+) {
+    if (!target_tex || !f || !geom || rect_n == 0u) return false;
+    id<MTLTexture> zero_tex = persist_zero_texture(m);
+    if (!zero_tex) return false;
+    UiMetalPipelines psos = { 0 };
+    UiMaterialPipelines mats = { 0 };
+    if (!frame_pipelines(m, f, false, true, &psos)) return false;
+    if (m->pso_mu_init) {
+        pthread_mutex_lock(&m->pso_mu);
+        mats = m->materials;
+        pthread_mutex_unlock(&m->pso_mu);
+    }
+    FrameUniforms u = f->uniforms;
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = target_tex;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) return false;
+    bind_target_px(enc, target_tex, &u);
+    uint32_t ri = f->ri;
+    const InstanceSlot *slot = &m->slots[ri];
+    float step[2] = { 0.0f, 0.0f };
+    for (uint32_t k = 0u; k < rect_n; k++) {
+        UiPxRect r = ui_px_clamp(rects[k], geom->pw, geom->ph);
+        if (!ui_px_valid(r)) continue;
+        MTLScissorRect sr = { (NSUInteger)r.x0, (NSUInteger)r.y0,
+                              (NSUInteger)(r.x1 - r.x0), (NSUInteger)(r.y1 - r.y0) };
+        [enc setScissorRect:sr];
+        [enc setRenderPipelineState:psos.state[PIPE_BLUR]];
+        [enc setFragmentTexture:zero_tex atIndex:0];
+        [enc setFragmentBytes:step length:sizeof(step) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        draw_layer_partial(m, enc, ri, &u, &psos, &mats,
+            0u, f->base_q_end,
+            0u, f->base_t_count,
+            0u, f->base_i_count,
+            0u, f->base_s_count,
+            0u, f->base_ic_count,
+            0u, f->base_g_count,
+            f->base_max_band, f->base_band_mask, &slot->base_bands, geom, r);
+        draw_layer_partial(m, enc, ri, &u, &psos, &mats,
+            f->ov_q_start, f->ov_q_count,
+            f->base_t_count, f->ov_t_count,
+            f->base_i_count, f->ov_i_count,
+            f->ov_s_start, f->ov_s_count,
+            f->ov_ic_start, f->ov_ic_count,
+            f->ov_g_start, f->ov_g_count,
+            f->ov_max_band, f->ov_band_mask, &slot->ov_bands, geom, r);
+    }
+    [enc endEncoding];
+    return true;
+}
+
+static void persist_blit_move(
+    id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<MTLTexture> dst,
+    UiPxRect r, int32_t dx, int32_t dy
+) {
+    if (!blit || !src || !dst || !ui_px_valid(r)) return;
+    NSUInteger sx = (NSUInteger)r.x0, sy = (NSUInteger)r.y0;
+    NSUInteger w = (NSUInteger)(r.x1 - r.x0), h = (NSUInteger)(r.y1 - r.y0);
+    NSUInteger ddx = (NSUInteger)(r.x0 + dx), ddy = (NSUInteger)(r.y0 + dy);
+    [blit copyFromTexture:src sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(sx, sy, 0)
+               sourceSize:MTLSizeMake(w, h, 1)
+                toTexture:dst destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(ddx, ddy, 0)];
+}
+
+static void persist_blit_outside(
+    id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<MTLTexture> dst,
+    UiPxRect reg, uint32_t pw, uint32_t ph
+) {
+    UiPxRect full = { 0, 0, (int32_t)pw, (int32_t)ph };
+    reg = ui_px_clamp(reg, pw, ph);
+    if (!ui_px_valid(reg)) {
+        persist_blit_move(blit, src, dst, full, 0, 0);
+        return;
+    }
+    UiPxRect top = { 0, 0, (int32_t)pw, reg.y0 };
+    UiPxRect bot = { 0, reg.y1, (int32_t)pw, (int32_t)ph };
+    UiPxRect left = { 0, reg.y0, reg.x0, reg.y1 };
+    UiPxRect right = { reg.x1, reg.y0, (int32_t)pw, reg.y1 };
+    persist_blit_move(blit, src, dst, top, 0, 0);
+    persist_blit_move(blit, src, dst, bot, 0, 0);
+    persist_blit_move(blit, src, dst, left, 0, 0);
+    persist_blit_move(blit, src, dst, right, 0, 0);
+}
+
+static bool persist_scroll_blit(
+    id<MTLBlitCommandEncoder> blit, id<MTLTexture> src, id<MTLTexture> dst,
+    UiPxRect reg, int32_t dy, uint32_t pw, uint32_t ph
+) {
+    if (!blit || !src || !dst) return false;
+    reg = ui_px_clamp(reg, pw, ph);
+    if (!ui_px_valid(reg)) return false;
+    int32_t h = reg.y1 - reg.y0;
+    if (dy == 0 || dy <= -h || dy >= h) return false;
+    persist_blit_outside(blit, src, dst, reg, pw, ph);
+    UiPxRect keep;
+    if (dy > 0) {
+        keep = (UiPxRect){ reg.x0, reg.y0, reg.x1, reg.y1 - dy };
+    } else {
+        keep = (UiPxRect){ reg.x0, reg.y0 - dy, reg.x1, reg.y1 };
+    }
+    persist_blit_move(blit, src, dst, keep, 0, dy);
+    return true;
+}
+
+typedef struct {
+    bool      active;
+    bool      full;
+    bool      scroll;
+    bool      replay;
+    bool      need_copy;
+    bool      skip_now;
+    int32_t   dy;
+    UiPxRect  region;
+    uint32_t  surf_slot;
+    uint32_t  draw_n;
+    UiPxRect  draw_rects[UI_PERSIST_MAX_RECTS];
+    uint32_t  delta_n;
+    UiPxRect  delta_rects[UI_PERSIST_MAX_RECTS];
+    double    dirty_ratio;
+    uint8_t   hist_kind;
+} UiPersistPlan;
+
+static void persist_hist_record(UiMetal *m, uint64_t seq, uint8_t kind, const UiPxRect *rects, uint32_t n) {
+    UiDashHistEntry *e = &m->hist[seq % UI_PERSIST_HIST_CAP];
+    memset(e, 0, sizeof(*e));
+    e->seq = seq;
+    e->kind = kind;
+    if (kind == UI_DASH_PARTIAL) {
+        if (n > UI_PERSIST_MAX_RECTS) n = UI_PERSIST_MAX_RECTS;
+        e->rect_n = (uint8_t)n;
+        for (uint32_t k = 0u; k < n; k++) e->rects[k] = rects[k];
+    }
+}
+
+static const UiDashHistEntry *persist_hist_get(const UiMetal *m, uint64_t seq) {
+    if (seq == 0uLL) return NULL;
+    const UiDashHistEntry *e = &m->hist[seq % UI_PERSIST_HIST_CAP];
+    return e->seq == seq ? e : NULL;
+}
+
+static int32_t persist_pick_surface(UiMetal *m, int32_t exclude_slot) {
+    if (!m->surf_state) return -1;
+    for (uint32_t k = 0u; k < UI_SURF_RING; k++) {
+        uint32_t idx = (m->surf_rr + k) % UI_SURF_RING;
+        if (!m->surf[idx].tex || !m->surf[idx].surf) continue;
+        if ((int32_t)idx == exclude_slot) continue;
+        if (atomic_load(&m->surf_state->in_flight[idx])) continue;
+        if (atomic_load(&m->surf_state->displayed_slot) == (int)idx) continue;
+        if (IOSurfaceIsInUse(m->surf[idx].surf)) continue;
+        return (int32_t)idx;
+    }
+    return -1;
+}
+
+static uint64_t persist_hash_raw_inputs(
+    UiMetal *m,
+    const QuadInst *quads, uint32_t quad_count,
+    const TriInst *tris, uint32_t tri_count,
+    const IconRun *icons, uint32_t icon_count,
+    const TextRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len,
+    const StrokeInst *strokes, uint32_t stroke_count,
+    const ImageInst *images, uint32_t image_count,
+    const ClipRect *clips, uint32_t clip_count,
+    float sidebar_w_pt, uint32_t flags,
+    bool *out_external
+) {
+    uint64_t h = 1469598103934665603uLL;
+    h = ui_h_u32(h, m->width_pt);
+    h = ui_h_u32(h, m->height_pt);
+    h = ui_h_f32_norm(h, m->scale);
+    h = ui_h_f32_norm(h, sidebar_w_pt);
+    h = ui_h_u32(h, flags & ~(uint32_t)UI_METAL_FRAME_SYNC);
+    h = ui_h_u32(h, quad_count);
+    if (quads && quad_count) h = ui_h_fnv(h, quads, (size_t)quad_count * sizeof(QuadInst));
+    h = ui_h_u32(h, tri_count);
+    if (tris && tri_count) h = ui_h_fnv(h, tris, (size_t)tri_count * sizeof(TriInst));
+    h = ui_h_u32(h, icon_count);
+    if (icons && icon_count) h = ui_h_fnv(h, icons, (size_t)icon_count * sizeof(IconRun));
+    h = ui_h_u32(h, run_count);
+    if (runs && run_count) h = ui_h_fnv(h, runs, (size_t)run_count * sizeof(TextRun));
+    h = ui_h_u64(h, text_len);
+    if (text_bytes && text_len) h = ui_h_fnv(h, text_bytes, (size_t)text_len);
+    h = ui_h_u32(h, stroke_count);
+    if (strokes && stroke_count) h = ui_h_fnv(h, strokes, (size_t)stroke_count * sizeof(StrokeInst));
+    h = ui_h_u32(h, image_count);
+    bool ext = false;
+    if (images && image_count) {
+        h = ui_h_fnv(h, images, (size_t)image_count * sizeof(ImageInst));
+        for (uint32_t i = 0u; i < image_count; i++) {
+            if ((images[i].image & UI_IMAGE_EXTERNAL) != 0u) { ext = true; break; }
+        }
+    }
+    h = ui_h_u32(h, clip_count);
+    if (clips && clip_count) h = ui_h_fnv(h, clips, (size_t)clip_count * sizeof(ClipRect));
+    if (out_external) *out_external = ext;
+    return h;
+}
+
+static bool persist_plan_replay(
+    UiMetal *m, const UiFrameGeom *newg, const UiPersistPlan *base, uint32_t surf_slot,
+    uint32_t *out_n, UiPxRect *out_rects, double *out_ratio
+) {
+    if (surf_slot >= UI_SURF_RING) return false;
+    uint64_t t = m->surf[surf_slot].seq;
+    if (t == 0uLL || t >= m->surf_last_seq) return false;
+    if (!persist_scratch_rect_reserve(m, 64u)) return false;
+    uint32_t rn = 0u;
+    for (uint64_t s = t + 1u; s <= m->surf_last_seq; s++) {
+        const UiDashHistEntry *e = persist_hist_get(m, s);
+        if (!e || e->kind != UI_DASH_PARTIAL) return false;
+        for (uint32_t k = 0u; k < e->rect_n; k++) {
+            if (rn >= 64u) return false;
+            m->scratch_rects[rn++] = e->rects[k];
+        }
+    }
+    for (uint32_t k = 0u; k < base->delta_n; k++) {
+        if (rn >= 64u) return false;
+        m->scratch_rects[rn++] = base->delta_rects[k];
+    }
+    uint32_t fn = persist_coalesce(m->scratch_rects, rn, newg->pw, newg->ph, UI_PERSIST_MAX_RECTS);
+    if (fn == 0u) return false;
+    double ratio = persist_rects_ratio(m->scratch_rects, fn, newg->pw, newg->ph);
+    if (ratio > 0.45) return false;
+    *out_n = fn;
+    for (uint32_t k = 0u; k < fn; k++) out_rects[k] = m->scratch_rects[k];
+    *out_ratio = ratio;
+    return true;
+}
+
+static void persist_plan_full(UiPersistPlan *plan, uint32_t surf_slot) {
+    plan->active = true;
+    plan->full = true;
+    plan->scroll = false;
+    plan->replay = false;
+    plan->need_copy = false;
+    plan->skip_now = false;
+    plan->surf_slot = surf_slot;
+    plan->draw_n = 0u;
+    plan->delta_n = 0u;
+    plan->dirty_ratio = 1.0;
+    plan->hist_kind = UI_DASH_FULL;
+}
+
+static bool persist_decide(
+    UiMetal *m, UiPersistPlan *plan, uint32_t ri, const UiLastFrame *lf,
+    const ClipRect *clips, uint32_t cn, uint64_t raw_hash, bool force_fallback,
+    bool force_render
+) {
+    memset(plan, 0, sizeof(*plan));
+    if (force_fallback) return false;
+    uint32_t pw = 0u, ph = 0u;
+    persist_pixel_dims(m, &pw, &ph);
+    UiFrameGeom *newg = &m->geom[m->geom_ix ^ 1u];
+    if (!build_frame_geom(m, newg, ri, lf, clips, cn, pw, ph, m->scale,
+                          m->width_pt, m->height_pt, raw_hash)) {
+        return false;
+    }
+    if (newg->had_external) return false;
+    if (!persist_ensure_surfaces(m)) return false;
+    if (m->surf_state && atomic_exchange(&m->surf_state->gpu_failed, false)) {
+        m->persist_prev_valid = false;
+    }
+    const UiFrameGeom *oldg = &m->geom[m->geom_ix];
+    bool prev_ok = m->persist_prev_valid && oldg->valid &&
+                   oldg->pw == newg->pw && oldg->ph == newg->ph && oldg->scale == newg->scale &&
+                   oldg->width_pt == newg->width_pt && oldg->height_pt == newg->height_pt &&
+                   oldg->glyph_gen == newg->glyph_gen && oldg->icon_gen == newg->icon_gen &&
+                   oldg->image_gen == newg->image_gen && oldg->shader_gen == newg->shader_gen &&
+                   oldg->slot != newg->slot &&
+                   m->surf_last_slot >= 0 && m->surf_last_slot < (int32_t)UI_SURF_RING &&
+                   m->surf[(uint32_t)m->surf_last_slot].tex != nil;
+    if (!prev_ok) {
+        int32_t tslot = persist_pick_surface(m, m->surf_last_slot);
+        if (tslot < 0) return false;
+        persist_plan_full(plan, (uint32_t)tslot);
+        return true;
+    }
+    bool overflow = false;
+    if (!persist_diff_frames(m, oldg, newg, &overflow)) return false;
+    if (!overflow && newg->delta_n == 0u) {
+        if (force_render) {
+            int32_t tslot_sync = persist_pick_surface(m, m->surf_last_slot);
+            if (tslot_sync < 0) return false;
+            persist_plan_full(plan, (uint32_t)tslot_sync);
+            return true;
+        }
+        plan->active = true;
+        plan->skip_now = true;
+        return true;
+    }
+    uint32_t dn = 0u;
+    double delta_ratio = 1.0;
+    if (!overflow) {
+        dn = persist_coalesce(newg->delta_rects, newg->delta_n, newg->pw, newg->ph, UI_PERSIST_MAX_RECTS);
+        newg->delta_n = dn;
+        delta_ratio = persist_rects_ratio(newg->delta_rects, dn, newg->pw, newg->ph);
+    }
+    for (uint32_t k = 0u; k < dn && k < UI_PERSIST_MAX_RECTS; k++) plan->delta_rects[k] = newg->delta_rects[k];
+    plan->delta_n = dn;
+    if (overflow || delta_ratio > 0.04) {
+        UiScrollResult sr;
+        if (persist_try_scroll(m, oldg, newg, &sr) && sr.ok && sr.ratio <= 0.65 &&
+            (overflow || sr.ratio < delta_ratio)) {
+            int32_t tslot = persist_pick_surface(m, m->surf_last_slot);
+            if (tslot < 0) return false;
+            plan->active = true;
+            plan->scroll = true;
+            plan->need_copy = true;
+            plan->dy = sr.dy;
+            plan->region = sr.region;
+            plan->surf_slot = (uint32_t)tslot;
+            plan->draw_n = sr.draw_n;
+            for (uint32_t k = 0u; k < sr.draw_n; k++) plan->draw_rects[k] = sr.draw_rects[k];
+            plan->dirty_ratio = sr.ratio;
+            plan->hist_kind = UI_DASH_SCROLL;
+            return true;
+        }
+    }
+    if (overflow || delta_ratio > 0.65) {
+        int32_t tslot = persist_pick_surface(m, m->surf_last_slot);
+        if (tslot < 0) return false;
+        persist_plan_full(plan, (uint32_t)tslot);
+        return true;
+    }
+    int32_t tslot = persist_pick_surface(m, m->surf_last_slot);
+    if (tslot < 0) return false;
+    plan->active = true;
+    plan->full = false;
+    plan->scroll = false;
+    plan->surf_slot = (uint32_t)tslot;
+    plan->hist_kind = UI_DASH_PARTIAL;
+    uint32_t rn = 0u;
+    UiPxRect rrects[UI_PERSIST_MAX_RECTS];
+    double rratio = 0.0;
+    if (persist_plan_replay(m, newg, plan, (uint32_t)tslot, &rn, rrects, &rratio)) {
+        plan->replay = true;
+        plan->need_copy = false;
+        plan->draw_n = rn;
+        for (uint32_t k = 0u; k < rn; k++) plan->draw_rects[k] = rrects[k];
+        plan->dirty_ratio = rratio;
+        return true;
+    }
+    plan->replay = false;
+    plan->need_copy = true;
+    plan->draw_n = dn;
+    for (uint32_t k = 0u; k < dn; k++) plan->draw_rects[k] = plan->delta_rects[k];
+    plan->dirty_ratio = delta_ratio;
     return true;
 }
 
@@ -6796,6 +9335,7 @@ static bool wait_gpu_idle_with_held(UiMetal *m, uint32_t already_held) {
 
 // Caller must have drained all RING_COUNT in-flight permits before wiping glyph atlases.
 static void reset_glyph_atlas_idle(UiMetal *m, uint32_t atlas_reasons, bool use_offscreen) {
+    m->glyph_gen++;
     m->atlas_overflowed = false;
     if (!m->headless) m->immediate_wake_needed = true;
     if (!m->headless && use_offscreen) m->frame_atlas_reset = true;
@@ -6841,6 +9381,7 @@ static void reset_glyph_atlas_idle(UiMetal *m, uint32_t atlas_reasons, bool use_
 
 // Caller must have drained all RING_COUNT in-flight permits before wiping icon_atlas_tex.
 static void reset_icon_atlas_idle(UiMetal *m) {
+    m->icon_gen++;
     if (!m->headless) m->immediate_wake_needed = true;
     m->icon_atlas_prev = nil;
     memset(m->icon_map, 0, sizeof(m->icon_map));
@@ -6896,6 +9437,63 @@ uint64_t ui_metal_render_frame(
         m->frame_offscreen = use_offscreen;
         m->frame_atlas_reset = false;
         m->frame_direct_upload = false;
+        pthread_mutex_lock(&m->post_pass_mu);
+        bool post_pass_on = m->post_pass_fn != NULL;
+        pthread_mutex_unlock(&m->post_pass_mu);
+        bool persist_test = false;
+#ifdef UI_METAL_TEST
+        persist_test = m->test_persist_enabled && m->headless;
+#endif
+        bool persist_present_live = !m->headless && !offscreen_only &&
+            (flags & UI_METAL_FRAME_OPAQUE) != 0u && [NSThread isMainThread];
+        bool persist_requested = persist_present_live || persist_test;
+        bool persist_sync_pending = sync_transaction && persist_sync_pending_present(m);
+        uint64_t persistent_raw_hash = 0uLL;
+        bool persistent_raw_external = false;
+        if (persist_requested) {
+            persistent_raw_hash = persist_hash_raw_inputs(
+                m, quads, quad_count, tris, tri_count, icons, icon_count,
+                runs, run_count, text_bytes, text_len, strokes, stroke_count,
+                images, image_count, clips, clip_count, sidebar_w_pt, flags,
+                &persistent_raw_external);
+        }
+        if (persist_requested && !persistent_raw_external && m->persist_prev_valid &&
+            m->geom[m->geom_ix].valid && m->geom[m->geom_ix].skip_ok &&
+            m->surf_state && !atomic_load(&m->surf_state->cancelled) &&
+            !atomic_load(&m->surf_state->gpu_failed) &&
+            m->overlay_layer == nil && !post_pass_on &&
+            m->width_pt == m->geom[m->geom_ix].width_pt &&
+            m->height_pt == m->geom[m->geom_ix].height_pt &&
+            m->scale == m->geom[m->geom_ix].scale &&
+            m->glyph_gen == m->geom[m->geom_ix].glyph_gen &&
+            m->icon_gen == m->geom[m->geom_ix].icon_gen &&
+            m->image_gen == m->geom[m->geom_ix].image_gen &&
+            m->shader_gen == m->geom[m->geom_ix].shader_gen &&
+            m->geom[m->geom_ix].raw_hash == persistent_raw_hash &&
+            m->surf_last_slot >= 0 && m->surf_last_slot < (int32_t)UI_SURF_RING &&
+            m->surf[(uint32_t)m->surf_last_slot].tex != nil &&
+            m->icon_upload_n == 0u && m->glyph_blit_n == 0u &&
+            !m->atlas_prev && !m->color_atlas_prev && !m->icon_atlas_prev &&
+            !m->atlas_needs_clear && !m->color_atlas_needs_clear &&
+            atomic_load_explicit(&m->atlas_reset_bits, memory_order_acquire) == 0u &&
+            !atomic_load_explicit(&m->icon_atlas_full, memory_order_acquire) &&
+            !m->atlas_overflowed && !persist_sync_pending &&
+            (!m->async_state || atomic_load(&m->async_state->fail_bits) == 0u)) {
+            bool ready = false;
+            if (m->icon_mu_init) {
+                pthread_mutex_lock(&m->icon_mu);
+                ready = m->ready_count > 0u;
+                pthread_mutex_unlock(&m->icon_mu);
+            }
+            bool skip_force_fallback = false;
+#ifdef UI_METAL_TEST
+            skip_force_fallback = m->test_persist_force_fallback || (m->headless && !m->test_persist_enabled);
+#endif
+            if (!ready && !skip_force_fallback) {
+                m->persist_skips++;
+                return 0uLL;
+            }
+        }
         const bool tracing = __builtin_expect(m->trace.enabled, 0);
         UiMetalTraceFrame tf = { 0 };
         uint64_t t_tr0 = 0uLL, t_tr_p = 0uLL, t_tr_up = 0uLL, t_tr_ic = 0uLL, t_tr_dr = 0uLL;
@@ -7062,9 +9660,6 @@ uint64_t ui_metal_render_frame(
         }
         // The blur or a custom post-pass may read the drawable back, so ensure a shader may read it. A
         // hook set after this check waits for the next frame, whose drawable is readable.
-        pthread_mutex_lock(&m->post_pass_mu);
-        bool post_pass_on = m->post_pass_fn != NULL;
-        pthread_mutex_unlock(&m->post_pass_mu);
         if (((frost_n > 0 && !m->overlay_layer) || post_pass_on) && !use_offscreen && m->layer.framebufferOnly) m->layer.framebufferOnly = NO;
 
         // The frame's own clips take slots 0..fb_cn, the ones StrokeInst/TriInst meta[0] name; the
@@ -7349,19 +9944,132 @@ uint64_t ui_metal_render_frame(
             t_tr_up += trace_ns_diff(t_sub0, t_tr_p);
             tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up);
         }
+        FrameUniforms u = { { (float)m->width_pt, (float)m->height_pt }, m->scale, m->frame_ix++ };
+        bool has_mono_glyphs = false;
+        bool has_color_glyphs = false;
+        if (gn > 0u) {
+            if (!m->frame_saw_color_glyph) {
+                has_mono_glyphs = true;
+            } else {
+                const uint16_t *gtex0 = glyph_textures(&slot->glyphs);
+                for (uint32_t gi_ix = 0u; gi_ix < gn; gi_ix++) {
+                    if (gtex0 && (gtex0[gi_ix] & GLYPH_COLOR_BIT) != 0u) has_color_glyphs = true;
+                    else has_mono_glyphs = true;
+                    if (has_mono_glyphs && has_color_glyphs) break;
+                }
+            }
+        }
+        UiLastFrame lf = {
+            .valid = true,
+            .ri = ri,
+            .base_q_end = base_q_end,
+            .ov_q_start = ov_q_start,
+            .ov_q_count = ov_q_count,
+            .base_t_count = base_t_count,
+            .ov_t_count = ov_t_count,
+            .base_i_count = base_i_count,
+            .ov_i_count = ov_i_count,
+            .base_max_band = base_max_band,
+            .ov_max_band = ov_max_band,
+            .base_s_count = base_s_count,
+            .ov_s_start = ov_s_start,
+            .ov_s_count = ov_s_count,
+            .base_ic_count = base_ic_count,
+            .ov_ic_start = ov_ic_start,
+            .ov_ic_count = ov_ic_count,
+            .base_g_count = base_g_count,
+            .ov_g_start = ov_g_start,
+            .ov_g_count = ov_g_count,
+            .has_mono_glyphs = has_mono_glyphs,
+            .has_color_glyphs = has_color_glyphs,
+            .frost_n = frost_n,
+            .uniforms = u,
+        };
+        if (base_max_band > 0u) memcpy(lf.base_band_mask, base_band_mask, sizeof(lf.base_band_mask));
+        if (ov_max_band > 0u) memcpy(lf.ov_band_mask, ov_band_mask, sizeof(lf.ov_band_mask));
+        if (frost_n > 0) {
+            memcpy(lf.frost, frost, (size_t)frost_n * sizeof(FrostUniforms));
+            memcpy(lf.frost_quad, frost_quad, (size_t)frost_n * sizeof(uint32_t));
+        }
+        // Persistent IOSurface ring plan: damage diff, scroll blit or full redraw.
+        UiPersistPlan persist_plan;
+        memset(&persist_plan, 0, sizeof(persist_plan));
+        bool persist_planned = false;
+        if (persist_requested) {
+            bool persist_guard = !persistent_raw_external && m->overlay_layer == nil &&
+                !post_pass_on && frost_n == 0u && !sidebar;
+#ifdef UI_METAL_TEST
+            if (m->test_persist_force_fallback) persist_guard = false;
+#endif
+            if (persist_guard && persist_decide(m, &persist_plan, ri, &lf, cdst, cn,
+                                                persistent_raw_hash, false, persist_sync_pending)) {
+                if (persist_plan.active && !persist_plan.skip_now) {
+                    persist_planned = true;
+                    if (!persist_clear_cametal_stale(m)) {
+                        persist_planned = false;
+                        persist_plan.active = false;
+                        m->persist_fallbacks++;
+                        if (m->surf[0].tex || m->persist_prev_valid) persist_release_surfaces(m);
+                    }
+                } else if (persist_plan.active && persist_plan.skip_now) {
+                    bool can_skip = m->glyph_blit_n == 0u && m->icon_upload_n == 0u &&
+                        !m->icon_atlas_prev && !m->atlas_prev && !m->color_atlas_prev &&
+                        m->frame_overflow_mask == 0u && m->frame_dropped_glyphs == 0u &&
+                        !m->glyph_budget_short && !m->glyph_stage_short && !m->icon_stage_short;
+                    if (can_skip) {
+                        m->icon_stage_dst = NULL;
+                        m->glyph_stage_dst = NULL;
+                        m->encode_pending = false;
+                        m->persist_skips++;
+                        dispatch_semaphore_signal(m->inflight);
+                        return 0uLL;
+                    }
+                    persist_plan.active = false;
+                    m->persist_fallbacks++;
+                    persist_release_surfaces(m);
+                }
+            } else {
+                m->persist_fallbacks++;
+                if (!m->headless && !offscreen_only) {
+                    if (m->surf[0].tex || m->persist_prev_valid || m->persist_layer) persist_release_surfaces(m);
+                    else m->persist_prev_valid = false;
+                } else if (m->headless) {
+                    if (m->surf[0].tex) persist_release_surfaces(m);
+                    else m->persist_prev_valid = false;
+                } else {
+                    m->persist_prev_valid = false;
+                }
+            }
+        } else if (!m->headless) {
+            if (offscreen_only) {
+                m->persist_prev_valid = false;
+            } else if (m->surf[0].tex || m->persist_prev_valid || m->persist_layer) {
+                m->persist_fallbacks++;
+                persist_release_surfaces(m);
+            }
+        }
         id<CAMetalDrawable> drawable = nil;
         id<CAMetalDrawable> ov_drawable = nil;
         id<MTLTexture> target_tex = nil;
         id<MTLTexture> overlay_tex = nil;
         bool skip_overlay_on_base = false;
         bool has_overlay = (ov_q_count | ov_t_count | ov_ic_count | ov_g_count | ov_s_count | ov_i_count) != 0u;
-        if (use_offscreen) {
+        if (persist_planned) {
+            target_tex = m->surf[persist_plan.surf_slot].tex;
+            if (!target_tex) {
+                persist_planned = false;
+                persist_plan.active = false;
+                m->persist_fallbacks++;
+                persist_release_surfaces(m);
+            }
+        }
+        if (!persist_planned && use_offscreen) {
             if (!ensure_offscreen_texture(m)) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
                 return drop_frame(m);
             }
             target_tex = m->offscreen_tex;
-        } else {
+        } else if (!persist_planned) {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
             drawable = [m->layer nextDrawable];
             if (!drawable) {
@@ -7393,8 +10101,6 @@ uint64_t ui_metal_render_frame(
             t_tr_dr = now_ns(m);
             tf.ph[TRACE_PH_DRAWABLE] = trace_ns_to_us(trace_ns_diff(t_tr_dr, t_sub0));
         }
-
-        FrameUniforms u = { { (float)m->width_pt, (float)m->height_pt }, m->scale, m->frame_ix++ };
 
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
         if (!cb) {
@@ -7470,58 +10176,74 @@ uint64_t ui_metal_render_frame(
         }
         m->icon_stage_dst = NULL;
         m->glyph_stage_dst = NULL;
-        bool has_mono_glyphs = false;
-        bool has_color_glyphs = false;
-        if (gn > 0u) {
-            if (!m->frame_saw_color_glyph) {
-                has_mono_glyphs = true;
-            } else {
-                const uint16_t *gtex = glyph_textures(&slot->glyphs);
-                for (uint32_t i = 0u; i < gn; i++) {
-                    if ((gtex[i] & GLYPH_COLOR_BIT) != 0u) has_color_glyphs = true;
-                    else has_mono_glyphs = true;
-                    if (has_mono_glyphs && has_color_glyphs) break;
-                }
-            }
-        }
-        UiLastFrame lf = {
-            .valid = true,
-            .ri = ri,
-            .base_q_end = base_q_end,
-            .ov_q_start = ov_q_start,
-            .ov_q_count = ov_q_count,
-            .base_t_count = base_t_count,
-            .ov_t_count = ov_t_count,
-            .base_i_count = base_i_count,
-            .ov_i_count = ov_i_count,
-            .base_max_band = base_max_band,
-            .ov_max_band = ov_max_band,
-            .base_s_count = base_s_count,
-            .ov_s_start = ov_s_start,
-            .ov_s_count = ov_s_count,
-            .base_ic_count = base_ic_count,
-            .ov_ic_start = ov_ic_start,
-            .ov_ic_count = ov_ic_count,
-            .base_g_count = base_g_count,
-            .ov_g_start = ov_g_start,
-            .ov_g_count = ov_g_count,
-            .has_mono_glyphs = has_mono_glyphs,
-            .has_color_glyphs = has_color_glyphs,
-            .frost_n = frost_n,
-            .uniforms = u,
-        };
-        if (base_max_band > 0u) memcpy(lf.base_band_mask, base_band_mask, sizeof(lf.base_band_mask));
-        if (ov_max_band > 0u) memcpy(lf.ov_band_mask, ov_band_mask, sizeof(lf.ov_band_mask));
-        if (frost_n > 0) {
-            memcpy(lf.frost, frost, (size_t)frost_n * sizeof(FrostUniforms));
-            memcpy(lf.frost_quad, frost_quad, (size_t)frost_n * sizeof(uint32_t));
-        }
         m->encode_ri = ri;
         m->encode_pending = true;
-        if (!encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on)) {
+        UiFrameGeom *pgeom = &m->geom[m->geom_ix ^ 1u];
+        if (persist_planned) {
+            id<MTLTexture> prev_tex = (m->surf_last_slot >= 0 && m->surf_last_slot < (int32_t)UI_SURF_RING)
+                ? m->surf[(uint32_t)m->surf_last_slot].tex : nil;
+            bool blit_ok = true;
+            if (!persist_plan.full && persist_plan.scroll) {
+                if (!prev_tex) {
+                    blit_ok = false;
+                } else {
+                    id<MTLBlitCommandEncoder> pblit = [cb blitCommandEncoder];
+                    if (!pblit) blit_ok = false;
+                    else {
+                        if (!persist_scroll_blit(pblit, prev_tex, target_tex, persist_plan.region,
+                                                 persist_plan.dy, pgeom->pw, pgeom->ph)) blit_ok = false;
+                        [pblit endEncoding];
+#ifdef UI_METAL_TEST
+                        if (blit_ok) m->test_persist_blit_copies++;
+#endif
+                    }
+                }
+            } else if (!persist_plan.full && persist_plan.need_copy) {
+                if (!prev_tex) {
+                    blit_ok = false;
+                } else {
+                    id<MTLBlitCommandEncoder> pblit = [cb blitCommandEncoder];
+                    if (!pblit) blit_ok = false;
+                    else {
+                        UiPxRect full_s = { 0, 0, (int32_t)pgeom->pw, (int32_t)pgeom->ph };
+                        persist_blit_move(pblit, prev_tex, target_tex, full_s, 0, 0);
+                        [pblit endEncoding];
+#ifdef UI_METAL_TEST
+                        m->test_persist_blit_copies++;
+#endif
+                    }
+                }
+            } else if (!persist_plan.full && persist_plan.replay) {
+#ifdef UI_METAL_TEST
+                m->test_persist_replay_hits++;
+#endif
+            }
+            if (blit_ok) {
+                if (persist_plan.full) {
+                    blit_ok = encode_frame_passes(m, cb, target_tex, nil, false, &lf, false);
+                } else {
+                    blit_ok = encode_persist_partial(m, cb, target_tex, &lf, pgeom,
+                                                     persist_plan.draw_rects, persist_plan.draw_n);
+                }
+            }
+            if (!blit_ok) {
+                m->encode_pending = false;
+                m->persist_prev_valid = false;
+                if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
+                return drop_frame(m);
+            }
+        } else if (!encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on)) {
             m->encode_pending = false;
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
             return drop_frame(m);
+        }
+        bool persist_skip_ok = false;
+        if (persist_planned) {
+            persist_skip_ok = !frame_overflowed && m->frame_overflow_mask == 0u &&
+                m->frame_dropped_glyphs == 0u && !m->glyph_budget_short &&
+                !m->glyph_stage_short && !m->icon_stage_short && !m->atlas_overflowed &&
+                atomic_load_explicit(&m->atlas_reset_bits, memory_order_acquire) == 0u &&
+                !atomic_load_explicit(&m->icon_atlas_full, memory_order_acquire);
         }
         // Holding an inflight permit guarantees one unused group. Don't
         // assume callbacks arrive in ring order, even on a single queue.
@@ -7605,6 +10327,30 @@ uint64_t ui_metal_render_frame(
         dispatch_semaphore_t done_sem = use_offscreen ? dispatch_semaphore_create(0) : nil;
         dispatch_group_t slot_done = m->slot_done[ri];
         UiMetalAsyncState *astate = m->async_state;
+        UiSurfState *persist_state = persist_planned ? m->surf_state : nil;
+        uint32_t persist_slot = persist_planned ? persist_plan.surf_slot : 0u;
+        uint64_t persist_frame_seq = 0uLL;
+        uint64_t persist_gen = 0uLL;
+        uint64_t persist_token = 0uLL;
+        float persist_scale = m->scale;
+        id persist_surf_obj = nil;
+        dispatch_semaphore_t persist_sem = nil;
+        bool persist_sync = persist_planned && (sync_transaction || m->headless);
+        bool persist_sync_completed = true;
+        if (persist_planned && persist_state) {
+            persist_frame_seq = ++m->persist_seq;
+            persist_gen = atomic_load(&persist_state->present_gen);
+            persist_token = atomic_fetch_add(&persist_state->slot_token[persist_slot], 1uLL) + 1uLL;
+            atomic_store(&persist_state->in_flight[persist_slot], true);
+            m->surf[persist_slot].seq = persist_frame_seq;
+            if (m->surf[persist_slot].surf) {
+                persist_surf_obj = CFBridgingRelease(CFRetain(m->surf[persist_slot].surf));
+            }
+            if (persist_sync) persist_sem = dispatch_semaphore_create(0);
+        } else if (persist_planned) {
+            persist_planned = false;
+            persist_sync = false;
+        }
         dispatch_group_enter(slot_done);
         m->encode_pending = false;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull done) {
@@ -7616,13 +10362,45 @@ uint64_t ui_metal_render_frame(
                 fprintf(stderr, "ui metal: command buffer failed (status=%lu): %s\n",
                         (unsigned long)done.status, cerr ? cerr.localizedDescription.UTF8String : "unknown");
             }
+            if (persist_state) {
+                if (done.status == MTLCommandBufferStatusCompleted) {
+                    if (!persist_sync) {
+                        persist_schedule_present(persist_state, persist_slot, persist_frame_seq,
+                                                 persist_gen, persist_surf_obj, persist_scale);
+                    }
+                } else {
+                    atomic_store(&persist_state->gpu_failed, true);
+                }
+                if (atomic_load(&persist_state->slot_token[persist_slot]) == persist_token) {
+                    atomic_store(&persist_state->in_flight[persist_slot], false);
+                }
+                if (persist_sem) dispatch_semaphore_signal(persist_sem);
+            }
             dispatch_group_leave(slot_done);
             dispatch_group_leave(gpu_done);
             if (done_sem) dispatch_semaphore_signal(done_sem);
             dispatch_semaphore_signal(sem);
         }];
 
-        if (!use_offscreen) {
+        if (persist_planned) {
+            if (!m->headless) release_windowed_offscreen(m, false);
+            [cb commit];
+            if (persist_sync) {
+                bool completed = false;
+                if (persist_sem) {
+                    if (dispatch_semaphore_wait(persist_sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS)) == 0) {
+                        completed = cb.status == MTLCommandBufferStatusCompleted;
+                    } else {
+                        fprintf(stderr, "ui metal: persistent frame timed out waiting for GPU\n");
+                    }
+                } else {
+                    [cb waitUntilCompleted];
+                    completed = cb.status == MTLCommandBufferStatusCompleted;
+                }
+                persist_sync_completed = completed;
+                if (completed) persist_present_on_main(m, persist_slot, persist_frame_seq);
+            }
+        } else if (!use_offscreen) {
             release_windowed_offscreen(m, false);
             if (sync_transaction) {
                 [cb commit];
@@ -7636,8 +10414,45 @@ uint64_t ui_metal_render_frame(
                 if (ov_drawable) [cb presentDrawable:ov_drawable];
                 [cb commit];
             }
+            if (drawable) m->persist_need_clear_cametal = true;
         } else {
             [cb commit];
+        }
+        if (persist_planned) {
+            if (persist_sync_completed) {
+                UiFrameGeom *ng = &m->geom[m->geom_ix ^ 1u];
+                ng->surf_slot = persist_slot;
+                ng->seq = persist_frame_seq;
+                ng->skip_ok = persist_skip_ok;
+                m->geom_ix ^= 1u;
+                m->persist_prev_valid = true;
+                m->persist_prev_raw_hash = ng->raw_hash;
+                m->persist_prev_glyph_gen = ng->glyph_gen;
+                m->persist_prev_icon_gen = ng->icon_gen;
+                m->persist_prev_image_gen = ng->image_gen;
+                m->persist_prev_shader_gen = ng->shader_gen;
+                m->persist_prev_w = ng->width_pt;
+                m->persist_prev_h = ng->height_pt;
+                m->persist_prev_scale = ng->scale;
+                m->surf_last_slot = (int32_t)persist_slot;
+                m->surf_last_seq = persist_frame_seq;
+                m->surf_rr = (persist_slot + 1u) % UI_SURF_RING;
+                m->persist_last_read_slot = persist_slot;
+                persist_hist_record(m, persist_frame_seq, persist_plan.hist_kind,
+                                    persist_plan.delta_rects, persist_plan.delta_n);
+                m->persist_frames++;
+                if (persist_plan.full) m->persist_full++;
+                else if (persist_plan.scroll) m->persist_scroll++;
+                else m->persist_partial++;
+                m->persist_last_dirty_ratio = persist_plan.dirty_ratio;
+                m->persist_last_dirty_rects = persist_plan.draw_n;
+                m->persist_last_draw_n = persist_plan.draw_n;
+                for (uint32_t dk = 0u; dk < persist_plan.draw_n && dk < UI_PERSIST_MAX_RECTS; dk++)
+                    m->persist_last_draw_rects[dk] = persist_plan.draw_rects[dk];
+            } else {
+                m->persist_prev_valid = false;
+                m->surf[persist_slot].seq = 0uLL;
+            }
         }
         if (ov_drawable) m->overlay_dirty = has_overlay;
         m->ring_ix = (ri + 1) % RING_COUNT;
@@ -7897,6 +10712,33 @@ uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap) {
 
 void ui_metal_destroy(UiMetal *m) {
     if (!m) return;
+    if (m->surf_state) {
+        atomic_store(&m->surf_state->cancelled, true);
+        atomic_fetch_add(&m->surf_state->present_gen, 1uLL);
+    }
+    persist_release_surfaces(m);
+    if (m->persist_layer) {
+        UiSurfState *st_destroy = m->surf_state;
+        CALayer *layer_destroy = m->persist_layer;
+        m->persist_layer = nil;
+        if ([NSThread isMainThread]) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            layer_destroy.contents = nil;
+            [layer_destroy removeFromSuperlayer];
+            [CATransaction commit];
+            if (st_destroy) st_destroy->layer = nil;
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                layer_destroy.contents = nil;
+                [layer_destroy removeFromSuperlayer];
+                [CATransaction commit];
+                if (st_destroy) st_destroy->layer = nil;
+            });
+        }
+    }
     ui_metal_set_post_pass(m, NULL, NULL);
     atomic_store_explicit(&m->icon_shutdown, true, memory_order_release);
     atomic_store(&m->shader_shutdown, true);
@@ -7998,6 +10840,29 @@ void ui_metal_destroy(UiMetal *m) {
     m->overlay_dirty = false;
     m->overlay_allocated = false;
     m->layer = nil;
+    m->persist_zero_tex = nil;
+    persist_free_geom(&m->geom[0]);
+    persist_free_geom(&m->geom[1]);
+    free(m->hash_head);
+    free(m->hash_next);
+    free(m->hash_keys);
+    free(m->clip_slot_map);
+    m->clip_slot_map = NULL;
+    m->clip_slot_map_cap = 0u;
+    free(m->scratch_rects);
+    m->scratch_rects = NULL;
+    m->scratch_rect_cap = 0u;
+    free(m->scratch_old_used);
+    m->scratch_old_used = NULL;
+    m->scratch_old_used_cap = 0u;
+    free(m->scratch_new_used);
+    m->scratch_new_used = NULL;
+    m->scratch_new_used_cap = 0u;
+    m->hash_head = NULL;
+    m->hash_next = NULL;
+    m->hash_keys = NULL;
+    m->hash_cap = 0u;
+    m->surf_state = nil;
     m->offscreen_tex = nil;
     m->atlas_tex = nil;
     m->atlas_prev = nil;
@@ -8041,3 +10906,238 @@ void ui_metal_destroy(UiMetal *m) {
     }
     free(m);
 }
+
+#ifdef UI_METAL_TEST
+static bool persist_read_slot_bytes(UiMetal *m, uint32_t slot, uint8_t *dst, uint64_t cap) {
+    if (!m || !dst || !m->device || !m->queue || slot >= UI_SURF_RING) return false;
+    id<MTLTexture> tex = m->surf[slot].tex;
+    if (!tex) return false;
+    NSUInteger w = tex.width;
+    NSUInteger h = tex.height;
+    if (w == 0 || h == 0) return false;
+    uint64_t bpr = (uint64_t)w * 4uLL;
+    if ((uint64_t)h > UINT64_MAX / bpr) return false;
+    uint64_t total = bpr * (uint64_t)h;
+    if (cap < total || total > (uint64_t)SIZE_MAX) return false;
+    id<MTLBuffer> buf = [m->device newBufferWithLength:(NSUInteger)total options:MTLResourceStorageModeShared];
+    if (!buf || !buf.contents) return false;
+    id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+    if (!cb) return false;
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return false;
+    [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(w, h, 1)
+                 toBuffer:buf destinationOffset:0
+        destinationBytesPerRow:(NSUInteger)bpr
+         destinationBytesPerImage:(NSUInteger)total];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    memcpy(dst, buf.contents, (size_t)total);
+    return true;
+}
+
+bool ui_metal_test_persist_read_pixels(UiMetal *m, uint8_t *dst, uint64_t cap) {
+    if (!m) return false;
+    return persist_read_slot_bytes(m, m->persist_last_read_slot, dst, cap);
+}
+
+bool ui_metal_test_persist_read_slot(UiMetal *m, uint32_t slot, uint8_t *dst, uint64_t cap) {
+    return persist_read_slot_bytes(m, slot, dst, cap);
+}
+
+bool ui_metal_test_persist_surface_size(UiMetal *m, uint32_t *pw, uint32_t *ph) {
+    if (!m || !pw || !ph) return false;
+    uint32_t slot = m->persist_last_read_slot;
+    if (slot >= UI_SURF_RING || !m->surf[slot].tex) return false;
+    *pw = (uint32_t)m->surf[slot].tex.width;
+    *ph = (uint32_t)m->surf[slot].tex.height;
+    return true;
+}
+
+static bool persist_write_bgra_png(const uint8_t *src, uint32_t w, uint32_t h, const char *path) {
+    if (!src || !path || !path[0] || w == 0 || h == 0) return false;
+    size_t bpr = (size_t)w * 4u;
+    if ((size_t)h > SIZE_MAX / bpr) return false;
+    size_t total = bpr * (size_t)h;
+    uint8_t *px = (uint8_t *)malloc(total);
+    if (!px) return false;
+    memcpy(px, src, total);
+    for (size_t i = 0; i < total; i += 4u) {
+        uint8_t bl = px[i + 0u];
+        uint8_t gr = px[i + 1u];
+        uint8_t rd = px[i + 2u];
+        uint8_t al = px[i + 3u];
+        if (al == 0u) {
+            px[i + 0u] = 0u; px[i + 1u] = 0u; px[i + 2u] = 0u; px[i + 3u] = 0u;
+        } else if (al == 255u) {
+            px[i + 0u] = rd; px[i + 1u] = gr; px[i + 2u] = bl; px[i + 3u] = 255u;
+        } else {
+            float af = (float)al / 255.0f;
+            px[i + 0u] = lin_to_srgb_u8(srgb_to_lin(rd) / af);
+            px[i + 1u] = lin_to_srgb_u8(srgb_to_lin(gr) / af);
+            px[i + 2u] = lin_to_srgb_u8(srgb_to_lin(bl) / af);
+            px[i + 3u] = al;
+        }
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, px, total, NULL);
+    CGImageRef img = (cs && prov) ? CGImageCreate(
+        w, h, 8, 32, bpr, cs,
+        (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaLast),
+        prov, NULL, false, kCGRenderingIntentDefault) : NULL;
+    CFStringRef png_uti = CFSTR("public.png");
+    if (@available(macOS 11.0, *)) png_uti = (__bridge CFStringRef)UTTypePNG.identifier;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+    CGImageDestinationRef dst = url ? CGImageDestinationCreateWithURL(url, png_uti, 1, NULL) : NULL;
+    bool ok = false;
+    if (dst && img) {
+        CGImageDestinationAddImage(dst, img, NULL);
+        ok = CGImageDestinationFinalize(dst);
+    }
+    if (dst) CFRelease(dst);
+    if (url) CFRelease(url);
+    if (img) CGImageRelease(img);
+    if (prov) CGDataProviderRelease(prov);
+    if (cs) CGColorSpaceRelease(cs);
+    free(px);
+    return ok;
+}
+
+bool ui_metal_test_write_bgra_png(const uint8_t *px, uint32_t w, uint32_t h, const char *path) {
+    return persist_write_bgra_png(px, w, h, path);
+}
+
+bool ui_metal_test_persist_save_png(UiMetal *m, const char *path) {
+    if (!m || !path) return false;
+    uint32_t slot = m->persist_last_read_slot;
+    if (slot >= UI_SURF_RING || !m->surf[slot].tex) return false;
+    uint32_t w = (uint32_t)m->surf[slot].tex.width;
+    uint32_t h = (uint32_t)m->surf[slot].tex.height;
+    uint64_t total = (uint64_t)w * 4uLL * (uint64_t)h;
+    if (total == 0uLL || total > (uint64_t)SIZE_MAX) return false;
+    uint8_t *px = (uint8_t *)malloc((size_t)total);
+    if (!px) return false;
+    bool ok = persist_read_slot_bytes(m, slot, px, total) && persist_write_bgra_png(px, w, h, path);
+    free(px);
+    return ok;
+}
+
+void ui_metal_test_persist_enable(UiMetal *m, bool enabled) {
+    if (!m) return;
+    m->test_persist_enabled = enabled;
+    if (!enabled) persist_release_surfaces(m);
+}
+
+void ui_metal_test_persist_set_force_fallback(UiMetal *m, bool force) {
+    if (m) m->test_persist_force_fallback = force;
+}
+
+void ui_metal_test_persist_reset_stats(UiMetal *m) {
+    if (!m) return;
+    m->persist_frames = 0uLL;
+    m->persist_skips = 0uLL;
+    m->persist_full = 0uLL;
+    m->persist_partial = 0uLL;
+    m->persist_scroll = 0uLL;
+    m->persist_fallbacks = 0uLL;
+    m->persist_last_dirty_ratio = 0.0;
+    m->persist_last_dirty_rects = 0u;
+    m->test_persist_replay_hits = 0uLL;
+    m->test_persist_blit_copies = 0uLL;
+}
+
+uint64_t ui_metal_test_persist_frames(UiMetal *m) { return m ? m->persist_frames : 0uLL; }
+uint64_t ui_metal_test_persist_skips(UiMetal *m) { return m ? m->persist_skips : 0uLL; }
+uint64_t ui_metal_test_persist_full(UiMetal *m) { return m ? m->persist_full : 0uLL; }
+uint64_t ui_metal_test_persist_partial(UiMetal *m) { return m ? m->persist_partial : 0uLL; }
+uint64_t ui_metal_test_persist_scroll(UiMetal *m) { return m ? m->persist_scroll : 0uLL; }
+uint64_t ui_metal_test_persist_fallbacks(UiMetal *m) { return m ? m->persist_fallbacks : 0uLL; }
+uint64_t ui_metal_test_persist_replay_hits(UiMetal *m) { return m ? m->test_persist_replay_hits : 0uLL; }
+uint64_t ui_metal_test_persist_blit_copies(UiMetal *m) { return m ? m->test_persist_blit_copies : 0uLL; }
+double ui_metal_test_persist_last_dirty_ratio(UiMetal *m) { return m ? m->persist_last_dirty_ratio : 1.0; }
+uint32_t ui_metal_test_persist_last_dirty_rects(UiMetal *m) { return m ? m->persist_last_dirty_rects : 0u; }
+uint32_t ui_metal_test_persist_last_rects(UiMetal *m, int32_t *out, uint32_t cap) {
+    if (!m || !out) return 0u;
+    uint32_t n = m->persist_last_draw_n;
+    if (n > cap) n = cap;
+    for (uint32_t i = 0u; i < n; i++) {
+        out[i * 4u + 0u] = m->persist_last_draw_rects[i].x0;
+        out[i * 4u + 1u] = m->persist_last_draw_rects[i].y0;
+        out[i * 4u + 2u] = m->persist_last_draw_rects[i].x1;
+        out[i * 4u + 3u] = m->persist_last_draw_rects[i].y1;
+    }
+    return m->persist_last_draw_n;
+}
+uint32_t ui_metal_test_persist_surface_count(UiMetal *m) {
+    if (!m) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < UI_SURF_RING; i++) if (m->surf[i].surf && m->surf[i].tex) n++;
+    return n;
+}
+uint64_t ui_metal_test_persist_slot_seq(UiMetal *m, uint32_t slot) {
+    if (!m || slot >= UI_SURF_RING) return 0uLL;
+    return m->surf[slot].seq;
+}
+int32_t ui_metal_test_persist_displayed_slot(UiMetal *m) {
+    if (!m || !m->surf_state) return -1;
+    return atomic_load(&m->surf_state->displayed_slot);
+}
+uint32_t ui_metal_test_live_surfaces(void) {
+    return atomic_load(&g_test_live_surfaces);
+}
+uint32_t ui_metal_test_persist_layer_state(UiMetal *m) {
+    if (!m) return 0u;
+    uint32_t st = 0u;
+    if (m->persist_layer) {
+        st |= 1u;
+        if (m->persist_layer.superlayer == m->layer) st |= 2u;
+        if (!m->persist_layer.hidden && m->persist_layer.contents != nil) st |= 4u;
+        for (uint32_t i = 0u; i < UI_SURF_RING; i++) {
+            if (m->surf[i].surf && (__bridge void *)m->persist_layer.contents == (void *)m->surf[i].surf) {
+                st |= 8u;
+                break;
+            }
+        }
+    }
+    if (m->surf_state && atomic_load(&m->surf_state->displayed_slot) >= 0) st |= 16u;
+    return st;
+}
+bool ui_metal_test_persist_ring_props(UiMetal *m, uint32_t *count, uint32_t *pw, uint32_t *ph,
+                                      bool *srgb_tagged, bool *format_ok) {
+    if (count) *count = 0u;
+    if (pw) *pw = 0u;
+    if (ph) *ph = 0u;
+    if (srgb_tagged) *srgb_tagged = false;
+    if (format_ok) *format_ok = false;
+    if (!m) return false;
+    uint32_t n = 0u, w0 = 0u, h0 = 0u;
+    bool ok = true, cs_ok = true, fmt_ok = true;
+    for (uint32_t i = 0u; i < UI_SURF_RING; i++) {
+        IOSurfaceRef surf = m->surf[i].surf;
+        id<MTLTexture> tex = m->surf[i].tex;
+        if (!surf && !tex) continue;
+        if (!surf || !tex) { ok = false; continue; }
+        n++;
+        size_t w = IOSurfaceGetWidth(surf);
+        size_t h = IOSurfaceGetHeight(surf);
+        if (w0 == 0u) { w0 = (uint32_t)w; h0 = (uint32_t)h; }
+        if ((uint32_t)w != w0 || (uint32_t)h != h0) ok = false;
+        if (IOSurfaceGetPixelFormat(surf) != (OSType)kCVPixelFormatType_32BGRA) fmt_ok = false;
+        if (tex.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB) fmt_ok = false;
+        if (tex.width != w || tex.height != h) fmt_ok = false;
+        if ((tex.usage & MTLTextureUsageRenderTarget) == 0u) fmt_ok = false;
+        CFTypeRef cs = IOSurfaceCopyValue(surf, kIOSurfaceColorSpace);
+        if (!cs) cs_ok = false;
+        if (cs) CFRelease(cs);
+    }
+    if (count) *count = n;
+    if (pw) *pw = w0;
+    if (ph) *ph = h0;
+    if (srgb_tagged) *srgb_tagged = cs_ok;
+    if (format_ok) *format_ok = fmt_ok;
+    return ok;
+}
+#endif
