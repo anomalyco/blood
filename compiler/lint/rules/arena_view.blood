@@ -377,13 +377,213 @@ priv fn arena_sig_row(env: blood.Sigs, slot: u16) -> Option<u32> {
     if row.to_u64() < env.sig_count() { Option.Some(row) } else { Option.None }
 }
 
+/// Lazy per-CFG borrow-analysis state shared across dead `provide { Arena }` candidates in `g`.
+priv struct ArenaClobberState {
+    priv w: CopyWalk
+    priv bw: BorrowWalk
+    priv grants: Option<blood.own.TypeGrants> = .None
+    priv memo: Option<blood.own.TypeMemo> = .None
+    priv root: Vec<blood.own.StackFrame> = []
+}
+
+/// Whether a dead `provide { Arena }` body keeps enclosing braces after unwrapping.
+@derive(Copy)
+priv enum ArenaBodyKind { Unbraced, Braced }
+
+/// Whether unwrapping `provide { Arena } { body }` at `start` must keep enclosing braces so
+/// statements, bindings, and deferred actions stay local and eagerly materialize a closed tail.
+/// Peels empty-statement `Block`s with a tail (which `resolve` flattens away) for at most
+/// `exprs.len()` steps, returning `false` on out-of-bounds indices or cycles.
+pub fn dead_arena_needs_braces(exprs: [std.meta.ExprNode], start: u64) -> bool {
+    let cur = start
+    let limit = exprs.len()
+    for _ in 0..limit {
+        if cur >= limit { return false }
+        match exprs[cur] {
+            .Block { stmts, has_tail, tail } => {
+                if stmts.len() > 0 || !has_tail { return true }
+                cur = tail.id
+            }
+            .Let | .Destructure | .Defer | .Errdefer | .QuoteLet => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn arena_place_role(g: blood.cfg.Cfg, dst: blood.cfg.PlaceId) -> Option<blood.LocalRole> {
+    let pi = blood.Ordinal.index(dst)
+    if pi >= g.places.rows.len() { return .None }
+    let .Local { local } = g.places.rows[pi].root else { return .None }
+    let li = blood.Ordinal.index(local)
+    if li >= g.locals.rows.len() { return .None }
+    .Some(g.locals.rows[li].role)
+}
+
+priv fn arena_sole_user_op(bw: BorrowWalk, temp: blood.cfg.TempId) -> Option<u64> {
+    let ti = blood.Ordinal.index(temp)
+    if ti >= bw.temp_uses.len() { return .None }
+    if bw.temp_uses[ti] != 1 || bw.temp_user_op[ti] == std.u32.MAX { return .None }
+    .Some(bw.temp_user_op[ti].to_u64())
+}
+
+priv fn arena_op_is_binary(subject: LintSubject, g: blood.cfg.Cfg, oi: u64) -> bool {
+    let .Some(sp) = g.op_span(blood.Ordinal.of(oi)) else { return false }
+    let eid = sp.to_u64()
+    eid < subject.def.exprs.len() && subject.def.exprs[eid] is .Binary
+}
+
+/// Whether `place`'s origins can change along any path from `read_oi` to `stop_oi` (or anywhere in
+/// `g` when `stop_oi` is `.None`). Guards `v_settle_args` consumers that can leave a read through a
+/// `view` or slice lazy past a later sibling operand's mutation of the backing local.
+priv fn arena_read_path_clobbered(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut state: ArenaClobberState,
+    place: blood.cfg.PlaceId,
+    read_oi: u64,
+    stop_oi: Option<u64>,
+) -> bool {
+    let roots = copy_collect_origins(
+        subject, g, mut state.w, mut state.bw, mut state.grants, mut state.memo, mut state.root,
+        .Some(place), .None,
+    )
+    if !copy_roots_any_mutated(
+        subject, g, mut state.w, mut state.bw, mut state.grants, mut state.memo, mut state.root,
+        roots,
+    ) && !copy_origins_any_value_use(state.bw, roots) {
+        return false
+    }
+    let .Some(target_oi) = stop_oi else { return true }
+    !copy_paths_between_safe(
+        subject, g, mut state.w, mut state.bw, mut state.grants, mut state.memo, mut state.root,
+        read_oi, target_oi, .None, roots,
+    )
+}
+
+/// Whether unwrapping a dead `provide { Arena }` at `span_id` (whose normal `Op.Leave` is preceded
+/// by `tail_oi`, ignoring `ScopeEnd`) would drop an eager `region_leave` snapshot or (for `.Braced`
+/// bodies with no intervening `ScopeEnd`, such as statement blocks and `errdefer`) the `Op.Leave`
+/// barrier blocking `lower_pat_view_binds_cfg` on a `PatternRoot { exit: .Whole }` fill.
+priv fn arena_tail_clobbered(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    mut state: ArenaClobberState,
+    tail_oi: u64,
+    span_id: u32,
+    kind: ArenaBodyKind,
+) -> bool {
+    if tail_oi >= g.ops.rows.len() { return true }
+    match g.ops.rows[tail_oi] {
+        .Read { dst, site } => {
+            let ui = blood.Ordinal.index(site)
+            if ui >= g.uses.rows.len() { return true }
+            let us = g.uses.rows[ui]
+            let pi = blood.Ordinal.index(us.place)
+            if pi >= g.places.rows.len() { return true }
+            if !(us.how is .Value | .Copy) { return false }
+            if kind is .Braced && !(us.how is .Value) { return false }
+            ensure_def_op(g, mut state.w)
+            ensure_borrow_walk(g, mut state.bw)
+            let sole_uoi = arena_sole_user_op(state.bw, dst)
+            if kind is .Braced {
+                // `flow_value` already keeps braced tails as temps; `defer` also splits blocks via
+                // `defer_run`, so only a same-block `PatternRoot { exit: .Whole }` fill can fold.
+                let .Some(uoi) = sole_uoi else { return false }
+                if uoi >= g.ops.rows.len() { return true }
+                if !(g.ops.rows[uoi] is .Fill { dst: fdst, src }
+                    && src == dst
+                    && arena_place_role(g, fdst) is .Some(.PatternRoot { exit: .Whole }))
+                {
+                    return false
+                }
+            } else if sole_uoi is .Some(uoi) {
+                if uoi >= g.ops.rows.len() { return true }
+                // `Op.Make` (tuple/struct/enum/array) and `Op.Pure` (binary ops) settle operands
+                // through `v_settle_args`, which does not track backing locals of views or slices.
+                if g.ops.rows[uoi] is .Make | .Pure {
+                    return arena_read_path_clobbered(subject, g, mut state, us.place, tail_oi, .Some(uoi))
+                }
+            }
+            if us.how is .Value {
+                let cs = CopySite {
+                    place: us.place,
+                    local: .None,
+                    whole: false,
+                    depth: 0,
+                    of: .Value,
+                    lit: false,
+                    ty: g.places.rows[pi].ty,
+                }
+                if copy_call_borrow_clobbered(
+                    subject, g, mut state.w, mut state.bw, mut state.grants, mut state.memo,
+                    mut state.root, cs, blood.Ordinal.of(tail_oi), span_id,
+                ) {
+                    return true
+                }
+                // Binary-op trait calls and SIMD intrinsics also close operand gaps via
+                // `v_settle_args` instead of `v_operands`, even for `v_small` operands.
+                return kind is .Unbraced
+                    && sole_uoi is .Some(uoi)
+                    && g.ops.rows[uoi] is .Call | .Intrinsic
+                    && arena_op_is_binary(subject, g, uoi)
+                    && arena_read_path_clobbered(subject, g, mut state, us.place, tail_oi, .Some(uoi))
+            }
+            // `Use.Copy` stays lazy (`dup_emit`) until consumed. Direct calls and intrinsics
+            // settle it inside their `v_operands` gap, while `v_settle_args` consumers (binary
+            // ops, split-tuple `PatternRoot` fills, and deferred projections) can defer it.
+            match copy_resolve_consumer(g, state.bw, dst, span_id, .ClobberCheck) {
+                .None => false
+                .ProjRead { read } => arena_read_path_clobbered(
+                    subject, g, mut state, us.place, tail_oi, .Some(read.op_oi),
+                )
+                .Consumer { consumer } => arena_op_is_binary(subject, g, consumer.call_oi)
+                    && arena_read_path_clobbered(
+                        subject, g, mut state, us.place, tail_oi, .Some(consumer.call_oi),
+                    )
+                .Unknown => {
+                    if sole_uoi is .Some(uoi)
+                        && g.ops.rows[uoi] is .Fill { dst: fdst, src }
+                        && src == dst
+                        && arena_place_role(g, fdst) is .Some(.PatternRoot | .LoopSource)
+                    {
+                        return arena_read_path_clobbered(
+                            subject, g, mut state, us.place, tail_oi, .Some(uoi),
+                        )
+                    }
+                    arena_read_path_clobbered(subject, g, mut state, us.place, tail_oi, .None)
+                }
+            }
+        }
+        // `VShape.Get` (`Vec`/`Buf`/`Arena` indexing) lowers to `BufGet` at `region_leave` and
+        // can be lent by `v_lent_get` once unwrapped (for example into a `view` parameter).
+        // `copy_call_borrow_clobbered` only inspects `Op.Read`, so fail closed for unbraced tails.
+        .Intrinsic { row: .BufGet, .. } => kind is .Unbraced
+        _ => false
+    }
+}
+
 /// Flag every single-service `provide { Arena } { body }` (`ExprNode.Region`) in `g` that reaches
 /// zero `needs { std.mem.Arena }` callees, zero `RegionSliceNew` / slice-allocating ops, and zero
-/// inner layers needing `Arena`. Mixed `provide { Arena, X }` (`Region { ProvideItems }`) is never
-/// flagged.
+/// inner layers needing `Arena`. Mixed `provide { Arena, X }` (`Region { ProvideItems }`) and
+/// regions whose eager `region_leave` snapshot or `Op.Leave` barrier prevents a later alias/write
+/// conflict are skipped.
 priv fn check_dead_provide_arena(
     subject: LintSubject,
     g: blood.cfg.Cfg,
+    has_synthetic: bool,
+    synthetic: Set<u32>,
+    closure_fuel: u64,
+    mut seen: Set<u32>,
+    mut out: LintReport,
+) {
+    check_dead_provide_arena_in(subject, g, .None, has_synthetic, synthetic, closure_fuel, mut seen, mut out)
+}
+
+priv fn check_dead_provide_arena_in(
+    subject: LintSubject,
+    g: blood.cfg.Cfg,
+    closure: Option<view blood.cfg.CfgClosure>,
     has_synthetic: bool,
     synthetic: Set<u32>,
     closure_fuel: u64,
@@ -409,6 +609,7 @@ priv fn check_dead_provide_arena(
             let qi: u64 = 0u64
             let entered: Vec<(u64, u32)> = []
             let entered_seen: Set<u64> = Set.new<u64>()
+            let leave_tails: Vec<(u64, u64, bool)> = []
             let live: Set<u64> = Set.new<u64>()
             let malformed = false
 
@@ -417,6 +618,8 @@ priv fn check_dead_provide_arena(
                 qi = qi + 1u64
                 let bi = blood.Ordinal.index(bid)
                 let stack: Vec<(u64, blood.cfg.BlockId)> = incoming[bi].clone() ?? []
+                let last_val_op: Option<u64> = .None
+                let saw_scope_end = false
                 for id in g.blocks.rows[bi].ops {
                     let oi = blood.Ordinal.index(id)
                     if oi >= g.ops.rows.len() { continue }
@@ -429,13 +632,25 @@ priv fn check_dead_provide_arena(
                                 }
                             }
                             stack.push((oi, arena))
+                            last_val_op = .None
+                            saw_scope_end = false
                         }
                         blood.cfg.Op.Leave { arena } => {
                             if stack.len() == 0u64 || stack[stack.len() - 1u64].1 != arena {
                                 malformed = true
                                 break
                             }
+                            let enter_oi = stack[stack.len() - 1u64].0
                             stack.truncate(stack.len() - 1u64)
+                            let enter_sp = g.op_span(blood.Ordinal.of(enter_oi))
+                            let leave_sp = g.op_span(id)
+                            if leave_sp is .None || leave_sp == enter_sp {
+                                if last_val_op is .Some(tail_oi) {
+                                    leave_tails.push((enter_oi, tail_oi, saw_scope_end))
+                                }
+                            }
+                            last_val_op = .Some(oi)
+                            saw_scope_end = false
                         }
                         _ => {
                             if stack.len() > 0u64 {
@@ -443,6 +658,12 @@ priv fn check_dead_provide_arena(
                                 if !live.contains(top) && op_uses_arena(subject, g, op, arena_origin, closure_fuel) {
                                     let _ = live.insert(top)
                                 }
+                            }
+                            if op is blood.cfg.Op.ScopeEnd {
+                                saw_scope_end = true
+                            } else {
+                                last_val_op = .Some(oi)
+                                saw_scope_end = false
                             }
                         }
                     }
@@ -465,6 +686,8 @@ priv fn check_dead_provide_arena(
             }
 
             if !malformed {
+                let cands: Vec<u32> = []
+                let check_tail: Map<u64, (u32, ArenaBodyKind)> = Map.new<u64, (u32, ArenaBodyKind)>()
                 for (ai, span_id) in entered {
                     if live.contains(ai) { continue }
                     if has_synthetic && synthetic.contains(span_id) { continue }
@@ -474,6 +697,33 @@ priv fn check_dead_provide_arena(
                     // Mixed `provide { Arena, Fs } { ... }` resolves to `Region { ProvideItems }`: never strip.
                     if body.id < subject.def.exprs.len() && subject.def.exprs[body.id] is std.meta.ExprNode.ProvideItems { continue }
                     if ast_body_needs_arena(subject, body, arena_origin) { continue }
+                    cands.push(span_id)
+                    let kind: ArenaBodyKind = if dead_arena_needs_braces(subject.def.exprs.view_of(), body.id) {
+                        .Braced
+                    } else {
+                        .Unbraced
+                    }
+                    check_tail.insert(ai, (span_id, kind))
+                }
+                let clobbered: Set<u32> = Set.new<u32>()
+                if check_tail.len() > 0 && leave_tails.len() > 0 {
+                    let bw = empty_borrow_walk()
+                    if closure is .Some(cl) { bw.scope = copy_scope_for_closure(cl) }
+                    let state = ArenaClobberState { w: empty_copy_walk(), bw: move bw }
+                    for (enter_oi, tail_oi, saw_scope_end) in leave_tails {
+                        let .Some((span_id, kind)) = check_tail.get_cloned(enter_oi) else { continue }
+                        if kind is .Braced && saw_scope_end { continue }
+                        if clobbered.contains(span_id) { continue }
+                        if arena_tail_clobbered(subject, g, mut state, tail_oi, span_id, kind) {
+                            let _ = clobbered.insert(span_id)
+                        }
+                    }
+                }
+                for span_id in cands {
+                    if clobbered.contains(span_id) {
+                        let _ = seen.insert(span_id)
+                        continue
+                    }
                     if seen.insert(span_id) {
                         flag_finding(mut out, RuleId.DeadProvideArena, subject.def_name, blood.Site.Expr { id: span_id },
                             "dead `provide { Arena }`: body reaches zero `std.mem.Arena` requirements",
@@ -485,7 +735,8 @@ priv fn check_dead_provide_arena(
     }
 
     for ci in 0..g.closures.rows.len() {
-        check_dead_provide_arena(subject, g.closures.rows[ci].body, has_synthetic, synthetic, closure_fuel - 1u64, mut seen, mut out)
+        let cl: view blood.cfg.CfgClosure = g.closures.rows[ci]
+        check_dead_provide_arena_in(subject, cl.body, .Some(cl), has_synthetic, synthetic, closure_fuel - 1u64, mut seen, mut out)
     }
 }
 
