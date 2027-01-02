@@ -1,0 +1,121 @@
+/// Bounded-frame slicing and lifecycle helpers for [[Outcome.Pull]] streams.
+namespace http.server
+
+@derive(Copy, std.Eq)
+priv enum PullFraming {
+    Payload, Raw,
+}
+/// Buffered remainder of an [[Exchange.pull]] step or spilled, already-framed inline tail.
+priv struct PullOutput {
+    priv bytes: std.bytes.Bytes,
+    priv offset: u64 = 0,
+    priv end: StreamEnd = .Open,
+    priv framing: PullFraming = .Payload,
+}
+
+@derive(Copy, std.Eq)
+priv enum PullState {
+    Ready, Async, Stopped, Removed,
+}
+
+priv struct PullCursor {
+    priv queued: u64,
+    priv pause: bool,
+    priv state: PullState = .Ready,
+    priv pending: Option<PullOutput> = .None,
+}
+
+priv fn pull_discard(mut p: ActivePull) {
+    if p.pending.take() is .Some(out) { out.bytes.zeroize() }
+}
+priv fn pull_discard_all(mut st: ExchangeState) {
+    let pulls = st.pulls.values_view_mut()
+    for pull in mut pulls { pull_discard(mut pull) }
+}
+priv fn pull_remove(mut st: ExchangeState, raw_id: u64) {
+    if st.pulls.remove(raw_id) is .Some(pull) { pull_discard(mut pull) }
+}
+priv fn pull_put(mut st: ExchangeState, move pull: ActivePull) {
+    pull_remove(mut st, pull.id.raw())
+    st.pulls.insert(pull.id.raw(), move pull)
+}
+
+/// Moves already-framed bytes past the queue cap in `tx[start_tx..]` into a raw remainder.
+priv fn pull_spill_inline(mut tx: std.bytes.Bytes, start_tx: u64) -> Option<PullOutput> {
+    let keep = std.num.max(start_tx, EXCHANGE_PULL_MAX_QUEUE_BYTES)
+    if tx.len() <= keep { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(tx.len() - keep)
+    bytes.push_bytes(tx.view_range(keep, tx.len()))
+    tx.truncate_zeroize(keep)
+    .Some(PullOutput { bytes, framing: .Raw })
+}
+
+priv fn exchange_take_pull_pending(session: ExchangeSession, raw_id: u64) -> Option<PullOutput> {
+    std.sync.Mutex.with(session.state) { mut st =>
+        let taken: Option<PullOutput> = .None
+        if st.pulls.index_of_opt(raw_id) is .Some(idx) {
+            st.pulls.with_value_mut(idx) { mut p => taken = p.pending.take() }
+        }
+        move taken
+    }
+}
+
+priv fn pull_save(mut cur: PullCursor, session: ExchangeSession, raw_id: u64,
+    empty_pulls: u64, prev_empty: u64) {
+    let slot = cur.pending.take()
+    if !(cur.state is .Removed) && (slot is .Some || empty_pulls != prev_empty) {
+        std.sync.Mutex.with(session.state) { mut st =>
+            if st.pulls.index_of_opt(raw_id) is .Some(idx) {
+                st.pulls.with_value_mut(idx) { mut p =>
+                    p.empty_pulls = empty_pulls
+                    if slot.take() is .Some(out) {
+                        pull_discard(mut p)
+                        p.pending = .Some(move out)
+                    }
+                }
+            }
+        }
+    }
+    if slot.take() is .Some(unused) { unused.bytes.zeroize() }
+}
+
+/// Pushes one bounded slice from `cur.pending`; returns `true` when the turn loop may continue.
+priv fn pull_push(mut cur: PullCursor, session: ExchangeSession, act: ActivePull,
+    mut chunk: std.bytes.Bytes, mut frame: std.bytes.Bytes,
+    host: (StreamOp, [u8]) -> StreamReply) -> bool {
+    let .Some(out) = cur.pending.take() else { return true }
+    let end = out.offset + std.num.min(PIPE_MAX_READ_CHUNK_BYTES, out.bytes.len() - out.offset)
+    let last = end == out.bytes.len()
+    let finish: StreamEnd = if last { out.end } else { .Open }
+    let slice = out.bytes.view_range(out.offset, end)
+    let wire = if out.framing is .Raw { slice } else {
+        exchange_encode_pull_frame(mut frame, slice, act.chunked, finish is .Close)
+        frame.view_of()
+    }
+    cur.state = match host(.PushPull { id: act.id, finish }, wire) {
+        .Push(.Sent) => {
+            cur.queued = 0u64
+            .Ready
+        }
+        .PushAsync { queued } => {
+            cur.queued = queued
+            if queued >= EXCHANGE_PULL_HIGH_WATER { .Stopped } else { .Async }
+        }
+        .Push(.Queued) => .Stopped
+        .Push(.Overflow) | .Push(.Stale) | .Push(.Closed) => .Removed
+        .Flag(_) | .Queued(_) => {
+            assert false
+            .Stopped
+        }
+    }
+    out.offset = end
+    if finish is .Close || cur.state is .Removed {
+        cur.state = .Removed
+        exchange_remove_pull(session, act.id.raw())
+    } else if last && cur.pause { cur.state = .Stopped }
+    let reuse = out.bytes.cap() <= PIPE_MAX_READ_CHUNK_BYTES && chunk.cap() == 0
+    if !(cur.state is .Removed) && !last {
+        cur.pending = .Some(move out)
+    } else if reuse { chunk = move out.bytes } else { out.bytes.zeroize() }
+    cur.state is .Ready | .Async
+}

@@ -202,6 +202,7 @@ pub service Exchange {
     fn on_send(_meta: RequestMeta, mut _head: http.ResponseHead) {}
 
     /// Produces the next response body chunk for an active [[Outcome.Pull]] `flight`.
+    /// Output may span multiple downstream frames; the next pull waits for queue space.
     fn pull(_meta: RequestMeta, _flight: FlightId, mut _out: std.bytes.Bytes) -> PullStep {
         PullStep.Done
     }
@@ -506,6 +507,7 @@ priv struct ActivePull {
     priv chunked: bool,
     priv empty_pulls: u64 = 0u64,
     priv just_waited: bool = false,
+    priv pending: Option<PullOutput> = .None,
 }
 
 priv struct ActivePipe {
@@ -623,6 +625,7 @@ priv fn exchange_session_new_tls() -> ExchangeSession {
 pub fn ExchangeSession.close(move s: ExchangeSession) {
     let ExchangeSession { state, is_tls: _ } = move s
     let st = std.sync.Mutex.into_inner<ExchangeState>(move state)
+    pull_discard_all(mut st)
     let pipes = st.pipes.values_view_mut()
     for pipe in mut pipes {
         pipe.discard()
@@ -846,10 +849,12 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): http.
                         let _ = http.finish_chunks(mut tx, move cw, "")
                     } else if yielded {
                         http.internal.abort_chunks(move cw)
+                        let pending = pull_spill_inline(mut tx, start_tx)
                         let raw_id: u64 = id.raw()
                         std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
                             let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
-                            let _ = st.pulls.put(raw_id, ActivePull { id, meta, flight, chunked, empty_pulls, just_waited: hit_wait })
+                            pull_put(mut st, ActivePull { id, meta, flight, chunked, empty_pulls,
+                                just_waited: hit_wait, pending: pending.take() })
                         })
                         return http.StreamAction.StartSse { config: exchange_pull_stream_config() }
                     } else {
@@ -903,7 +908,7 @@ priv fn exchange_deliver_events(
         SseHub.unsubscribe_all(ev.id)
         let (entry, was_pipe): (Option<ActiveExchange>, bool) = std.sync.Mutex.with<ExchangeState, (Option<ActiveExchange>, bool)>(session.state, { mut st: ExchangeState =>
             let raw_id: u64 = ev.id.raw()
-            let _ = st.pulls.remove(raw_id)
+            pull_remove(mut st, raw_id)
             let _ = st.workers.remove(raw_id)
             let had_pipe = st.remove_pipe(raw_id)
             (st.streams.remove(raw_id), had_pipe)
@@ -945,7 +950,7 @@ priv fn deliver_exchange_sockets(mut r: Reactor) needs { http.internal.ServiceDi
 
 priv fn exchange_remove_pull(session: ExchangeSession, raw_id: u64) {
     std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
-        let _ = st.pulls.remove(raw_id)
+        pull_remove(mut st, raw_id)
     })
 }
 
@@ -1090,13 +1095,16 @@ priv fn pump_exchange_pulls_with(
         for p in st.pulls.values_view() {
             if p.just_waited {
                 clear_ids.push(p.id.raw())
-            } else {
-                out.push(ActivePull { id: p.id, meta: p.meta, flight: p.flight, chunked: p.chunked, empty_pulls: p.empty_pulls, just_waited: false })
+            }
+            if !p.just_waited || p.pending is .Some {
+                out.push(ActivePull { id: p.id, meta: p.meta, flight: p.flight,
+                    chunked: p.chunked, empty_pulls: p.empty_pulls, just_waited: p.just_waited })
             }
         }
         for cid in clear_ids {
             if st.pulls.remove(cid) is .Some(prev) {
-                let _ = st.pulls.put(cid, ActivePull { id: prev.id, meta: prev.meta, flight: prev.flight, chunked: prev.chunked, empty_pulls: prev.empty_pulls, just_waited: false })
+                prev.just_waited = false
+                let _ = st.pulls.put(cid, move prev)
             }
         }
         out
@@ -1123,97 +1131,56 @@ priv fn pump_exchange_pulls_with(
         if queued >= EXCHANGE_PULL_HIGH_WATER {
             continue
         }
-        let stopped: bool = false
-        let removed: bool = false
-        let async_pending: bool = false
+        let cur = PullCursor { queued, pause: act.just_waited,
+            pending: exchange_take_pull_pending(session, raw_id) }
         let empty_pulls: u64 = act.empty_pulls
         for _step in 0u64..EXCHANGE_PULL_TURN_STEPS {
+            if cur.pending is .Some {
+                if pull_push(mut cur, session, act, mut chunk, mut frame, host) { continue }
+                break
+            }
             chunk.clear()
             match Exchange.pull(act.meta, act.flight, mut chunk) {
                 .More => {
                     if chunk.len() > 0u64 {
                         empty_pulls = 0u64
-                        exchange_encode_pull_frame(mut frame, chunk.view_of(), act.chunked, false)
-                        match host(.PushPull { id: act.id, finish: .Open }, frame.view_of()) {
-                            .Push(.Sent) => {
-                                queued = 0u64
-                                async_pending = false
-                            }
-                            .PushAsync { queued: q } => {
-                                queued = q
-                                async_pending = true
-                                if queued >= EXCHANGE_PULL_HIGH_WATER {
-                                    stopped = true
-                                    break
-                                }
-                            }
-                            .Push(.Queued) => {
-                                stopped = true
-                                break
-                            }
-                            .Push(.Overflow) | .Push(.Stale) | .Push(.Closed) => {
-                                exchange_remove_pull(session, raw_id)
-                                removed = true
-                                stopped = true
-                                break
-                            }
-                            .Flag(_) | .Queued(_) => {
-                                assert false
-                                stopped = true
-                                break
-                            }
-                        }
+                        cur.pending = .Some(PullOutput { bytes: std.mem.take(mut chunk) })
                     } else {
                         empty_pulls += 1u64
                         if empty_pulls >= EXCHANGE_MAX_EMPTY_PULLS {
                             exchange_remove_pull(session, raw_id)
                             let _ = expect_stream_flag(host(.Finish { id: act.id, reason: .Overflow }, b""))
-                            removed = true
-                            stopped = true
+                            cur.state = .Removed
                             break
                         }
+                        continue
                     }
                 }
                 .Wait => {
                     if chunk.len() > 0u64 {
                         empty_pulls = 0u64
-                        exchange_encode_pull_frame(mut frame, chunk.view_of(), act.chunked, false)
-                        match expect_stream_push(host(.PushPull { id: act.id, finish: .Open }, frame.view_of())) {
-                            .Sent | .Queued => ()
-                            .Overflow | .Stale | .Closed => {
-                                exchange_remove_pull(session, raw_id)
-                                removed = true
-                            }
-                        }
+                        cur.pause = true
+                        cur.pending = .Some(PullOutput { bytes: std.mem.take(mut chunk) })
+                    } else {
+                        cur.state = .Stopped
+                        break
                     }
-                    stopped = true
-                    break
                 }
                 .Done => {
-                    exchange_encode_pull_frame(mut frame, chunk.view_of(), act.chunked, true)
-                    exchange_remove_pull(session, raw_id)
-                    let _ = expect_stream_push(host(.PushPull { id: act.id, finish: .Close }, frame.view_of()))
-                    removed = true
-                    stopped = true
-                    break
+                    cur.pending = .Some(PullOutput { bytes: std.mem.take(mut chunk), end: .Close })
                 }
                 .Abort => {
                     exchange_remove_pull(session, raw_id)
                     let _ = expect_stream_flag(host(.Finish { id: act.id, reason: .IoError }, b""))
-                    removed = true
-                    stopped = true
+                    cur.state = .Removed
                     break
                 }
             }
+            if !pull_push(mut cur, session, act, mut chunk, mut frame, host) { break }
         }
-        if !removed && empty_pulls != act.empty_pulls {
-            std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
-                if st.pulls.remove(raw_id) is .Some(prev) {
-                    let _ = st.pulls.put(raw_id, ActivePull { id: prev.id, meta: prev.meta, flight: prev.flight, chunked: prev.chunked, empty_pulls, just_waited: prev.just_waited })
-                }
-            })
-        }
-        if !stopped && !async_pending && queued < EXCHANGE_PULL_HIGH_WATER && expect_stream_flag(host(.IsAlive(act.id), b"")) {
+        pull_save(mut cur, session, raw_id, empty_pulls, act.empty_pulls)
+        let drained = cur.state is .Ready && cur.queued < EXCHANGE_PULL_HIGH_WATER
+        if drained && expect_stream_flag(host(.IsAlive(act.id), b"")) {
             has_more = true
         }
     }
@@ -1369,7 +1336,7 @@ priv fn exchange_apply_worker_outcome(
             let chunked: bool = act.minor >= 1u8
             std.sync.Mutex.with<ExchangeState, ()>(session.state, { mut st: ExchangeState =>
                 let _ = st.streams.put(raw_id, ActiveExchange { meta, flight })
-                let _ = st.pulls.put(raw_id, ActivePull { id: conn, meta, flight, chunked })
+                pull_put(mut st, ActivePull { id: conn, meta, flight, chunked })
             })
             // Pulls are pumped before workers, so poll again at once for the first chunk.
             true
