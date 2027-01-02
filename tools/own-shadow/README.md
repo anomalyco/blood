@@ -15,8 +15,8 @@ against separate `--db` stores (reused across scopes within one run, removed on 
   dropped or replaced baseline diagnostic, or `ok: false -> true`, is classified as
   `NEW_ACCEPTANCE` (stop-ship).
 - **Facet-digest answers:** `answers` (`b2.query.answers.v1` on check reports;
-  `b2.query.refusals.v1` on load refusals), which hashes every member's `Phase.Access`
-  `.ControlFlowLoan` (packed `BodyFactsSig`) and `.CheckedUnit` (packed `AccessUnit`) digests
+  `b2.query.refusals.v1` on load refusals), which hashes every member's `Phase.Ownership`
+  `.BodyFacts` (packed `BodyFactsSig`) and `.CheckedUnit` (packed `AccessUnit`) digests
   (plus `Contract` and `Check` on bare workspace checks), alongside `head`, `roots`, `bindings`,
   and `defs`. Because `answers` combines both `Access` facets into one digest, any 1-bit change is
   detected, though distinguishing a `FactsSig` diff from a `CheckedUnit` diff requires inspecting
