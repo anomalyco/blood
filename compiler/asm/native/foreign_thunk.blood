@@ -1,0 +1,250 @@
+/// Direct native (`x86_64-linux` and `aarch64-macos`) lowering for `FfiKind.ForeignThunk`
+/// `BirOp.CCall`s, driven by the shared [[plan_foreign_thunk]] planner in
+/// `compiler/codegen/foreign_thunk.blood`.
+namespace compiler
+
+priv fn ft_native_ret_shape(ret: ForeignThunkRet) -> NativeShape {
+    match ret {
+        .Void | .SlicePair { .. } | .Direct { .. } | .Tuple { .. } | .ThinRef { .. } => NativeShape {}
+        .Bool | .OptionEnum { .. } | .ResultEnum { .. } | .DeferredEnum { .. } => native_int(1u64)
+        .Scalar { scalar } => {
+            let sz = scalar_layout(scalar).size
+            if is_float(scalar) { NativeShape { n: 1u64, fp: 1u64, size: sz } } else { native_int(sz) }
+        }
+    }
+}
+
+priv fn ft_native_check_move(mut c: NativeCode, b: NativeBody, arg: BirCallArg, ty: u32) fails { NativeGap } {
+    if arg is .ByValue { reg, convention: .Move } && owns_buf(b.m, ty, mut c.memo) && !c.transfers(b, reg) {
+        fail NativeGap.Ownership(.ForeignClone)
+    }
+}
+
+priv fn ft_native_write_variant(
+    mut c: NativeCode, b: NativeBody, dst: u32, dst_ty: u32, def: u32,
+    vi: u32, leaf: Option<ForeignThunkLeaf>, scratch_base: i32, scratch_off: i32,
+) fails { NativeGap } {
+    let nfields = if leaf is .Some { 1u64 } else { 0u64 }
+    c.make_enum_tag(b, dst, def, vi, nfields)?
+    if leaf is .Some(lf) {
+        let (sz, al) = foreign_thunk_leaf_layout(lf, c.memo.ptr)
+        if sz > 0u64 {
+            let foff = c.offset(b, dst_ty, .Some(vi), 0u64)?
+            c.home(.A0, .Sp, scratch_base + scratch_off, al)
+            c.reg_addr(b, .Ptr, dst)
+            c.copy_bytes(.Ptr, foff, .A0, 0i32, sz)
+        }
+    }
+}
+
+/// Lower one `FfiKind.ForeignThunk` `BirOp.CCall` on `x86_64` or `aarch64`.
+priv fn native_foreign_thunk_call(
+    mut c: NativeCode, b: NativeBody, dst: u32, errno: Option<u32>,
+    sig: CSignature, args: Vec<BirCallArg>,
+) fails { NativeGap } {
+    if errno is .Some { fail NativeGap.Call(.NonIntegerCErrno) }
+    let dst_ty = b.ty(dst)
+    let plan = plan_foreign_thunk(b.m, mut c.memo, b.f, dst_ty, args.view_of(), .Concrete)
+        ?? fail NativeGap.Call(.SpecialCDispatch(sig.symbol.clone()))
+    if !foreign_thunk_sig_matches(plan, sig) {
+        fail NativeGap.Call(.SpecialCDispatch(sig.symbol.clone()))
+    }
+
+    let p = NativeSig { on: c.on, ret: ft_native_ret_shape(plan.ret) }
+    let lanes: Vec<NativeLoc> = []
+    for cp in plan.c_params {
+        match cp {
+            .Slice { .. } => {
+                lanes.push(p.lane(false, 8u64))
+                lanes.push(p.lane(false, 8u64))
+            }
+            .Int { scalar } => lanes.push(p.lane(false, scalar_layout(scalar).size))
+            .Float { scalar } => lanes.push(p.lane(true, scalar_layout(scalar).size))
+            .StructPtr { .. } => lanes.push(p.lane(false, 8u64))
+            _ => fail NativeGap.Call(.SpecialCDispatch(sig.symbol.clone()))
+        }
+    }
+
+    // Reserve aligned scratch slots for ZST out-pointers and Option/Result payloads.
+    let pw = c.memo.ptr
+    let sc0: i32 = 0i32
+    let sc1: i32 = 0i32
+    let sc0_al: u64 = 1u64
+    let sc1_al: u64 = 1u64
+    match plan.ret {
+        .Direct { size, align, .. } => if size == 0u64 {
+            sc0_al = if align == 0u64 { 1u64 } else { align }
+            sc0 = p.temp(1u64, sc0_al)
+        }
+        .Tuple { .. } => {
+            let dsa = type_size_align(b.m, mut c.memo, dst_ty)
+            if dsa.size == 0u64 {
+                sc0_al = if dsa.align == 0u64 { 1u64 } else { dsa.align }
+                sc0 = p.temp(1u64, sc0_al)
+            }
+        }
+        .OptionEnum { some, .. } => {
+            let (sz, al) = foreign_thunk_leaf_layout(some, pw)
+            sc1_al = al
+            sc1 = p.temp(if sz == 0u64 { 1u64 } else { sz }, al)
+        }
+        .ResultEnum { ok, err, .. } => {
+            let (osz, oal) = foreign_thunk_leaf_layout(ok, pw)
+            let (esz, eal) = foreign_thunk_leaf_layout(err, pw)
+            sc0_al = oal
+            sc1_al = eal
+            sc0 = p.temp(if osz == 0u64 { 1u64 } else { osz }, oal)
+            sc1 = p.temp(if esz == 0u64 { 1u64 } else { esz }, eal)
+        }
+        .DeferredEnum { .. } => fail NativeGap.Call(.SpecialCDispatch(sig.symbol.clone()))
+        _ => ()
+    }
+
+    let n = p.total()?
+    let temp = p.area().to_i32()
+    c.reserve(n)
+
+    let li: u64 = 0u64
+    for i in 0..args.len() {
+        let arg = args[i]
+        match plan.args[i] {
+            .SkipUnit => ()
+            .BoolVal => {
+                c.arg_addr(b, arg)?
+                c.load_lane(.Acc, .Ptr, 0i32, 1u64, .Some(.U8))
+                c.stage(p, lanes[li], .Acc, 1u64)
+                li += 1u64
+            }
+            .ScalarVal { scalar } => {
+                let w = scalar_layout(scalar).size
+                c.arg_addr(b, arg)?
+                c.load_lane(.Acc, .Ptr, 0i32, w, .Some(scalar))
+                c.stage(p, lanes[li], .Acc, w)
+                li += 1u64
+            }
+            .SlicePair { .. } => {
+                let cell_ty = native_arg_cell_ty(b.m, b.f, arg)
+                c.arg_addr(b, arg)?
+                c.sequence_at(b, cell_ty)?
+                c.stage(p, lanes[li], .Acc, 8u64)
+                c.stage(p, lanes[li + 1u64], .A3, 8u64)
+                li += 2u64
+            }
+            .PlacePtr { ty, access } => {
+                if access is .Move { ft_native_check_move(mut c, b, arg, ty)? }
+                c.arg_addr(b, arg)?
+                c.mov(.Acc, .Ptr)
+                c.stage(p, lanes[li], .Acc, 8u64)
+                li += 1u64
+            }
+            .ThinRef { .. } => {
+                c.arg_addr(b, arg)?
+                c.ld(.Acc, .Ptr, 0i32)
+                c.stage(p, lanes[li], .Acc, 8u64)
+                li += 1u64
+            }
+            .TuplePtrs { items, offsets, access } => {
+                let aty = native_arg_cell_ty(b.m, b.f, arg)
+                if access is .Move { ft_native_check_move(mut c, b, arg, aty)? }
+                c.arg_addr(b, arg)?
+                for k in 0..items.len() {
+                    let off = checked_i32(offsets[k]) ?? fail NativeGap.Place(.FieldDisplacement)
+                    if off == 0i32 { c.mov(.Acc, .Ptr) } else { c.addr(.Acc, .Ptr, off) }
+                    c.stage(p, lanes[li], .Acc, 8u64)
+                    li += 1u64
+                }
+            }
+        }
+    }
+
+    // Stage trailing return out-pointers.
+    match plan.ret {
+        .Void | .Bool | .Scalar { .. } | .ThinRef { .. } => ()
+        .SlicePair { .. } => {
+            c.reg_addr(b, .Acc, dst)
+            c.stage(p, lanes[li], .Acc, 8u64)
+        }
+        .Direct { size, .. } => {
+            if size == 0u64 { c.home(.Acc, .Sp, temp + sc0, sc0_al) }
+            else { c.reg_addr(b, .Acc, dst) }
+            c.stage(p, lanes[li], .Acc, 8u64)
+        }
+        .Tuple { items, offsets } => {
+            let dsa = type_size_align(b.m, mut c.memo, dst_ty)
+            if dsa.size == 0u64 { c.home(.Ptr, .Sp, temp + sc0, sc0_al) }
+            else { c.reg_addr(b, .Ptr, dst) }
+            for k in 0..items.len() {
+                let off = checked_i32(offsets[k]) ?? fail NativeGap.Place(.FieldDisplacement)
+                if off == 0i32 { c.mov(.Acc, .Ptr) } else { c.addr(.Acc, .Ptr, off) }
+                c.stage(p, lanes[li], .Acc, 8u64)
+                li += 1u64
+            }
+        }
+        .OptionEnum { .. } => {
+            c.home(.Acc, .Sp, temp + sc1, sc1_al)
+            c.stage(p, lanes[li], .Acc, 8u64)
+        }
+        .ResultEnum { .. } => {
+            c.home(.Acc, .Sp, temp + sc0, sc0_al)
+            c.stage(p, lanes[li], .Acc, 8u64)
+            c.home(.Acc, .Sp, temp + sc1, sc1_al)
+            c.stage(p, lanes[li + 1u64], .Acc, 8u64)
+        }
+        .DeferredEnum { .. } => fail NativeGap.Call(.SpecialCDispatch(sig.symbol.clone()))
+    }
+
+    c.arguments(b, p, dst)
+    if !c.x86() && b.dev { bl_sym(mut c.a, "${ARM64_C_IMPORT}_${sig.symbol}") }
+    else { c.call_c(b, sig.symbol) }
+
+    match plan.ret {
+        .Void | .SlicePair { .. } | .Direct { .. } | .Tuple { .. } => ()
+        .Bool => {
+            let r = c.result()
+            let d: G = if c.x86() { .A3 } else { .Acc }
+            c.mov(d, r)
+            c.unsigned(d, 8u64)
+            c.imm(.Tmp, 1u64)
+            c.zero_flags(d)
+            c.take_if(.Ne, d, .Tmp)
+            c.write(.Fp, b.reg(dst), d, 1u64)
+        }
+        .Scalar { .. } => c.result_lanes(b, dst, p.ret, true)
+        .ThinRef { .. } => {
+            let r = c.result()
+            c.put(b, dst, r)?
+        }
+        .OptionEnum { def, some } => {
+            let r = c.result()
+            let d: G = if c.x86() { .A3 } else { .Acc }
+            let l0 = c.label()
+            let done = c.label()
+            c.mov(d, r)
+            c.unsigned(d, 8u64)
+            c.zero_flags(d)
+            c.branch(.Eq, l0)
+            ft_native_write_variant(mut c, b, dst, dst_ty, def, 1u32, .Some(some), temp, sc1)?
+            c.jump(done)
+            c.bind(l0)
+            ft_native_write_variant(mut c, b, dst, dst_ty, def, 0u32, .None, temp, 0i32)?
+            c.bind(done)
+        }
+        .ResultEnum { def, ok, err } => {
+            let r = c.result()
+            let d: G = if c.x86() { .A3 } else { .Acc }
+            let l0 = c.label()
+            let done = c.label()
+            c.mov(d, r)
+            c.unsigned(d, 8u64)
+            c.zero_flags(d)
+            c.branch(.Eq, l0)
+            ft_native_write_variant(mut c, b, dst, dst_ty, def, 1u32, .Some(err), temp, sc1)?
+            c.jump(done)
+            c.bind(l0)
+            ft_native_write_variant(mut c, b, dst, dst_ty, def, 0u32, .Some(ok), temp, sc0)?
+            c.bind(done)
+        }
+        .DeferredEnum { .. } => fail NativeGap.Call(.SpecialCDispatch(sig.symbol.clone()))
+    }
+    c.release(n)
+}

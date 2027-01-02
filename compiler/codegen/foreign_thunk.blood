@@ -1,0 +1,464 @@
+/// Shared, backend-independent simplified-ABI planner for `FfiKind.ForeignThunk` `BirOp.CCall`s.
+///
+/// Every cross-language Rust call lowers to a compiler-generated `extern "C"` thunk using only
+/// pointers, fixed-width integers (`u8..u64`, `i8..i64`), floats (`f32`, `f64`), and `void` —
+/// never `extern "Rust"`, never by-value C aggregates, and never `inttoptr`. `compiler/prove/`,
+/// `compiler/llvm/ffi/foreign_thunk.blood`, and `compiler/asm/native/foreign_thunk.blood` all
+/// consume this single plan, and `CSignature.{params, ret}` holds the exact derived physical C
+/// declaration so `extern_c_sig` declares the thunk without a separate prototype path.
+namespace compiler
+
+/// Whether missing nominal definitions are deferred (pre-link unit verification) or rejected
+/// (concrete verification and code generation).
+@derive(Eq, Copy)
+pub enum ForeignThunkMode {
+    Deferred
+    Concrete
+}
+
+/// Access mode for a pointer-passed `ForeignThunk` argument.
+@derive(Eq, Copy)
+pub enum ForeignThunkAccess {
+    Read
+    Inout
+    Move
+}
+
+/// Lowering shape of one logical `BirCallArg` in a `ForeignThunk` call.
+@derive(Eq)
+pub enum ForeignThunkArg {
+    /// Zero-sized `()`: contributes no C parameter.
+    SkipUnit
+    /// `bool` passed by value as `u8` (`0` or `1`).
+    BoolVal
+    /// `i8..i64`, `u8..u64`, `f32`, or `f64` passed by value.
+    ScalarVal { scalar: BirScalar }
+    /// `str`, `view str`, `[T]`, or `mut [T]` passed as `(ptr, usize)` (`CParam.Slice`).
+    SlicePair { writable: bool, is_str: bool }
+    /// Address of a `BirRepr.Foreign` struct, inline-safe `[T; N]`, or `Inout` scalar/`bool`.
+    /// `Move` is always `ByValue { convention: .Move }` (after `TakeSlot`) so ownership and
+    /// drop-flag clearing stay verified in one place.
+    PlacePtr { ty: u32, access: ForeignThunkAccess }
+    /// Thin `view T` or `mut T` (not `view str` or `view [T]`): passes the held pointer directly.
+    ThinRef { elem: u32, writable: bool }
+    /// Tuple flattened to one `ptr` per element at Blood's own `field_offset`, so `repr(Rust)`
+    /// tuple reordering never leaks across the ABI.
+    TuplePtrs { items: Vec<u32>, offsets: Vec<u64>, access: ForeignThunkAccess }
+}
+
+/// Payload shape of an `Option.Some`, `Result.Ok`, or `Result.Err` out-pointer slot.
+@derive(Eq, Copy)
+pub enum ForeignThunkLeaf {
+    Unit
+    Bool
+    Scalar { scalar: BirScalar }
+    Direct { ty: u32, size: u64, align: u64 }
+    /// `#[repr(C)] struct { ptr: *const u8, len: u64 }` (16 bytes, align 8 on 32- and 64-bit).
+    SlicePair { ty: u32 }
+    /// Single pointer word (`view T` / `mut T`).
+    ThinRef { ty: u32 }
+}
+
+/// Lowering shape of the `dst` result of a `ForeignThunk` call.
+@derive(Eq)
+pub enum ForeignThunkRet {
+    Void
+    Bool
+    Scalar { scalar: BirScalar }
+    /// Thin `view T` / `mut T` returned directly as `ptr` (`CRet.Handle { nullable: false }`).
+    ThinRef { elem: u32 }
+    /// `view str`, `[T]`, or `mut [T]` written into one trailing `out: *mut { ptr, u64 }`.
+    SlicePair { ty: u32 }
+    /// `BirRepr.Foreign` struct or inline-safe `[T; N]` written directly into `dst` (or a 1-byte
+    /// aligned scratch slot when `size == 0`).
+    Direct { ty: u32, size: u64, align: u64 }
+    /// Tuple written element-by-element via one trailing `out_k: *mut T_k` per element.
+    Tuple { items: Vec<u32>, offsets: Vec<u64> }
+    /// `std.Option<T>` (`None` = 0, `Some` = 1): returns `u8` tag, 1 trailing `out_some` ptr.
+    OptionEnum { def: u32, some: ForeignThunkLeaf }
+    /// `std.Result<T, E>` (`Ok` = 0, `Err` = 1): returns `u8` tag, 2 trailing `out_ok`, `out_err`.
+    ResultEnum { def: u32, ok: ForeignThunkLeaf, err: ForeignThunkLeaf }
+    /// Pre-link placeholder when an enum return's `BirEnumDef` is not yet in the module.
+    DeferredEnum { def: u32 }
+}
+
+/// Complete simplified-ABI plan for one `FfiKind.ForeignThunk` `BirOp.CCall`.
+pub struct ForeignThunkPlan {
+    pub args: Vec<ForeignThunkArg>
+    pub ret: ForeignThunkRet
+    pub c_params: Vec<CParam>
+    pub c_ret: CRet
+    /// Number of leading `c_params` contributed by logical input `args` (the remainder are
+    /// trailing return out-pointers).
+    pub in_c_params: u64
+    /// True iff `ret` is `.DeferredEnum` (only possible under `ForeignThunkMode.Deferred`).
+    pub deferred_ret: bool
+}
+
+/// Byte size and alignment of a [[ForeignThunkLeaf]] scratch slot (always `align >= 1`).
+pub fn foreign_thunk_leaf_layout(leaf: ForeignThunkLeaf, pw: PtrWidth) -> (u64, u64) {
+    match leaf {
+        .Unit => (0u64, 1u64)
+        .Bool => (1u64, 1u64)
+        .Scalar { scalar } => {
+            let sl = scalar_layout(scalar)
+            (sl.size, sl.align)
+        }
+        .Direct { size, align, .. } => (size, if align == 0u64 { 1u64 } else { align })
+        .SlicePair { .. } => (16u64, 8u64)
+        .ThinRef { .. } => {
+            let pb = ptr_bytes(pw)
+            (pb, pb)
+        }
+    }
+}
+
+/// Whether `e` has `std.Result<T, E>`'s canonical `Ok(T)` / `Err(E)` default-repr shape.
+pub fn is_bir_result(e: BirEnumDef) -> bool {
+    e.group.len() == 0u64
+        && e.repr is BirRepr.Default
+        && e.variants.len() == 2u64
+        && e.variants[0].name == "Ok"
+        && e.variants[0].fields.len() == 1u64
+        && e.variants[1].name == "Err"
+        && e.variants[1].fields.len() == 1u64
+}
+
+priv fn ft_scalar_ok(s: BirScalar) -> bool {
+    !(s is BirScalar.F16)
+}
+
+priv fn ft_scalar_cparam(s: BirScalar) -> CParam {
+    if is_float(s) { CParam.Float { scalar: s } } else { CParam.Int { scalar: s } }
+}
+
+priv fn ft_scalar_cret(s: BirScalar) -> CRet {
+    if is_float(s) { CRet.Float { scalar: s } } else { CRet.Int { scalar: s } }
+}
+
+priv fn ft_foreign_struct_ok(m: BirModule, mut memo: AbiMemo, def: u32, mode: ForeignThunkMode) -> bool {
+    match memo_struct_row(memo, def) {
+        .None => mode is .Deferred
+        .Some(si) => {
+            let s = m.structs[si.to_u64()]
+            if !(s.repr is BirRepr.Foreign) || !bir_foreign_struct_shape_ok(s) { return false }
+            mode is .Deferred || struct_plan(m, mut memo, def) is .Some(_)
+        }
+    }
+}
+
+/// Whether `ty` is layout-identical across Blood and Rust when passed behind a pointer or inside
+/// a slice/array: `()`, `bool`, non-`f16` scalar, `BirRepr.Foreign` struct, or `[T; N]` thereof.
+priv fn ft_inline_ty_ok(m: BirModule, mut memo: AbiMemo, ty: u32, mode: ForeignThunkMode, depth: u32) -> bool {
+    if depth > 16u32 || ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Unit | .Bool => true
+        .Scalar { scalar, .. } => ft_scalar_ok(scalar)
+        .Array { elem, .. } => ft_inline_ty_ok(m, mut memo, elem, mode, depth + 1u32)
+        .Struct { def } => ft_foreign_struct_ok(m, mut memo, def, mode)
+        _ => false
+    }
+}
+
+priv fn ft_tuple_offsets(m: BirModule, mut memo: AbiMemo, ty: u32, items: [u32], mode: ForeignThunkMode) -> Option<Vec<u64>> {
+    if items.len() == 0u64 { return .None }
+    let offs: Vec<u64> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        if !ft_inline_ty_ok(m, mut memo, items[i], mode, 0u32) { return .None }
+        if mode is .Concrete {
+            let off = field_offset(m, mut memo, ty, i) ?? return .None
+            offs.push(off)
+        } else {
+            offs.push(0u64)
+        }
+    }
+    .Some(offs)
+}
+
+priv fn ft_plan_leaf(m: BirModule, mut memo: AbiMemo, ty: u32, mode: ForeignThunkMode) -> Option<ForeignThunkLeaf> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        .Unit => .Some(.Unit)
+        .Bool => .Some(.Bool)
+        .Scalar { scalar, .. } => if ft_scalar_ok(scalar) { .Some(.Scalar { scalar }) } else { .None }
+        .Struct { def } => {
+            if !ft_foreign_struct_ok(m, mut memo, def, mode) { return .None }
+            let sa = if mode is .Concrete { type_size_align(m, mut memo, ty) } else { TypeLayout { size: 0u64, align: 1u64 } }
+            .Some(.Direct { ty, size: sa.size, align: sa.align })
+        }
+        .Array { elem, .. } => {
+            if !ft_inline_ty_ok(m, mut memo, elem, mode, 1u32) { return .None }
+            let sa = if mode is .Concrete { type_size_align(m, mut memo, ty) } else { TypeLayout { size: 0u64, align: 1u64 } }
+            .Some(.Direct { ty, size: sa.size, align: sa.align })
+        }
+        .Slice { elem } => {
+            if !ft_inline_ty_ok(m, mut memo, elem, mode, 0u32) { return .None }
+            .Some(.SlicePair { ty })
+        }
+        .View { elem } => {
+            if elem.to_u64() >= m.types.len() { return .None }
+            match m.types[elem.to_u64()] {
+                .Str => .Some(.SlicePair { ty })
+                .Slice { elem: se } => if ft_inline_ty_ok(m, mut memo, se, mode, 0u32) { .Some(.SlicePair { ty }) } else { .None }
+                _ => if ft_inline_ty_ok(m, mut memo, elem, mode, 0u32) { .Some(.ThinRef { ty }) } else { .None }
+            }
+        }
+        .Mut { elem } => {
+            if elem.to_u64() >= m.types.len() { return .None }
+            match m.types[elem.to_u64()] {
+                .Slice { elem: se } => if ft_inline_ty_ok(m, mut memo, se, mode, 0u32) { .Some(.SlicePair { ty }) } else { .None }
+                _ => if ft_inline_ty_ok(m, mut memo, elem, mode, 0u32) { .Some(.ThinRef { ty }) } else { .None }
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn ft_out_ptr() -> CParam {
+    CParam.StructPtr { writable: true, nullable: false }
+}
+
+priv fn ft_cparam_eq(a: CParam, b: CParam) -> bool {
+    match (a, b) {
+        (.Int { scalar: sa }, .Int { scalar: sb }) => sa == sb
+        (.Float { scalar: sa }, .Float { scalar: sb }) => sa == sb
+        (.Slice { writable: wa }, .Slice { writable: wb }) => wa == wb
+        (.StructPtr { writable: wa, nullable: na }, .StructPtr { writable: wb, nullable: nb }) => wa == wb && na == nb
+        _ => false
+    }
+}
+
+priv fn ft_cret_eq(a: CRet, b: CRet) -> bool {
+    match (a, b) {
+        (.Void, .Void) => true
+        (.Int { scalar: sa }, .Int { scalar: sb }) => sa == sb
+        (.Float { scalar: sa }, .Float { scalar: sb }) => sa == sb
+        (.Handle { nullable: na }, .Handle { nullable: nb }) => na == nb
+        _ => false
+    }
+}
+
+/// Plan the simplified-ABI `extern "C"` call for a `FfiKind.ForeignThunk` `BirOp.CCall`.
+/// Returns `.None` if any operand, convention, or return type falls outside the thunk ABI.
+pub fn plan_foreign_thunk(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    dst_ty: u32,
+    args: [BirCallArg],
+    mode: ForeignThunkMode,
+) -> Option<ForeignThunkPlan> {
+    if dst_ty.to_u64() >= m.types.len() { return .None }
+    let out_args: Vec<ForeignThunkArg> = Vec.with_capacity(args.len())
+    let c_params: Vec<CParam> = []
+
+    for arg in args {
+        let (aty, conv, is_place): (u32, ParamConvention, bool) = match arg {
+            .ByValue { reg, convention } => {
+                if reg.to_u64() >= f.reg_types.len() { return .None }
+                (f.reg_types[reg.to_u64()], convention, false)
+            }
+            .ByPlace { place, convention } => {
+                if place.root.to_u64() >= f.slots.len() { return .None }
+                (place_ty(f, place), convention, true)
+            }
+        }
+        if aty.to_u64() >= m.types.len() { return .None }
+        if conv is .Inout && !is_place { return .None }
+        match m.types[aty.to_u64()] {
+            .Unit => {
+                if conv is .Inout { return .None }
+                out_args.push(.SkipUnit)
+            }
+            .Bool => {
+                if conv is .Inout {
+                    c_params.push(ft_out_ptr())
+                    out_args.push(.PlacePtr { ty: aty, access: .Inout })
+                } else {
+                    c_params.push(CParam.Int { scalar: .U8 })
+                    out_args.push(.BoolVal)
+                }
+            }
+            .Scalar { scalar, .. } => {
+                if !ft_scalar_ok(scalar) { return .None }
+                if conv is .Inout {
+                    c_params.push(ft_out_ptr())
+                    out_args.push(.PlacePtr { ty: aty, access: .Inout })
+                } else {
+                    c_params.push(ft_scalar_cparam(scalar))
+                    out_args.push(.ScalarVal { scalar })
+                }
+            }
+            .Str => {
+                if !is_place || !(conv is .Read) { return .None }
+                c_params.push(CParam.Slice { writable: false })
+                out_args.push(.SlicePair { writable: false, is_str: true })
+            }
+            .Slice { elem } => {
+                if !is_place || conv is .Move { return .None }
+                if !ft_inline_ty_ok(m, mut memo, elem, mode, 0u32) { return .None }
+                let w = conv is .Inout
+                c_params.push(CParam.Slice { writable: w })
+                out_args.push(.SlicePair { writable: w, is_str: false })
+            }
+            .View { elem } => {
+                if elem.to_u64() >= m.types.len() || conv is .Inout { return .None }
+                match m.types[elem.to_u64()] {
+                    .Str => {
+                        if !is_place || !(conv is .Read) { return .None }
+                        c_params.push(CParam.Slice { writable: false })
+                        out_args.push(.SlicePair { writable: false, is_str: true })
+                    }
+                    .Slice { elem: se } => {
+                        if !is_place || !(conv is .Read) { return .None }
+                        if !ft_inline_ty_ok(m, mut memo, se, mode, 0u32) { return .None }
+                        c_params.push(CParam.Slice { writable: false })
+                        out_args.push(.SlicePair { writable: false, is_str: false })
+                    }
+                    _ => {
+                        if !ft_inline_ty_ok(m, mut memo, elem, mode, 0u32) { return .None }
+                        c_params.push(CParam.StructPtr { writable: false, nullable: false })
+                        out_args.push(.ThinRef { elem, writable: false })
+                    }
+                }
+            }
+            .Mut { elem } => {
+                if elem.to_u64() >= m.types.len() { return .None }
+                match m.types[elem.to_u64()] {
+                    .Slice { elem: se } => {
+                        if !is_place || conv is .Move { return .None }
+                        if !ft_inline_ty_ok(m, mut memo, se, mode, 0u32) { return .None }
+                        c_params.push(CParam.Slice { writable: true })
+                        out_args.push(.SlicePair { writable: true, is_str: false })
+                    }
+                    _ => {
+                        if !ft_inline_ty_ok(m, mut memo, elem, mode, 0u32) { return .None }
+                        c_params.push(ft_out_ptr())
+                        out_args.push(.ThinRef { elem, writable: true })
+                    }
+                }
+            }
+            .Struct { def } => {
+                if !ft_foreign_struct_ok(m, mut memo, def, mode) { return .None }
+                let access: ForeignThunkAccess = match conv {
+                    .Read => { if !is_place { return .None }; .Read }
+                    .Inout => { if !is_place { return .None }; .Inout }
+                    .Move => { if is_place { return .None }; .Move }
+                }
+                c_params.push(CParam.StructPtr { writable: access is .Inout, nullable: false })
+                out_args.push(.PlacePtr { ty: aty, access })
+            }
+            .Array { elem, .. } => {
+                if !ft_inline_ty_ok(m, mut memo, elem, mode, 1u32) { return .None }
+                let access: ForeignThunkAccess = match conv {
+                    .Read => { if !is_place { return .None }; .Read }
+                    .Inout => { if !is_place { return .None }; .Inout }
+                    .Move => { if is_place { return .None }; .Move }
+                }
+                c_params.push(CParam.StructPtr { writable: access is .Inout, nullable: false })
+                out_args.push(.PlacePtr { ty: aty, access })
+            }
+            .Tuple { items } => {
+                if conv is .Inout { return .None }
+                let access: ForeignThunkAccess = match conv {
+                    .Read => { if !is_place { return .None }; .Read }
+                    .Move => { if is_place { return .None }; .Move }
+                    .Inout => return .None
+                }
+                let offs = ft_tuple_offsets(m, mut memo, aty, items.view_of(), mode) ?? return .None
+                for _ in 0..items.len() {
+                    c_params.push(CParam.StructPtr { writable: false, nullable: false })
+                }
+                out_args.push(.TuplePtrs { items: items.clone(), offsets: offs, access })
+            }
+            _ => return .None
+        }
+    }
+
+    let in_c_params = c_params.len()
+    let deferred_ret = false
+    let (ret, c_ret): (ForeignThunkRet, CRet) = match m.types[dst_ty.to_u64()] {
+        .Tuple { items } => {
+            let offs = ft_tuple_offsets(m, mut memo, dst_ty, items.view_of(), mode) ?? return .None
+            for _ in 0..items.len() { c_params.push(ft_out_ptr()) }
+            (.Tuple { items: items.clone(), offsets: offs }, CRet.Void)
+        }
+        .Enum { def } => match memo_enum_row(memo, def) {
+            .None => {
+                if mode is .Concrete { return .None }
+                deferred_ret = true
+                (.DeferredEnum { def }, CRet.Int { scalar: .U8 })
+            }
+            .Some(ei) => {
+                let e = m.enums[ei.to_u64()]
+                if is_bir_option(e) {
+                    let some = ft_plan_leaf(m, mut memo, e.variants[1].fields[0].ty, mode) ?? return .None
+                    if mode is .Concrete && enum_layout(m, mut memo, def) is .None { return .None }
+                    c_params.push(ft_out_ptr())
+                    (.OptionEnum { def, some }, CRet.Int { scalar: .U8 })
+                } else if is_bir_result(e) {
+                    let ok = ft_plan_leaf(m, mut memo, e.variants[0].fields[0].ty, mode) ?? return .None
+                    let err = ft_plan_leaf(m, mut memo, e.variants[1].fields[0].ty, mode) ?? return .None
+                    if mode is .Concrete && enum_layout(m, mut memo, def) is .None { return .None }
+                    c_params.push(ft_out_ptr())
+                    c_params.push(ft_out_ptr())
+                    (.ResultEnum { def, ok, err }, CRet.Int { scalar: .U8 })
+                } else {
+                    return .None
+                }
+            }
+        }
+        _ => {
+            let leaf = ft_plan_leaf(m, mut memo, dst_ty, mode) ?? return .None
+            match leaf {
+                .Unit => (.Void, CRet.Void)
+                .Bool => (.Bool, CRet.Int { scalar: .U8 })
+                .Scalar { scalar } => (.Scalar { scalar }, ft_scalar_cret(scalar))
+                .ThinRef { ty } => {
+                    let elem = match m.types[ty.to_u64()] {
+                        .View { elem } | .Mut { elem } => elem
+                        _ => return .None
+                    }
+                    (.ThinRef { elem }, CRet.Handle { nullable: false })
+                }
+                .SlicePair { ty } => {
+                    c_params.push(ft_out_ptr())
+                    (.SlicePair { ty }, CRet.Void)
+                }
+                .Direct { ty, size, align } => {
+                    c_params.push(ft_out_ptr())
+                    (.Direct { ty, size, align }, CRet.Void)
+                }
+            }
+        }
+    }
+
+    .Some(ForeignThunkPlan { args: out_args, ret, c_params, c_ret, in_c_params, deferred_ret })
+}
+
+/// Whether `sig` is a well-formed `FfiKind.ForeignThunk` signature matching `plan`'s exact
+/// physical `extern "C"` parameter and return layout.
+pub fn foreign_thunk_sig_matches(plan: ForeignThunkPlan, sig: CSignature) -> bool {
+    if !(sig.kind is FfiKind.ForeignThunk) { return false }
+    if !bir_foreign_sym_ok(sig.symbol) { return false }
+    if sig.errno || sig.variadic_from is .Some || sig.callbacks.len() != 0u64 || sig.ctx_params.len() != 0u64 {
+        return false
+    }
+    if !ft_cret_eq(plan.c_ret, sig.ret) { return false }
+    if plan.deferred_ret {
+        let extra = if sig.params.len() >= plan.in_c_params { sig.params.len() - plan.in_c_params } else { return false }
+        if extra != 1u64 && extra != 2u64 { return false }
+        for i in 0..plan.in_c_params {
+            if !ft_cparam_eq(plan.c_params[i], sig.params[i]) { return false }
+        }
+        for i in plan.in_c_params..sig.params.len() {
+            if !ft_cparam_eq(ft_out_ptr(), sig.params[i]) { return false }
+        }
+        return true
+    }
+    if sig.params.len() != plan.c_params.len() { return false }
+    for i in 0..sig.params.len() {
+        if !ft_cparam_eq(plan.c_params[i], sig.params[i]) { return false }
+    }
+    true
+}
