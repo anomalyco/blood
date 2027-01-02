@@ -46,8 +46,8 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
 
 ## Engine internals (`priv` in `namespace tui`)
 All items in the 13 engine files below are `priv` inside `namespace tui` (with cross-file helpers exposed as free `priv fn`s: `decl_*`, `laid_*`, `focus_*`, `style_*`, `paint_scratch_*`); `Runtime.laid`, `Runtime.focus`, and `View.decl` are `priv`, and `NodeKind` is promoted to `pub enum tui.NodeKind` in `runtime.blood`.
-- `engine/packed.blood`, `engine/slab.blood` - 16-byte `TuiStyle` and packed enums; SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `RichSpan`, `NodeHit`, slot tables.
-- `engine/{metrics,measure,flex,place,hit}.blood` - `layout(decl, cols, rows, mut laid)` and `hit_test(decl, laid, col, row) -> Option<NodeHit>`.
+- `engine/packed.blood`, `engine/slab.blood` - 16-byte `TuiStyle` and packed enums; SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `RichSpan`, slot tables.
+- `engine/{metrics,measure,flex,place,hit}.blood` - `layout(decl, cols, rows, mut laid)` and `hit_test(decl, laid, col, row) -> Option<Hit>`.
 - `engine/{scratch,text,widgets,raster,surface}.blood` - rasterizer (`PaintScratch`, `paint*`,
   `paint_overlays*`); public canvas pass types live in `canvas.blood`.
 - `engine/focus.blood` - `FocusState`, focus traversal, collapsed-focus sync, overlay focus traps (`active_trap*`).
