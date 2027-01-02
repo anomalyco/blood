@@ -2778,6 +2778,10 @@ uint64_t blood_ui_upload_external_pixels(
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) { (void)host; (void)slot; return 0u; }
 // This backend has no external texture leases.
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
+uint64_t blood_ui_set_drift_lifts(uint64_t host, const DriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags) {
+    (void)host; (void)lifts; (void)lift_count; (void)drift_total; (void)flags; return 0u;
+}
+uint64_t blood_ui_drift_all_lifted(uint64_t host) { (void)host; return 0u; }
 uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
     (void)host; (void)key; (void)key_len; return 0u;
 }
@@ -3190,6 +3194,10 @@ uint64_t blood_ui_upload_external_pixels(
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) { (void)host; (void)slot; return 0u; }
 // This backend has no external texture leases.
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
+uint64_t blood_ui_set_drift_lifts(uint64_t host, const DriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags) {
+    (void)host; (void)lifts; (void)lift_count; (void)drift_total; (void)flags; return 0u;
+}
+uint64_t blood_ui_drift_all_lifted(uint64_t host) { (void)host; return 0u; }
 uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
     (void)host; (void)key; (void)key_len; return 0u;
 }

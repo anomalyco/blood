@@ -1428,6 +1428,17 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
     return 0uLL;
 }
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_set_drift_lifts(
+    uint64_t host, const DriftLift *lifts, uint64_t lift_count,
+    uint64_t drift_total, uint64_t flags) {
+    (void)host; (void)lifts; (void)lift_count; (void)drift_total; (void)flags;
+    return 0uLL;
+}
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_drift_all_lifted(uint64_t host) {
+    (void)host;
+    return 0uLL;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
     uint64_t host,
     const QuadInst *quads_ptr,

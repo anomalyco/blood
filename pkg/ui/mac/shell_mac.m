@@ -4330,6 +4330,16 @@ static _Thread_local bool tl_test_last_present_sync_tx = false;
 static _Thread_local uint32_t tl_test_present_seq = 0u;
 #endif
 
+uint64_t blood_ui_set_drift_lifts(uint64_t host, const DriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags) {
+    (void)host; (void)lifts; (void)lift_count; (void)drift_total; (void)flags;
+    return 0uLL;
+}
+
+uint64_t blood_ui_drift_all_lifted(uint64_t host) {
+    (void)host;
+    return 0uLL;
+}
+
 // Every slice is lent for this call only: ui_metal_render_frame copies them, and keeps no pointer.
 uint64_t blood_ui_present_frame(
     uint64_t host,

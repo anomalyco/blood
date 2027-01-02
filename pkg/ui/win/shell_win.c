@@ -4532,6 +4532,15 @@ uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) {
     return s ? ui_gpu_pending_fence(s->gpu, token) : 0;
 }
 
+uint64_t blood_ui_set_drift_lifts(uint64_t host, const DriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags) {
+    (void)host; (void)lifts; (void)lift_count; (void)drift_total; (void)flags;
+    return 0uLL;
+}
+uint64_t blood_ui_drift_all_lifted(uint64_t host) {
+    (void)host;
+    return 0uLL;
+}
+
 // Lower `IconRun` entries into centered DirectWrite `TextRun`s reusing per-shell scratch buffers.
 // `UI_CAP_ICONS` stays unset because full-color BGRA8 icon atlasing and `blood_ui_evict_icon` are
 // not implemented yet; this keeps SF Symbols, file icons, and emoji visible on Windows.
