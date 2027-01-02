@@ -117,10 +117,16 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   `verify_pin_cb` enforce X.509 v3, RSA `2048..=8192` bits (divisible by 8, odd `n`, odd `e` in
   `65537..2^33`, or `3..2^33` on issuing trust anchors), EC P-256/P-384, Ed25519, SHA-2/Ed25519
   signature algorithms (RSA-PSS requiring matching SHA-2 digest, MGF1 hash, and salt length; SHA-1
-  allowed only on issuing trust anchors), and `EXFLAG_INVALID` / `EXFLAG_CRITICAL` rejection.
+  allowed only on issuing trust anchors), `EXFLAG_INVALID` rejection, and an explicit 5-extension
+  critical-extension allowlist (`basicConstraints`, `keyUsage`, `extKeyUsage`, `subjectAltName`,
+  and `nameConstraints`; any other critical extension fails with
+  `CertError.UnknownCriticalExtension`). When `DangerAcceptInvalidCerts` bypasses a verification
+  fault, `extract_peer_info` also enforces certificate policy on every presented wire certificate
+  (including unused extras) before draining client `Finished`, discarding unsent bytes with no fatal
+  alert on unused-extra rejections.
   Non-minimal encodings accepted by AWS-LC `d2i_X509` do not have 1:1 parity with `tls.Unaudited`,
-  malformed extra wire entries report `depth: 0`, and certificate policy rejections emit a fatal
-  alert without sending client `Finished`.
+  malformed extra wire entries report `depth: 0`, and certificate policy rejections during
+  verification emit a fatal alert without sending client `Finished`.
   RFC 8879 receive certificate compression is disabled when `SSL_OP_NO_RX_CERTIFICATE_COMPRESSION`
   is available.
 

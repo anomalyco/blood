@@ -580,8 +580,23 @@ static int check_pubkey_policy(const X509 *cert, int is_trust_anchor) {
     return X509_V_ERR_EE_KEY_TOO_SMALL;
 }
 
-/* Enforces X.509 v3, signature algorithm, public key, and extension-flag policy on cert. Returns
- * X509_V_OK or a non-bypassable X509_V_ERR_* code mapped by map_verify_error. */
+/* Returns 1 iff nid is one of the 5 critical extensions allowed by pkg/tls/x509.blood
+ * (identical for peer certificates and trust anchors). */
+static int is_allowed_critical_ext(int nid) {
+    switch (nid) {
+        case NID_basic_constraints:
+        case NID_key_usage:
+        case NID_ext_key_usage:
+        case NID_subject_alt_name:
+        case NID_name_constraints:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* Enforces X.509 v3, signature algorithm, public key, and critical-extension policy on cert.
+ * Returns X509_V_OK or a non-bypassable X509_V_ERR_* code mapped by map_verify_error. */
 static int check_cert_policy(X509 *cert, int is_trust_anchor) {
     if (cert == NULL) return X509_V_ERR_INVALID_EXTENSION;
     if (X509_get_version(cert) != X509_VERSION_3) {
@@ -594,6 +609,18 @@ static int check_cert_policy(X509 *cert, int is_trust_anchor) {
     uint32_t ex_flags = X509_get_extension_flags(cert);
     if ((ex_flags & EXFLAG_INVALID) != 0u) return X509_V_ERR_INVALID_EXTENSION;
     if ((ex_flags & EXFLAG_CRITICAL) != 0u) return X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION;
+    /* AWS-LC does not set EXFLAG_CRITICAL for policy or CRL extensions (such as policyConstraints,
+     * inhibitAnyPolicy, policyMappings, certificatePolicies, and cRLDistributionPoints), and
+     * X509_V_FLAG_POLICY_CHECK is not enabled, so enforce the 5-extension allowlist directly. */
+    int pos = -1;
+    while ((pos = X509_get_ext_by_critical(cert, 1, pos)) >= 0) {
+        const X509_EXTENSION *ext = X509_get_ext(cert, pos);
+        const ASN1_OBJECT *obj = (ext != NULL) ? X509_EXTENSION_get_object(ext) : NULL;
+        int nid = (obj != NULL) ? OBJ_obj2nid(obj) : NID_undef;
+        if (nid == NID_undef || !is_allowed_critical_ext(nid)) {
+            return X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION;
+        }
+    }
     return X509_V_OK;
 }
 
@@ -805,11 +832,6 @@ static enum ssl_verify_result_t verify_pin_cb(SSL *ssl, uint8_t *out_alert) {
     }
     int is_ca = X509_check_ca(leaf);
     uint32_t ex_flags = X509_get_extension_flags(leaf);
-    if ((ex_flags & EXFLAG_INVALID) != 0u) {
-        X509_free(leaf);
-        return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_EXTENSION, 0u,
-                               SSL_AD_BAD_CERTIFICATE, out_alert);
-    }
     if (is_ca != 0 || (ex_flags & EXFLAG_CA) != 0u) {
         X509_free(leaf);
         return fail_pin_verify(ssl, c, X509_V_ERR_INVALID_NON_CA, 0u,
@@ -1162,17 +1184,17 @@ static void capture_ssl_error(const blood_tls_conn *c, int ssl_err,
         set_alert_err(err, (uint8_t)(ssl_reason - SSL_AD_REASON_OFFSET), phase);
         return;
     }
-    /* msg_record_cb advances hs_phase to PHASE_CERTIFICATE only once a complete Certificate
-     * arrives, so an oversized Certificate after EncryptedExtensions fails while phase is still
-     * PHASE_ENCRYPTED_EXTENSIONS. Because AWS-LC rejects before msg_record_cb sees the type byte,
-     * any other oversized handshake message right after EncryptedExtensions also maps here. */
     if (!c->is_server && c->state != STATE_ESTABLISHED && phase == PHASE_CERTIFICATE &&
         (ssl_reason == SSL_R_CANNOT_PARSE_LEAF_CERT || ssl_reason == SSL_R_CERT_LENGTH_MISMATCH ||
-         ssl_reason == SSL_R_X509_LIB ||
+         ssl_reason == SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE || ssl_reason == SSL_R_X509_LIB ||
          ((ssl_reason == 0 || ssl_reason == SSL_R_DECODE_ERROR) && saw_asn1_err))) {
         set_cert_err(err, CERT_BAD_ENCODING, 0u);
         return;
     }
+    /* msg_record_cb advances hs_phase to PHASE_CERTIFICATE only once a complete Certificate
+     * arrives, so an oversized Certificate after EncryptedExtensions fails while phase is still
+     * PHASE_ENCRYPTED_EXTENSIONS. Because AWS-LC rejects before msg_record_cb sees the type byte,
+     * any other oversized handshake message right after EncryptedExtensions also maps here. */
     if (!c->is_server && ssl_reason == SSL_R_EXCESSIVE_MESSAGE_SIZE &&
         phase == PHASE_ENCRYPTED_EXTENSIONS) {
         phase = PHASE_CERTIFICATE;
@@ -1345,6 +1367,19 @@ static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_c
             if (wcount == 0u || wchain == NULL || sk_X509_num(wchain) == 0u) {
                 set_cert_err(err, CERT_UNKNOWN_ISSUER, 0u);
                 return 0;
+            }
+            if (sk_X509_num(wchain) != wcount) {
+                set_cert_err(err, CERT_BAD_ENCODING, 0u);
+                return 0;
+            }
+            /* Match pkg/tls: enforce certificate policy on every presented wire certificate
+             * (including unused extras returned by peer_certs) before draining client Finished. */
+            for (size_t i = 0u; i < wcount; i++) {
+                int werr = check_cert_policy(sk_X509_value(wchain, i), 0);
+                if (werr != X509_V_OK) {
+                    map_verify_error((long)werr, (uint32_t)i, err);
+                    return 0;
+                }
             }
             chain = wchain;
             chain_len = wcount;
