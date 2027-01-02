@@ -73,13 +73,65 @@ pub const SLAB_KEEP: u64 = 256u64;
 /// `madvise`/refault churn across back-to-back bursts. Because [[slab_retire]] releases only the
 /// incoming slab when `n >= keep`, a non-worker thread may retain up to `clamp(peak / 4, SLAB_KEEP, SLAB_KEEP_MAX)`
 /// slabs (at most 64 MiB) after a burst until reused, trimmed by [[slab_trim_pool]]
-/// (`std.mem.trim_heap` / idle worker trim), or released by [[slab_abandon_all]]
-/// (`buf_flush` / thread exit); this is an admission cap, not a shrinking post-burst RSS ceiling.
+/// (`std.mem.trim_heap` / idle worker trim) or [[slab_trim_idle]] (after [[SLAB_IDLE_GRACE_NS]]
+/// in [[park_point]]), or released by [[slab_abandon_all]] (`buf_flush` / thread exit); this is an
+/// admission cap, not a shrinking post-burst RSS ceiling.
 priv const SLAB_KEEP_MAX: u64 = 4096u64;
 /// Kept-slab cap for an active persistent pool worker between waves (512 KiB vs main's 4 MiB floor).
 pub const SLAB_KEEP_WORKER: u64 = 32u64;
-/// Kept-slab cap a persistent pool worker trims down to before parking idle (128 KiB; 1 MiB on 8 threads).
+/// Kept-slab cap a persistent pool worker trims down to when idle, and that [[slab_trim_idle]]
+/// targets for any thread after [[SLAB_IDLE_GRACE_NS]] of un-woken [[park_point]] wait time (or
+/// slab-quiet woken untimed [[park_point]] sleeps, bounded per step; 128 KiB, 1 MiB on 8 threads).
 pub const SLAB_KEEP_IDLE: u64 = 8u64;
+/// Cumulative un-woken [[park_point]] wait time before a thread runs [[slab_trim_idle]] (250 ms).
+priv const SLAB_IDLE_GRACE_NS: u64 = 250_000_000u64;
+/// Minimum timed [[park_point]] duration tracked toward [[SLAB_IDLE_GRACE_NS]] (1 ms), so brief
+/// sub-millisecond backoff naps skip idle-trim accounting.
+priv const SLAB_IDLE_MIN_WAIT_NS: u64 = 1_000_000u64;
+/// Woken untimed [[park_point]] sleeps (with no [[slab_retire]] or [[slab_fresh]]) between
+/// monotonic-clock checks in [[slab_idle_note_wake]]. Once at least [[SLAB_IDLE_GRACE_TICKS]]
+/// (`> SLAB_IDLE_GRACE_NS`) have elapsed since the first sample, one bounded [[slab_trim_idle]]
+/// runs so steady-state slab-quiet wait loops disarm back to untimed `park_u32` without evicting a
+/// busy thread's warm cache before the grace window.
+priv const SLAB_IDLE_QUIET_PARKS: u64 = 64u64;
+/// Word 1 (bytes `8..16`) of `%BufCacheExt`, unused by `cache_head`/`cache_set_head` because
+/// `BUF_CACHE_CELL_CLASSES == 2` stores classes `0` and `1` in direct TLS cells. While armed
+/// (bit 63 clear), packs `acc_ns` in bits `0..27`, `quiet_parks` in bits `28..33`, a `2^20 ns`
+/// monotonic baseline tick in bits `34..61`, and `SLAB_IDLE_HAS_SINCE` in bit `62`. Otherwise
+/// holds `SLAB_IDLE_CLEAN` (a completed trim with live rings remaining; re-armed by
+/// [[slab_retire]], [[slab_fresh]], excess kept/stashed blocks, or a
+/// [[slab_rings_have_remote_hint]] hit) or a pending [[slab_trim_idle]] request sentinel
+/// (`SLAB_IDLE_REQ_BOUNDED` / `SLAB_IDLE_REQ_FULL`) drained by [[pool_block_hint]]. Cleared by
+/// [[slab_retire]], [[slab_fresh]], [[slab_trim_pool]], and [[slab_abandon_all]] so
+/// `buf_cache_ext_unused` still frees an otherwise empty table.
+priv const SLAB_IDLE_NS_AT: u64 = 8u64;
+priv const SLAB_IDLE_NS_MASK: u64 = 0x0FFF_FFFFu64;
+priv const SLAB_IDLE_PARKS_SHIFT: u64 = 28u64;
+priv const SLAB_IDLE_PARKS_MASK: u64 = 0x3Fu64;
+priv const SLAB_IDLE_SINCE_SHIFT: u64 = 34u64;
+priv const SLAB_IDLE_SINCE_MASK: u64 = 0x0FFF_FFFFu64;
+priv const SLAB_IDLE_HAS_SINCE: u64 = 1u64 << 62u64;
+priv const SLAB_IDLE_TICK_SHIFT: u64 = 20u64;
+/// 240 ticks of `2^20 ns` guarantee `>= 239 * 2^20 ns` (`250,609,664 ns > SLAB_IDLE_GRACE_NS`)
+/// even with worst-case 1-tick downward truncation of the baseline tick.
+priv const SLAB_IDLE_GRACE_TICKS: u64 = 240u64;
+/// Half the 28-bit tick ring (~39 h): modular diffs at or above this are treated as backward clock
+/// steps and re-seed the baseline instead of trimming early.
+priv const SLAB_IDLE_BACKWARD_TICKS: u64 = 1u64 << 27u64;
+priv const SLAB_IDLE_CLEAN: u64 = std.u64.MAX - 2u64;
+priv const SLAB_IDLE_REQ_BOUNDED: u64 = std.u64.MAX - 1u64;
+priv const SLAB_IDLE_REQ_FULL: u64 = std.u64.MAX;
+
+/// Work budget requested when [[slab_idle_dispatch]] invokes [[slab_trim_idle]].
+@derive(Copy)
+priv enum SlabIdleBudget {
+    /// Caps ring scans to [[SLAB_CHUNK_SLABS]] per class/ring, kept-slab releases to
+    /// [[SLAB_CHUNK_SLABS]], and 16-byte stash drains to one chain (plus the bounded TLS heads).
+    Bounded,
+    /// Full pass across every ring, kept slab (down to [[SLAB_KEEP_IDLE]]), and stashed box chain
+    /// for an untimed wait that is about to sleep indefinitely.
+    Full,
+}
 
 /// The `buf<T>` classes below this one carve from slabs (`0 = 32 B`, `1 = 64 B`).
 pub const SLAB_CLASSES: u64 = 2u64;
@@ -524,14 +576,21 @@ priv fn slab_sweep_budget() -> u64 {
 /// Bounded rotating sweep across every class's `SLAB_AVAIL` and `SLAB_FULL` rings, retiring empty
 /// owned slabs into `SLAB_KEPT` (or releasing them to the host past [[slab_keep_limit]]) and
 /// promoting partially remote-freed `SLAB_FULL` slabs to `SLAB_AVAIL`. Scans `SLAB_AVAIL` first so
-/// slabs just promoted from `SLAB_FULL` are not immediately re-visited.
+/// slabs just promoted from `SLAB_FULL` are not immediately re-visited. Returns `true` only when
+/// every ring was visited to completion without stopping early at `budget`.
 @cold
 @overflow(trap)
-priv fn slab_reap_all_rings(table: u64, budget: u64, scrub: bool) {
+priv fn slab_reap_all_rings(table: u64, budget: u64, scrub: bool) -> bool {
+    let complete: bool = true
     for k: u64 in 0..SLAB_ALL_CLASSES {
-        let _ = slab_reap_ring(table, k, SLAB_AVAIL, budget, scrub, .RetireAll)
-        let _ = slab_reap_ring(table, k, SLAB_FULL, budget, scrub, .RetireAll)
+        if !slab_reap_ring(table, k, SLAB_AVAIL, budget, scrub, .RetireAll).complete {
+            complete = false
+        }
+        if !slab_reap_ring(table, k, SLAB_FULL, budget, scrub, .RetireAll).complete {
+            complete = false
+        }
     }
+    complete
 }
 
 /// A slab for `table`'s thread: one it kept, else its chunk's next, else a new chunk's first; zero
@@ -631,6 +690,7 @@ priv fn slab_keep_limit(table: u64) -> u64 {
 @cold
 @overflow(trap)
 priv fn slab_retire(table: u64, s: u64, k: u64, scrub: bool) {
+    rt_store_u64(table, SLAB_IDLE_NS_AT, 0u64)
     let n: u64 = rt_load_u64(table, SLAB_KEPT_N_AT)
     if n < slab_keep_limit(table) {
         rt_store_u64(s, SLAB_NEXT, rt_load_u64(table, SLAB_KEPT_AT))
@@ -753,6 +813,7 @@ priv fn slab_check_listed(s: u64, k: u64, scrub: bool) {
 @cold
 @overflow(trap)
 priv fn slab_fresh(table: u64, k: u64, scrub: bool) -> u64 {
+    rt_store_u64(table, SLAB_IDLE_NS_AT, 0u64)
     let s: u64 = slab_page(table)
     if s != 0u64 {
         slab_check_listed(s, slab_class(s), scrub)
@@ -916,24 +977,34 @@ priv enum SlabReapMode {
     TakeOne,
 }
 
+/// Outcome of [[slab_reap_ring]]: the first empty slab taken under `.TakeOne` (else `0`), and
+/// whether the scan visited the entire ring without stopping early at `budget`.
+@derive(Copy)
+priv struct SlabReap {
+    priv picked: u64,
+    priv complete: bool,
+}
+
 /// Scans up to `budget` slabs of class `k`'s ring `list` (`SLAB_FULL` or `SLAB_AVAIL`) from its
 /// head, rotating the head to where the scan stops. Every slab whose blocks have all come back
 /// ([[slab_empty]]) is unlinked before any scrub check or release: under `.TakeOne` the first is
-/// returned (un-cleared, with `SLAB_LIST == SLAB_CUR`) for immediate reuse, and every other empty
-/// slab goes to [[slab_retire]]. When `list == SLAB_FULL`, a non-empty slab with queued remote
-/// frees has them drained via [[slab_collect_remote]] and is moved to `SLAB_AVAIL` (or treated as
-/// empty if the remaining blocks returned during the drain). Stops once the ring empties or wraps
-/// to the first slab left on `list`, so each slab is visited at most once.
+/// returned in `picked` (un-cleared, with `SLAB_LIST == SLAB_CUR`) for immediate reuse, and every
+/// other empty slab goes to [[slab_retire]]. When `list == SLAB_FULL`, a non-empty slab with queued
+/// remote frees has them drained via [[slab_collect_remote]] and is moved to `SLAB_AVAIL` (or
+/// treated as empty if the remaining blocks returned during the drain). Stops once the ring empties
+/// or wraps to the first slab left on `list` (`complete: true`), or when `budget` runs out with
+/// unvisited slabs remaining (`complete: false`).
 @cold
 @overflow(trap)
-priv fn slab_reap_ring(table: u64, k: u64, list: u64, budget: u64, scrub: bool, mode: SlabReapMode) -> u64 {
+priv fn slab_reap_ring(table: u64, k: u64, list: u64, budget: u64, scrub: bool, mode: SlabReapMode) -> SlabReap {
     let cell: u64 = slab_cell(k, list)
     let start: u64 = rt_load_u64(table, cell)
-    if start == 0u64 || budget == 0u64 { return 0u64 }
+    if start == 0u64 { return SlabReap { picked: 0u64, complete: true } }
+    if budget == 0u64 { return SlabReap { picked: 0u64, complete: false } }
     loop (s: u64 = start, left: u64 = budget, first_live: u64 = 0u64, picked: u64 = 0u64) {
         if left == 0u64 {
             rt_store_u64(table, cell, s)
-            break picked
+            break SlabReap { picked, complete: false }
         }
         let next: u64 = rt_load_u64(s, SLAB_NEXT)
         let sole: bool = next == s
@@ -957,10 +1028,10 @@ priv fn slab_reap_ring(table: u64, k: u64, list: u64, budget: u64, scrub: bool, 
                 ring_push(table, k, SLAB_AVAIL, s)
                 picked
             }
-            if sole { break next_picked }
+            if sole { break SlabReap { picked: next_picked, complete: true } }
             else if next == first_live {
                 rt_store_u64(table, cell, first_live)
-                break next_picked
+                break SlabReap { picked: next_picked, complete: true }
             } else {
                 continue(next, left - 1u64, first_live, next_picked)
             }
@@ -968,7 +1039,7 @@ priv fn slab_reap_ring(table: u64, k: u64, list: u64, budget: u64, scrub: bool, 
             let anchor: u64 = if first_live == 0u64 { s } else { first_live }
             if next == anchor {
                 rt_store_u64(table, cell, anchor)
-                break picked
+                break SlabReap { picked, complete: true }
             } else {
                 continue(next, left - 1u64, anchor, picked)
             }
@@ -999,7 +1070,7 @@ priv fn slab_pop_avail(table: u64, k: u64, scrub: bool) -> u64 {
 priv fn slab_next(table: u64, k: u64, scrub: bool) -> u64 {
     let avail: u64 = slab_pop_avail(table, k, scrub)
     if avail != 0u64 { return avail }
-    let empty: u64 = slab_reap_ring(table, k, SLAB_FULL, SLAB_SCAN, scrub, .TakeOne)
+    let empty: u64 = slab_reap_ring(table, k, SLAB_FULL, SLAB_SCAN, scrub, .TakeOne).picked
     if rt_load_u64(table, slab_cell(k, SLAB_AVAIL)) != 0u64 {
         // Retire `empty` before unlinking the promoted slab so a caught scrub trap leaves it linked.
         if empty != 0u64 { slab_retire(table, empty, k, scrub) }
@@ -1011,10 +1082,10 @@ priv fn slab_next(table: u64, k: u64, scrub: bool) -> u64 {
         return empty
     }
     if rt_load_u64(table, SLAB_KEPT_AT) == 0u64 && !slab_has_cursor(table) && rt_load_u64(table, SLAB_SPENT_AT) != SLAB_SPENT {
-        slab_reap_all_rings(table, slab_sweep_budget(), scrub)
+        let _ = slab_reap_all_rings(table, slab_sweep_budget(), scrub)
         let deep: u64 = slab_pop_avail(table, k, scrub)
         if deep != 0u64 { return deep }
-        }
+    }
     slab_fresh(table, k, scrub)
 }
 
@@ -1265,14 +1336,24 @@ priv fn slab_abandon_ring(table: u64, k: u64, list: u64) {
 @overflow(trap)
 priv fn slab_trim_pool(table: u64, keep_max: u64) {
     let scrub: bool = rt_scrub_enabled()
+    rt_store_u64(table, SLAB_IDLE_NS_AT, 0u64)
     box_flush_16(scrub)
     let avail_budget: u64 = if keep_max == 0u64 { std.u64.MAX } else { SLAB_CHUNK_SLABS }
     for k: u64 in 0..SLAB_ALL_CLASSES {
         slab_abandon_ring(table, k, SLAB_FULL)
         let _ = slab_reap_ring(table, k, SLAB_AVAIL, avail_budget, scrub, .RetireAll)
     }
-    loop (n: u64 = rt_load_u64(table, SLAB_KEPT_N_AT)) {
-        if n <= keep_max { break }
+    slab_trim_kept(table, keep_max, std.u64.MAX)
+}
+
+/// Releases up to `max_drop` kept slabs from `table` down to `keep_max`, updating
+/// kept/owned/profiler counts before each scrub check so a caught `use_after_free` trap leaves them
+/// consistent.
+@overflow(trap)
+priv fn slab_trim_kept(table: u64, keep_max: u64, max_drop: u64) {
+    let scrub: bool = rt_scrub_enabled()
+    loop (n: u64 = rt_load_u64(table, SLAB_KEPT_N_AT), left: u64 = max_drop) {
+        if n <= keep_max || left == 0u64 { break }
         let s: u64 = slab_pop_kept(table)
         if s == 0u64 {
             rt_store_u64(table, SLAB_KEPT_N_AT, 0u64)
@@ -1282,8 +1363,263 @@ priv fn slab_trim_pool(table: u64, keep_max: u64) {
         slab_owned_dec(table)
         slab_check_listed(s, slab_class(s), scrub)
         slab_release(s)
-        continue(n - 1u64)
+        continue(n - 1u64, left - 1u64)
     }
+}
+
+/// Whether `table` has any non-empty `SLAB_FULL` or `SLAB_AVAIL` ring.
+@inline
+@overflow(trap)
+priv fn slab_has_any_ring(table: u64) -> bool {
+    for k: u64 in 0..SLAB_ALL_CLASSES {
+        if rt_load_u64(table, slab_cell(k, SLAB_FULL)) != 0u64 { return true }
+        if rt_load_u64(table, slab_cell(k, SLAB_AVAIL)) != 0u64 { return true }
+    }
+    false
+}
+
+/// Whether `table` holds kept slabs above [[SLAB_KEEP_IDLE]] or stashed 16-byte box chains.
+@inline
+@overflow(trap)
+priv fn slab_has_excess_cache(table: u64) -> bool {
+    rt_load_u64(table, SLAB_KEPT_N_AT) > SLAB_KEEP_IDLE
+        || rt_load_u64(table, BOX_STASH_LEN_AT) != 0u64
+}
+
+/// Probes one head per non-empty `SLAB_FULL`/`SLAB_AVAIL` ring (rotating the owner-only ring head
+/// by one slot on a miss) for a slab [[slab_reap_ring]] would actually unlink or promote: any
+/// queued remote free (or empty) on `SLAB_FULL`, or 100%-empty on `SLAB_AVAIL` (so a partially
+/// pinned `SLAB_AVAIL` slab with queued remote frees never re-arms in a loop).
+@inline
+@overflow(trap)
+priv fn slab_rings_have_remote_hint(table: u64) -> bool {
+    for k: u64 in 0..SLAB_ALL_CLASSES {
+        for list: u64 in [SLAB_FULL, SLAB_AVAIL] {
+            let cell: u64 = slab_cell(k, list)
+            let head: u64 = rt_load_u64(table, cell)
+            if head != 0u64 {
+                let w: u64 = std.rt.atomic_load_at<u64>(head + SLAB_REMOTE, .Relaxed)
+                if (w & SLAB_REMOTE_ABANDONED) == 0u64 {
+                    let cnt: u64 = (w >> SLAB_REMOTE_COUNT_SHIFT) & SLAB_REMOTE_COUNT_MASK
+                    let ready: bool = if list == SLAB_FULL {
+                        cnt != 0u64 || rt_load_u64(head, SLAB_OUT) == 0u64
+                    } else {
+                        cnt == rt_load_u64(head, SLAB_OUT)
+                    }
+                    if ready { return true }
+                }
+                let next: u64 = rt_load_u64(head, SLAB_NEXT)
+                if next != head { rt_store_u64(table, cell, next) }
+            }
+        }
+    }
+    false
+}
+
+/// Returns this thread's `%BufCacheExt` address when eligible for idle slab trimming, or `0` on
+/// Wasm, under the BIR VM or deterministic scheduler, with no `%BufCacheExt`, or with
+/// uninitialized/active sanitizer flags.
+@inline
+@overflow(trap)
+priv fn slab_idle_eligible_table() -> u64 {
+    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return 0u64 }
+    if tls_get(TLS_DET_SCHED) != 0u64 { return 0u64 }
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if table < 8u64 { return 0u64 }
+    let flags: u64 = tls_get(TLS_FLAGS)
+    if (flags & CACHE_SAN_INIT) == 0u64 || (flags & CACHE_SAN_ACTIVE) != 0u64 { return 0u64 }
+    table
+}
+
+/// Remaining un-woken wait nanoseconds (`1..=SLAB_IDLE_GRACE_NS`) before [[park_point]] triggers
+/// [[slab_trim_idle]], or `0` when unarmed (ineligible per [[slab_idle_eligible_table]], already
+/// `SLAB_IDLE_CLEAN` with no new excess cache or remote-free hint, or nothing to trim). Strictly
+/// `ccall`-free so `park_point`'s closed-bundle call cone stays unchanged for VM-fiber routing.
+@inline
+@overflow(trap)
+priv fn slab_idle_trim_grace() -> u64 {
+    let table: u64 = slab_idle_eligible_table()
+    if table == 0u64 { return 0u64 }
+    let v: u64 = rt_load_u64(table, SLAB_IDLE_NS_AT)
+    if v == SLAB_IDLE_CLEAN {
+        if !slab_has_excess_cache(table) && !slab_rings_have_remote_hint(table) { return 0u64 }
+        rt_store_u64(table, SLAB_IDLE_NS_AT, 0u64)
+        return SLAB_IDLE_GRACE_NS
+    }
+    if v >= SLAB_IDLE_REQ_BOUNDED { return 0u64 }
+    if !slab_has_excess_cache(table) && !slab_has_any_ring(table) { return 0u64 }
+    let acc: u64 = v & SLAB_IDLE_NS_MASK
+    if acc >= SLAB_IDLE_GRACE_NS { 1u64 } else { SLAB_IDLE_GRACE_NS - acc }
+}
+
+/// Posts a pending [[slab_trim_idle]] request in [[SLAB_IDLE_NS_AT]] and dispatches it through
+/// [[pool_block_hint]] (the existing closed-bundle VM purity barrier, keeping `park_point` free of
+/// new `ccall` edges on both the seed and Stage-1 compilers).
+@inline
+@overflow(trap)
+priv fn slab_idle_dispatch(table: u64, scope: SlabIdleBudget) {
+    let req: u64 = match scope {
+        .Bounded => SLAB_IDLE_REQ_BOUNDED,
+        .Full => SLAB_IDLE_REQ_FULL,
+    }
+    rt_store_u64(table, SLAB_IDLE_NS_AT, req)
+    pool_block_hint()
+}
+
+/// Clears accumulated un-woken wait nanoseconds after a [[park_point]] mismatch or timed wakeup,
+/// preserving the quiet-park counter and monotonic baseline tick in the upper bits.
+@inline
+@overflow(trap)
+priv fn slab_idle_reset_ns() {
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if table < 8u64 { return () }
+    let v: u64 = rt_load_u64(table, SLAB_IDLE_NS_AT)
+    if v < SLAB_IDLE_CLEAN {
+        rt_store_u64(table, SLAB_IDLE_NS_AT, v & (SLAB_IDLE_NS_MASK ^ std.u64.MAX))
+    }
+}
+
+/// Modular difference `(now_tick - since_tick) mod 2^28` for [[slab_idle_note_wake]].
+@inline
+@overflow(wrap)
+priv fn slab_idle_tick_diff(now_tick: u64, since_tick: u64) -> u64 {
+    (now_tick - since_tick) & SLAB_IDLE_SINCE_MASK
+}
+
+/// Records a woken untimed [[park_point]] sleep that was timed solely for [[SLAB_IDLE_GRACE_NS]]:
+/// clears `acc_ns` and increments `quiet_parks`. Every [[SLAB_IDLE_QUIET_PARKS]] wakes without
+/// [[slab_retire]] or [[slab_fresh]], samples `monotonic_ns()`; the first sample seeds the
+/// baseline tick, and a later sample dispatches one bounded [[slab_trim_idle]] only once at least
+/// [[SLAB_IDLE_GRACE_TICKS]] (`> SLAB_IDLE_GRACE_NS`) have elapsed (so a burst of fast wakes never
+/// evicts a warm cache early, while a sustained slab-quiet loop disarms back to untimed `park_u32`).
+@overflow(trap)
+priv fn slab_idle_note_wake() {
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if table < 8u64 { return () }
+    let v: u64 = rt_load_u64(table, SLAB_IDLE_NS_AT)
+    if v >= SLAB_IDLE_CLEAN { return () }
+    let parks: u64 = ((v >> SLAB_IDLE_PARKS_SHIFT) & SLAB_IDLE_PARKS_MASK) + 1u64
+    let since_bits: u64 = v & (SLAB_IDLE_HAS_SINCE | (SLAB_IDLE_SINCE_MASK << SLAB_IDLE_SINCE_SHIFT))
+    if parks < SLAB_IDLE_QUIET_PARKS {
+        rt_store_u64(table, SLAB_IDLE_NS_AT, since_bits | (parks << SLAB_IDLE_PARKS_SHIFT))
+        return ()
+    }
+    let now_ns: u64 = std.rt.monotonic_ns()
+    if now_ns == 0u64 {
+        rt_store_u64(table, SLAB_IDLE_NS_AT, 0u64)
+        return ()
+    }
+    let now_tick: u64 = (now_ns >> SLAB_IDLE_TICK_SHIFT) & SLAB_IDLE_SINCE_MASK
+    if (v & SLAB_IDLE_HAS_SINCE) == 0u64 {
+        rt_store_u64(table, SLAB_IDLE_NS_AT, SLAB_IDLE_HAS_SINCE | (now_tick << SLAB_IDLE_SINCE_SHIFT))
+        return ()
+    }
+    let since_tick: u64 = (v >> SLAB_IDLE_SINCE_SHIFT) & SLAB_IDLE_SINCE_MASK
+    let elapsed: u64 = slab_idle_tick_diff(now_tick, since_tick)
+    if elapsed >= SLAB_IDLE_BACKWARD_TICKS {
+        rt_store_u64(table, SLAB_IDLE_NS_AT, SLAB_IDLE_HAS_SINCE | (now_tick << SLAB_IDLE_SINCE_SHIFT))
+    } else if elapsed < SLAB_IDLE_GRACE_TICKS {
+        rt_store_u64(table, SLAB_IDLE_NS_AT, since_bits)
+    } else {
+        slab_idle_dispatch(table, .Bounded)
+    }
+}
+
+/// Clears an undrained [[slab_trim_idle]] request sentinel during trap unwind
+/// ([[tls_clear_dispatch_words]]).
+@inline
+@overflow(wrap)
+priv fn slab_idle_clear_pending() {
+    if std.os.target_os() == 3u8 { return () }
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if table >= 8u64 && rt_load_u64(table, SLAB_IDLE_NS_AT) >= SLAB_IDLE_REQ_BOUNDED {
+        rt_store_u64(table, SLAB_IDLE_NS_AT, 0u64)
+    }
+}
+
+/// Charges a completed un-woken [[park_point]] slice of `slept_ns` toward [[SLAB_IDLE_GRACE_NS]].
+/// Once reached, dispatches [[slab_trim_idle]] via [[slab_idle_dispatch]] and returns `0` to disarm
+/// for the rest of the wait; otherwise returns the remaining grace in `1..=SLAB_IDLE_GRACE_NS`.
+@overflow(trap)
+priv fn slab_idle_charge(slept_ns: u64, scope: SlabIdleBudget) -> u64 {
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if table < 8u64 { return 0u64 }
+    let v: u64 = rt_load_u64(table, SLAB_IDLE_NS_AT)
+    if v >= SLAB_IDLE_CLEAN { return 0u64 }
+    let next: u64 = add_sat_u64(v & SLAB_IDLE_NS_MASK, slept_ns)
+    if next < SLAB_IDLE_GRACE_NS {
+        let hi: u64 = v & (SLAB_IDLE_NS_MASK ^ std.u64.MAX)
+        rt_store_u64(table, SLAB_IDLE_NS_AT, hi | next)
+        return SLAB_IDLE_GRACE_NS - next
+    }
+    slab_idle_dispatch(table, scope)
+    0u64
+}
+
+/// Drains a pending [[slab_trim_idle]] request posted by [[slab_idle_dispatch]], returning `true`
+/// when one ran so [[pool_block_hint]] returns without triggering an unrelated pool handoff.
+@inline
+@overflow(trap)
+priv fn slab_idle_drain_pending() -> bool {
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if table < 8u64 { return false }
+    let v: u64 = rt_load_u64(table, SLAB_IDLE_NS_AT)
+    if v < SLAB_IDLE_REQ_BOUNDED { return false }
+    rt_store_u64(table, SLAB_IDLE_NS_AT, 0u64)
+    slab_trim_idle(if v == SLAB_IDLE_REQ_FULL { std.u64.MAX } else { SLAB_CHUNK_SLABS })
+    true
+}
+
+/// Flushes [[TLS_BOX_HEAD_16]] (at most [[BOX_CACHE_DEPTH]] blocks) and, when
+/// `budget < std.u64.MAX`, at most one stashed 16-byte chain (4,096 blocks) so bounded idle trims
+/// never drain all [[BOX_STASH_CAP]] chains in one step. Callers guarantee `CACHE_SAN_ACTIVE == 0`.
+@overflow(trap)
+priv fn slab_idle_flush_box16(table: u64, budget: u64) {
+    let len: u64 = rt_load_u64(table, BOX_STASH_LEN_AT)
+    if budget == std.u64.MAX || len <= 1u64 {
+        box_flush_16(false)
+        return ()
+    }
+    let start: u64 = tls_get(TLS_BOX_HEAD_16)
+    tls_set(TLS_BOX_DEPTH_16, 0u64)
+    if start >= 16u64 {
+        tls_set(TLS_BOX_HEAD_16, 0u64)
+        box_release_chain_16(start, false)
+    }
+    let ring: u64 = rt_load_u64(table, BOX_STASH_PTR_AT)
+    if ring == 0u64 {
+        rt_store_u64(table, BOX_STASH_LEN_AT, 0u64)
+        return ()
+    }
+    let next_len: u64 = len - 1u64
+    let chain: u64 = rt_load_u64(ring, next_len << 3u64)
+    rt_store_u64(table, BOX_STASH_LEN_AT, next_len)
+    if chain >= 16u64 { box_release_chain_16(chain, false) }
+}
+
+/// Non-abandoning idle trim for a live thread after [[SLAB_IDLE_GRACE_NS]] of un-woken
+/// [[park_point]] wait time, or after [[SLAB_IDLE_GRACE_TICKS]] of slab-quiet woken untimed parks
+/// (e.g. a persistent `Channel.recv` worker loop). Flushes this thread's cached 16-byte box head
+/// (plus one stashed chain when `budget < std.u64.MAX`, or all when `std.u64.MAX`) and bounded
+/// `buf` free lists, scans up to `budget` slabs per `SLAB_AVAIL`/`SLAB_FULL` ring (reaping
+/// 100%-empty slabs and promoting partial `SLAB_FULL` slabs with queued remote frees to
+/// `SLAB_AVAIL`), and releases up to `budget` kept slabs down to [[SLAB_KEEP_IDLE]]. Marks
+/// [[SLAB_IDLE_NS_AT]] `SLAB_IDLE_CLEAN` only when every ring completed, no excess kept/stashed
+/// blocks remain, and live rings remain; otherwise writes `0` so a truncated bounded pass stays
+/// armed. Unlike [[slab_trim_pool]], it never calls [[slab_abandon_ring]], so it never latches
+/// `SAN_LATCH_MT` on single-threaded runs and preserves `SLAB_REMOTE` slot reuse on partially
+/// pinned slabs, along with `SLAB_CUR` and the active 1 MiB chunk cursor.
+@cold
+@overflow(trap)
+priv fn slab_trim_idle(budget: u64) {
+    let table: u64 = slab_idle_eligible_table()
+    if table == 0u64 { return () }
+    slab_idle_flush_box16(table, budget)
+    for k: u64 in 0..BUF_CACHE_CLASSES { buf_flush_class(k, table, false) }
+    let rings_done: bool = slab_reap_all_rings(table, budget, false)
+    slab_trim_kept(table, SLAB_KEEP_IDLE, budget)
+    let done: bool = rings_done && !slab_has_excess_cache(table)
+    rt_store_u64(table, SLAB_IDLE_NS_AT, if done && slab_has_any_ring(table) { SLAB_IDLE_CLEAN } else { 0u64 })
 }
 
 /// Abandons every slab `table`'s thread owns and hands back the slabs it kept and its chunk's
@@ -1291,6 +1627,7 @@ priv fn slab_trim_pool(table: u64, keep_max: u64) {
 @overflow(trap)
 priv fn slab_abandon_all(table: u64) {
     let scrub: bool = rt_scrub_enabled()
+    rt_store_u64(table, SLAB_IDLE_NS_AT, 0)
     box_flush_stash_16(table, scrub)
     for k: u64 in 0..SLAB_ALL_CLASSES {
         let cur: u64 = rt_load_u64(table, slab_cell(k, SLAB_CUR))

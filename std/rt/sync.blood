@@ -7304,14 +7304,15 @@ priv fn pool_worker_abort_cleanup(slot: u64, ctx_a: u64) {
     pool_worker_abort_cleanup_with(slot, ctx_a, AbortHooks { wake: none, rb: none, rb_a: 0u64 })
 }
 
-/// Clears the three VM-purity-barrier TLS dispatch words so a trap unwind never replays a stale
-/// native-join or poll-cancel request.
+/// Clears the VM-purity-barrier TLS dispatch words (and any pending [[SLAB_IDLE_NS_AT]] trim
+/// request) so a trap unwind never replays a stale native-join, poll-cancel, or idle-trim request.
 @inline
 @overflow(wrap)
 priv fn tls_clear_dispatch_words() {
     tls_set(TLS_NATIVE_JOIN_LIVE, 0)
     tls_set(TLS_NATIVE_JOIN_CELL, 0)
     tls_set(TLS_POLL_CANCEL_WAKE, 0)
+    slab_idle_clear_pending()
 }
 
 @overflow(wrap)
@@ -10372,7 +10373,15 @@ priv fn park_point_next_step(budget: WaitBudget, now: u64, last_step: u64, slice
 /// accounting, and `min_last_now` is ignored when `timeout_ns` is `.None` or `.Some(0)`. Each wait
 /// step is clamped to [[pool_host_wait_slice_ns]] (re-queried every step: bounded whenever no
 /// rescue thread is confirmed running) and re-runs [[pool_block_hint]] on timeout so the pool
-/// cannot strand. Under the VM's fibers it is a plain fiber park.
+/// cannot strand. On plain native runs with trimmable slab state ([[slab_idle_trim_grace]]), an
+/// untimed wait or a clock-tracked timed wait of at least [[SLAB_IDLE_MIN_WAIT_NS]] also bounds
+/// its wait once by the remaining [[SLAB_IDLE_GRACE_NS]] and trims idle TLS caches/slabs via
+/// [[slab_trim_idle]] if still un-woken (then sleeps normally with no further trim wakeups); on
+/// untimed waits sliced solely for the grace, [[slab_idle_note_wake]] also checks `monotonic_ns()`
+/// every [[SLAB_IDLE_QUIET_PARKS]] woken sleeps and runs one bounded [[slab_trim_idle]] once at
+/// least [[SLAB_IDLE_GRACE_TICKS]] (`> SLAB_IDLE_GRACE_NS`) have elapsed without slab
+/// retirement/refill so sustained slab-quiet loops disarm back to untimed `park_u32`. Under the
+/// VM's fibers it is a plain fiber park.
 @overflow(trap)
 pub fn park_point(
     addr: u64,
@@ -10384,7 +10393,7 @@ pub fn park_point(
     // A finite wait's monotonic deadline starts before the handoff, so a slow handoff counts
     // against it. An untimed or sleep-only (`std.u64.MAX`) wait skips `park_point`'s own clock
     // reads (nested `park_u32_timeout` may still sample `monotonic_ns()`, including on pool-sliced
-    // `.None` waits, though `std.u64.MAX` disables clock-based charging).
+    // or idle-grace-sliced `.None` waits, though `std.u64.MAX` disables clock-based charging).
     let start = if timeout_ns is .Some && min_last_now != std.u64.MAX {
         std.rt.monotonic_ns()
     } else {
@@ -10392,15 +10401,32 @@ pub fn park_point(
     }
     let tok = enter_blocking(.Readiness)
     match timeout_ns {
-        .None => loop {
+        .None => loop (grace: u64 = slab_idle_trim_grace()) {
             let slice = pool_host_wait_slice_ns()
-            if slice == 0 {
+            let wait_ns = park_point_min_slice(slice, grace)
+            if wait_ns == 0 {
                 std.rt.park_u32(addr, expect)
                 break
             }
-            park_u32_timeout(addr, expect, slice)
-            if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect { break }
-            pool_block_hint()
+            if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect {
+                if grace != 0 { slab_idle_reset_ns() }
+                break
+            }
+            park_u32_timeout(addr, expect, wait_ns)
+            if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect {
+                if grace != 0 {
+                    if slice == 0 { slab_idle_note_wake() } else { slab_idle_reset_ns() }
+                }
+                break
+            }
+            if slice != 0 { pool_block_hint() }
+            let next_grace = if grace != 0 { slab_idle_charge(wait_ns, .Full) } else { 0 }
+            if grace != 0 && next_grace == 0
+                && std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect
+            {
+                break
+            }
+            continue(next_grace)
         },
         .Some(ns) => {
             // Seed `WaitBudget` with `wait_budget_start` (matching `park_u32_timeout_since`), so
@@ -10411,25 +10437,54 @@ pub fn park_point(
             // `last_now` stays monotonic (pinned to `std.u64.MAX` for sleep-only accounting when
             // `min_last_now == std.u64.MAX` or both `start` and `min_last_now` are `0`). Passing
             // `next_budget.last_now` to `park_u32_timeout` keeps the inner wait on the same floor.
+            let init_budget = wait_budget_start(ns, start, min_last_now)
+            let init_grace = if ns >= SLAB_IDLE_MIN_WAIT_NS && init_budget.last_now != std.u64.MAX {
+                slab_idle_trim_grace()
+            } else {
+                0
+            }
             loop (
-                budget = wait_budget_start(ns, start, min_last_now),
+                budget = init_budget,
                 last_step: u64 = 0,
+                grace: u64 = init_grace,
             ) {
                 // Query the slice, then measure, then park: what is left is never stale by the
                 // handoff or the slice query, and an expired deadline never parks again.
                 let s = pool_host_wait_slice_ns()
+                let eff_s = park_point_min_slice(s, grace)
                 let now = if budget.last_now == std.u64.MAX { 0 } else { std.rt.monotonic_ns() }
-                let (next_budget, step) = park_point_next_step(budget, now, last_step, s)
-                if step == 0 { break }
+                let (next_budget, step) = park_point_next_step(budget, now, last_step, eff_s)
+                if step == 0 {
+                    if grace != 0 && std.rt.atomic_load_at<u32>(addr, .Acquire) != expect {
+                        slab_idle_reset_ns()
+                    }
+                    break
+                }
                 park_u32_timeout(addr, expect, step, next_budget.last_now)
-                if std.rt.atomic_load_at<u32>(addr, .Acquire) != expect { break }
+                if std.rt.atomic_load_at<u32>(addr, .Acquire) != expect {
+                    if grace != 0 { slab_idle_reset_ns() }
+                    break
+                }
                 if s != 0 { pool_block_hint() }
+                let next_grace = if grace != 0 { slab_idle_charge(step, .Bounded) } else { 0 }
+                if grace != 0 && next_grace == 0
+                    && std.rt.atomic_load_at<u32>(addr, .Acquire) != expect
+                {
+                    break
+                }
                 if next_budget.last_now == std.u64.MAX && step == next_budget.rem { break }
-                continue(next_budget, step)
+                continue(next_budget, step, next_grace)
             }
         }
     }
     exit_blocking(tok)
+}
+
+/// Smaller of two optional wait-slice caps (`0` means unbounded).
+@inline
+@overflow(trap)
+priv fn park_point_min_slice(a: u64, b: u64) -> u64 {
+    if a == 0 { b } else if b == 0 || a <= b { a } else { b }
 }
 
 /// A deferred `std.rt.OffPoolTasks` spawn on `page` (a worker that failed to start or died before taking
@@ -10521,7 +10576,9 @@ priv fn pool_block_hint_join(live_key: u64, cell: u64) {
 /// for [[task_native_join]] when `std.tasks` posts a pending tagged scope `live` address in
 /// [[TLS_NATIVE_JOIN_LIVE]] (cleared before waiting) and for native poll requests posted in
 /// [[TLS_POLL_CANCEL_WAKE]] by deterministic cancellation or a mixed wait (which may run with
-/// `ROOT_POOL_PAGE == 0`). Both the native join and the pool handoff dispatch indirectly through
+/// `ROOT_POOL_PAGE == 0`), and for pending [[slab_trim_idle]] requests posted in
+/// [[SLAB_IDLE_NS_AT]] by [[slab_idle_dispatch]] (cleared before trimming; returns without running
+/// a pool handoff). Both the native join and the pool handoff dispatch indirectly through
 /// [[POOL_HOOK_OFF]] so binaries that never call [[pool_page]] do not link the pool closure.
 /// Outside a running pool with no pending request it only starts a due deferred
 /// `std.rt.OffPoolTasks` worker ([[pool_blocking_retry_from_waiter]]); it never maps the pool
@@ -10543,6 +10600,7 @@ pub fn pool_block_hint() {
         return ()
     }
     if std.os.target() is .Wasm || std.perf.steps() != 0u64 { return () }
+    if slab_idle_drain_pending() { return () }
     let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire);
     if page == 0u64 { return () }
     let fp: u64 = std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, .Acquire);

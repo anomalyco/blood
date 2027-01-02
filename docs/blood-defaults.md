@@ -38,8 +38,9 @@ Each thread reuses small freed blocks:
 
 - **Blocks up to 4 KiB** go on free lists that hold at most about 202 KiB per thread.
 - **32- and 64-byte blocks** come from 16 KiB slabs. After a burst, an ordinary thread keeps up to a
-  quarter of its peak, within 4 to 64 MiB. A pool worker keeps 512 KiB between batches and 128 KiB when
-  idle.
+  quarter of its peak, within 4 to 64 MiB, while busy, and trims toward 128 KiB on plain native
+  runs after 250 ms idle (or slab-quiet across repeated untimed waits) in `park_point` (such as
+  `Channel.recv`). A pool worker keeps 512 KiB between batches and 128 KiB when idle.
 - **Larger blocks** go to the system allocator; a thread returns all when it exits.
 
 Three switches find memory bugs (`BLOOD_RT_` prefix):
