@@ -6227,6 +6227,8 @@ static id<MTLDevice> ui_default_device(void) {
 
 #if defined(__APPLE__) && TARGET_OS_OSX
 
+#define UI_DRIFT_LIFT_MAX_PX 512u
+
 static void drift_layer_zero(UiDriftLayer *e) {
     if (!e) return;
     e->layer = nil;
