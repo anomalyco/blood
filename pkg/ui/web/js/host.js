@@ -1030,35 +1030,52 @@ const getActiveSurfaces = doc => {
 let cachedNodeCtor = null
 let cachedParentGet = null
 let cachedNodeContains = null
-// Read Node.prototype accessors directly so named <form> controls (e.g. name="parentNode" or
-// name="contains") cannot shadow DOM traversal or create a parentNode cycle.
+let cachedNodeTypeGet = null
+let cachedOwnerDocGet = null
+// Read Node.prototype accessors directly so named <form> controls (e.g. name="parentNode",
+// "contains", "nodeType", or "ownerDocument") cannot shadow DOM lookups or create a cycle.
+// Rely on WebIDL's native brand check (via try/catch) rather than `instanceof Node` so adopted
+// same-origin iframe nodes that retain their original realm's prototype still traverse cleanly.
 const syncNodeAccessors = () => {
   if (typeof Node !== 'function') {
-    cachedNodeCtor = cachedParentGet = cachedNodeContains = null
+    cachedNodeCtor = cachedParentGet = cachedNodeContains = cachedNodeTypeGet = cachedOwnerDocGet = null
     return null
   }
   if (cachedNodeCtor !== Node) {
-    cachedNodeCtor = Node
     const proto = Node.prototype
-    cachedParentGet = proto ? Object.getOwnPropertyDescriptor(proto, 'parentNode')?.get ?? null : null
-    cachedNodeContains = typeof proto?.contains === 'function' ? proto.contains : null
+    const parentGet = proto ? Object.getOwnPropertyDescriptor(proto, 'parentNode')?.get ?? null : null
+    const nodeContainsFn = typeof proto?.contains === 'function' ? proto.contains : null
+    const nodeTypeGet = proto ? Object.getOwnPropertyDescriptor(proto, 'nodeType')?.get ?? null : null
+    const ownerDocGet = proto ? Object.getOwnPropertyDescriptor(proto, 'ownerDocument')?.get ?? null : null
+    cachedParentGet = parentGet
+    cachedNodeContains = nodeContainsFn
+    cachedNodeTypeGet = nodeTypeGet
+    cachedOwnerDocGet = ownerDocGet
+    cachedNodeCtor = Node
   }
   return Node
 }
-const getParentNode = (node, NodeCtor) => {
-  if (NodeCtor) {
-    if (!(node instanceof NodeCtor) || !cachedParentGet) return null
-    return cachedParentGet.call(node)
-  }
-  return node.parentNode
+const callNodeGetter = (getter, node) => {
+  if (!getter) return undefined
+  try { return getter.call(node) } catch { return undefined }
 }
+const getParentNode = (node, NodeCtor) => (
+  NodeCtor ? (callNodeGetter(cachedParentGet, node) ?? null) : node.parentNode
+)
+const getNodeType = node => (
+  syncNodeAccessors() ? callNodeGetter(cachedNodeTypeGet, node) : node.nodeType
+)
+const getOwnerDocument = node => (
+  syncNodeAccessors() ? (callNodeGetter(cachedOwnerDocGet, node) ?? null) : node.ownerDocument
+)
 const nodeContains = (a, b) => {
   if (!a || !b || typeof b !== 'object') return false
   if (a === b) return true
   const NodeCtor = syncNodeAccessors()
   if (NodeCtor) {
-    if (!(b instanceof NodeCtor)) return false
-    if (cachedNodeContains && a instanceof NodeCtor) return !!cachedNodeContains.call(a, b)
+    if (cachedNodeContains) {
+      try { return !!cachedNodeContains.call(a, b) } catch { return false }
+    }
   } else if (typeof a.contains === 'function') {
     return !!a.contains(b)
   }
@@ -1071,7 +1088,6 @@ const nearestSurface = (surfaces, node) => {
   if (!node || typeof node !== 'object' || surfaces.size === 0) return null
   if (surfaces.has(node)) return node
   const NodeCtor = syncNodeAccessors()
-  if (NodeCtor && !(node instanceof NodeCtor)) return null
   for (let cur = getParentNode(node, NodeCtor); cur && typeof cur === 'object'; cur = getParentNode(cur, NodeCtor)) {
     if (surfaces.has(cur)) return cur
   }
@@ -1079,7 +1095,7 @@ const nearestSurface = (surfaces, node) => {
 }
 
 export async function mount(root, opts = {}) {
-  if (root === null || typeof root !== 'object' || root.nodeType !== 1) {
+  if (root === null || typeof root !== 'object' || getNodeType(root) !== 1) {
     throw TypeError('mount root must be an Element')
   }
   const cfg = normalizeHostOptions(root, opts)
@@ -1110,7 +1126,7 @@ export async function start(opts = {}) {
 async function attachHost(surface, cfg, previewNodes) {
   const preview = previewNodes !== null
   const { captureScroll, wheel, openFn, wasmOpt, isWasmUrl, injectStyle, onError, reservedKeys, rendererOpts } = cfg
-  const doc = surface.ownerDocument ?? (typeof document !== 'undefined' ? document : null)
+  const doc = getOwnerDocument(surface) ?? (typeof document !== 'undefined' ? document : null)
   if (!preview && !doc) throw Error('mount root has no ownerDocument')
   const surfaces = getActiveSurfaces(doc)
   for (const other of surfaces) {
