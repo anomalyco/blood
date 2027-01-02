@@ -3842,6 +3842,17 @@ static bool is_printable_key_scalar(uint32_t ch) {
     return ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu);
 }
 
+// Unshifted, ASCII-lowercased key scalar for chords and KeyUp. Uses the Command layer only while
+// Cmd is held (matching event_matches_edit_char) so non-Latin and Dvorak-QWERTY Cmd layouts report
+// their shortcut key, while Option/Ctrl-only chords stay on 0 and Shift stays stripped.
+static uint32_t event_base_key_scalar(NSEvent *e, uint32_t mods) {
+    NSEventModifierFlags layer = (mods & UI_MOD_CMD) != 0u ? NSEventModifierFlagCommand : 0;
+    NSString *base = [e charactersByApplyingModifiers:layer];
+    uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
+    if (ch >= 'A' && ch <= 'Z') ch += 32u;
+    return ch;
+}
+
 // Cmd chords and printable non-named Globe/Fn chords (e.g. Globe+F, Globe+E) try the menu bar.
 // AppKit also sets NSEventModifierFlagFunction on arrows, F1-F35, and nav/edit keys (Home, End,
 // PageUp, PageDown, ForwardDelete, Help, Clear), so named and 0xF700..0xF8FF keys stay excluded.
@@ -4559,11 +4570,10 @@ static uint64_t blood_ui_poll_impl(
                         } else if (named != 0) {
                             inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = named, .b = hw_kc, .t_ns = ts });
                         } else if ((mods & (1u | 4u | 8u)) != 0) {
-                            // Cmd, Option, or Ctrl chords name the unshifted base key, lowercase, so
-                            // Cmd+Shift+] is ']' and Option+E is 'e' (active IME Option input ran above).
-                            NSString *base = [e charactersByApplyingModifiers:0];
-                            uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
-                            if (ch >= 'A' && ch <= 'Z') ch += 32u;
+                            // Cmd, Option, or Ctrl chords name the unshifted base key, lowercase
+                            // (Command layer when Cmd is held), so Cmd+Shift+] is ']' and
+                            // Option+E is 'e' (active IME Option input ran above).
+                            uint32_t ch = event_base_key_scalar(e, mods);
                             if (ch >= 32u && ch < 0xF700u) inbox_push(dst, (HostEvent){ .kind = 7u, .mods = key_mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
                         } else {
                             // Typed text: the character with Shift and Option applied; AppKit's private-use
@@ -4586,9 +4596,7 @@ static uint64_t blood_ui_poll_impl(
                             int32_t hw_kc = (int32_t)e.keyCode;
                             int32_t a = named;
                             if (a == 0) {
-                                NSString *base = [e charactersByApplyingModifiers:0];
-                                uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
-                                if (ch >= 'A' && ch <= 'Z') ch += 32u;
+                                uint32_t ch = event_base_key_scalar(e, mods);
                                 if (is_printable_key_scalar(ch)) a = (int32_t)ch;
                             }
                             inbox_push(dst, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = mods, .a = a, .b = hw_kc, .t_ns = ts });
