@@ -2399,8 +2399,30 @@ priv fn unit_has_vm_host_op<R: blood_core.Reads>(mut ctx: R, memo: blood.Hash, k
     false
 }
 
+/// Shared memo and deferred `.Need` state for one `linked_vm_flags_many` host-op scan.
+priv struct VmHostOpScan {
+    priv cache: Map<blood.Hash, bool> = Map.new()
+    priv missed: Set<blood.Hash> = Set.new()
+    priv waiting: Option<blood_core.ReadFault> = .None
+}
+
+/// Record the first `.Output` `ReadFault.Need`; propagate `.Unavailable`/`.Inconsistent` at once.
+priv fn record_output_need(
+    mut waiting: Option<blood_core.ReadFault>, fault: blood_core.ReadFault,
+) fails { blood_core.ReadFault } {
+    match fault {
+        .Need(_) => if waiting is .None { waiting = .Some(fault) }
+        .Unavailable | .Inconsistent => fail fault
+    }
+}
+
 /// Whether any reachable non-runtime unit from `root` holds a host-only op the VM cannot run.
-priv fn root_reaches_vm_host_op<R: blood_core.Reads>(mut ctx: R, root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtime: Set<blood.Hash>, host_op_keys: Map<blood.Hash, DevKey>, mut cache: Map<blood.Hash, bool>) -> bool fails { blood_core.ReadFault } {
+/// Defers `CheckedUnit` `.Need` faults into `scan` and still pushes `node.callees` so transitive
+/// misses are demanded in one pass; callers must fail `scan.waiting` before returning `Ok`.
+priv fn root_reaches_vm_host_op<R: blood_core.Reads>(
+    mut ctx: R, root: blood.Hash, nodes: Map<blood.Hash, FiberNode>,
+    runtime: Set<blood.Hash>, host_op_keys: Map<blood.Hash, DevKey>, mut scan: VmHostOpScan,
+) -> bool fails { blood_core.ReadFault } {
     let seen = Set.new<blood.Hash>()
     let work: Vec<blood.Hash> = [root]
     loop {
@@ -2411,12 +2433,22 @@ priv fn root_reaches_vm_host_op<R: blood_core.Reads>(mut ctx: R, root: blood.Has
             if is_vm_safe_boundary(sym) { continue }
         }
         if host_op_keys.get_cloned(hash) is .Some(key) {
-            let hit = if cache.get_cloned(hash) is .Some(cached) { cached } else {
-                let computed = unit_has_vm_host_op(mut ctx, hash, key)?
-                cache.insert(hash, computed)
-                computed
+            if scan.cache.get_cloned(hash) is .Some(cached) {
+                if cached { return true }
+            } else if !scan.missed.contains(hash) {
+                let hit = try {
+                    let computed = unit_has_vm_host_op(mut ctx, hash, key)?
+                    scan.cache.insert(hash, computed)
+                    computed
+                } catch {
+                    fault => {
+                        record_output_need(mut scan.waiting, fault)?
+                        let _ = scan.missed.insert(hash)
+                        false
+                    }
+                }
+                if hit { return true }
             }
-            if hit { return true }
         }
         for child in node.callees {
             if !runtime.contains(child) && !is_guarded_park_timeout_edge(node.id, child, nodes) { work.push(child) }
@@ -2448,6 +2480,7 @@ fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, sum
     let nodes = Map.with_capacity<blood.Hash, FiberNode>(units.len())
     let host_op_keys = Map.new<blood.Hash, DevKey>()
     let sim_cands: Vec<blood.Hash> = []
+    let diag_waiting: Option<blood_core.ReadFault> = .None
     for row in units {
         let summary = summaries.get_view(close_node(row.key)) ?? fail blood_core.ReadFault.Inconsistent
         // `prepare_unit` checks the ABI with `blood.eval.vm_string_allocator`, the same predicate
@@ -2455,11 +2488,14 @@ fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, sum
         // dispatch and taped VM safety (and keep them out of `host_op_keys`).
         // `UnitFlags` is a full `u8`, so `std.rt.diag_write` is checked once per cohort against
         // `blood.eval.is_vm_diag_write` without changing `UnitFlags` or `CACHE_FORMAT`.
-        if (summary.flags.bits & UNIT_FLAG_VM_STRING_ALLOC) != 0
-            || (row.id is .Symbol { sym } && blood.eval.is_vm_diag_write_symbol(sym)
-                && unit_is_vm_diag_write(mut ctx, row.memo, row.key, sym)?)
-        {
+        let diag_missed = false
+        if (summary.flags.bits & UNIT_FLAG_VM_STRING_ALLOC) != 0 {
             let _ = runtime.insert(row.memo)
+        } else if row.id is .Symbol { sym } && blood.eval.is_vm_diag_write_symbol(sym) {
+            let is_diag = try { unit_is_vm_diag_write(mut ctx, row.memo, row.key, sym)? } catch {
+                fault => { record_output_need(mut diag_waiting, fault)?; diag_missed = true; false }
+            }
+            if is_diag { let _ = runtime.insert(row.memo) }
         }
         let ccall = summary.flags.bits & UNIT_FLAG_CCALL != 0
         let calls = instance_calls(mut ctx, row.key.instance())?
@@ -2468,11 +2504,14 @@ fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, sum
         nodes.insert(row.memo, FiberNode { id: row.id, ccall, callees })
         if has_fiber && row.name.pkg == "std" && row.name.ns == "std.tasks"
             && row.name.label == "SimClock" { sim_cands.push(row.memo) }
-        if has_tape && !ccall && (summary.flags.bits & UNIT_FLAG_PROCESS) != 0u8 &&
+        if has_tape && !ccall && !diag_missed && (summary.flags.bits & UNIT_FLAG_PROCESS) != 0u8 &&
             !runtime.contains(row.memo) && !(row.id is .Symbol { sym } && (is_vm_safe_boundary(sym) || is_audited_vm_host_op_helper(sym))) {
             host_op_keys.insert(row.memo, row.key)
         }
     }
+    // Settle `diag_write` ABI reads before `std_pkg_trusted` and the roots walk so `runtime` and
+    // `host_op_keys` are exact.
+    if diag_waiting is .Some(fault) { fail fault }
     let required_vm = Set.new<blood.Hash>()
     for h in sim_cands {
         let .Some(node) = nodes.get_view(h) else { continue }
@@ -2485,11 +2524,15 @@ fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, sum
     }
     if !required_vm.is_empty() && !std_pkg_trusted(mut ctx)? { required_vm = Set.new() }
     let out: Vec<VmCaseFlags> = Vec.with_capacity(roots.len())
-    let host_op_cache = Map.new<blood.Hash, bool>()
+    let host_op_scan = VmHostOpScan {}
     for k in 0..roots.len() {
         if has_fiber || want_vm_safe[k] {
             let flags = vm_case_flags(roots[k], nodes, runtime, host_runtime, required_vm)
-            if want_vm_safe[k] && flags.vm_safe && !host_op_keys.is_empty() && root_reaches_vm_host_op(mut ctx, roots[k], nodes, runtime, host_op_keys, mut host_op_cache)? {
+            if want_vm_safe[k] && flags.vm_safe && !host_op_keys.is_empty()
+                && root_reaches_vm_host_op(
+                    mut ctx, roots[k], nodes, runtime, host_op_keys, mut host_op_scan,
+                )?
+            {
                 flags.vm_safe = false
             }
             out.push(flags)
@@ -2497,6 +2540,8 @@ fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, sum
             out.push(VmCaseFlags {})
         }
     }
+    // Never return `Ok` with pending recorder demands, even if a later resident unit returned true.
+    if host_op_scan.waiting is .Some(fault) { fail fault }
     out
 }
 
