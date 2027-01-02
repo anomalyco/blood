@@ -111,7 +111,9 @@ priv fn intern_canonicalize_with_rows(
     let next = intern_sort_run(ix.from_ord, tasks.view_of(), skip, workers, mut remap, base)
     if rows.len() != 0 && tasks.len() > 1 {
         let span = TaskRankSpan { prefix: ix.prefix, base }
-        intern_cluster_tasks_bfs(ix.from_ord.view_of(), span, tasks.view_of(), rows, mut remap)
+        intern_cluster_tasks_bfs(
+            ix.from_ord.view_of(), span, tasks.view_of(), rows, workers, mut remap,
+        )
     }
     next = intern_sort_run(ix.from_ord, libraries.view_of(), skip, workers, mut remap, next)
     // Every task an observation names was kept or belongs to the first run, renumbered already.
@@ -140,16 +142,13 @@ priv struct TaskBfsState {
     priv head: u64 = 0
 }
 
-/// 1-based packed-key rank of the post-`base` class-0 task read by observation ordinal `r`, or 0.
+/// 1-based packed-key rank of the post-`base` class-0 task named by `subject`, or 0.
 /// Before libraries/observations are sorted, `remap` holds `base + 1..=base + m` solely for tasks.
 @inline
-priv fn intern_obs_task_rank(
-    from_ord: [InternSubject], span: TaskRankSpan, remap: [u32], r: u32,
+priv fn intern_subject_task_rank(
+    subject: InternSubject, span: TaskRankSpan, remap: [u32],
 ) -> u32 {
-    if r <= span.prefix { return 0u32 }
-    let rs = (r - span.prefix - 1u32).to_u64()
-    if rs >= from_ord.len() { return 0u32 }
-    let .Observation { node: .Output { task, .. }, .. } = from_ord[rs] else { return 0u32 }
+    let .Observation { node: .Output { task, .. }, .. } = subject else { return 0u32 }
     let v = task >> 4u32
     if v <= span.base { return 0u32 }
     let vs = (v - span.base - 1u32).to_u64()
@@ -158,17 +157,112 @@ priv fn intern_obs_task_rank(
     if mapped <= span.base { 0u32 } else { mapped - span.base }
 }
 
+/// Map each entry of `from_ord` to its 1-based post-`base` task rank (or 0), across at most
+/// `workers` pool chunks once `from_ord` reaches `COLD_RANK_OBS_PAR_MIN` (matching
+/// `cold_rank_obs_memo`).
+priv fn intern_obs_task_ranks(
+    from_ord: [InternSubject], span: TaskRankSpan, remap: [u32], workers: u64,
+) -> Vec<u32> {
+    let total = from_ord.len()
+    let chunk = canonical_chunk(total, COLD_RANK_OBS_PAR_MIN, workers)
+    if chunk == 0u64 {
+        let out: Vec<u32> = Vec.with_capacity<u32>(total)
+        for i in 0..total { out.push(intern_subject_task_rank(from_ord[i], span, remap)) }
+        return out
+    }
+    let out: Vec<u32> = Vec.filled<u32>(total, 0u32)
+    let all: [u32] = out.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+        std.tasks.par_for_chunks_mut<u32>(mut all, chunk, |c: u64, mut part: [u32]| -> () {
+            let lo = c * chunk
+            for j in 0..part.len() {
+                let rk1 = intern_subject_task_rank(from_ord[lo + j], span, remap)
+                if rk1 != 0u32 { part[j] = rk1 }
+            }
+        })
+    }
+    out
+}
+
+@inline
+priv fn intern_bfs_obs_rank(obs_rank: [u32], prefix: u32, r: u32) -> u32 {
+    if r <= prefix { return 0u32 }
+    let rs = (r - prefix - 1u32).to_u64()
+    if rs >= obs_rank.len() { 0u32 } else { obs_rank[rs] }
+}
+
+/// Bitset of 0-based task ranks read (excluding self-loops and `.Link`/`.Test` memos) by
+/// `rows[slice.lo..slice.hi]` above `span.prefix`.
+priv fn intern_bfs_reader_bits_slice(
+    rows: [Row], obs_rank: [u32], span: TaskRankSpan, remap: [u32], words: u64, slice: WorkSlice,
+) -> Vec<u64> {
+    let bits: Vec<u64> = Vec.filled<u64>(words, 0u64)
+    let total = obs_rank.len()
+    let skip = (span.base - span.prefix).to_u64()
+    for ri in slice.lo..slice.hi {
+        let ord = rows[ri].ordinal
+        if ord <= span.prefix || rows[ri].memos.len() == 0 { continue }
+        let slot = (ord - span.prefix - 1u32).to_u64()
+        if slot >= total { continue }
+        let src_rk1 = if slot >= skip {
+            let mv = remap[slot - skip]
+            if mv > span.base { mv - span.base } else { 0u32 }
+        } else { 0u32 }
+        for memo in rows[ri].memos {
+            if memo.probe.product.phase is .Link | .Test { continue }
+            for r in memo.reads {
+                let dst_rk1 = intern_bfs_obs_rank(obs_rank, span.prefix, r)
+                if dst_rk1 != 0u32 && dst_rk1 != src_rk1 {
+                    let d = (dst_rk1 - 1u32).to_u64()
+                    bits[d >> 6u64] = bits[d >> 6u64] | (1u64 << (d & 63u64))
+                }
+            }
+        }
+    }
+    bits
+}
+
+/// `(any_edge, reader_bits)` over `rows`, scanning slices in parallel above `CANON_ROW_PAR_MIN`.
+priv fn intern_bfs_reader_bits(
+    rows: [Row], obs_rank: [u32], span: TaskRankSpan, remap: [u32], m: u64, workers: u64,
+) -> (bool, Vec<u64>) {
+    let words = (m + 63u64) / 64u64
+    let n = rows.len()
+    let chunk = canonical_chunk(n, CANON_ROW_PAR_MIN, workers)
+    let merged: Vec<u64> = if chunk == 0u64 {
+        intern_bfs_reader_bits_slice(rows, obs_rank, span, remap, words, WorkSlice { lo: 0, hi: n })
+    } else {
+        let count = (n + chunk - 1u64) / chunk
+        let slices: Vec<WorkSlice> = [
+            WorkSlice { lo: p * chunk, hi: std.num.min(n, (p + 1u64) * chunk) } for p in 0..count
+        ]
+        let parts: Vec<Vec<u64>> = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+            std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<u64> {
+                intern_bfs_reader_bits_slice(rows, obs_rank, span, remap, words, s)
+            })
+        }
+        let acc: Vec<u64> = Vec.filled<u64>(words, 0u64)
+        for part in parts {
+            for wi in 0..words { acc[wi] = acc[wi] | part[wi] }
+        }
+        acc
+    }
+    let any_word = 0u64
+    for w in merged.view_of() { any_word = any_word | w }
+    (any_word != 0u64, move merged)
+}
+
 /// Enqueue `row`'s unvisited direct post-`base` task dependencies in ascending packed-key rank.
 /// `.Link` and `.Test` memos are skipped because they record whole-program transitive closures
 /// that would flatten the walk back into packed-key order.
 priv fn intern_bfs_push_deps(
-    from_ord: [InternSubject], span: TaskRankSpan, remap: [u32], row: Row, mut st: TaskBfsState,
+    obs_rank: [u32], prefix: u32, row: Row, mut st: TaskBfsState,
 ) {
     st.scratch.clear()
     for memo in row.memos {
         if memo.probe.product.phase is .Link | .Test { continue }
         for r in memo.reads {
-            let rk1 = intern_obs_task_rank(from_ord, span, remap, r)
+            let rk1 = intern_bfs_obs_rank(obs_rank, prefix, r)
             if rk1 == 0u32 { continue }
             let rk = rk1 - 1u32
             let idx = rk.to_u64()
@@ -182,16 +276,14 @@ priv fn intern_bfs_push_deps(
 }
 
 priv fn intern_bfs_drain(
-    from_ord: [InternSubject], span: TaskRankSpan, remap: [u32],
-    by_rank: [u32], row_of: [u32], rows: [Row], mut st: TaskBfsState,
+    obs_rank: [u32], prefix: u32, row_of_rank: [u32], rows: [Row], mut st: TaskBfsState,
 ) {
     while st.head < st.queue.len() {
         let rk = st.queue[st.head].to_u64()
         st.head += 1u64
-        let slot = by_rank[rk].to_u64()
-        let ri1 = row_of[slot]
+        let ri1 = row_of_rank[rk]
         if ri1 == 0u32 { continue }
-        intern_bfs_push_deps(from_ord, span, remap, rows[(ri1 - 1u32).to_u64()], mut st)
+        intern_bfs_push_deps(obs_rank, prefix, rows[(ri1 - 1u32).to_u64()], mut st)
     }
 }
 
@@ -201,73 +293,61 @@ priv fn intern_bfs_drain(
 /// or below `prefix` and memo-less rows are ignored so lazily faulted `std.proof` pages never
 /// affect the permutation.
 priv fn intern_cluster_tasks_bfs(
-    from_ord: [InternSubject], span: TaskRankSpan, tasks: [u64], rows: [Row], mut remap: Vec<u32>,
+    from_ord: [InternSubject], span: TaskRankSpan, tasks: [u64], rows: [Row],
+    workers: u64, mut remap: Vec<u32>,
 ) {
     let m = tasks.len()
     let total = from_ord.len()
     let skip = (span.base - span.prefix).to_u64()
+    let obs_rank = intern_obs_task_ranks(from_ord, span, remap.view_of(), workers)
+    let ov = obs_rank.view_of()
+    let (any_edge, reader_bits) =
+        intern_bfs_reader_bits(rows, ov, span, remap.view_of(), m, workers)
+    if !any_edge { return }
     let by_rank: Vec<u32> = Vec.filled(m, 0u32)
     for i in tasks {
         let rk = (remap[i - skip] - span.base - 1u32).to_u64()
         by_rank[rk] = i.to_u32()
     }
-    let row_of: Vec<u32> = Vec.filled(total, 0u32)
+    let row_of_rank: Vec<u32> = Vec.filled(m, 0u32)
+    let pin_row: Vec<u32> = Vec.filled(skip, 0u32)
     for ri in 0..rows.len() {
         let ord = rows[ri].ordinal
         if ord <= span.prefix || rows[ri].memos.len() == 0 { continue }
         let slot = (ord - span.prefix - 1u32).to_u64()
-        if slot < total { row_of[slot] = (ri + 1u64).to_u32() }
-    }
-    let has_reader: Vec<bool> = Vec.filled(m, false)
-    let any_edge = false
-    for slot in 0..total {
-        let ri1 = row_of[slot]
-        if ri1 == 0u32 { continue }
-        let src_rk1 = if slot >= skip {
+        if slot >= total { continue }
+        let ri1 = (ri + 1u64).to_u32()
+        if slot < skip {
+            pin_row[slot] = ri1
+        } else {
             let mv = remap[slot - skip]
-            if mv > span.base { mv - span.base } else { 0u32 }
-        } else { 0u32 }
-        let row = rows[(ri1 - 1u32).to_u64()]
-        for memo in row.memos {
-            if memo.probe.product.phase is .Link | .Test { continue }
-            for r in memo.reads {
-                let dst_rk1 = intern_obs_task_rank(from_ord, span, remap.view_of(), r)
-                if dst_rk1 != 0u32 && dst_rk1 != src_rk1 {
-                    has_reader[(dst_rk1 - 1u32).to_u64()] = true
-                    any_edge = true
-                }
-            }
+            if mv > span.base { row_of_rank[(mv - span.base - 1u32).to_u64()] = ri1 }
         }
     }
-    if !any_edge { return }
+    let rv = row_of_rank.view_of()
     let st = TaskBfsState {
         visited: Vec.filled(m, false),
         queue: Vec.with_capacity(m),
         scratch: [],
     }
     for slot in 0..skip {
-        let ri1 = row_of[slot]
+        let ri1 = pin_row[slot]
         if ri1 == 0u32 { continue }
-        intern_bfs_push_deps(from_ord, span, remap.view_of(), rows[(ri1 - 1u32).to_u64()], mut st)
-        intern_bfs_drain(
-            from_ord, span, remap.view_of(), by_rank.view_of(), row_of.view_of(), rows, mut st,
-        )
+        intern_bfs_push_deps(ov, span.prefix, rows[(ri1 - 1u32).to_u64()], mut st)
+        intern_bfs_drain(ov, span.prefix, rv, rows, mut st)
     }
     for rk in 0..m {
-        if has_reader[rk] || st.visited[rk] { continue }
+        let has_reader = (reader_bits[rk >> 6u64] & (1u64 << (rk & 63u64))) != 0u64
+        if has_reader || st.visited[rk] { continue }
         st.visited[rk] = true
         st.queue.push(rk.to_u32())
-        intern_bfs_drain(
-            from_ord, span, remap.view_of(), by_rank.view_of(), row_of.view_of(), rows, mut st,
-        )
+        intern_bfs_drain(ov, span.prefix, rv, rows, mut st)
     }
     for rk in 0..m {
         if st.visited[rk] { continue }
         st.visited[rk] = true
         st.queue.push(rk.to_u32())
-        intern_bfs_drain(
-            from_ord, span, remap.view_of(), by_rank.view_of(), row_of.view_of(), rows, mut st,
-        )
+        intern_bfs_drain(ov, span.prefix, rv, rows, mut st)
     }
     for pos in 0..st.queue.len() {
         let i = by_rank[st.queue[pos].to_u64()].to_u64()
