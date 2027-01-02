@@ -55,7 +55,8 @@ pub fn PinnedQuery.release_heap(mut r: PinnedQuery) {
     r.released = true
 }
 
-/// Fewest entries worth clearing or offloading onto the pool in `PinnedQuery.release_heap`.
+/// Fewest entries worth clearing or offloading onto the pool in `PinnedQuery.release_heap` and
+/// `release_demoted_bytes`.
 priv const RELEASE_PAR_MIN: u64 = 1024
 
 /// Target chunks per worker so skewed tables (such as decoded signatures and `.Instance`
@@ -576,10 +577,11 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
         let t_install = std.rt.monotonic_ns()
         let behind = !at_pin || !same_files || cache.foreign || (cache.parent is .Some(seal) && seal.unverified_roots && !wave.unverified_roots)
         let did_install = false
+        let over_cap = false
         if durable && sealed && (cache.mode is .Incremental) && (behind || cache.stats.producers != 0 || cache.dirty.len() != 0) {
-            let install_pin: InstallPin = if !request.copy_answers &&
-                resident_lazy_body_bytes(wave) > cache.cache_cap_bytes
-            { .ForDemote } else { .Lazy }
+            over_cap = !request.copy_answers &&
+                resident_lazy_body_exceeds(wave, cache.cache_cap_bytes)
+            let install_pin: InstallPin = if over_cap { .ForDemote } else { .Lazy }
             engine_install(mut cache, request, pin.fence, mut wave, install_pin)
             did_install = true
         } else if seed_parent && sealed && (cache.mode is .Incremental) && wave.clean_at_parent.len() != 0 {
@@ -594,8 +596,8 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
             }
         }
         cache_clear_anchor_pages(mut cache)
-        if did_install && !request.copy_answers {
-            let _ = demote_installed_body_facets(cache, mut wave)
+        if did_install && over_cap && can_demote_installed(cache, wave) {
+            let _ = demote_installed_rows(cache, mut wave)
         }
         if wave.reconcile { reused_cache = false }
         cache_reusable = !seed_parent && (
@@ -1426,8 +1428,9 @@ priv fn installed_facet_digest(
     .None
 }
 
-/// Total `.Ready` payload bytes of resident body-lane `lazy_facet` outputs in `wave.computed`.
-priv fn resident_lazy_body_bytes(wave: Wave) -> u64 {
+/// Whether resident body-lane `lazy_facet` `.Ready` payload bytes in `wave.computed` exceed `cap`.
+priv fn resident_lazy_body_exceeds(wave: Wave, cap: u64) -> bool {
+    if cap == std.u64.MAX { return false }
     let total: u64 = 0
     let keys = wave.computed.keys_view()
     let vals = wave.computed.values_view()
@@ -1440,14 +1443,46 @@ priv fn resident_lazy_body_bytes(wave: Wave) -> u64 {
             let key = output_key(p, out.facet)
             if lazy_facet(key) && answer_lane(out.facet) is .Body {
                 total = std.u64.saturating_add(total, bytes.len())
+                if total > cap { return true }
             }
         }
     }
-    total
+    false
 }
 
-/// Returns `(installed_digest, payload_len)` when `out` is a non-empty `.Ready` facet eligible for
-/// demotion under `scope` and backed by a matching installed answer block in `memo`.
+/// Payload length and optional unrecorded digest for an output accepted by `demote_candidate`.
+@derive(Copy)
+priv struct DemoteHit {
+    priv len: u64
+    /// `.Some(digest)` only when `wave.memo.digests` does not already hold `key -> digest`.
+    priv insert_digest: Option<blood_core.ContentDigest>
+}
+
+/// Whether `demote_row_facets_into` frees each demoted payload immediately or appends it to a
+/// caller-owned batch for parallel release.
+@derive(Copy, Eq)
+priv enum DemoteDrop {
+    Now
+    Defer
+}
+
+/// Maximum deferred `Vec<u8>` payloads queued before flushing through `release_demoted_bytes`,
+/// bounding the temporary header buffer while releasing freed payloads in waves.
+priv const DEMOTE_DROP_BATCH: u64 = 65_536
+
+/// Release queued demoted payloads across the pool once `RELEASE_PAR_MIN` is reached, then clear
+/// `dropped` while keeping its header buffer for the next batch.
+priv fn release_demoted_bytes(mut dropped: Vec<Vec<u8>>, width: u64) {
+    if dropped.len() >= RELEASE_PAR_MIN && width >= 2 {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+            release_vec<Vec<u8>>(mut dropped, width)
+        }
+    }
+    dropped.clear()
+}
+
+/// Returns a `DemoteHit` when `out` is a non-empty `.Ready` facet eligible for demotion under
+/// `scope` and backed by a matching installed answer block in `memo`.
 priv fn demote_candidate(
     wave: Wave,
     product: blood_core.Product,
@@ -1455,18 +1490,22 @@ priv fn demote_candidate(
     memo: Memo,
     blocks: u64,
     scope: DemoteScope,
-) -> Option<(blood_core.ContentDigest, u64)> {
+) -> Option<DemoteHit> {
     let .Ready(bytes) = out.answer else { return .None }
     if bytes.len() == 0 { return .None }
     let key = output_key(product, out.facet)
     if !demote_matches(key, scope) || !wave.task_facets.contains(out.facet) { return .None }
     let digest = installed_facet_digest(memo, out.facet, blocks) ?? return .None
-    if wave.memo.digests.get_cloned(key) is .Some(prev) && prev != digest { return .None }
-    .Some((digest, bytes.len()))
+    let insert_digest: Option<blood_core.ContentDigest> = match wave.memo.digests.get_view(key) {
+        .Some(prev) => if prev == digest { .None } else { return .None }
+        .None => .Some(digest)
+    }
+    .Some(DemoteHit { len: bytes.len(), insert_digest })
 }
 
 /// Demote matching non-empty `.Ready` facets of `wave.computed[idx]` into `wave.lazy_facets`
-/// after recording each installed `BlobRef.digest` in `wave.memo.digests`. Returns freed bytes.
+/// after recording each missing installed `BlobRef.digest` in `wave.memo.digests`, dropping
+/// evicted payloads immediately. Returns freed bytes.
 priv fn demote_row_facets(
     mut wave: Wave,
     idx: u64,
@@ -1475,38 +1514,72 @@ priv fn demote_row_facets(
     blocks: u64,
     scope: DemoteScope,
 ) -> u64 {
-    let drop_count: u64 = 0
+    let dropped: Vec<Vec<u8>> = []
+    demote_row_facets_into(mut wave, idx, product, memo, blocks, scope, .Now, mut dropped)
+}
+
+/// Single-pass, in-place `demote_row_facets`: checks each output at most once, compacts kept
+/// outputs in place in their original order (releasing the row buffer when every output is
+/// demoted), skips redundant `wave.memo.digests` inserts, and appends evicted payloads to
+/// `dropped` when `sink` is `.Defer`.
+priv fn demote_row_facets_into(
+    mut wave: Wave,
+    idx: u64,
+    product: blood_core.Product,
+    memo: Memo,
+    blocks: u64,
+    scope: DemoteScope,
+    sink: DemoteDrop,
+    mut dropped: Vec<Vec<u8>>,
+) -> u64 {
+    let first: u64 = 0
     let row_len: u64 = 0
+    let first_hit: Option<DemoteHit> = .None
     {
         let rows = wave.computed.values_view()[idx].view_of()
         if outputs_refused(rows) { return 0 }
         row_len = rows.len()
-        for out in rows {
-            if demote_candidate(wave, product, out, memo, blocks, scope) is .Some(_) {
-                drop_count += 1
+        for i in 0..row_len {
+            if demote_candidate(wave, product, rows[i], memo, blocks, scope) is .Some(hit) {
+                first = i
+                first_hit = .Some(hit)
+                break
             }
         }
     }
-    if drop_count == 0 { return 0 }
+    let .Some(head_hit) = first_hit else { return 0 }
     let old = {
         let vals: [Vec<blood_core.Output>] = wave.computed.values_view_mut()
         std.mem.replace(mut vals[idx], [])
     }
-    let kept = Vec.with_capacity<blood_core.Output>(row_len - drop_count)
+    let write = first
     let freed: u64 = 0
-    for out in move old {
-        if demote_candidate(wave, product, out, memo, blocks, scope) is .Some((digest, len)) {
-            let key = output_key(product, out.facet)
-            wave.memo.digests.insert(key, digest)
-            let _ = wave.lazy_facets.insert(key)
-            freed = std.u64.saturating_add(freed, len)
-            continue
+    for i in first..row_len {
+        let hit: Option<DemoteHit> = if i == first {
+            .Some(head_hit)
+        } else {
+            demote_candidate(wave, product, old[i], memo, blocks, scope)
         }
-        kept.push(move out)
+        let facet = old[i].facet
+        if hit is .Some(h) {
+            let key = output_key(product, facet)
+            if h.insert_digest is .Some(digest) { wave.memo.digests.insert(key, digest) }
+            let _ = wave.lazy_facets.insert(key)
+            let taken = std.mem.replace(mut old[i].answer, .Ready([]))
+            if sink is .Defer && move taken is .Ready(bytes) { dropped.push(move bytes) }
+            freed = std.u64.saturating_add(freed, h.len)
+        } else {
+            let moved = std.mem.replace(
+                mut old[i], blood_core.Output { facet, answer: .Ready([]) },
+            )
+            old[write] = move moved
+            write += 1
+        }
     }
-    {
+    if write != 0 {
+        old.truncate(write)
         let vals: [Vec<blood_core.Output>] = wave.computed.values_view_mut()
-        vals[idx] = move kept
+        vals[idx] = move old
     }
     if freed != 0 { wave.demoted = true }
     freed
@@ -1519,8 +1592,17 @@ priv fn demote_row_facets(
 /// `Instance.CheckedUnit` (demoted as `prepare_close_predecoded` decodes it).
 priv fn demote_installed_body_facets(cache: Cache, mut wave: Wave) -> u64 {
     if !can_demote_installed(cache, wave) || wave.computed.len() == 0 { return 0 }
-    if resident_lazy_body_bytes(wave) <= cache.cache_cap_bytes { return 0 }
+    if !resident_lazy_body_exceeds(wave, cache.cache_cap_bytes) { return 0 }
+    demote_installed_rows(cache, mut wave)
+}
+
+/// Body of `demote_installed_body_facets` for callers that already verified `can_demote_installed`
+/// and `resident_lazy_body_exceeds`.
+priv fn demote_installed_rows(cache: Cache, mut wave: Wave) -> u64 {
     let blocks = cache.graph.blocks.len()
+    let width = if wave.computed.len() >= RELEASE_PAR_MIN { dag_pool_width() } else { 1u64 }
+    let sink: DemoteDrop = if width >= 2 { .Defer } else { .Now }
+    let dropped: Vec<Vec<u8>> = []
     let freed: u64 = 0
     for r in 0..cache.rows.len() {
         for m in 0..cache.rows[r].memos.len() {
@@ -1529,12 +1611,15 @@ priv fn demote_installed_body_facets(cache: Cache, mut wave: Wave) -> u64 {
             if !(p.phase is .Check | .Access | .Instance | .Unit | .CountedUnit) { continue }
             if probe.domain != wave.domains.at(p.phase) { continue }
             let .Some(idx) = wave.computed.index_of_opt(p) else { continue }
-            let n = demote_row_facets(
-                mut wave, idx, p, cache.rows[r].memos[m], blocks, .NonCloseBody,
+            let n = demote_row_facets_into(
+                mut wave, idx, p, cache.rows[r].memos[m], blocks, .NonCloseBody, sink, mut dropped,
             )
             freed = std.u64.saturating_add(freed, n)
+            if dropped.len() >= DEMOTE_DROP_BATCH { release_demoted_bytes(mut dropped, width) }
         }
     }
+    if dropped.len() != 0 { release_demoted_bytes(mut dropped, width) }
+    dropped = []
     if freed != 0 { dag_trim_heap() }
     freed
 }
