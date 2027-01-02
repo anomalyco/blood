@@ -4,10 +4,12 @@
 // Build: clang -dynamiclib -O2 tools/bbtool/native/ri_mac.c -o build/libbb_ri.dylib
 // Usage: BB_RI_OUT=/path/to/out DYLD_INSERT_LIBRARIES=build/libbb_ri.dylib ./prog
 #ifdef __APPLE__
+#include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 __attribute__((destructor)) static void bb_dump_rusage_info(void) {
@@ -39,10 +41,34 @@ __attribute__((destructor)) static void bb_dump_rusage_info(void) {
                (unsigned long long)ri.ri_cycles);
 #endif
   if (n <= 0 || n >= (int)sizeof(buf)) return;
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  int fd = -1;
+  do {
+    fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+  } while (fd < 0 && errno == EINTR);
   if (fd < 0) return;
-  ssize_t ignored = write(fd, buf, (size_t)n);
-  (void)ignored;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
+    close(fd);
+    return;
+  }
+  int tr = -1;
+  do {
+    tr = ftruncate(fd, 0);
+  } while (tr < 0 && errno == EINTR);
+  if (tr == 0) {
+    size_t off = 0;
+    size_t len = (size_t)n;
+    while (off < len) {
+      ssize_t w = write(fd, buf + off, len - off);
+      if (w > 0) {
+        off += (size_t)w;
+      } else if (w < 0 && errno == EINTR) {
+        continue;
+      } else {
+        break;
+      }
+    }
+  }
   close(fd);
 }
 #endif

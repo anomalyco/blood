@@ -200,7 +200,7 @@ layer Users.Live: Users {
 }
 
 test "get a user" {
-    provide { Users.Live, Users.Http.App, http.Call.Loopback } {
+    provide { Users.Live, http.Loopback.Memory, Users.Http.Loopback } {
         assert Users.Http.Client { base: "http://local" }.get(42)?.name == "Ada"
     }
 }
@@ -232,7 +232,7 @@ test "get a user" {
 | [`pkg/`](pkg/) | 第一方套件 |
 | [`editors/`](editors/README.md) | VS Code、Zed、Neovim 與 Sublime Text 的編輯器設定 |
 | [`compiler/`](compiler/) | 自舉編譯器 |
-| [`bench/wasm/`](bench/wasm/README.md) | WebAssembly 基準測試 |
+| [`bench/`](bench/README.md) | 基準測試 |
 | [`skills/blood/`](skills/blood/SKILL.md) | 供編碼 Agent 閱讀的使用說明 |
 
 ## 問題回報與授權條款

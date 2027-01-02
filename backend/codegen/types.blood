@@ -576,7 +576,7 @@ pub fn align_up_u64(x: u64, a: u64) -> u64 {
 }
 
 @inline(always)
-pub fn align_up_u32(x: u32, a: u32) -> u32 {
+priv fn align_up_u32(x: u32, a: u32) -> u32 {
     if a <= 1 { return x }
     let rem = if (a & (a - 1)) == 0 { x & (a - 1) } else { x % a }
     if rem == 0 { x } else { x + (a - rem) }
@@ -586,12 +586,15 @@ pub fn align_up_u32(x: u32, a: u32) -> u32 {
 pub enum IsaLevel {
     X64V3,
     Arm64V8,
+    Nvptx64,
 }
 
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum OsAbi {
     LinuxGnu,
     Darwin,
+    Cuda,
+    WindowsMsvc,
 }
 
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -624,7 +627,10 @@ pub fn TlsModel.default_for(isa: IsaLevel, os: OsAbi, pic: bool) -> TlsModel {
         .LinuxGnu => match isa {
             .X64V3 => if pic { .GeneralDynamic } else { .InitialExec },
             .Arm64V8 => if pic { .TlsDesc } else { .InitialExec },
+            .Nvptx64 => .LocalExec,
         },
+        .Cuda => .LocalExec,
+        .WindowsMsvc => if pic { .GeneralDynamic } else { .InitialExec },
     }
 }
 
@@ -666,7 +672,9 @@ pub struct TargetSpec {
     pub code_model: CodeModel = .Small,
     pub size_goal: SizeGoal,
     pub loop_align: u8,
-    /// Select the single-pass TPDE backend; `has_returns_twice` functions delegate to `.Fast` RA.
+    /// Select the single-pass TPDE backend; `has_returns_twice` and reachable
+    /// `CALL_MUSTTAIL` functions delegate to standard lowering (TPDE type, ABI,
+    /// and frame checks still run before `CALL_MUSTTAIL` delegation).
     pub use_tpde: bool,
     /// Caller-guaranteed precondition that every emitted non-`FATTR_OPT_NONE`
     /// function with `<= 512` slots and consts is already compact. Does not
@@ -702,10 +710,18 @@ pub fn TargetSpec.x64_linux_default() -> TargetSpec {
 /// Fail with `Error.Unsupported` when `spec.tls_model` is not supported for `(spec.isa, spec.os)`.
 pub fn TargetSpec.validate_tls(spec: TargetSpec) fails { Error } {
     let ok = match spec.os {
-        .Darwin => spec.tls_model == .DarwinTlvp,
+        .Darwin => spec.isa == .Arm64V8 && spec.tls_model == .DarwinTlvp,
         .LinuxGnu => match spec.isa {
             .X64V3 => spec.tls_model == .GeneralDynamic || spec.tls_model == .InitialExec || spec.tls_model == .LocalExec,
             .Arm64V8 => spec.tls_model == .TlsDesc || spec.tls_model == .InitialExec || spec.tls_model == .LocalExec,
+            .Nvptx64 => false,
+        },
+        .Cuda => false,
+        // Win64 TLS globals and TlsAddr fail closed during emission; accept the
+        // x86-64 placeholder models here so TLS-free modules pass spec validation.
+        .WindowsMsvc => match spec.isa {
+            .X64V3 => spec.tls_model == .GeneralDynamic || spec.tls_model == .InitialExec || spec.tls_model == .LocalExec,
+            .Arm64V8 | .Nvptx64 => false,
         },
     }
     if !ok {
@@ -716,12 +732,15 @@ pub fn TargetSpec.validate_tls(spec: TargetSpec) fails { Error } {
             .LocalExec => "LocalExec",
             .DarwinTlvp => "DarwinTlvp",
         }
-        let target = if spec.os == .Darwin {
-            "Darwin"
-        } else if spec.isa == .X64V3 {
-            "x86-64 Linux"
+        let target = if spec.isa == .Nvptx64 {
+            "NVPTX64 CUDA"
         } else {
-            "AArch64 Linux"
+            match spec.os {
+                .Darwin => "Darwin",
+                .LinuxGnu => if spec.isa == .X64V3 { "x86-64 Linux" } else { "AArch64 Linux" },
+                .Cuda => "NVPTX64 CUDA",
+                .WindowsMsvc => if spec.isa == .X64V3 { "x86-64 Windows" } else { "AArch64 Windows" },
+            }
         }
         fail .Unsupported {
             item: "target",
@@ -779,9 +798,16 @@ pub fn TargetSpec.with_pic(spec: TargetSpec, pic: bool) -> TargetSpec {
 }
 
 /// Return true if a function with `func_attrs` should receive CFI and an `.eh_frame` FDE.
+/// On `WindowsMsvc`, `.Auto` does not couple `emit_debug_line` to `.eh_frame` (MSVC
+/// uses SEH rather than `.eh_frame`); explicit `FATTR_UWTABLE` and `.Always` still
+/// return `true` so Win64 codegen fails closed until SEH tables are implemented.
 pub fn TargetSpec.wants_eh_frame(spec: TargetSpec, func_attrs: u64) -> bool {
     match spec.eh_frame {
-        .Auto => spec.emit_debug_line || (func_attrs & backend.ir.FATTR_UWTABLE) != 0,
+        .Auto => if spec.os == .WindowsMsvc {
+            (func_attrs & backend.ir.FATTR_UWTABLE) != 0
+        } else {
+            spec.emit_debug_line || (func_attrs & backend.ir.FATTR_UWTABLE) != 0
+        },
         .Always => true,
         .Off => false,
     }
@@ -794,18 +820,39 @@ pub fn TargetSpec.for_func_eh_frame(spec: TargetSpec, func_attrs: u64) -> Target
     out
 }
 
-/// Return true if TPDE should compile a function with `has_returns_twice`.
-/// `has_returns_twice` functions delegate to standard lowering and `.Fast` RA
-/// (matching `resolve_ra_kind`) because `TpdeSlots` recycles local and
-/// non-local spill slots across distinct values without `check_alloc`.
+/// Policy for reachable `ir.CALL_MUSTTAIL` calls discovered during TPDE pass 0.
+@derive(Copy, Eq)
+pub enum TpdeMusttail {
+    /// Fail closed with `.Unsupported` (direct TPDE entry points).
+    Reject,
+    /// Return early before mutating `ModuleState` so the caller runs standard lowering.
+    Delegate,
+}
+
+/// Return true if TPDE should attempt to compile a function given `has_returns_twice`.
+/// Together with `wants_tpde_facts`, this is the single TPDE-vs-standard-lowering
+/// routing policy: `has_returns_twice` functions delegate up front to standard
+/// lowering and `.Fast` RA (matching `resolve_ra_kind`) because `TpdeSlots`
+/// recycles local and non-local spill slots across distinct values without
+/// `check_alloc`.
 @inline(always)
 pub fn TargetSpec.wants_tpde(spec: TargetSpec, has_returns_twice: bool) -> bool {
     spec.use_tpde && !has_returns_twice
 }
 
+/// Return true if TPDE should finish emitting a function after `TpdePlan.sweep`.
+/// Together with `wants_tpde`, this is the single TPDE-vs-standard-lowering
+/// routing policy: functions with a reachable `ir.CALL_MUSTTAIL` call delegate
+/// to standard lowering with no extra pre-TPDE IR scan, while direct TPDE entry
+/// points pass `TpdeMusttail.Reject` to fail closed.
+@inline(always)
+pub fn TargetSpec.wants_tpde_facts(spec: TargetSpec, facts: TpdeSweepFacts) -> bool {
+    spec.use_tpde && !facts.has_musttail
+}
+
 pub fn TargetSpec.write_key(spec: TargetSpec, mut out: Vec<u8>) {
-    out.push(match spec.isa { .X64V3 => 1, .Arm64V8 => 2 })
-    out.push(match spec.os { .LinuxGnu => 0, .Darwin => 1 })
+    out.push(match spec.isa { .X64V3 => 1, .Arm64V8 => 2, .Nvptx64 => 3 })
+    out.push(match spec.os { .LinuxGnu => 0, .Darwin => 1, .Cuda => 2, .WindowsMsvc => 3 })
     out.push(match spec.ra { .Fast => 0, .Ion => 2 })
     out.push(if spec.verify_ra { 1 } else { 0 })
     out.push(match spec.fp_mode { .All => 0, .Omit => 1, .NonLeaf => 2 })

@@ -1,0 +1,210 @@
+namespace http.client
+
+priv fn h2_drop_headers(port: u16, path: str) -> Vec<http.H2Field> {
+    [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "127.0.0.1:${port}"),
+        http.H2Field.new(":path", path),
+        http.H2Field.new("content-type", "application/grpc+proto"),
+        http.H2Field.new("te", "trailers"),
+    ]
+}
+
+priv fn h2_drop_data_bytes(view: [u8], id: u32) -> u64 {
+    let total: u64 = 0
+    let at: u64 = 0
+    while at + 9 <= view.len() {
+        let len: u64 = (view[at].to_u64() << 16)
+            | (view[at + 1].to_u64() << 8)
+            | view[at + 2].to_u64()
+        let end: u64 = at + 9 + len
+        assert end <= view.len()
+        let kind: u8 = view[at + 3]
+        let sid: u32 = ((view[at + 5].to_u32() << 24)
+            | (view[at + 6].to_u32() << 16)
+            | (view[at + 7].to_u32() << 8)
+            | view[at + 8].to_u32()) & 0x7fff_ffff
+        if kind == 0u8 && sid == id { total += len }
+        at = end
+    }
+    assert at == view.len()
+    total
+}
+
+priv fn h2_drop_without_data(view: [u8], id: u32) -> std.bytes.Bytes {
+    let kept = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at + 9 <= view.len() {
+        let len: u64 = (view[at].to_u64() << 16)
+            | (view[at + 1].to_u64() << 8)
+            | view[at + 2].to_u64()
+        let end: u64 = at + 9 + len
+        assert end <= view.len()
+        let kind: u8 = view[at + 3]
+        let sid: u32 = ((view[at + 5].to_u32() << 24)
+            | (view[at + 6].to_u32() << 16)
+            | (view[at + 7].to_u32() << 8)
+            | view[at + 8].to_u32()) & 0x7fff_ffff
+        if !(kind == 0u8 && sid == id) { kept.push_bytes(view[at..end]) }
+        at = end
+    }
+    assert at == view.len()
+    kept
+}
+
+priv layer H2DropLive = {
+    tls.Unaudited, HostLookup.Literal, std.sys.Net.Live,
+    std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+}
+
+@inline
+priv fn with_drop_socket(
+    path: str,
+    body: (mut H2Socket, u16, u64) -> () fails E,
+) needs { H2DropLive } fails { std.sys.IoError, http.BadUrl, FetchError, E } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0),
+        std.sys.ListenOptions { backlog: 4 },
+    )?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    let url = http.parse_url("http://127.0.0.1:${port}${path}")?
+    let policy = H2Policy { allow_http: true, allow_private_ips: true }
+    let sock = H2Socket.connect(
+        url, policy, tls.TrustStore.new(), http.H2Config.streaming(), deadline,
+    )?
+    defer { H2Socket.close(move sock) }
+    let peer = std.sys.Net.accept(listener)?
+    defer { std.sys.Net.close(move peer) ?? () }
+    sock.flush(deadline)?
+    body(mut sock, port, deadline)?
+}
+
+test "HTTP/2 socket drop_queued_data refunds repeated full-window cancellations for siblings" {
+    provide { H2DropLive } {
+    with_drop_socket("/drop") { mut sock, port, _deadline =>
+        let full: str = std.text.repeat("a", 65_535)
+        // No peer WINDOW_UPDATE arrives; each dropped window stays available to the next sibling.
+        for (path, want_id, payload, want_credit) in [
+            ("/a", 1u32, full.clone(), 0i64),
+            ("/b", 3u32, "sibling", 65_535 - 7),
+            ("/c", 5u32, full, 0i64),
+            ("/d", 7u32, "next", 65_535 - 4),
+        ] {
+            let id = sock.open_stream(h2_drop_headers(port, path), false)?
+            std.test.assert_msg(id == want_id && sock.send_credit(id) == 65_535, path)
+            sock.send_data(id, payload, false)?
+            let sent_ok = sock.queued_out(id) == 0 && sock.send_credit(id) == want_credit
+            std.test.assert_msg(sent_ok, path)
+            sock.drop_queued_data(id)
+            std.test.assert_msg(sock.send_credit(id) == 65_535, path)
+            sock.reset(id, .Cancel)
+            std.test.assert_msg(!sock.has_stream(id), path)
+        }
+        let e = sock.open_stream(h2_drop_headers(port, "/e"), false)?
+        assert sock.send_credit(e) == 65_535
+        sock.reset(e, .Cancel)
+        assert sock.active() == 0
+    }?
+    }
+}
+
+/// No DATA frame belongs to `id`: `drop_queued_data` returns before allocating a replacement
+/// buffer, so queued frames for other streams keep both their bytes and capacity.
+test "HTTP/2 socket drop_queued_data leaves output bytes and capacity untouched for another stream" {
+    provide { H2DropLive } {
+    with_drop_socket("/drop") { mut sock, port, _deadline =>
+        let a = sock.open_stream(h2_drop_headers(port, "/a"), false)?
+        assert a == 1
+        sock.send_data(a, "queued for another stream", false)?
+        sock.output.reserve(4096)
+        let before = std.bytes.Bytes.with_capacity(sock.output.len())
+        before.push_bytes(sock.output.view_of())
+        let cap_before: u64 = sock.output.cap()
+        let credit_before: i64 = sock.send_credit(a)
+        sock.drop_queued_data(99)
+        assert sock.output.len() == before.len()
+        assert std.bytes.eq(sock.output.view_of(), before.view_of())
+        assert sock.output.cap() == cap_before
+        assert sock.send_credit(a) == credit_before
+        let probe = sock.open_stream(h2_drop_headers(port, "/probe"), false)?
+        assert sock.send_credit(probe) == credit_before
+    }?
+    }
+}
+
+test "HTTP/2 socket drop_queued_data preserves controls and flushed DATA, bounds refunds and resets safely" {
+    provide { H2DropLive } {
+    with_drop_socket("/drop") { mut sock, port, deadline =>
+        let a = sock.open_stream(h2_drop_headers(port, "/a"), false)?
+        sock.send_data(a, std.text.repeat("f", 1_000), false)?
+        sock.flush(deadline)?
+        // Already flushed DATA stays debited: 65_535 - 1_000 remain.
+        assert sock.send_credit(a) == 65_535 - 1_000
+        let queued: str = std.text.repeat("q", 65_535 - 1_000)
+        sock.send_data(a, queued, false)?
+        assert sock.send_credit(a) == 0
+        assert h2_drop_data_bytes(sock.output.view_of(), a) == 65_535 - 1_000
+        let controls_only = sock.open_stream(h2_drop_headers(port, "/c"), false)?
+        assert controls_only == 3 && sock.send_credit(controls_only) == 0
+        sock.reset(controls_only, .Cancel)
+        let before = std.bytes.Bytes.new()
+        before.push_bytes(sock.output.view_of())
+        let expected = h2_drop_without_data(before.view_of(), a)
+        assert expected.len() > 0 && expected.len() < before.len()
+        sock.drop_queued_data(a)
+        assert std.bytes.eq(sock.output.view_of(), expected.view_of())
+        assert sock.send_credit(a) == 65_535 - 1_000
+        assert h2_drop_data_bytes(sock.output.view_of(), a) == 0
+        // A second drop cannot refund the same frames again.
+        sock.drop_queued_data(a)
+        assert sock.send_credit(a) == 65_535 - 1_000
+        assert std.bytes.eq(sock.output.view_of(), expected.view_of())
+        // A sibling immediately uses the refunded connection credit.
+        let b = sock.open_stream(h2_drop_headers(port, "/b"), false)?
+        assert b == 5 && sock.send_credit(b) == 65_535 - 1_000
+        sock.send_data(b, std.text.repeat("s", 5_000), false)?
+        assert sock.queued_out(b) == 0 && sock.send_credit(b) == 65_535 - 6_000
+        assert h2_drop_data_bytes(sock.output.view_of(), b) == 5_000
+        // Reset is safe before or after cleanup and keeps the connection credit.
+        sock.reset(a, .Cancel)
+        assert !sock.has_stream(a) && sock.active() == 1
+        assert sock.send_credit(b) == 65_535 - 6_000
+        sock.drop_queued_data(a)
+        assert sock.send_credit(b) == 65_535 - 6_000
+        // Reset first, then cleanup: the dropped frames still refund the connection window.
+        sock.reset(b, .Cancel)
+        sock.drop_queued_data(b)
+        assert sock.active() == 0
+        assert h2_drop_data_bytes(sock.output.view_of(), b) == 0
+        let after = sock.open_stream(h2_drop_headers(port, "/after"), false)?
+        assert sock.send_credit(after) == 65_535 - 1_000
+        sock.send_data(after, std.text.repeat("r", 65_535 - 1_000), false)?
+        assert sock.queued_out(after) == 0 && sock.send_credit(after) == 0
+        assert h2_drop_data_bytes(sock.output.view_of(), after) == 65_535 - 1_000
+        sock.reset(after, .Cancel)
+        assert sock.active() == 0
+    }?
+    }
+}
+
+test "HTTP/2 socket flush drains queued sibling DATA after drop_queued_data sets pending_flush" {
+    provide { H2DropLive } {
+    with_drop_socket("/flush") { mut sock, port, deadline =>
+        let full: str = std.text.repeat("a", 65_535)
+        let a = sock.open_stream(h2_drop_headers(port, "/a"), false)?
+        sock.send_data(a, full, false)?
+        let b = sock.open_stream(h2_drop_headers(port, "/b"), false)?
+        sock.send_data(b, "sibling", false)?
+        assert sock.queued_out(b) == 7u64
+        sock.drop_queued_data(a)
+        assert http.internal.h2_pending_flush(sock.conn)
+        sock.output.clear()
+        sock.flush(deadline)?
+        assert !http.internal.h2_pending_flush(sock.conn)
+        assert sock.queued_out(b) == 0u64
+    }?
+    }
+}

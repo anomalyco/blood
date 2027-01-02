@@ -5,7 +5,8 @@
 /// guard-offset `1.5x + 8` classes), the sanitizers
 /// (`BLOOD_RT_SCRUB=1`: `0xDD` freed bytes, checked again when the cache hands a block back out;
 /// `BLOOD_RT_NOCACHE=1`, or ASan's runtime in the process: every block straight to the host's
-/// `malloc`/`free`, for ASan, `leaks` and Instruments), heap/copy budgets, growth, and deep copy.
+/// `malloc`/`free`, for ASan, `leaks` and Instruments; on Apple app targets, `BLOOD_RT_*` env
+/// knobs are skipped while ASan detection stays active), heap/copy budgets, growth, and deep copy.
 /// With the cache on, the 32- and 64-byte classes carve their fresh blocks from slabs
 /// ([[slab_take]]); every other block is one host allocation of its own size. A block goes back
 /// through [[block_release]], which tells a slab's block from the host's by its address alone ([[slab_holds]]), so neither
@@ -1039,7 +1040,8 @@ priv fn pool_env_scan_finish(st: PoolEnvScan) -> u64 {
 }
 
 /// Feeds the NUL-terminated C string at `p` (including its terminating `0u8`) through
-/// [[pool_env_scan_byte]], stopping at `Done` or the terminator.
+/// [[pool_env_scan_byte]], stopping at `Done`, at `Skip` (whose only settled end is
+/// `Match { idx: 0u64 }` at the terminator), or at the terminator.
 @overflow(trap)
 priv fn pool_env_scan_cstr(p: u64, st: PoolEnvScan, mode: EnvCase) -> PoolEnvScan {
     loop (i: u64 = 0u64, s: PoolEnvScan = st) {
@@ -1047,6 +1049,8 @@ priv fn pool_env_scan_cstr(p: u64, st: PoolEnvScan, mode: EnvCase) -> PoolEnvSca
         let ns: PoolEnvScan = pool_env_scan_byte(s, b, mode);
         if ns is PoolEnvScan.Done { .. } {
             break ns
+        } else if ns is PoolEnvScan.Skip {
+            break PoolEnvScan.Match { idx: 0u64 }
         } else if b == 0u8 {
             break ns
         } else {
@@ -1362,6 +1366,7 @@ priv fn pool_env_limit_linux_proc() -> u64 {
 @overflow(trap)
 priv fn pool_env_limit_darwin_proc() -> u64 {
     if std.os.target_os() != 1u8 { return 0u64 }
+    if is_apple_app() { return 0u64 }
     let pid: i32 = provide { RtProfPosix } { RtProfPosix.getpid() };
     let mib: DarwinMib3 = DarwinMib3 { a: DARWIN_CTL_KERN, b: DARWIN_KERN_PROCARGS2, c: pid };
     let len: u64 = 0u64;
@@ -1485,10 +1490,23 @@ priv fn host_multi_threaded() -> bool {
 /// cache without `BLOOD_RT_NOCACHE=1`. Asked by symbol because the pinned seed compiles this file
 /// too, and before `ROOT_SAN_ONCE` is claimed, so no thread parks on the latch while `dlsym` waits for
 /// the loader's lock. A plain build misses, so the miss is cleared from `dlerror` before host code
-/// can mistake it for its own. Linux and macOS only.
+/// can mistake it for its own. Skipped once the latch is published so a later thread never clears
+/// a pending host `dlerror`. Linux and Darwin only.
+///
+/// Apple app destinations answer from the build's compile-time `is_asan()` predicate so they
+/// import neither `dlsym` nor `dlerror` and never search for `__asan_init`. Callers that test an
+/// Apple app under Xcode's ASan runtime must build the archive with `--asan` so `is_asan()` is
+/// `true` there. Linux and macOS keep the runtime `dlsym` probe, which also covers uninstrumented
+/// `--cdylib` images loaded into an ASan C host.
+///
+/// A pinned seed against HEAD `std/` (`BLOOD_STD_STORE=0`) folds `is_apple_app()` to `true` but
+/// leaves `is_asan()` `false` until the next seed bump; Apple-app `--asan` needs a HEAD compiler.
 @cold
 @overflow(trap)
 priv fn asan_nocache_flag() -> u64 {
+    if is_apple_app() {
+        return if is_asan() { CACHE_NOCACHE_ON | SAN_LATCH_ASAN.to_u64() } else { 0u64 }
+    }
     if std.os.target_os() >= 2u8 { return 0u64 }
     let rtld: u64 = if std.os.linux() { LINUX_RTLD_DEFAULT } else { DARWIN_RTLD_DEFAULT };
     if rt_dlsym_optional(rtld, "__asan_init") != 0 {
@@ -1497,12 +1515,71 @@ priv fn asan_nocache_flag() -> u64 {
     0
 }
 
+/// Preserves per-thread `TLS_FLAGS` state bits while replacing sanitizer and profiler bits.
+@inline(always)
+@overflow(wrap)
+priv fn rt_sanitize_tls_flags(cur: u64, san: u64, prof_bit: u64) -> u64 {
+    let keep = (CACHE_COUNT_MASK ^ CACHE_PROF_SITES_ON)
+        | TLS_FLAG_UNWIND_LOCKS_MASK
+        | TLS_FLAG_PREEMPT_ACTIVE
+        | PROF_TLS_ACTIVE
+        | DEDICATED_THREAD_BIT
+    (cur & keep) | san | prof_bit
+}
+
+/// Publishes the Apple-app `ROOT_SAN_ONCE` word once via CAS and returns its `SAN_LATCH_MASK` bits
+/// for `TLS_FLAGS` plus whether this call won the `0 -> want` CAS. Callers Acquire-load `latch`
+/// first; an unpublished latch probes ASan before this CAS so `dlsym` never holds the latch.
+@cold
+@overflow(trap)
+priv fn rt_sanitize_publish_apple_app(latch: u64, asan: u64) -> (u64, bool) {
+    let asan_bits = asan & (CACHE_NOCACHE_ON | SAN_LATCH_ASAN.to_u64())
+    let want = CACHE_SAN_INIT.to_u32() | SAN_LATCH_MT | asan_bits.to_u32()
+    let (prev, won) = std.rt.atomic_cas_at<u32>(latch, 0, want, .AcqRel, .Acquire)
+    let bits: u32 = if won { want } else { prev }
+    (bits.to_u64() & SAN_LATCH_MASK, won)
+}
+
+/// Apple-app startup latch: Acquire-loads `latch` first so a published word skips the ASan probe
+/// (`dlsym` would clear a pending host `dlerror`), `ROOT_POOL_LIMIT`, and lockdep. Otherwise
+/// probes ASan before the CAS, stores `BLOOD_THREADS` on an idle single-threaded host (alloc-free,
+/// lock-free, `dlsym`-free) and `0` on an idle multi-threaded host (skipping `KERN_PROCARGS2`),
+/// leaves `ROOT_POOL_LIMIT` untouched on a worker or active pool, publishes `ROOT_SAN_ONCE`,
+/// settles lockdep off once on single-threaded startup, and sets `TLS_FLAGS`.
+@cold
+@overflow(trap)
+priv fn rt_sanitize_init_apple_app(latch: u64, cur: u64) -> u64 {
+    let seen: u32 = std.rt.atomic_load_at<u32>(latch, std.sync.Ordering.Acquire)
+    let san: u64 = if seen != 0u32 {
+        seen.to_u64() & SAN_LATCH_MASK
+    } else {
+        let asan: u64 = asan_nocache_flag()
+        let idle: bool = (cur & MANAGED_WORKER_BITS) == 0u64 && pool_state() == POOL_IDLE
+        let single: bool = idle && !host_multi_threaded()
+        let env: u64 = if single {
+            rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure())
+        } else { 0u64 }
+        if idle {
+            let limit: u64 = if single { pool_env_limit(env) } else { 0u64 }
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), limit, std.sync.Ordering.Release)
+        }
+        let (published, won) = rt_sanitize_publish_apple_app(latch, asan)
+        if won && single { let _ = lockdep_capture_env(0u64) }
+        published
+    }
+    let flags: u64 = rt_sanitize_tls_flags(cur, san, 0)
+    let attach: bool = (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON)) == 0u64
+    if attach { tls_set_flags_attach(flags) } else { tls_set(TLS_FLAGS, flags) }
+    tls_get(TLS_FLAGS)
+}
+
 @cold
 @overflow(trap)
 priv fn rt_sanitize_init() -> u64 {
     if std.os.target_os() == 3u8 { return CACHE_SAN_INIT }
     let cur: u64 = tls_get(TLS_FLAGS);
     let latch: u64 = root_at(ROOT_SAN_ONCE);
+    if is_apple_app() { return rt_sanitize_init_apple_app(latch, cur) }
     let reg_prof_exit: bool = false;
     let init_prof_retain = false
     let prof_sample_word: u64 = 0
@@ -1655,7 +1732,7 @@ priv fn rt_sanitize_init() -> u64 {
     let prof_sites: bool = prof_on && (prof_ctl & PROF_CTL_SITES) != 0u64;
     let prof_live: bool = prof_on && (prof_ctl & PROF_CTL_LIVE) != 0u64;
     let prof_bit: u64 = (if prof_sites || prof_live { CACHE_PROF_SITES_ON } else { 0u64 }) | (if prof_live { CACHE_PROF_LIVE_ON } else { 0u64 });
-    let flags = (cur & ((CACHE_COUNT_MASK ^ CACHE_PROF_SITES_ON) | TLS_FLAG_UNWIND_LOCKS_MASK | TLS_FLAG_PREEMPT_ACTIVE | PROF_TLS_ACTIVE | DEDICATED_THREAD_BIT)) | san | prof_bit
+    let flags = rt_sanitize_tls_flags(cur, san, prof_bit)
     if (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON)) == 0u64 || prof_on { tls_set_flags_attach(flags) } else { tls_set(TLS_FLAGS, flags) };
     tls_get(TLS_FLAGS)
 }
@@ -2694,10 +2771,16 @@ priv fn buf_cache_ext_unused(table: u64) -> bool {
     }
 }
 
-/// Empties this thread's cached block lists and gives up every slab it owns ([[slab_abandon_all]]),
-/// without the thread-exit hooks [[buf_flush]] runs. Safe to call repeatedly.
+/// Whether [[buf_drain_caches]] trims a live thread's caches (keeping active slabs and the chunk
+/// cursor) or abandons every owned slab for thread exit.
+@derive(Copy)
+priv enum BufDrainMode {
+    TrimLive,
+    AbandonAll,
+}
+
 @overflow(trap)
-pub fn buf_flush_caches() {
+priv fn buf_drain_caches(mode: BufDrainMode) {
     if std.os.target_os() == 3u8 { return () }
     let table: u64 = tls_get(TLS_BUF_EXT);
     // Slab heads live in the extension. With no extension and no inline
@@ -2713,11 +2796,26 @@ pub fn buf_flush_caches() {
     let scrub: bool = rt_scrub_enabled();
     box_flush_16(scrub);
     for k: u64 in 0..BUF_CACHE_CLASSES { buf_flush_class(k, table, scrub) }
-    if table >= 8u64 { slab_abandon_all(table) }
+    if table >= 8u64 {
+        match mode {
+            .TrimLive => slab_trim_pool(table, 0u64),
+            .AbandonAll => slab_abandon_all(table),
+        }
+    }
     if table >= 8u64 && buf_cache_ext_unused(table) {
         tls_set(TLS_BUF_EXT, 0)
         rt_free(table)
     }
+}
+
+/// Empties this thread's cached block lists, abandons `SLAB_FULL` slabs, and releases all kept
+/// slabs and 100%-empty `SLAB_AVAIL` slabs ([[slab_trim_pool]] with `keep_max = 0`), while
+/// preserving `SLAB_CUR`, live `SLAB_AVAIL` slabs, and
+/// the active 1 MiB chunk cursor so a live thread does not discard uncarved slabs on every trim.
+/// Skips the thread-exit hooks [[buf_flush]] runs. Safe to call repeatedly.
+@overflow(trap)
+pub fn buf_flush_caches() {
+    buf_drain_caches(.TrimLive)
 }
 
 /// Empties every class's list and gives up every slab this thread owns ([[slab_abandon_all]]), so
@@ -2731,7 +2829,7 @@ pub fn buf_flush() {
         if tls_get(TLS_NET_WAKE) != 0 { net_wake_thread_exit() }
         if rt_prof_active() { rt_prof_flush_thread(true) } else { let _ = rt_prof_try_late_init(true) }
     }
-    buf_flush_caches()
+    buf_drain_caches(.AbandonAll)
 }
 
 @inline(always)
@@ -3497,8 +3595,9 @@ priv const PROF_RET_BACKTRACE_FP: u64 = 48u64;
 priv const PROF_RET_IMAGE_BASE: u64 = 56u64;
 /// Encoded caller-sampling mode (`0` or `1` = exact default, `>= 2` = opt-in mean bytes).
 priv const PROF_RET_SAMPLE_BYTES: u64 = 64u64;
-/// Cached stack-bound symbols (Darwin `pthread_get_stackaddr_np` / `pthread_get_stacksize_np`;
-/// Linux `pthread_getattr_np` / `pthread_attr_getstack` / `pthread_attr_destroy`).
+/// Cached Linux stack-bound symbols (`pthread_getattr_np` / `pthread_attr_getstack` /
+/// `pthread_attr_destroy`). Darwin calls `pthread_get_stackaddr_np` / `pthread_get_stacksize_np`
+/// directly and leaves these zero.
 priv const PROF_RET_STACK_ADDR_FP: u64 = 72u64;
 priv const PROF_RET_STACK_SIZE_FP: u64 = 80u64;
 priv const PROF_RET_STACK_DESTROY_FP: u64 = 88u64;
@@ -3699,8 +3798,10 @@ priv shareable extern service RtProfBacktrace {
 }
 
 priv shareable extern service RtProfStack {
-    @target(os: "macos") @indirect fn call_get_stackaddr_np(fp: u64, thr: u64) -> u64;
-    @target(os: "macos") @indirect fn call_get_stacksize_np(fp: u64, thr: u64) -> u64;
+    /// Direct Darwin `pthread_get_stackaddr_np(pthread_t)` (public since macOS 10.4, iOS 2.0).
+    @target(os: "macos") fn get_stackaddr_np(thr: u64) -> u64 = "pthread_get_stackaddr_np";
+    /// Direct Darwin `pthread_get_stacksize_np(pthread_t)` (public since macOS 10.4, iOS 2.0).
+    @target(os: "macos") fn get_stacksize_np(thr: u64) -> u64 = "pthread_get_stacksize_np";
     @target(os: "linux") @indirect fn call_getattr_np(
         fp: u64, thr: u64, mut attr: ProfPthreadAttr,
     ) -> i32;
@@ -3944,6 +4045,7 @@ priv fn rt_prof_init_env(env: u64) -> bool { rt_prof_init_env_with(env, .Immedia
 @overflow(trap)
 priv fn rt_prof_init_env_with(env: u64, retain: ProfRetainInit) -> (bool, u64) {
     if std.os.target_os() >= 2 { return (false, 0) }
+    if is_apple_app() { return (false, 0) }
     // Return before calling `fcntl(FD_CLOEXEC)` if already latched (e.g. late `setenv`).
     if std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_CTL), std.sync.Ordering.Acquire) != 0 {
         return (false, 0)
@@ -4031,6 +4133,7 @@ priv fn rt_prof_register_exit() {
 @overflow(trap)
 priv fn rt_prof_try_late_init(register_exit: bool) -> u64 {
     if std.os.target_os() >= 2u8 { return 0u64 }
+    if is_apple_app() { return 0u64 }
     let cur: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_CTL), std.sync.Ordering.Acquire);
     if cur != 0u64 { return cur }
     if std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) != 0u32 { return 0u64 }
@@ -4054,6 +4157,7 @@ priv fn rt_prof_try_late_init(register_exit: bool) -> u64 {
 @inline
 @overflow(wrap)
 pub fn rt_prof_active() -> bool {
+    if is_apple_app() { return false }
     if std.os.target_os() >= 2u8 { false }
     else { (std.rt.atomic_load_at<u64>(root_at(ROOT_PROF_CTL), std.sync.Ordering.Relaxed) & PROF_CTL_ACTIVE_MASK) != 0u64 }
 }
@@ -4066,6 +4170,7 @@ pub fn rt_prof_active() -> bool {
 @overflow(trap)
 pub fn rt_prof_enable_counters() -> bool {
     if std.os.target_os() >= 2u8 { return false }
+    if is_apple_app() { return false }
     if rt_prof_active() { return true }
     if (tls_get(TLS_FLAGS) & MANAGED_WORKER_BITS) != 0u64
         || pool_state() != POOL_IDLE
@@ -4151,6 +4256,7 @@ priv fn prof_wait_retain_published(slot: u64) {
 @cold
 @overflow(trap)
 priv fn rt_prof_init_retain(config: ProfRetainConfig) {
+    if is_apple_app() { return () }
     let slot = root_at(ROOT_PROF_CTL)
     let ctl0 = std.rt.atomic_load_at<u64>(slot, std.sync.Ordering.Acquire)
     if (ctl0 & PROF_CTL_RETAIN) != 0 { return () }
@@ -4470,15 +4576,12 @@ priv fn prof_walk_fp(
     rt_walk_fp(start_fp, stack_lo, stack_hi, .Some(base), skip, eff_max, mut out)
 }
 
-/// Resolves optional POSIX `pthread_*` stack-bounds entry points `(addr_fp, size_fp, destroy_fp)`
-/// via `dlsym(RTLD_DEFAULT, ...)`. Returns `(0, 0, 0)` outside Linux and macOS.
+/// Resolves optional Linux POSIX `pthread_*` stack-bounds entry points `(addr_fp, size_fp,
+/// destroy_fp)` via `dlsym(RTLD_DEFAULT, ...)`. Darwin calls `pthread_get_stackaddr_np` and
+/// `pthread_get_stacksize_np` directly; returns `(0, 0, 0)` outside Linux.
 @cold
 priv fn rt_resolve_stack_bound_fps() -> (u64, u64, u64) {
-    if std.os.target() is .MacOs {
-        let sa = rt_dlsym_optional(DARWIN_RTLD_DEFAULT, "pthread_get_stackaddr_np")
-        let ss = rt_dlsym_optional(DARWIN_RTLD_DEFAULT, "pthread_get_stacksize_np")
-        (sa, ss, 0)
-    } else if std.os.target() is .Linux {
+    if std.os.target() is .Linux {
         let ga = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "pthread_getattr_np")
         let gs = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "pthread_attr_getstack")
         let ad = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "pthread_attr_destroy")
@@ -4488,17 +4591,17 @@ priv fn rt_resolve_stack_bound_fps() -> (u64, u64, u64) {
     }
 }
 
-/// Queries the calling thread's `[stack_lo, stack_hi)` through pre-resolved `pthread_*` pointers
+/// Queries the calling thread's `[stack_lo, stack_hi)` through pre-resolved Linux `pthread_*`
+/// pointers or direct Darwin `pthread_get_stackaddr_np` / `pthread_get_stacksize_np` calls
 /// (`destroy_fp` is unused on macOS). Returns `(0, 0)` when unavailable or off Linux/macOS.
 /// Not async-signal-safe on Linux (`pthread_getattr_np`).
 @cold
 @overflow(trap)
 priv fn rt_query_stack_bounds(addr_fp: u64, size_fp: u64, destroy_fp: u64) -> (u64, u64) {
     if std.os.target() is .MacOs {
-        if addr_fp == 0 || size_fp == 0 { return (0, 0) }
         let thr = provide { ThreadSys } { ThreadSys.self_id() }
-        let top = provide { RtProfStack } { RtProfStack.call_get_stackaddr_np(addr_fp, thr) }
-        let sz = provide { RtProfStack } { RtProfStack.call_get_stacksize_np(size_fp, thr) }
+        let top = provide { RtProfStack } { RtProfStack.get_stackaddr_np(thr) }
+        let sz = provide { RtProfStack } { RtProfStack.get_stacksize_np(thr) }
         if top != 0 && sz != 0 && top >= sz { return (top - sz, top) }
     } else if std.os.target() is .Linux {
         if addr_fp == 0 || size_fp == 0 || destroy_fp == 0 { return (0, 0) }

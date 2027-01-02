@@ -13,7 +13,7 @@ options:
   --jobs N            parallel compile jobs (default: 8)
   --runs N            timed samples per mode (default: 3)
   --warmup N          warmup samples per mode (default: 1)
-  --bb-modes LIST     comma-separated bb modes: o2,o3,tpde,o2_tl,o3_tl,o2-tl,o3-tl (default: o2,o3,tpde)
+  --bb-modes LIST     bb modes: o2,o3,tpde,o2_tl,o3_tl (o2-tl/o3-tl -> *_tl; default: o2,o3,tpde)
   --clang-modes LIST  comma-separated clang modes (default: O2,O3,O0)
   --thinlto           append --thinlto to bb build-manifest invocations
   --pgo               train per-app bb PGO profiles on selected workloads (o2/o3/o2_tl/o3_tl only; clang stays non-PGO)
@@ -145,6 +145,24 @@ priv struct BenchTrial {
     insns: Option<u64>,
     cycles: Option<u64>,
     pcore: Option<RiPcore>,
+}
+
+priv struct BenchTrialInput {
+    args: Vec<str>,
+    stdin_path: Option<str>,
+    expected_rc: i32,
+}
+
+priv struct BenchTrialFailure {
+    rc: i32,
+    msg: str,
+}
+
+priv struct BenchPstatRun {
+    rc: i32,
+    json_rc: Option<i32>,
+    stat: Option<BenchPstatStat>,
+    timed_out: bool,
 }
 
 @derive(Copy)
@@ -381,25 +399,18 @@ priv fn bench_is_opt_flag(x: str) -> bool {
 
 
 priv fn bench_env_vec(overrides: Vec<(str, str)>, strip_ri: bool) -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = Vec.new()
+    let extra: Vec<(str, str)> = Vec.with_capacity(overrides.len() + 1u64)
+    extra.push(("LC_ALL", "C"))
+    for i in 0..overrides.len() {
+        extra.push((overrides[i].0.clone(), overrides[i].1.clone()))
+    }
+    let strip: Vec<str> = Vec.new()
+    if strip_ri {
+        strip.push("DYLD_INSERT_LIBRARIES")
+        strip.push("BB_RI_OUT")
+    }
     let base = std.sys.Env.vars()
-    for i in 0..base.len() {
-        let k = base[i].0.clone()
-        let skip = k == "LC_ALL" ||
-            (strip_ri && (k == "DYLD_INSERT_LIBRARIES" || k == "BB_RI_OUT")) ||
-            bt_env_key_in_range(overrides.view_of(), 0u64, k)
-        if !skip {
-            let v = base[i].1.clone()
-            out.push("$k=$v")
-        }
-    }
-    out.push("LC_ALL=C")
-    for j in 0..overrides.len() {
-        let k = overrides[j].0.clone()
-        let v = overrides[j].1.clone()
-        out.push("$k=$v")
-    }
-    out
+    bt_merge_env_entries(base.view_of(), extra.view_of(), strip.view_of())
 }
 
 @overflow(wrap)
@@ -803,6 +814,15 @@ priv fn bench_watchdog_entry(move task: BenchWaitTask) -> bool needs { std.sys.P
     timed_out
 }
 
+// Only report a timeout when wait4 succeeded and the child died from the
+// watchdog's SIGKILL; preserve wait4 failures, normal exits, and other signals.
+priv fn bench_wait_timed_out(done: BenchWaitDone, killed: bool) -> bool {
+    killed && done.ok && done.rc == 0i32 - std.sys.SIGKILL
+}
+
+// Note: std.perf.wait4_rusage reaps immediately, and std.perf/std.os expose no
+// std.sys.Process-scoped non-reaping wait (WNOWAIT), so a watchdog cancel still
+// follows wait4_rusage until std provides a non-reaping or timed wait4 helper.
 priv fn bench_wait_pid(pid: u32, timeout_ns: u64) -> (BenchWaitDone, bool) needs { std.sys.Process, std.sys.Threads } fails { ToolError } {
     if timeout_ns == 0u64 {
         return (bench_wait4_blocking(pid), false)
@@ -816,7 +836,8 @@ priv fn bench_wait_pid(pid: u32, timeout_ns: u64) -> (BenchWaitDone, bool) needs
             let done = bench_wait4_blocking(pid)
             let _ = sink.send(true)
             std.sync.Sink.release(move sink)
-            let timed_out = std.sys.Thread.join(move handle)
+            let killed = std.sys.Thread.join(move handle)
+            let timed_out = bench_wait_timed_out(done, killed)
             (done, timed_out)
         },
         .Err(err) => {
@@ -838,23 +859,110 @@ priv fn bench_parse_ri_out(path: str) -> (Option<u64>, Option<u64>) needs { std.
     (ri_insns_opt(s), ri_cycles_opt(s))
 }
 
-priv fn bench_run_once(bin_path: str, wargs: Vec<str>, stdin_path: Option<str>, env_trial: Vec<str>, timeout_ns: u64, ri_active: bool, ri_path: str) -> BenchTrial needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { ToolError } {
-    if ri_active {
-        bt_rm_file_quiet(ri_path)
+// Validates a child exit status from bt_exit_rc (0..255 normal, <0 signaled or unknown).
+priv fn bench_trial_exit_error(rc: i32, expected_rc: i32, bin_path: str) -> Option<str> {
+    if rc < 0i32 {
+        return .Some("run signaled (rc=$rc, expected $expected_rc) for '$bin_path'")
+    }
+    if rc != expected_rc {
+        return .Some("run exited with rc=$rc (expected $expected_rc) for '$bin_path'")
+    }
+    .None
+}
+
+// Validates a pstat exit status (pstat encodes signaled children as 128 + sig).
+priv fn bench_pstat_exit_error(rc: i32, json_rc: Option<i32>, expected_rc: i32, bin_path: str) -> Option<str> {
+    if rc < 0i32 || rc > 128i32 {
+        return .Some("pstat run signaled (rc=$rc, expected $expected_rc) for '$bin_path'")
+    }
+    if rc != expected_rc {
+        return .Some("pstat run exited with rc=$rc (expected $expected_rc) for '$bin_path'")
+    }
+    if json_rc is .Some(jrc) {
+        if jrc < 0i32 || jrc > 128i32 {
+            return .Some("pstat child signaled (rc=$jrc, expected $expected_rc) for '$bin_path'")
+        }
+        if jrc != expected_rc {
+            return .Some("pstat child exited with rc=$jrc (expected $expected_rc) for '$bin_path'")
+        }
+    }
+    .None
+}
+
+priv fn bench_pstat_check(pr: BenchPstatRun, expected_rc: i32, bin_path: str) -> Option<BenchTrialFailure> {
+    if pr.timed_out {
+        return .Some(BenchTrialFailure { rc: BT_TIMEOUT_RC, msg: "pstat timed out on '$bin_path'" })
+    }
+    if pr.rc < 0i32 {
+        return .Some(BenchTrialFailure { rc: pr.rc, msg: "pstat signaled (rc=${pr.rc}) on '$bin_path'" })
+    }
+    if pr.stat is .None {
+        return .Some(BenchTrialFailure { rc: pr.rc, msg: "pstat produced no JSON (rc=${pr.rc}) on '$bin_path'" })
+    }
+    if bench_pstat_exit_error(pr.rc, pr.json_rc, expected_rc, bin_path) is .Some(msg) {
+        let bad_rc = if pr.rc != expected_rc || pr.rc > 128i32 { pr.rc } else { pr.json_rc ?? pr.rc }
+        return .Some(BenchTrialFailure { rc: bad_rc, msg })
+    }
+    .None
+}
+
+priv fn bench_failed_mode_stat(key: str, rc: i32, msg: str) -> BenchModeStat {
+    BenchModeStat {
+        kind: .ParityOnly,
+        wall: .None,
+        pstat: .None,
+        parity: .Some(BenchParity {
+            key: key.clone(),
+            exact: false,
+            stderr_exact: false,
+            rc,
+            err: .Some(msg.clone()),
+        }),
+        pstat_insns: Vec.new(),
+        pstat_walls: Vec.new(),
+    }
+}
+
+priv fn bench_has_pos_insns(insns: Option<u64>) -> bool {
+    insns is .Some(x) && x > 0u64
+}
+
+priv fn bench_pstat_has_pos_insns(p: BenchPstatStat) -> bool {
+    if !bench_has_pos_insns(p.insns) { return false }
+    if p.insns_min is .Some(mn) && mn == 0u64 { return false }
+    !(p.insns_max is .Some(mx) && mx == 0u64)
+}
+
+priv fn bench_run_once(
+    bin_path: str,
+    input: BenchTrialInput,
+    policy: BenchMeasurePolicy,
+) -> Result<BenchTrial, BenchTrialFailure>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { ToolError }
+{
+    if policy.ri_active {
+        bt_rm_file_quiet(policy.ri_path)
     }
     let output: DetachedOutput = .Discard
     let t0 = std.sys.Clock.now()
-    let pid = bench_spawn_detached(bin_path, wargs, stdin_path, env_trial, move output)?
-    let (done, timed_out) = bench_wait_pid(pid, timeout_ns)?
+    let pid = bench_spawn_detached(bin_path, input.args, input.stdin_path, policy.env, move output)?
+    let (done, timed_out) = bench_wait_pid(pid, policy.timeout_ns)?
     let t1 = std.sys.Clock.now()
+    let ri_text: Option<str> = if policy.ri_active {
+        let txt = if !timed_out && done.ok { bt_read_lossy_opt(policy.ri_path) } else { .None }
+        bt_rm_file_quiet(policy.ri_path)
+        txt
+    } else {
+        .None
+    }
     if timed_out {
-        if ri_active {
-            bt_rm_file_quiet(ri_path)
-        }
-        fail ToolError { msg: "run timed out for '$bin_path'" }
+        return .Err(BenchTrialFailure { rc: BT_TIMEOUT_RC, msg: "run timed out for '$bin_path'" })
     }
     if !done.ok {
         fail ToolError { msg: "wait4 failed for '$bin_path'" }
+    }
+    if bench_trial_exit_error(done.rc, input.expected_rc, bin_path) is .Some(msg) {
+        return .Err(BenchTrialFailure { rc: done.rc, msg })
     }
     let wall_ms = bt_elapsed_ns(t0, t1).to_f64() / 1_000_000.0
     let utime_ms = done.user_ns.to_f64() / 1_000_000.0
@@ -862,15 +970,18 @@ priv fn bench_run_once(bin_path: str, wargs: Vec<str>, stdin_path: Option<str>, 
     let insns: Option<u64> = .None
     let cycles: Option<u64> = .None
     let pcore: Option<RiPcore> = .None
-    if ri_active {
-        if bt_read_lossy_opt(ri_path) is .Some(text) && ri_parse_sample(text) is .Some(s) {
+    if policy.ri_active {
+        if ri_text is .Some(text) && ri_parse_sample(text) is .Some(s) {
             insns = ri_insns_opt(s)
             cycles = ri_cycles_opt(s)
             pcore = s.pcore
         }
-        bt_rm_file_quiet(ri_path)
+        if !bench_has_pos_insns(insns) {
+            let msg = "ri-dylib produced no instruction count for '$bin_path'"
+            return .Err(BenchTrialFailure { rc: -1, msg })
+        }
     }
-    BenchTrial {
+    .Ok(BenchTrial {
         wall_ms,
         utime_ms,
         stime_ms,
@@ -878,7 +989,7 @@ priv fn bench_run_once(bin_path: str, wargs: Vec<str>, stdin_path: Option<str>, 
         insns,
         cycles,
         pcore,
-    }
+    })
 }
 
 priv fn bench_run_check(bin_path: str, wargs: Vec<str>, stdin_path: Option<str>, env: Vec<str>, timeout_ns: u64, work_dir: str) -> BenchCheckResult needs { std.sys.Fs, std.sys.Process, std.sys.Threads } fails { ToolError } {
@@ -1048,9 +1159,11 @@ priv struct BenchMeasurePolicy {
     env: Vec<str>,
     ri_active: bool,
     ri_path: str,
+    pstat_median: PstatMedian,
 }
 
-priv fn bench_measure_interleaved(eligible: Vec<(str, str)>, wargs: Vec<str>, stdin_path: Option<str>, policy: BenchMeasurePolicy, mut rng: BenchRng) -> BenchMeasured needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { ToolError } {
+priv fn bench_measure_interleaved(eligible: Vec<(str, str)>, input: BenchTrialInput, policy: BenchMeasurePolicy, mut rng: BenchRng) -> BenchMeasured needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { ToolError } {
+    bt_validate_run_counts(policy.runs, policy.warmup)?
     let keys: Vec<str> = Vec.with_capacity(eligible.len())
     let bins: Vec<str> = Vec.with_capacity(eligible.len())
     let ki: u64 = 0
@@ -1060,9 +1173,11 @@ priv fn bench_measure_interleaved(eligible: Vec<(str, str)>, wargs: Vec<str>, st
         ki += 1
     }
     let trials_map: Vec<Vec<BenchTrial>> = Vec.with_capacity<Vec<BenchTrial>>(keys.len())
+    let failed: Vec<Option<BenchTrialFailure>> = Vec.with_capacity<Option<BenchTrialFailure>>(keys.len())
     for _ in 0..keys.len() {
         let ts: Vec<BenchTrial> = Vec.new()
         trials_map.push(ts)
+        failed.push(.None)
     }
     let round_orders: Vec<Vec<str>> = Vec.new()
     let lb = bt_loadavg()
@@ -1073,8 +1188,15 @@ priv fn bench_measure_interleaved(eligible: Vec<(str, str)>, wargs: Vec<str>, st
             let total = policy.warmup + policy.runs
             let i: u64 = 0
             while i < total {
-                let trial = bench_run_once(bin_p, wargs, stdin_path, policy.env, policy.timeout_ns, policy.ri_active, policy.ri_path)?
-                if i >= policy.warmup { trials_map[kk].push(trial) }
+                match bench_run_once(bin_p, input, policy)? {
+                    .Ok(trial) => {
+                        if i >= policy.warmup { trials_map[kk].push(trial) }
+                    },
+                    .Err(failure) => {
+                        failed[kk] = .Some(failure)
+                        break
+                    },
+                }
                 i += 1
             }
             kk += 1
@@ -1093,10 +1215,16 @@ priv fn bench_measure_interleaved(eligible: Vec<(str, str)>, wargs: Vec<str>, st
             let oi: u64 = 0
             while oi < order.len() {
                 let kname = order[oi].clone()
-                if bt_list_index(keys.view_of(), kname) is .Some(k_i) {
+                if bt_list_index(keys.view_of(), kname) is .Some(k_i) && failed[k_i] is .None {
                     let bin_p = bins[k_i].clone()
-                    let trial = bench_run_once(bin_p, wargs, stdin_path, policy.env, policy.timeout_ns, policy.ri_active, policy.ri_path)?
-                    if is_timed { trials_map[k_i].push(trial) }
+                    match bench_run_once(bin_p, input, policy)? {
+                        .Ok(trial) => {
+                            if is_timed { trials_map[k_i].push(trial) }
+                        },
+                        .Err(failure) => {
+                            failed[k_i] = .Some(failure)
+                        },
+                    }
                 }
                 oi += 1
             }
@@ -1108,14 +1236,18 @@ priv fn bench_measure_interleaved(eligible: Vec<(str, str)>, wargs: Vec<str>, st
     let modes: Vec<BenchModeEntry> = Vec.with_capacity(keys.len())
     let mi: u64 = 0
     while mi < keys.len() {
-        let wall = bench_finalize_wall_stats(trials_map[mi].view_of(), load1, policy.max_load, policy.max_cv_pct)
-        let stat = BenchModeStat {
-            kind: .Wall,
-            wall: .Some(wall),
-            pstat: .None,
-            parity: .None,
-            pstat_insns: Vec.new(),
-            pstat_walls: Vec.new(),
+        let stat = if failed[mi].clone() is .Some(failure) {
+            bench_failed_mode_stat(keys[mi].clone(), failure.rc, failure.msg)
+        } else {
+            let wall = bench_finalize_wall_stats(trials_map[mi].view_of(), load1, policy.max_load, policy.max_cv_pct)
+            BenchModeStat {
+                kind: .Wall,
+                wall: .Some(wall),
+                pstat: .None,
+                parity: .None,
+                pstat_insns: Vec.new(),
+                pstat_walls: Vec.new(),
+            }
         }
         modes.push(BenchModeEntry { key: keys[mi].clone(), stat })
         mi += 1
@@ -1128,14 +1260,22 @@ priv fn bench_measure_interleaved(eligible: Vec<(str, str)>, wargs: Vec<str>, st
     }
 }
 
-priv fn bench_pstat_exec(bin_path: str, wargs: Vec<str>, stdin_path: Option<str>, pstat: str, runs: u64, warmup: u64, env: Vec<str>) -> (i32, Option<BenchPstatStat>) needs { std.sys.Clock, std.sys.Process } fails { ToolError } {
+priv fn bench_pstat_timeout_ms(timeout_ns: u64) -> u64 {
+    if timeout_ns == 0u64 { return 0u64 }
+    let q = timeout_ns / BT_NS_PER_MS
+    if timeout_ns % BT_NS_PER_MS > 0u64 { q + 1u64 } else { q }
+}
+
+priv fn bench_pstat_exec(
+    bin_path: str, input: BenchTrialInput, pstat: str, policy: BenchMeasurePolicy,
+) -> BenchPstatRun needs { std.sys.Clock, std.sys.Process } fails { ToolError } {
     let argv: Vec<str> = Vec.new()
-    let prog: str = if stdin_path is .Some(sp) {
+    let prog: str = if input.stdin_path.clone() is .Some(sp) {
         // Redirect stdin before exec-ing pstat so pstat counts only bin_path, never /bin/sh.
         argv.push("-c")
         argv.push(r#"f=$1; shift; exec "$@" < "$f""#)
         argv.push("_")
-        argv.push(sp.clone())
+        argv.push(sp)
         argv.push(pstat.clone())
         "/bin/sh"
     } else {
@@ -1143,25 +1283,31 @@ priv fn bench_pstat_exec(bin_path: str, wargs: Vec<str>, stdin_path: Option<str>
     }
     argv.push("--quiet-child")
     argv.push("--runs")
-    argv.push("$runs")
+    argv.push("1")
     argv.push("--warmup")
-    argv.push("$warmup")
+    argv.push("0")
     argv.push("--")
     argv.push(bin_path.clone())
     let k: u64 = 0
-    while k < wargs.len() {
-        argv.push(wargs[k].clone())
+    while k < input.args.len() {
+        argv.push(input.args[k].clone())
         k += 1
     }
-    let cmd = bench_command(prog, argv, env, 180000u64)
+    let timeout_ms = bench_pstat_timeout_ms(policy.timeout_ns)
+    let cmd = bench_command(prog, argv, policy.env, timeout_ms)
     let cp = bt_run_cmd(cmd)?
     if cp.timed_out {
-        fail ToolError { msg: "pstat timed out on '$bin_path'" }
+        return BenchPstatRun { rc: BT_TIMEOUT_RC, json_rc: .None, stat: .None, timed_out: true }
     }
-    if cp.rc == 0 || cp.rc == 1 {
-        return (cp.rc, bench_pstat_parse(cp.stdout, bin_path)?)
+    if cp.rc < 0i32 {
+        return BenchPstatRun { rc: cp.rc, json_rc: .None, stat: .None, timed_out: false }
     }
-    (cp.rc, .None)
+    if bt_parse_pstat(cp.stdout, bin_path)? is .Some(d) {
+        let jrc = d.rc
+        let stat = bench_pstat_from_data(d, bin_path)?
+        return BenchPstatRun { rc: cp.rc, json_rc: jrc, stat: .Some(stat), timed_out: false }
+    }
+    BenchPstatRun { rc: cp.rc, json_rc: .None, stat: .None, timed_out: false }
 }
 
 priv fn bench_opt_min_u64(cur: Option<u64>, v: u64) -> Option<u64> {
@@ -1178,7 +1324,46 @@ priv fn bench_opt_max_u64(cur: Option<u64>, v: u64) -> Option<u64> {
     }
 }
 
-priv fn bench_pstat_median(samples: Vec<BenchPstatStat>) -> BenchPstatStat {
+@derive(Copy, Eq)
+priv enum PstatMedian {
+    UpperMid,
+    MeanMid,
+}
+
+priv fn bench_pstat_pick_u64(xs: Vec<u64>, mode: PstatMedian) -> u64 {
+    if xs.len() == 0u64 { return 0u64 }
+    match mode {
+        .MeanMid => bench_median_u64_rounded(xs),
+        .UpperMid => {
+            let s = xs.clone()
+            s.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            s[s.len() / 2u64]
+        },
+    }
+}
+
+priv fn bench_pstat_pick_f64(xs: [f64], mode: PstatMedian) -> f64 {
+    if xs.len() == 0u64 { return 0.0 }
+    match mode {
+        .MeanMid => bt_median_f64(xs),
+        .UpperMid => {
+            let s = bt_sorted_f64(xs)
+            s[s.len() / 2u64]
+        },
+    }
+}
+
+// Preserves native pstat's sorted[n / 2] reducer for runs that previously batched
+// (no --bb-ref, no stdin, zero exit or single run) so bb-bench-blood.v2 stays comparable.
+priv fn bench_pstat_median_mode(
+    input: BenchTrialInput, policy: BenchMeasurePolicy, n_samples: u64,
+) -> PstatMedian {
+    let use_upper = policy.pstat_median == .UpperMid && input.stdin_path is .None
+    let batched_rc = input.expected_rc == 0i32 || n_samples == 1u64
+    if use_upper && batched_rc { .UpperMid } else { .MeanMid }
+}
+
+priv fn bench_pstat_median(samples: Vec<BenchPstatStat>, mode: PstatMedian) -> BenchPstatStat {
     let ins: Vec<u64> = Vec.with_capacity(samples.len())
     let cyc: Vec<u64> = Vec.with_capacity(samples.len())
     let rss: Vec<u64> = Vec.with_capacity(samples.len())
@@ -1195,7 +1380,7 @@ priv fn bench_pstat_median(samples: Vec<BenchPstatStat>) -> BenchPstatStat {
     let i: u64 = 0
     while i < samples.len() {
         let s = samples[i].clone()
-        if s.insns is .Some(iv) {
+        if s.insns is .Some(iv) && bench_pstat_has_pos_insns(s) {
             ins.push(iv)
             ins_min = bench_opt_min_u64(ins_min, s.insns_min ?? iv)
             ins_max = bench_opt_max_u64(ins_max, s.insns_max ?? iv)
@@ -1211,7 +1396,7 @@ priv fn bench_pstat_median(samples: Vec<BenchPstatStat>) -> BenchPstatStat {
         }
         if s.maxrss_kb is .Some(rv) { rss.push(rv) }
         if s.steal_ticks is .Some(sv) {
-            total_steal = bt_sat_add_u64(total_steal, sv)
+            total_steal = std.u64.saturating_add(total_steal, sv)
             has_steal = true
         }
         if s.muxed { any_mux = true }
@@ -1221,105 +1406,118 @@ priv fn bench_pstat_median(samples: Vec<BenchPstatStat>) -> BenchPstatStat {
     let has_ins = ok_ins && ins.len() > 0
     let has_cyc = ok_cyc && cyc.len() > 0
     BenchPstatStat {
-        insns: if has_ins { .Some(bench_median_u64_rounded(ins)) } else { .None },
+        insns: if has_ins { .Some(bench_pstat_pick_u64(ins, mode)) } else { .None },
         insns_min: if has_ins { ins_min } else { .None },
         insns_max: if has_ins { ins_max } else { .None },
-        cycles: if has_cyc { .Some(bench_median_u64_rounded(cyc)) } else { .None },
+        cycles: if has_cyc { .Some(bench_pstat_pick_u64(cyc, mode)) } else { .None },
         cycles_min: if has_cyc { cyc_min } else { .None },
         cycles_max: if has_cyc { cyc_max } else { .None },
-        wall_ms: bt_median_f64(wal.view_of()),
-        maxrss_kb: if rss.len() > 0 { .Some(bench_median_u64_rounded(rss)) } else { .None },
+        wall_ms: bench_pstat_pick_f64(wal.view_of(), mode),
+        maxrss_kb: if rss.len() > 0 { .Some(bench_pstat_pick_u64(rss, mode)) } else { .None },
         steal_ticks: if has_steal { .Some(total_steal) } else { .None },
         muxed: any_mux,
     }
 }
 
-priv fn bench_run_measure_pstat(bin_path: str, wargs: Vec<str>, stdin_path: Option<str>, pstat: str, policy: BenchMeasurePolicy, per_trial: bool) -> BenchModeStat needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { ToolError } {
-    if policy.runs > 0 {
-        let samples: Vec<BenchPstatStat> = Vec.new()
-        let ok = true
-        if stdin_path is .None && !per_trial {
-            let (rc, st_opt) = bench_pstat_exec(bin_path, wargs, .None, pstat, policy.runs, policy.warmup, policy.env)?
-            if st_opt is .Some(first) {
-                if rc == 0 || policy.runs == 1 {
-                    return BenchModeStat { kind: .Pstat, wall: .None, pstat: .Some(first.clone()), parity: .None, pstat_insns: Vec.new(), pstat_walls: Vec.new() }
-                }
-                // pstat stops after the first non-zero exit (e.g. bdiff rc=1); finish remaining runs.
-                samples.push(first.clone())
-                let ri: u64 = 1
-                while ri < policy.runs {
-                    let (_, more) = bench_pstat_exec(bin_path, wargs, .None, pstat, 1u64, 0u64, policy.env)?
-                    if more is .Some(s) {
-                        samples.push(s.clone())
-                    } else {
-                        ok = false
-                        break
-                    }
-                    ri += 1
-                }
-            } else {
-                ok = false
-            }
-        } else {
-            // pstat does not rewind fd 0 between runs; open a fresh stdin per run outside pstat.
-            let total_p = policy.warmup + policy.runs
-            let ri: u64 = 0
-            while ri < total_p {
-                let (_, st_opt) = bench_pstat_exec(bin_path, wargs, stdin_path, pstat, 1u64, 0u64, policy.env)?
-                if ri >= policy.warmup {
-                    if st_opt is .Some(s) {
-                        samples.push(s.clone())
-                    } else {
-                        ok = false
-                        break
-                    }
-                }
-                ri += 1
-            }
+priv fn bench_run_measure_pstat(
+    bin_path: str, input: BenchTrialInput, pstat: str, policy: BenchMeasurePolicy,
+) -> Result<BenchModeStat, BenchTrialFailure>
+    needs { std.sys.Clock, std.sys.Process } fails { ToolError } {
+    bt_validate_run_counts(policy.runs, policy.warmup)?
+    // Run one trial per invocation so each warmup and measured run gets fresh
+    // stdin, its own exit-status check, and its own per-trial timeout.
+    let init_cap = if policy.runs > 64u64 { 64u64 } else { policy.runs }
+    let samples: Vec<BenchPstatStat> = Vec.with_capacity(init_cap)
+    let total_p = policy.warmup + policy.runs
+    let ri: u64 = 0
+    while ri < total_p {
+        let pr = bench_pstat_exec(bin_path, input, pstat, policy)?
+        if bench_pstat_check(pr, input.expected_rc, bin_path) is .Some(failure) {
+            return .Err(failure)
         }
-        if ok && samples.len() == policy.runs {
-            let pstat_insns: Vec<f64> = Vec.new()
-            let pstat_walls: Vec<f64> = Vec.with_capacity<f64>(samples.len())
-            for si in 0..samples.len() {
-                if samples[si].insns is .Some(iv) { pstat_insns.push(iv.to_f64()) }
-                pstat_walls.push(samples[si].wall_ms)
-            }
-            if pstat_insns.len() != samples.len() { pstat_insns = Vec.new() }
-            return BenchModeStat {
-                kind: .Pstat,
-                wall: .None,
-                pstat: .Some(bench_pstat_median(samples)),
-                parity: .None,
-                pstat_insns,
-                pstat_walls,
-            }
+        let .Some(s) = pr.stat.clone() else {
+            return .Err(BenchTrialFailure { rc: pr.rc, msg: "pstat produced no JSON (rc=${pr.rc}) on '$bin_path'" })
         }
+        if ri >= policy.warmup {
+            samples.push(s)
+        }
+        ri += 1
     }
-    let lb = bt_loadavg()
-    let trials: Vec<BenchTrial> = Vec.new()
-    let total = policy.warmup + policy.runs
-    let i: u64 = 0
-    while i < total {
-        let trial = bench_run_once(bin_path, wargs, stdin_path, policy.env, policy.timeout_ns, false, "")?
-        if i >= policy.warmup { trials.push(trial) }
-        i += 1
+    let pstat_insns: Vec<f64> = Vec.new()
+    let pstat_walls: Vec<f64> = Vec.with_capacity<f64>(samples.len())
+    for si in 0..samples.len() {
+        let s = samples[si].clone()
+        if s.insns is .Some(iv) && bench_pstat_has_pos_insns(s) {
+            pstat_insns.push(iv.to_f64())
+        }
+        pstat_walls.push(s.wall_ms)
     }
-    let la = bt_loadavg()
-    let load1 = bench_max_opt_f64(bench_first_loadavg(lb), bench_first_loadavg(la))
-    let wall = bench_finalize_wall_stats(trials.view_of(), load1, policy.max_load, policy.max_cv_pct)
-    BenchModeStat {
-        kind: .Fallback,
-        wall: .Some(wall),
-        pstat: .None,
+    let mode = bench_pstat_median_mode(input, policy, samples.len())
+    let med = bench_pstat_median(samples, mode)
+    let kind: BenchKind = if bench_pstat_has_pos_insns(med) { .Pstat } else { .Fallback }
+    if kind is .Fallback || pstat_insns.len() != samples.len() { pstat_insns = Vec.new() }
+    .Ok(BenchModeStat {
+        kind,
+        wall: .None,
+        pstat: .Some(med),
         parity: .None,
-        pstat_insns: Vec.new(),
-        pstat_walls: Vec.new(),
+        pstat_insns,
+        pstat_walls,
+    })
+}
+
+@derive(Copy, Eq)
+priv enum BbMode {
+    O2,
+    O3,
+    Tpde,
+    O2ThinLto,
+    O3ThinLto,
+}
+
+priv fn bench_bb_mode(name: str) -> Option<BbMode> {
+    if name == "o2" { return .Some(.O2) }
+    if name == "o3" { return .Some(.O3) }
+    if name == "tpde" { return .Some(.Tpde) }
+    if name == "o2_tl" || name == "o2-tl" { return .Some(.O2ThinLto) }
+    if name == "o3_tl" || name == "o3-tl" { return .Some(.O3ThinLto) }
+    .None
+}
+
+priv fn bench_bb_mode_name(kind: BbMode) -> str {
+    match kind {
+        .O2 => "o2",
+        .O3 => "o3",
+        .Tpde => "tpde",
+        .O2ThinLto => "o2_tl",
+        .O3ThinLto => "o3_tl",
     }
 }
 
-priv const BENCH_PAIR_COUNT: u64 = 9u64
-priv const BENCH_PAIR_BM: [str; 9] = ["o2", "o3", "o2", "o3", "tpde", "o2_tl", "o3_tl", "o2-tl", "o3-tl"]
-priv const BENCH_PAIR_CM: [str; 9] = ["O2", "O3", "O3", "O2", "O0", "O2", "O3", "O2", "O3"]
+priv fn bench_parse_bb_modes(spec: str) -> Vec<str> fails { ToolError } {
+    let modes = bt_split_csv(spec)
+    if modes.len() == 0u64 {
+        fail ToolError { msg: "--bb-modes must contain at least one mode" }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(modes.len())
+    for i in 0..modes.len() {
+        let m = modes[i].clone()
+        let .Some(kind) = bench_bb_mode(m) else {
+            let expected = "o2, o3, tpde, o2_tl, o3_tl, o2-tl, or o3-tl"
+            fail ToolError { msg: "invalid --bb-modes entry '${m}' (expected $expected)" }
+        }
+        let canon = bench_bb_mode_name(kind)
+        if bt_list_has(out.view_of(), canon) {
+            fail ToolError { msg: "duplicate --bb-modes entry '${m}' (canonical '${canon}')" }
+        }
+        out.push(canon)
+    }
+    out
+}
+
+priv const BENCH_PAIR_COUNT: u64 = 7u64
+priv const BENCH_PAIR_BM: [str; 7] = ["o2", "o3", "o2", "o3", "tpde", "o2_tl", "o3_tl"]
+priv const BENCH_PAIR_CM: [str; 7] = ["O2", "O3", "O3", "O2", "O0", "O2", "O3"]
 
 priv fn bench_parse_manifest(mdir: str) -> BenchManifest needs { std.sys.Fs } fails { ToolError } {
     let path = bt_join_path(mdir, "MANIFEST.txt")
@@ -1604,9 +1802,10 @@ priv fn bench_build_clang(tc: BenchToolchain, mdir: str, dst: BenchBuildTarget, 
 }
 
 priv fn bench_mode_uses_pgo(mode: str) -> bool {
-    mode == "o2" || mode == "o3" ||
-        mode == "o2_tl" || mode == "o2-tl" ||
-        mode == "o3_tl" || mode == "o3-tl"
+    match bench_bb_mode(mode) {
+        .Some(k) => k != .Tpde,
+        .None => false,
+    }
 }
 
 priv fn bench_first_pgo_mode(bb_modes: Vec<str>) -> Option<str> {
@@ -1632,18 +1831,26 @@ priv fn bench_build_bb(tc: BenchToolchain, mdir: str, dst: BenchBuildTarget, env
         argv.push("--target")
         argv.push(fz_target_name(.A64Darwin))
     }
+    let mode_kind = match bench_bb_mode(dst.mode) {
+        .Some(k) => k,
+        .None => fail ToolError { msg: "unsupported bb mode '${dst.mode}'" },
+    }
     let mode_thinlto = false
-    if dst.mode == "o2" { argv.push("-O2") }
-    else if dst.mode == "o3" { argv.push("-O3") }
-    else if dst.mode == "o2_tl" || dst.mode == "o2-tl" {
-        argv.push("-O2")
-        mode_thinlto = true
-    } else if dst.mode == "o3_tl" || dst.mode == "o3-tl" {
-        argv.push("-O3")
-        mode_thinlto = true
-    } else if dst.mode == "tpde" {
-        argv.push("-O0")
-        argv.push("--tpde")
+    match mode_kind {
+        .O2 => argv.push("-O2"),
+        .O3 => argv.push("-O3"),
+        .O2ThinLto => {
+            argv.push("-O2")
+            mode_thinlto = true
+        },
+        .O3ThinLto => {
+            argv.push("-O3")
+            mode_thinlto = true
+        },
+        .Tpde => {
+            argv.push("-O0")
+            argv.push("--tpde")
+        },
     }
     if tc.thinlto || mode_thinlto { argv.push("--thinlto") }
     if pgo_flag is .Some(pf) { argv.push(pf.clone()) }
@@ -2041,13 +2248,11 @@ priv fn bench_write_wall_stat(mut w: std.json.Writer, st: BenchWallStat) {
 priv fn bench_write_mode_stat(mut w: std.json.Writer, st: BenchModeStat) {
     if st.wall.clone() is .Some(wst) {
         bench_write_wall_stat(mut w, wst)
-        if st.kind is .Fallback {
-            w.field_bool("pstat_fallback", true)
-        }
     } else if st.pstat.clone() is .Some(pst) {
-        bt_json_opt_u64(mut w, "insns", pst.insns)
-        if pst.insns_min is .Some(x) { w.field_u64("insns_min", x) }
-        if pst.insns_max is .Some(x) { w.field_u64("insns_max", x) }
+        let fb = bench_stat_pstat_fallback(st)
+        bt_json_opt_u64(mut w, "insns", if fb { .None } else { pst.insns })
+        if !fb && pst.insns_min is .Some(x) { w.field_u64("insns_min", x) }
+        if !fb && pst.insns_max is .Some(x) { w.field_u64("insns_max", x) }
         bt_json_opt_u64(mut w, "cycles", pst.cycles)
         if pst.cycles_min is .Some(x) { w.field_u64("cycles_min", x) }
         if pst.cycles_max is .Some(x) { w.field_u64("cycles_max", x) }
@@ -2055,6 +2260,9 @@ priv fn bench_write_mode_stat(mut w: std.json.Writer, st: BenchModeStat) {
         if pst.maxrss_kb is .Some(x) { w.field_u64("maxrss_kb", x) }
         if pst.steal_ticks is .Some(x) { w.field_u64("steal_ticks", x) }
         w.field_bool("muxed", pst.muxed)
+        if fb {
+            w.field_bool("pstat_fallback", true)
+        }
     }
     if st.parity.clone() is .Some(p) {
         w.field_bool("exact", p.exact)
@@ -2097,8 +2305,8 @@ priv fn bench_write_sections(mut w: std.json.Writer, sec: BinSections) {
 }
 
 priv fn bench_stat_insns(st: BenchModeStat) -> Option<u64> {
-    if st.pstat.clone() is .Some(p) && p.insns is .Some(x) && x > 0u64 { return .Some(x) }
-    if st.wall.clone() is .Some(ws) && ws.insns is .Some(x) && x > 0u64 { return .Some(x) }
+    if st.pstat.clone() is .Some(p) && bench_pstat_has_pos_insns(p) { return p.insns }
+    if st.wall.clone() is .Some(ws) && bench_has_pos_insns(ws.insns) { return ws.insns }
     .None
 }
 
@@ -2127,9 +2335,25 @@ priv fn bench_stat_steal(st: BenchModeStat) -> u64 {
     if st.pstat.clone() is .Some(p) { p.steal_ticks ?? 0u64 } else { 0u64 }
 }
 
+priv fn bench_stat_pstat_fallback(st: BenchModeStat) -> bool {
+    if st.kind is .Fallback { return true }
+    if st.pstat.clone() is .Some(p) { return !bench_pstat_has_pos_insns(p) }
+    false
+}
+
+priv fn bench_stat_ri_missing(st: BenchModeStat) -> bool {
+    if st.kind is .ParityOnly { return false }
+    if st.wall.clone() is .Some(ws) { return !bench_has_pos_insns(ws.insns) }
+    true
+}
+
+priv fn bench_comp_entry_ok(c: BenchComp) -> bool {
+    c.err is .None && c.compile_ms is .Some(ms) && ms != 0.0
+}
+
 priv fn bench_comp_ok(comp: Vec<BenchAppComp>, app: str, key: str) -> bool {
     if bench_comp_find(comp, app, key) is .Some(c) {
-        return c.err is .None && c.compile_ms is .Some(ms) && ms != 0.0
+        return bench_comp_entry_ok(c)
     }
     false
 }
@@ -2169,6 +2393,7 @@ priv fn bench_write_result(mut w: std.json.Writer, r: BenchResult) {
     }
     w.end_object()
     if r.skipped_ref {
+        w.field_bool("skipped_ref", true)
         if r.ref_err.clone() is .Some(e) {
             w.field_str("ref_err", e)
         }
@@ -2261,13 +2486,15 @@ priv fn bench_write_summary(mut w: std.json.Writer, results: Vec<BenchResult>, c
                 tot += 1
                 let bst = r.modes[bi].stat.clone()
                 if bench_stat_exact(bst) {
-                    ex += 1
                     if cm_idx is .Some(ci) {
                         let cst = r.modes[ci].stat.clone()
-                        if bench_stat_metric(bst, metric) is .Some(bv) && bench_stat_metric(cst, metric) is .Some(cv) { rr.push(bv / cv) }
-                        if bench_stat_insns(bst) is .Some(bv) && bench_stat_insns(cst) is .Some(cv) { insr.push(bv.to_f64() / cv.to_f64()) }
-                        if bench_stat_wall(bst) is .Some(bv) && bench_stat_wall(cst) is .Some(cv) { wallr.push(bv / cv) }
-                        if bench_stat_cpu(bst) is .Some(bv) && bench_stat_cpu(cst) is .Some(cv) { cpur.push(bv / cv) }
+                        if bench_stat_exact(cst) {
+                            ex += 1
+                            if bench_stat_metric(bst, metric) is .Some(bv) && bench_stat_metric(cst, metric) is .Some(cv) { rr.push(bv / cv) }
+                            if bench_stat_insns(bst) is .Some(bv) && bench_stat_insns(cst) is .Some(cv) { insr.push(bv.to_f64() / cv.to_f64()) }
+                            if bench_stat_wall(bst) is .Some(bv) && bench_stat_wall(cst) is .Some(cv) { wallr.push(bv / cv) }
+                            if bench_stat_cpu(bst) is .Some(bv) && bench_stat_cpu(cst) is .Some(cv) { cpur.push(bv / cv) }
+                        }
                     }
                 }
             }
@@ -2401,16 +2628,21 @@ priv fn bench_parse_args(args: [str]) -> BenchAction fails { ToolError } {
         else if flag == "--json-out" { json_out_opt = .Some(bt_take_flag(args, mut i, flag)?) }
         else if flag == "--clang-cache" { o.clang_cache = bt_take_flag(args, mut i, flag)? }
         else if flag == "--target" { o.target = bt_take_flag(args, mut i, flag)? }
-        else if flag == "--pstat" { o.pstat = bt_take_flag(args, mut i, flag)? }
-        else if flag == "--ri-dylib" { o.ri_dylib = bt_take_flag(args, mut i, flag)? }
+        else if flag == "--pstat" {
+            o.pstat = bt_take_flag(args, mut i, flag)?
+            if o.pstat.len() == 0u64 { fail ToolError { msg: "--pstat must not be empty" } }
+        } else if flag == "--ri-dylib" {
+            o.ri_dylib = bt_take_flag(args, mut i, flag)?
+            if o.ri_dylib.len() == 0u64 { fail ToolError { msg: "--ri-dylib must not be empty" } }
+        }
         else if flag == "--jobs" { o.jobs = bt_take_u64(args, mut i, flag, "jobs")? }
         else if flag == "--runs" { o.runs = bt_take_u64(args, mut i, flag, "runs")? }
         else if flag == "--warmup" { o.warmup = bt_take_u64(args, mut i, flag, "warmup")? }
         else if flag == "--bb-modes" { bb_modes_spec = bt_take_flag(args, mut i, flag)? }
         else if flag == "--clang-modes" { clang_modes_spec = bt_take_flag(args, mut i, flag)? }
         else if flag == "--seed" { o.seed = bt_take_u64(args, mut i, flag, "seed")? }
-        else if flag == "--max-load" { o.max_load = bt_take_f64(args, mut i, flag, "max-load")? }
-        else if flag == "--max-cv-pct" { o.max_cv_pct = bt_take_f64(args, mut i, flag, "max-cv-pct")? }
+        else if flag == "--max-load" { o.max_load = bt_take_nonneg_f64(args, mut i, flag, "max-load")? }
+        else if flag == "--max-cv-pct" { o.max_cv_pct = bt_take_nonneg_f64(args, mut i, flag, "max-cv-pct")? }
         else if flag == "--timeout" { timeout_sec = bt_take_u64(args, mut i, flag, "timeout")? }
         else if flag == "--only" { only_spec = bt_take_flag(args, mut i, flag)? }
         else if flag == "--bb-extra" {
@@ -2436,7 +2668,7 @@ priv fn bench_parse_args(args: [str]) -> BenchAction fails { ToolError } {
         } else if tok == "--pgo" {
             o.pgo = true
             i += 1
-        } else if flag == "--ignore-stderr" {
+        } else if tok == "--ignore-stderr" {
             o.ignore_stderr = true
             i += 1
         } else {
@@ -2451,18 +2683,28 @@ priv fn bench_parse_args(args: [str]) -> BenchAction fails { ToolError } {
     o.work_dir = bt_require_arg(work_dir_opt, "--work-dir")?
     o.json_out = bt_require_arg(json_out_opt, "--json-out")?
     if o.bb_ref.clone() is .Some(rp) && rp.len() == 0u64 { fail ToolError { msg: "--bb-ref must not be empty" } }
-    if o.jobs == 0u64 { fail ToolError { msg: "--jobs must be greater than zero" } }
-    if o.runs == 0u64 { fail ToolError { msg: "--runs must be greater than zero" } }
-    if o.warmup > 0xFFFF_FFFF_FFFF_FFFFu64 - o.runs {
-        fail ToolError { msg: "--warmup + --runs overflows u64" }
+    if o.pstat.len() > 0u64 && o.ri_dylib.len() > 0u64 {
+        fail ToolError { msg: "--pstat and --ri-dylib are mutually exclusive" }
     }
+    if o.jobs == 0u64 { fail ToolError { msg: "--jobs must be greater than zero" } }
+    bt_validate_run_counts(o.runs, o.warmup)?
     let max_timeout_sec: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 / 1_000_000_000u64
     if timeout_sec > max_timeout_sec {
         fail ToolError { msg: "--timeout must be <= $max_timeout_sec seconds" }
     }
-    o.bb_modes = bt_split_csv(bb_modes_spec)
-    o.cl_modes = bt_split_csv(clang_modes_spec)
-    if o.cl_modes.len() == 0u64 { fail ToolError { msg: "--clang-modes must contain at least one mode" } }
+    o.bb_modes = bench_parse_bb_modes(bb_modes_spec)?
+    let cl_modes = bt_split_csv(clang_modes_spec)
+    if cl_modes.len() == 0u64 {
+        fail ToolError { msg: "--clang-modes must contain at least one mode" }
+    }
+    let seen_cl: std.BTreeSet<str> = std.BTreeSet.new()
+    for ci in 0..cl_modes.len() {
+        let m = cl_modes[ci].clone()
+        if !seen_cl.insert(m.clone()) {
+            fail ToolError { msg: "duplicate --clang-modes entry '${m}'" }
+        }
+        o.cl_modes.push(m)
+    }
     o.only = bt_split_csv(only_spec)
     o.clang_flags = BenchClangFlags { compile: clang_compile, link: clang_link }
     o.timeout_ns = if timeout_sec == 0u64 { 0u64 } else { timeout_sec * 1_000_000_000u64 }
@@ -2473,8 +2715,16 @@ priv fn bench_prepare_env(options: BenchOptions) -> BenchEnv needs { std.sys.Fs,
     if options.bb_ref.clone() is .Some(rp) && !bt_is_file_follow(rp) && bt_which(rp) is .None {
         fail ToolError { msg: "--bb-ref not found: $rp" }
     }
+    if options.ri_dylib.len() > 0u64 {
+        if !std.os.macos() {
+            fail ToolError { msg: "--ri-dylib is only supported on macOS" }
+        }
+        if !bt_is_file_follow(options.ri_dylib) {
+            fail ToolError { msg: "--ri-dylib not found: ${options.ri_dylib}" }
+        }
+    }
     let is_darwin = std.os.macos() || std.text.contains(options.target, "darwin")
-    let ri_active = options.ri_dylib.len() > 0u64 && std.os.macos()
+    let ri_active = options.ri_dylib.len() > 0u64
     let use_interleaved = options.pstat.len() == 0u64
     let empty_ov: Vec<(str, str)> = Vec.new()
     let env_base = bench_env_vec(empty_ov, false)
@@ -2691,6 +2941,11 @@ priv fn bench_format_run_pairs(row: BenchResult, metric: str, use_interleaved: b
                 parts.push("$bm/$cm=MISMATCH($er40)")
                 continue
             }
+            if !bench_stat_exact(cst) {
+                let er40 = bt_truncate(bench_stat_error(cst) ?? "", 40u64)
+                parts.push("$bm/$cm=CL_MISMATCH($er40)")
+                continue
+            }
             let show_insns = metric == "insns" || (bench_stat_insns(bst) is .Some(_) && bench_stat_insns(cst) is .Some(_))
             let bmv = if show_insns { bench_stat_metric(bst, "insns") } else { bench_stat_metric(bst, metric) }
             let cmv = if show_insns { bench_stat_metric(cst, "insns") } else { bench_stat_metric(cst, metric) }
@@ -2711,6 +2966,7 @@ priv fn bench_format_run_pairs(row: BenchResult, metric: str, use_interleaved: b
 priv fn bench_measure_policy(options: BenchOptions, env: BenchEnv) -> BenchMeasurePolicy {
     let use_ri = env.use_interleaved && env.ri_active
     let trial_env = if use_ri { env.env_ri.clone() } else { env.env_base.clone() }
+    let pstat_median: PstatMedian = if options.bb_ref is .Some(_) { .MeanMid } else { .UpperMid }
     BenchMeasurePolicy {
         runs: options.runs,
         warmup: options.warmup,
@@ -2721,6 +2977,37 @@ priv fn bench_measure_policy(options: BenchOptions, env: BenchEnv) -> BenchMeasu
         env: trial_env,
         ri_active: use_ri,
         ri_path: env.ri_path.clone(),
+        pstat_median,
+    }
+}
+
+priv fn bench_compare_parity(key: str, chk: BenchCheckResult, rchk: BenchCheckResult, ignore_stderr: bool) -> BenchParity {
+    let stderr_ok = chk.err_sha == rchk.err_sha
+    let exact = chk.rc == rchk.rc && chk.out_sha == rchk.out_sha && (stderr_ok || ignore_stderr)
+    let err_opt: Option<str> = if exact {
+        .None
+    } else {
+        .Some("rc=${chk.rc}/${rchk.rc} len=${chk.out_len}/${rchk.out_len} errlen=${chk.err_len}/${rchk.err_len} ${chk.err_preview}")
+    }
+    BenchParity { key: key.clone(), exact, stderr_exact: stderr_ok, rc: chk.rc, err: err_opt }
+}
+
+priv fn bench_merge_parity(measured: Option<BenchParity>, initial: BenchParity) -> BenchParity {
+    if measured.clone() is .Some(mp) && !mp.exact {
+        return mp
+    }
+    initial.clone()
+}
+
+priv fn bench_skipped_ref_row(name: str, app: str, rc: i32, reason: str) -> BenchResult {
+    BenchResult {
+        name: name.clone(), app: app.clone(), skipped_ref: true,
+        ref_rc: rc, ref_bytes: 0u64,
+        ref_sha: "", ref_sha256: "",
+        ref_stderr_bytes: 0u64, ref_stderr_sha256: "",
+        ref_err: .Some(reason.clone()), modes: Vec.new(),
+        loadavg_before: .None, loadavg_after: .None, order_policy: .None, round_orders: .None,
+        load1: .None, load5: .None, load15: .None, busy: false, noisy: false, ref_cmps: Vec.new(),
     }
 }
 
@@ -2739,8 +3026,21 @@ priv fn bench_measure_workloads(options: BenchOptions, env: BenchEnv, comp: Vec<
         let wl = env.wls[wl_idx].clone()
         let a = wl.app.clone()
         if !bt_list_has(env.apps.view_of(), a) { continue }
-        let .Some(ref_bin) = bench_cl_bin_find(cl_bins.view_of(), a, ref_cm) else { continue }
-        if !bench_bin_ready(comp, a, "cl_${ref_cm}", ref_bin) { continue }
+        let ref_key = "cl_${ref_cm}"
+        let ref_bin: str = match bench_cl_bin_find(cl_bins.view_of(), a, ref_cm) {
+            .Some(bp) => if bench_bin_ready(comp, a, ref_key, bp) { bp } else { "" },
+            .None => "",
+        }
+        if ref_bin.len() == 0u64 {
+            let reason = if bench_comp_find(comp, a, ref_key) is .Some(rc_comp) && rc_comp.err is .Some(ce) {
+                "reference binary $ref_key unavailable: $ce"
+            } else {
+                "reference binary $ref_key unavailable"
+            }
+            results.push(bench_skipped_ref_row(wl.name, a, -1i32, reason))
+            bt_println("SKIP_REF ${wl.name}: $reason")
+            continue
+        }
         let rchk = bench_run_check(ref_bin, wl.args, wl.stdin_path, env.env_check, 30_000_000_000u64, options.work_dir)?
         let row = BenchResult {
             name: wl.name.clone(), app: a.clone(), skipped_ref: false,
@@ -2760,49 +3060,66 @@ priv fn bench_measure_workloads(options: BenchOptions, env: BenchEnv, comp: Vec<
         }
 
         let eligible: Vec<(str, str)> = Vec.new()
+        let mode_parity: Vec<BenchParity> = Vec.new()
         for cmi in 0..options.cl_modes.len() {
             let cm = options.cl_modes[cmi].clone()
+            let ckey = "cl_${cm}"
             if bench_cl_bin_find(cl_bins.view_of(), a, cm) is .Some(bp) {
-                if bench_bin_ready(comp, a, "cl_${cm}", bp) { eligible.push(("cl_${cm}", bp)) }
+                if !bench_bin_ready(comp, a, ckey, bp) { continue }
+                if cm == ref_cm {
+                    mode_parity.push(BenchParity { key: ckey.clone(), exact: true, stderr_exact: true, rc: rchk.rc, err: .None })
+                    eligible.push((ckey, bp))
+                } else {
+                    let chk = bench_run_check(bp, wl.args, wl.stdin_path, env.env_check, 30_000_000_000u64, options.work_dir)?
+                    let par = bench_compare_parity(ckey, chk, rchk, options.ignore_stderr)
+                    let is_exact = par.exact
+                    mode_parity.push(par)
+                    if is_exact { eligible.push((ckey, bp)) }
+                }
             }
         }
         let has_bb_ref = options.bb_ref is .Some(_)
         let has_timed_bb = false
         let identical_modes: Vec<str> = Vec.new()
-        let bb_parity: Vec<BenchParity> = Vec.new()
         for bpi in 0..options.bb_modes.len() {
             let bm = options.bb_modes[bpi].clone()
             let bp = bt_join_path(env.bins_dir, "${a}_bb_${bm}")
-            if !bench_bin_ready(comp, a, "bb_${bm}", bp) { continue }
-            let chk = bench_run_check(bp, wl.args, wl.stdin_path, env.env_check, 30_000_000_000u64, options.work_dir)?
-            let stderr_ok = chk.err_sha == rchk.err_sha
-            let exact = chk.rc == rchk.rc && chk.out_sha == rchk.out_sha && (stderr_ok || options.ignore_stderr)
-            let err_opt: Option<str> = if exact {
-                .None
-            } else {
-                .Some("rc=${chk.rc}/${rchk.rc} len=${chk.out_len}/${rchk.out_len} errlen=${chk.err_len}/${rchk.err_len} ${chk.err_preview}")
-            }
             let bkey = "bb_${bm}"
-            bb_parity.push(BenchParity { key: bkey.clone(), exact, stderr_exact: stderr_ok, rc: chk.rc, err: err_opt })
-            if !exact { continue }
+            if !bench_bin_ready(comp, a, bkey, bp) { continue }
+            let chk = bench_run_check(bp, wl.args, wl.stdin_path, env.env_check, 30_000_000_000u64, options.work_dir)?
+            let par = bench_compare_parity(bkey, chk, rchk, options.ignore_stderr)
+            let exact = par.exact
+            let bb_stderr_exact = par.stderr_exact
+            let bb_rc = par.rc
+            mode_parity.push(par)
             if has_bb_ref {
+                let rfkey = "bbref_${bm}"
                 let rbp = bt_join_path(env.bins_dir, "${a}_bbref_${bm}")
-                let ref_ready = bench_bin_ready(comp, a, "bbref_${bm}", rbp)
-                if ref_ready && bs_files_equal(bp, rbp) {
+                let ref_ready = bench_bin_ready(comp, a, rfkey, rbp)
+                if exact && ref_ready && bs_files_equal(bp, rbp) {
+                    mode_parity.push(BenchParity { key: rfkey, exact: true, stderr_exact: bb_stderr_exact, rc: bb_rc, err: .None })
                     identical_modes.push(bm.clone())
                     row.ref_cmps.push(BenchRefCmp { mode: bm.clone(), workload: wl.name.clone(), metric: "identical", ci: bench_paired_identical() })
                     bt_println("REF ${bt_pad_right(wl.name, 12u64)} [$bm]: IDENTICAL (1.000x, skipped)")
                     continue
                 }
-                has_timed_bb = true
-                eligible.push((bkey, bp))
+                if exact {
+                    has_timed_bb = true
+                    eligible.push((bkey, bp))
+                }
                 if ref_ready {
                     let rfchk = bench_run_check(rbp, wl.args, wl.stdin_path, env.env_check, 30_000_000_000u64, options.work_dir)?
-                    let rf_serr = rfchk.err_sha == rchk.err_sha
-                    let rf_exact = rfchk.rc == rchk.rc && rfchk.out_sha == rchk.out_sha && (rf_serr || options.ignore_stderr)
-                    if rf_exact { eligible.push(("bbref_${bm}", rbp)) }
+                    let rfpar = bench_compare_parity(rfkey, rfchk, rchk, options.ignore_stderr)
+                    let rf_exact = rfpar.exact
+                    let rf_err = if rf_exact { "" } else { bt_truncate(rfpar.err.clone() ?? "", 40u64) }
+                    mode_parity.push(rfpar)
+                    if exact && rf_exact {
+                        eligible.push((rfkey, rbp))
+                    } else if !rf_exact {
+                        bt_println("REF ${bt_pad_right(wl.name, 12u64)} [$bm]: REF_MISMATCH($rf_err)")
+                    }
                 }
-            } else {
+            } else if exact {
                 has_timed_bb = true
                 eligible.push((bkey, bp))
             }
@@ -2811,10 +3128,15 @@ priv fn bench_measure_workloads(options: BenchOptions, env: BenchEnv, comp: Vec<
             eligible = Vec.new()
         }
 
+        let input = BenchTrialInput {
+            args: wl.args.clone(),
+            stdin_path: wl.stdin_path.clone(),
+            expected_rc: rchk.rc,
+        }
         let lb: Option<Vec<f64>> = .None
         let la: Option<Vec<f64>> = .None
         if env.use_interleaved {
-            let meas = bench_measure_interleaved(eligible, wl.args, wl.stdin_path, policy, mut rng)?
+            let meas = bench_measure_interleaved(eligible, input, policy, mut rng)?
             lb = meas.lb.clone()
             la = meas.la.clone()
             row.order_policy = .Some(options.order.clone())
@@ -2827,8 +3149,13 @@ priv fn bench_measure_workloads(options: BenchOptions, env: BenchEnv, comp: Vec<
         } else {
             lb = bt_loadavg()
             for eli in 0..eligible.len() {
-                let stat = bench_run_measure_pstat(eligible[eli].1.clone(), wl.args, wl.stdin_path, options.pstat, policy, has_bb_ref)?
-                row.modes.push(BenchModeEntry { key: eligible[eli].0.clone(), stat })
+                let ekey = eligible[eli].0.clone()
+                let ebin = eligible[eli].1.clone()
+                let stat = match bench_run_measure_pstat(ebin, input, options.pstat, policy)? {
+                    .Ok(st) => st,
+                    .Err(failure) => bench_failed_mode_stat(ekey, failure.rc, failure.msg),
+                }
+                row.modes.push(BenchModeEntry { key: ekey, stat })
             }
             la = bt_loadavg()
         }
@@ -2844,13 +3171,14 @@ priv fn bench_measure_workloads(options: BenchOptions, env: BenchEnv, comp: Vec<
         row.load15 = bench_loadavg_at(wl_load_ref, 2u64)
         row.busy = if wl_load1 is .Some(v) { v > BENCH_BUSY_LOAD_THRESHOLD } else { false }
 
-        for bmi2 in 0..bb_parity.len() {
-            let p = bb_parity[bmi2].clone()
+        for bmi2 in 0..mode_parity.len() {
+            let p = mode_parity[bmi2].clone()
             if bench_modes_find(row.modes, p.key) is .Some(mi2) {
                 let old_entry = row.modes[mi2].clone()
+                let merged = bench_merge_parity(old_entry.stat.parity, p)
                 let updated = BenchModeStat {
                     kind: old_entry.stat.kind, wall: old_entry.stat.wall.clone(),
-                    pstat: old_entry.stat.pstat.clone(), parity: .Some(p.clone()),
+                    pstat: old_entry.stat.pstat.clone(), parity: .Some(merged),
                     pstat_insns: old_entry.stat.pstat_insns.clone(),
                     pstat_walls: old_entry.stat.pstat_walls.clone(),
                 }
@@ -2871,9 +3199,14 @@ priv fn bench_measure_workloads(options: BenchOptions, env: BenchEnv, comp: Vec<
                 let ast = row.modes[ai].stat.clone()
                 let rst = row.modes[ri].stat.clone()
                 if ast.kind is .ParityOnly || rst.kind is .ParityOnly { continue }
+                if bench_stat_pstat_fallback(ast) || bench_stat_pstat_fallback(rst) { continue }
+                if !bench_stat_exact(ast) || !bench_stat_exact(rst) { continue }
                 let (a_ins, a_wal, a_low) = bench_stat_series(ast)
                 let (b_ins, b_wal, b_low) = bench_stat_series(rst)
-                let pair_steal = bt_sat_add_u64(bench_stat_steal(ast), bench_stat_steal(rst))
+                let pair_steal = std.u64.saturating_add(
+                    bench_stat_steal(ast),
+                    bench_stat_steal(rst),
+                )
                 let a_samples = PairedSamples { insns: a_ins.view_of(), wall: a_wal.view_of(), low: a_low.view_of() }
                 let b_samples = PairedSamples { insns: b_ins.view_of(), wall: b_wal.view_of(), low: b_low.view_of() }
                 let (mkey, ci) = bench_pick_paired_ci(a_samples, b_samples, "wall_ms", pair_steal)
@@ -2954,22 +3287,7 @@ priv fn bench_report(options: BenchOptions, env: BenchEnv, comp: Vec<BenchAppCom
     bt_print("=== SUMMARY === ${summary_pretty}\n")
     let ref_summary_compact: Option<str> = if options.bb_ref is .Some(_) {
         let rw: std.json.Writer = std.json.Writer.new()
-        rw.begin_object()
-        for rmi in 0..options.bb_modes.len() {
-            let bm = options.bb_modes[rmi].clone()
-            let cis: Vec<PairedCi> = Vec.new()
-            for rri in 0..run.results.len() {
-                let rr = run.results[rri].clone()
-                for rci in 0..rr.ref_cmps.len() {
-                    if rr.ref_cmps[rci].mode == bm { cis.push(rr.ref_cmps[rci].ci) }
-                }
-            }
-            rw.key(bm)
-            rw.begin_object()
-            bench_write_ref_summary_json(mut rw, cis.view_of())
-            rw.end_object()
-        }
-        rw.end_object()
+        bench_write_bb_ref_summary(mut rw, run.results, options.bb_modes)
         let rc_str = rw.finish()
         let rc_pretty = bt_pretty_json(rc_str)?
         bt_print("=== BB_REF SUMMARY === ${rc_pretty}\n")
@@ -2991,11 +3309,14 @@ priv fn bench_report(options: BenchOptions, env: BenchEnv, comp: Vec<BenchAppCom
     }
     let total_steal: u64 = 0u64
     let has_steal = false
+    let any_pstat_fallback = false
     for sri in 0..run.results.len() {
         let sr = run.results[sri].clone()
         for smi in 0..sr.modes.len() {
-            if sr.modes[smi].stat.pstat.clone() is .Some(pst) && pst.steal_ticks is .Some(st) {
-                total_steal = bt_sat_add_u64(total_steal, st)
+            let mst = sr.modes[smi].stat.clone()
+            if bench_stat_pstat_fallback(mst) { any_pstat_fallback = true }
+            if mst.pstat.clone() is .Some(pst) && pst.steal_ticks is .Some(st) {
+                total_steal = std.u64.saturating_add(total_steal, st)
                 has_steal = true
             }
         }
@@ -3008,6 +3329,7 @@ priv fn bench_report(options: BenchOptions, env: BenchEnv, comp: Vec<BenchAppCom
     pw.field_str("target", fz_target_or_default(options.target))
     pw.field_str("metric", run.metric)
     pw.field_str("timing", timing_mode)
+    if any_pstat_fallback { pw.field_bool("pstat_fallback", true) }
     pw.field_u64("runs", options.runs)
     pw.field_u64("warmup", options.warmup)
     pw.field_str("locale", "C")
@@ -3054,6 +3376,88 @@ priv fn bench_report(options: BenchOptions, env: BenchEnv, comp: Vec<BenchAppCom
     bt_write_file(options.json_out, payload_pretty)?
 }
 
+priv fn bench_write_bb_ref_summary(mut rw: std.json.Writer, results: Vec<BenchResult>, bb_modes: Vec<str>) {
+    rw.begin_object()
+    for rmi in 0..bb_modes.len() {
+        let bm = bb_modes[rmi].clone()
+        let rfkey = "bbref_${bm}"
+        let cis: Vec<PairedCi> = Vec.new()
+        let ref_exact: u64 = 0u64
+        let mismatches: u64 = 0u64
+        let missing: u64 = 0u64
+        for rri in 0..results.len() {
+            let rr = results[rri].clone()
+            for rci in 0..rr.ref_cmps.len() {
+                if rr.ref_cmps[rci].mode == bm { cis.push(rr.ref_cmps[rci].ci) }
+            }
+            if bench_modes_find(rr.modes, rfkey) is .Some(rfi) {
+                let rst = rr.modes[rfi].stat.clone()
+                if bench_stat_exact(rst) {
+                    ref_exact += 1u64
+                } else {
+                    mismatches += 1u64
+                }
+            } else {
+                missing += 1u64
+            }
+        }
+        let ref_total = results.len()
+        rw.key(bm)
+        rw.begin_object()
+        bench_write_ref_summary_json(mut rw, cis.view_of())
+        rw.field_u64("mismatches", mismatches)
+        rw.field_u64("missing", missing)
+        rw.field_str("exact", "$ref_exact/$ref_total")
+        rw.end_object()
+    }
+    rw.end_object()
+}
+
+priv fn bench_has_result_named(results: Vec<BenchResult>, name: str) -> bool {
+    for i in 0..results.len() {
+        if results[i].name == name { return true }
+    }
+    false
+}
+
+priv fn bench_suite_exit_code(comp: Vec<BenchAppComp>, results: Vec<BenchResult>, options: BenchOptions) -> u8 {
+    if results.len() == 0u64 { return 1u8 }
+    for oi in 0..options.only.len() {
+        let want = options.only[oi].clone()
+        if !bench_has_result_named(results, want) { return 1u8 }
+    }
+    for ci in 0..comp.len() {
+        let ac = comp[ci].clone()
+        for ei in 0..ac.entries.len() {
+            let ce = ac.entries[ei].clone()
+            if !bench_comp_entry_ok(ce.comp) { return 1u8 }
+        }
+    }
+    let has_bb_ref = options.bb_ref is .Some(_)
+    let want_pstat = options.pstat.len() > 0u64
+    let want_ri = options.ri_dylib.len() > 0u64
+    for ri in 0..results.len() {
+        let r = results[ri].clone()
+        if r.skipped_ref { return 1u8 }
+        for cmi in 0..options.cl_modes.len() {
+            let cm = options.cl_modes[cmi].clone()
+            if bench_modes_find(r.modes, "cl_${cm}") is .None { return 1u8 }
+        }
+        for bmi in 0..options.bb_modes.len() {
+            let bm = options.bb_modes[bmi].clone()
+            if bench_modes_find(r.modes, "bb_${bm}") is .None { return 1u8 }
+            if has_bb_ref && bench_modes_find(r.modes, "bbref_${bm}") is .None { return 1u8 }
+        }
+        for mi in 0..r.modes.len() {
+            let st = r.modes[mi].stat.clone()
+            if !bench_stat_exact(st) { return 1u8 }
+            if want_pstat && bench_stat_pstat_fallback(st) { return 1u8 }
+            if want_ri && bench_stat_ri_missing(st) { return 1u8 }
+        }
+    }
+    0u8
+}
+
 priv fn cmd_bench_blood(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { ToolError } {
     let options = match bench_parse_args(args.view_of())? {
         .Help => {
@@ -3066,5 +3470,5 @@ priv fn cmd_bench_blood(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
     let (comp, cl_bins) = bench_build_apps(options, env)?
     let run = bench_measure_workloads(options, env, comp, cl_bins)?
     bench_report(options, env, comp, mut run)?
-    0u8
+    bench_suite_exit_code(comp, run.results, options)
 }

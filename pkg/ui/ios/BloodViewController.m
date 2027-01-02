@@ -7,8 +7,10 @@
 #endif
 #import "../mac/ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
+#include <malloc/malloc.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -16,10 +18,22 @@
 enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key };
 // ui.ios.EV_SELECT: UTF-16 selection ends in a and b.
 enum { Select = 256 };
-// Internal EV_RESIZE mods bit matching ui.ios.RESIZE_KEEP_TOUCH in surface.blood.
-enum { ResizeKeepTouch = 1u << 24 };
+// Internal EV_RESIZE mods bits matching ui.ios.RESIZE_{KEEP_TOUCH,A11Y_LAZY} in surface.blood.
+enum { ResizeKeepTouch = 1u << 24, ResizeA11yLazy = 1u << 25 };
+
+static BOOL bloodIosAtActive(void) {
+#if TARGET_OS_IPHONE
+    if (UIAccessibilityIsVoiceOverRunning() ||
+        UIAccessibilityIsSwitchControlRunning() ||
+        UIAccessibilityIsAssistiveTouchRunning()) {
+        return YES;
+    }
+#endif
+    return NO;
+}
 // Bit 3 (8) is reserved for host key-handled replies.
 enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16 };
+enum { kLifeSuspend = 1u, kLifeResume = 2u, kLifeLastSuspend = 4u };
 
 // Matches UIScrollViewDecelerationRateNormal (0.998 per ms).
 static const double kScrollDecelPerMs = 0.998;
@@ -55,7 +69,9 @@ static const double kScrollMaxVelocity = 8000.0;
 @property(nonatomic) BOOL pendingResize, flushingResize, deferResizeFlush;
 @property(nonatomic) BloodIosLayoutMode layoutMode;
 @property(nonatomic) BOOL hasSentEnv, pendingEnv, hasSentInsets, pendingInsets;
+@property(nonatomic) BOOL a11yActive, sentA11yInit, pendingA11yActive;
 @property(nonatomic) BOOL flushingMeta, hasDeferredPosts;
+- (NSArray *)storedAccessibilityElements;
 @property(nonatomic) uint32_t lastEnvFlags;
 @property(nonatomic) int32_t lastEnvScaleMilli;
 @property(nonatomic) UIView *keyboardProbe;
@@ -478,6 +494,18 @@ float blood_ui_measure_text(uint64_t h, const uint8_t *p, uint64_t n, float pt, 
     return ui_metal_measure_text(surface(h).renderer, p, n, pt, (uint32_t)weight, family, len);
 }
 
+uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len,
+                       uint64_t weight) {
+    BloodSurface *s = surface(host);
+    if (!s || !s.renderer || face > 255u) return 0;
+    bool ok;
+    @autoreleasepool {
+        ok = ui_metal_register_face(s.renderer, (uint32_t)face, spec, spec_len,
+                                    (uint32_t)(weight > 3u ? 3u : weight));
+    }
+    return ok ? 1u : 0u;
+}
+
 uint64_t blood_ui_font_metrics(uint64_t h, float size_pt, uint64_t face, float *out, uint64_t out_cap) {
     BloodSurface *s = surface(h);
     if (!s || !s.renderer || !out || out_cap < 4u || face > UINT32_MAX) return 0;
@@ -564,6 +592,12 @@ uint64_t blood_ui_a11y_update(uint64_t h, const UiA11yNode *nodes, uint64_t coun
     // Focused single-line editor sync: a lone zero-area TextField pushed after visible(), never exposed to VoiceOver.
     BOOL editor = count == 1 && nodes[0].role == UI_A11Y_ROLE_TEXT_FIELD && nodes[0].w == 0.0f && nodes[0].h == 0.0f;
     if (editor) {
+        if (nodes[0].id == 0) {
+            s.field = 0;
+            s.fieldText = nil;
+            s.fieldSelection = NSMakeRange(0, 0);
+            return 1;
+        }
         s.field = nodes[0].id;
         s.fieldText = nodes[0].value_len ? (span(p, n, nodes[0].value_at, nodes[0].value_len) ?: @"") : @"";
         uint32_t lo = nodes[0].pos_in_set;
@@ -571,10 +605,11 @@ uint64_t blood_ui_a11y_update(uint64_t h, const UiA11yNode *nodes, uint64_t coun
         s.fieldSelection = NSMakeRange(lo, hi - lo);
         return 1;
     }
+    if (count > 0) s.a11yActive = YES;
     s.field = 0;
     s.fieldText = nil;
     s.fieldSelection = NSMakeRange(0, 0);
-    NSArray *prevOrdered = s.accessibilityElements;
+    NSArray *prevOrdered = [s storedAccessibilityElements];
     BOOL layoutChanged = (prevOrdered == nil && count > 0) || (prevOrdered.count != count);
     NSMutableArray *ordered = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
     NSMutableDictionary *next = [NSMutableDictionary dictionaryWithCapacity:(NSUInteger)count];
@@ -709,7 +744,149 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     storeF32LE(out + 16, ins.keyboardHeight);
 }
 
+@interface BloodSurface ()
+- (void)applySuspend;
+- (void)applyResume;
+@end
+
+// Non-UIView notification relay so posting threads retain only this helper and
+// never load or release BloodSurface off the main thread.
+@interface BloodSurfaceObserver : NSObject
+- (instancetype)initWithSurface:(BloodSurface *)surface;
+- (void)enqueueLifecycle:(BOOL)suspend;
+- (void)enqueueEnvChange;
+- (void)invalidate;
+@end
+
+@implementation BloodSurfaceObserver {
+    __weak BloodSurface *_surface;
+    _Atomic uint32_t _pendingLifecycle;
+    _Atomic bool _pendingEnv;
+    NSArray<id<NSObject>> *_tokens;
+}
+
+- (instancetype)initWithSurface:(BloodSurface *)surface {
+    if (!(self = [super init])) return nil;
+    _surface = surface;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    __weak BloodSurfaceObserver *weakSelf = self;
+    NSMutableArray<id<NSObject>> *tokens = [NSMutableArray arrayWithCapacity:7];
+    NSNotificationName suspendNames[] = {
+        UIApplicationWillResignActiveNotification,
+        NSExtensionHostWillResignActiveNotification,
+    };
+    for (size_t i = 0; i < 2; i++) {
+        [tokens addObject:[nc addObserverForName:suspendNames[i] object:nil queue:nil
+                                      usingBlock:^(NSNotification *n) {
+            (void)n;
+            [weakSelf enqueueLifecycle:YES];
+        }]];
+    }
+    NSNotificationName resumeNames[] = {
+        UIApplicationDidBecomeActiveNotification,
+        NSExtensionHostDidBecomeActiveNotification,
+    };
+    for (size_t i = 0; i < 2; i++) {
+        [tokens addObject:[nc addObserverForName:resumeNames[i] object:nil queue:nil
+                                      usingBlock:^(NSNotification *n) {
+            (void)n;
+            [weakSelf enqueueLifecycle:NO];
+        }]];
+    }
+    NSNotificationName envNames[] = {
+        UIAccessibilityReduceMotionStatusDidChangeNotification,
+        UIAccessibilityReduceTransparencyStatusDidChangeNotification,
+        UIAccessibilityDarkerSystemColorsStatusDidChangeNotification,
+    };
+    for (size_t i = 0; i < 3; i++) {
+        [tokens addObject:[nc addObserverForName:envNames[i] object:nil queue:nil
+                                      usingBlock:^(NSNotification *n) {
+            (void)n;
+            [weakSelf enqueueEnvChange];
+        }]];
+    }
+#if TARGET_OS_IPHONE
+    NSNotificationName a11yNames[] = {
+        UIAccessibilityVoiceOverStatusDidChangeNotification,
+        UIAccessibilitySwitchControlStatusDidChangeNotification,
+        UIAccessibilityAssistiveTouchStatusDidChangeNotification,
+    };
+    for (size_t i = 0; i < 3; i++) {
+        [tokens addObject:[nc addObserverForName:a11yNames[i] object:nil queue:nil
+                                      usingBlock:^(NSNotification *n) {
+            (void)n;
+            [weakSelf enqueueEnvChange];
+        }]];
+    }
+#endif
+    _tokens = [tokens copy];
+    return self;
+}
+
+- (void)drainLifecycle {
+    BloodSurface *s = _surface;
+    if (!s) {
+        atomic_store_explicit(&_pendingLifecycle, 0u, memory_order_relaxed);
+        return;
+    }
+    for (;;) {
+        uint32_t p = atomic_exchange_explicit(&_pendingLifecycle, 0u, memory_order_acq_rel);
+        if (!p) return;
+        if (p & kLifeLastSuspend) {
+            if (p & kLifeResume) [s applyResume];
+            [s applySuspend];
+        } else {
+            if (p & kLifeSuspend) [s applySuspend];
+            [s applyResume];
+        }
+    }
+}
+
+- (void)enqueueLifecycle:(BOOL)suspend {
+    uint32_t cur = atomic_load_explicit(&_pendingLifecycle, memory_order_relaxed);
+    uint32_t bit = suspend ? (kLifeSuspend | kLifeLastSuspend) : kLifeResume;
+    while (!atomic_compare_exchange_weak_explicit(
+               &_pendingLifecycle, &cur, (cur & (kLifeSuspend | kLifeResume)) | bit,
+               memory_order_acq_rel, memory_order_relaxed)) {}
+    if (NSThread.isMainThread) {
+        [self drainLifecycle];
+    } else if (!cur) {
+        __weak BloodSurfaceObserver *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf drainLifecycle]; });
+    }
+}
+
+- (void)drainEnv {
+    if (!atomic_exchange_explicit(&_pendingEnv, false, memory_order_acq_rel)) return;
+    BloodSurface *s = _surface;
+    [s envDidChange:nil];
+}
+
+- (void)enqueueEnvChange {
+    if (NSThread.isMainThread) {
+        atomic_store_explicit(&_pendingEnv, false, memory_order_release);
+        BloodSurface *s = _surface;
+        [s envDidChange:nil];
+        return;
+    }
+    if (!atomic_exchange_explicit(&_pendingEnv, true, memory_order_acq_rel)) {
+        __weak BloodSurfaceObserver *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf drainEnv]; });
+    }
+}
+
+- (void)invalidate {
+    _surface = nil;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    for (id<NSObject> token in _tokens) {
+        [nc removeObserver:token];
+    }
+    _tokens = nil;
+}
+@end
+
 @implementation BloodSurface {
+    BloodSurfaceObserver *_observer;
     BloodInsetsSnapshot _lastInsets;
 }
 + (Class)layerClass { return CAMetalLayer.class; }
@@ -718,6 +895,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _callbacks = defaultCallbacks();
+    _a11yActive = bloodIosAtActive();
     // Only the system input session lives here. Blood paints the entire field.
     _input = [[UITextField alloc] initWithFrame:CGRectZero];
     _input.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -729,14 +907,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     [self addGestureRecognizer:[[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)]];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(edited:) name:UITextFieldTextDidChangeNotification object:_input];
-    [nc addObserver:self selector:@selector(suspend:) name:UIApplicationWillResignActiveNotification object:nil];
-    [nc addObserver:self selector:@selector(resume:) name:UIApplicationDidBecomeActiveNotification object:nil];
-    [nc addObserver:self selector:@selector(envDidChange:)
-               name:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
-    [nc addObserver:self selector:@selector(envDidChange:)
-               name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
-    [nc addObserver:self selector:@selector(envDidChange:)
-               name:UIAccessibilityDarkerSystemColorsStatusDidChangeNotification object:nil];
+    _observer = [[BloodSurfaceObserver alloc] initWithSurface:self];
     if (@available(iOS 17.0, *)) {
         [self registerForTraitChanges:@[
             UITraitUserInterfaceStyle.class,
@@ -800,6 +971,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 }
 
 - (void)dealloc {
+    [_observer invalidate];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [self clearActiveTextInputResponder];
     if (_postGen) {
@@ -870,8 +1042,16 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     if (_flushingMeta || _inFlight || _suspended || _flushingResize || _deferResizeFlush ||
         !_renderer || !_handle || !self.window || !hasSurfaceSize(_size)) return;
     _flushingMeta = YES;
-    for (int pass = 0; pass < 8 && (_pendingEnv || _pendingInsets); pass++) {
+    for (int pass = 0; pass < 8 && (_pendingA11yActive || _pendingEnv || _pendingInsets); pass++) {
         if (_suspended || !_renderer || !_handle || !self.window || !hasSurfaceSize(_size)) break;
+        if (_pendingA11yActive) {
+            _pendingA11yActive = NO;
+            if (![self send:UI_EV_A11Y_ACTIVE mods:0 a:1 b:0 text:nil]) {
+                if (!lastTrapCode(&_callbacks)) _pendingA11yActive = YES;
+                break;
+            }
+            continue;
+        }
         if (_pendingEnv) {
             _pendingEnv = NO;
             BloodEnvSnapshot env = [self currentEnv];
@@ -909,15 +1089,36 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     [self updateLinkPaused];
 }
 
+- (NSArray *)storedAccessibilityElements {
+    return [super accessibilityElements];
+}
+
+- (void)activateAccessibility {
+    if (_a11yActive) return;
+    _a11yActive = YES;
+    if (!_sentA11yInit) return;
+    if (NSThread.isMainThread && !_inFlight && !_suspended && _renderer && _handle &&
+        self.window && hasSurfaceSize(_size) && _callbacks.event && !lastTrapCode(&_callbacks)) {
+        if ([self send:UI_EV_A11Y_ACTIVE mods:0 a:1 b:0 text:nil]) return;
+    }
+    if (!lastTrapCode(&_callbacks)) {
+        _pendingA11yActive = YES;
+        if (NSThread.isMainThread && !_suspended) [self updateLinkPaused];
+    }
+}
+
+- (NSArray *)accessibilityElements {
+    if (!_a11yActive && NSThread.isMainThread) [self activateAccessibility];
+    return [super accessibilityElements];
+}
+
 - (void)envDidChange:(NSNotification *)notification {
     (void)notification;
     if (!NSThread.isMainThread) {
-        __weak BloodSurface *weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf envDidChange:nil];
-        });
+        [_observer enqueueEnvChange];
         return;
     }
+    if (!_a11yActive && bloodIosAtActive()) [self activateAccessibility];
     _pendingEnv = YES;
     [self flushPendingEnvAndInsets];
 }
@@ -975,7 +1176,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 - (void)updateLinkPaused {
     BOOL canDispatch = _callbacks.event && (_handle || _callbacks.open);
     BOOL ready = _renderer && _handle && self.window && hasSurfaceSize(_size);
-    BOOL pendingWork = ready && (_pendingEnv || _pendingInsets || _retry ||
+    BOOL pendingWork = ready && (_pendingA11yActive || _pendingEnv || _pendingInsets || _retry ||
                                  _flingActive || _wantsFrame);
     _link.paused = _suspended || !canDispatch || (!_pendingResize && !pendingWork);
 }
@@ -994,8 +1195,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     return YES;
 }
 
-- (void)suspend:(NSNotification *)notification {
-    (void)notification;
+- (void)applySuspend {
     if (_dragging) {
         _pendingScrollEndMods = scrollMods(UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE);
     } else if (_flingActive && _flingStarted) {
@@ -1014,16 +1214,19 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     _link.paused = YES;
 }
 
-- (void)resume:(NSNotification *)notification {
-    (void)notification;
+- (void)applyResume {
     _size = CGSizeZero;
     _suspended = NO;
     [self updateLinkFrameRate];
+    if (!_a11yActive && bloodIosAtActive()) [self activateAccessibility];
     _pendingEnv = YES;
     if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
     [self updateLinkPaused];
     [self setNeedsLayout];
 }
+
+- (void)suspend:(NSNotification *)n { (void)n; [_observer enqueueLifecycle:YES]; }
+- (void)resume:(NSNotification *)n { (void)n; [_observer enqueueLifecycle:NO]; }
 
 - (void)applyResize:(CGSize)size scale:(CGFloat)scale {
     _pendingResize = NO;
@@ -1125,7 +1328,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     if (_renderer && !changed) {
         _flushingResize = wasFlushing;
         if (!wasFlushing && !_suspended && !lastTrapCode(&_callbacks) &&
-            (_pendingEnv || _pendingInsets)) {
+            (_pendingA11yActive || _pendingEnv || _pendingInsets)) {
             [self flushPendingEnvAndInsets];
         } else {
             [self updateLinkPaused];
@@ -1149,6 +1352,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     _scale = scale;
     if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
     uint32_t mods = _finger ? ResizeKeepTouch : 0;
+    if (!_sentA11yInit && !_a11yActive) mods |= ResizeA11yLazy;
     if (![self send:Resize mods:mods a:fixed(size.width) b:fixed(size.height) text:nil] &&
         !_suspended && _callbacks.event && !lastTrapCode(&_callbacks)) {
         _retry = YES;
@@ -1159,7 +1363,8 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         _pendingResize = NO;
     }
     if (!wasFlushing) {
-        if (!_suspended && !lastTrapCode(&_callbacks) && (_pendingEnv || _pendingInsets)) {
+        if (!_suspended && !lastTrapCode(&_callbacks) &&
+            (_pendingA11yActive || _pendingEnv || _pendingInsets)) {
             [self flushPendingEnvAndInsets];
         }
         [self updateLinkPaused];
@@ -1279,13 +1484,14 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         [self updateLinkPaused];
         return;
     }
-    if (_pendingEnv || _pendingInsets) {
+    if (_pendingA11yActive || _pendingEnv || _pendingInsets) {
         [self flushPendingEnvAndInsets];
-        if (_pendingEnv || _pendingInsets) [self updateLinkPaused];
+        if (_pendingA11yActive || _pendingEnv || _pendingInsets) [self updateLinkPaused];
         return;
     }
     if (_retry) {
         uint32_t mods = _finger ? ResizeKeepTouch : 0;
+        if (!_sentA11yInit && !_a11yActive) mods |= ResizeA11yLazy;
         if (![self send:Resize mods:mods a:fixed(_size.width) b:fixed(_size.height) text:nil]) {
             [self updateLinkPaused];
         }
@@ -1416,7 +1622,11 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     NSNumber *key = @(handle);
     NSMapTable<NSNumber *, BloodSurface *> *active = activeSurfaces();
     if ([active objectForKey:key]) return NO;
-    if (kind == Resize) _retry = NO;
+    BOOL prevSentA11yInit = _sentA11yInit;
+    if (kind == Resize) {
+        _retry = NO;
+        _sentA11yInit = YES;
+    }
     _inFlight = YES;
     [active setObject:self forKey:key];
     uint32_t requests = _callbacks.event(handle, kind, mods, a, b, nowNs,
@@ -1430,9 +1640,11 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         NSLog(@"Blood frame failed: %s", lastTrapMsg(&_callbacks));
         [self clearActiveTextInputResponder];
         [self clearFling];
+        _sentA11yInit = prevSentA11yInit;
         _pendingResize = NO;
         _pendingEnv = NO;
         _pendingInsets = NO;
+        _pendingA11yActive = NO;
         _pendingScrollEndMods = 0;
         _retry = NO;
         _wantsFrame = NO;
@@ -1466,7 +1678,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     if (_pendingResize && !_suspended && !_flushingResize && !_deferResizeFlush) {
         [self flushPendingResize];
     }
-    if ((_pendingEnv || _pendingInsets) && !_suspended && !_flushingResize &&
+    if ((_pendingA11yActive || _pendingEnv || _pendingInsets) && !_suspended && !_flushingResize &&
         !_deferResizeFlush && !_flushingMeta) {
         [self flushPendingEnvAndInsets];
     }
@@ -1773,5 +1985,11 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         break;
     }
     }
+}
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    // Omit blood_thread_leave(): an unrelated Blood @export may be active on
+    // the main thread if native code reentered UIKit.
+    (void)malloc_zone_pressure_relief(NULL, 0);
 }
 @end

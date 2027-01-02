@@ -1,5 +1,19 @@
 namespace backend.opt
 
+@inline(always)
+priv fn olib_pass_disabled_for_arch(arch: Option<backend.ir.Arch>, p: Pass) -> bool {
+    if arch != .Some(.Nvptx64) { return false }
+    match p {
+        .LoopVectorize | .Slp | .SwitchTable | .LoopUnswitch => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn olib_needs_vec128_legalize(arch: Option<backend.ir.Arch>) -> bool {
+    arch == .Some(.Arm64) || arch == .Some(.Nvptx64)
+}
+
 priv fn olib_module_insts(m: backend.ir.Module) -> u64 {
     let total: u64 = 0
     let nf = m.funcs.len()
@@ -25,6 +39,7 @@ priv fn olib_check_module(m: backend.ir.Module, pass_name: str) -> Option<Error>
 }
 
 priv fn olib_exec_module_pass(mut m: backend.ir.Module, p: Pass, options: Options) -> bool fails { Error } {
+    if olib_pass_disabled_for_arch(m.arch(), p) { return false }
     match p {
         .FnAttr => run_fnattr(mut m, options.whole_program),
         .Inline => run_inline(mut m, options.level, false),
@@ -201,6 +216,33 @@ priv enum DriverStage {
     Done,
 }
 
+@derive(Copy, Eq)
+priv enum LateScope {
+    WholeModule,
+    Subset,
+}
+
+// Late-stage lifecycle and post-Late Arm64 LegalizeVec128 cleanliness state.
+priv struct LateState {
+    nf: u64,
+    base_ng: u64,
+    done: bool,
+    post_lv_changed: bool,
+    lv_clean: bool,
+    lv_clean_funcs: Vec<bool>,
+}
+
+priv fn olib_late_state_new() -> LateState {
+    LateState {
+        nf: 0,
+        base_ng: 0,
+        done: false,
+        post_lv_changed: false,
+        lv_clean: false,
+        lv_clean_funcs: [],
+    }
+}
+
 /// Pure step-driven module optimization pipeline. Keeps `m` whole across every
 /// `next` and `step` call (including on error) so callers can observe or time
 /// each individual pass without duplicating pipeline or skip logic.
@@ -228,8 +270,7 @@ pub struct ModuleDriver {
     priv pipe_kind: PipeKind,
     priv pipe: FuncPipeState,
     priv early_nf: u64,
-    priv late_nf: u64,
-    priv late_base_ng: u64,
+    priv late_state: LateState,
     priv early_state: Vec<EarlyFuncState>,
     priv mod_absent: u32,
     priv attr1_changed: bool,
@@ -239,10 +280,6 @@ pub struct ModuleDriver {
     priv has_deep_frame_addr: bool,
     priv known_unchanged: bool,
     priv lv_changed: bool,
-    priv late_done: bool,
-    priv post_late_lv_changed: bool,
-    priv late_lv_clean: bool,
-    priv late_lv_clean_funcs: Vec<bool>,
     priv custom_cache_fi: u64,
     priv gate_error: Option<Error>,
     priv cache: AnalysisCache,
@@ -346,11 +383,11 @@ priv fn olib_driver_new(m: backend.ir.Module, options: Options, deep_override: O
         }
     } else {
         early = olib_early_steps(options)
-        early_light = olib_early_light_steps()
+        early_light = olib_early_light_steps(options.level)
         late_cold = olib_late_cold_steps(options)
-        late_tiny = olib_late_tiny_steps(options)
-        late_acyclic = olib_late_acyclic_steps(options)
-        late = olib_late_body_steps(options)
+        late_tiny = olib_late_tiny_steps(options, m.arch())
+        late_acyclic = olib_late_acyclic_steps(options, m.arch())
+        late = olib_late_body_steps(options, m.arch())
         if options.level != .O1 { switch_cleanup = olib_switch_cleanup_steps() }
         late_tail = olib_late_tail_steps(options)
         has_deep_frame_addr = match deep_override {
@@ -386,8 +423,7 @@ priv fn olib_driver_new(m: backend.ir.Module, options: Options, deep_override: O
         pipe_kind: .Early,
         pipe: fps_new(),
         early_nf,
-        late_nf: 0,
-        late_base_ng: 0,
+        late_state: olib_late_state_new(),
         early_state: move early_state,
         mod_absent: 0,
         attr1_changed: false,
@@ -397,10 +433,6 @@ priv fn olib_driver_new(m: backend.ir.Module, options: Options, deep_override: O
         has_deep_frame_addr,
         known_unchanged,
         lv_changed: false,
-        late_done: false,
-        post_late_lv_changed: false,
-        late_lv_clean: false,
-        late_lv_clean_funcs: [],
         custom_cache_fi: OLIB_NO_FUNC,
         gate_error: .None,
         cache: AnalysisCache.new(),
@@ -664,6 +696,11 @@ priv fn olib_driver_pick_step(mut d: ModuleDriver, m: backend.ir.Module, f: back
     let n = olib_driver_pipe_len(d)
     while d.pi < n {
         let ps = olib_driver_pipe_step(d, d.pi)
+        if olib_pass_disabled_for_arch(m.arch(), ps.pass) {
+            olib_driver_stat(mut d, ps.pass, .Skipped)
+            d.pi += 1
+            continue
+        }
         let smode = if vg { olib_select_simplify_mode(d.pipe, ps) } else { ps.smode }
         if ps.pass == .Tre { env.tre_decl_ok = tre_decl_eligible(m, f, fid, d.options.whole_program) }
         let reason = olib_pipe_check_skip(mut d.pipe, mut d.cache, ps, f, fid, env)
@@ -763,7 +800,7 @@ priv fn olib_compute_late_seed(d: ModuleDriver, m: backend.ir.Module, fi: u64, f
     // IPO passes between Early and Late never remove or reorder `m.funcs`
     // (prune_dead_funcs clears `body` in place), so `FuncId` indices in
     // `0..early_nf` stay aligned even if new functions are appended.
-    if d.late_nf >= d.early_nf && fi < d.early_nf && fi < d.early_state.len() {
+    if d.late_state.nf >= d.early_nf && fi < d.early_nf && fi < d.early_state.len() {
         let es = d.early_state[fi]
         if es.valid && f.epoch == es.epoch && f.insts.len() == es.insts && f.blocks.len() == es.blocks {
             seed.init_mask = es.done
@@ -847,8 +884,8 @@ priv fn olib_driver_init_late_with_seed(mut d: ModuleDriver, m: backend.ir.Modul
         .LateLoopy => { d.pipe.has_backedge = .Some(true) }
         _ => {}
     }
-    d.late_phase = if m.arch() == .Some(.Arm64) && d.options.level != .O0 { .Legalize } else { .Body }
-    d.late_lv_clean = false
+    d.late_phase = if olib_needs_vec128_legalize(m.arch()) && d.options.level != .O0 { .Legalize } else { .Body }
+    d.late_state.lv_clean = false
     d.pi = 0
     d.func_active = true
 }
@@ -909,6 +946,12 @@ priv fn olib_driver_next_custom(mut d: ModuleDriver, m: backend.ir.Module) -> Op
     let nc = d.custom.len()
     while d.pi < nc {
         let p = d.custom[d.pi]
+        if olib_pass_disabled_for_arch(m.arch(), p) {
+            olib_driver_stat(mut d, p, .Skipped)
+            d.pi += 1
+            d.fi = 0
+            continue
+        }
         if p.is_module() {
             d.pending = .Some(p)
             return .Some(p)
@@ -1024,7 +1067,7 @@ priv fn olib_swt_has_cand(f: backend.ir.Func, ac: AnalysisCache) -> bool {
 }
 
 // Advance the fused per-function Late pipeline ([Legalize ->] Body -> Switch
-// [-> SwitchCleanup] -> Tail) while keeping `d.cache` warm. On Arm64 above O0,
+// [-> SwitchCleanup] -> Tail) while keeping `d.cache` warm. On Arm64/NVPTX above O0,
 // LegalizeVec128 runs first so split 128-bit vectors flow through Late opts.
 // SwitchTable only appends private `.rodata` LUT globals in `fi` order.
 priv fn olib_driver_pick_late_step(mut d: ModuleDriver, m: backend.ir.Module, f: backend.ir.Func, fid: backend.ir.FuncId) -> Option<PipeStep> {
@@ -1052,7 +1095,7 @@ priv fn olib_driver_pick_late_step(mut d: ModuleDriver, m: backend.ir.Module, f:
                 d.pipe_kind = .LateTail
                 fps_reset(mut d.pipe, 0, false)
                 d.pi = 0
-                if olib_swt_has_cand(f, d.cache) {
+                if !olib_pass_disabled_for_arch(m.arch(), .SwitchTable) && olib_swt_has_cand(f, d.cache) {
                     return .Some(PipeStep { pass: .SwitchTable, role: .Normal, smode: .Light })
                 }
                 if d.options.verify_gates {
@@ -1070,7 +1113,7 @@ priv fn olib_driver_pick_late_step(mut d: ModuleDriver, m: backend.ir.Module, f:
 }
 
 priv fn olib_driver_next_late(mut d: ModuleDriver, m: backend.ir.Module) -> Option<Pass> {
-    while d.fi < d.late_nf {
+    while d.fi < d.late_state.nf {
         let fi = d.fi
         if !d.func_active {
             if !olib_is_late_eligible(m, fi) {
@@ -1099,14 +1142,38 @@ priv fn olib_driver_next_late(mut d: ModuleDriver, m: backend.ir.Module) -> Opti
     d.fi = 0
     d.pi = 0
     d.func_active = false
-    d.late_done = m.funcs.len() == d.late_nf
+    olib_driver_finish_late(mut d, m)
     d.stage = .LegalizeVec128
     .None
 }
 
+// Shared Late entry for serial and sharded drivers. Only whole-module runs
+// allocate per-function cleanliness tracking because sharded runs execute
+// post-Late LegalizeVec128 immediately after each function's Late pipeline.
+priv fn olib_driver_begin_late(mut d: ModuleDriver, m: backend.ir.Module, move ro_bounds: Vec<RoParamBound>, scope: LateScope) {
+    d.late_state.nf = m.funcs.len()
+    d.late_state.base_ng = m.globals.len()
+    d.late_state.done = false
+    d.late_state.post_lv_changed = false
+    d.late_state.lv_clean = false
+    olib_driver_begin_func_stage(mut d, .Late, move ro_bounds)
+    if scope == .WholeModule && m.arch() == .Some(.Arm64) {
+        d.late_state.lv_clean_funcs = Vec.filled<bool>(d.late_state.nf, false)
+    }
+}
+
+// Mark the Late pass loop complete for the processed scope (whole module or
+// shard subset). Late passes borrow `m` read-only except `SwitchTable`, which
+// only appends `.rodata` LUT globals; checking `m.funcs.len() == late_state.nf`
+// fails closed if a future Late pass ever appends an uncompacted function.
+@inline
+priv fn olib_driver_finish_late(mut d: ModuleDriver, m: backend.ir.Module) {
+    d.late_state.done = m.funcs.len() == d.late_state.nf
+}
+
 @inline
 priv fn olib_driver_is_precompacted(d: ModuleDriver) -> bool {
-    d.late_done && d.options.level != .O0 && (d.options.pass_list is .None) && !d.post_late_lv_changed
+    d.late_state.done && d.options.level != .O0 && (d.options.pass_list is .None) && !d.late_state.post_lv_changed
 }
 
 priv fn olib_verify_precompacted_func(m: backend.ir.Module, fi: u64, mut flow: backend.ir.FlowGraph) -> Option<Error> {
@@ -1123,17 +1190,6 @@ priv fn olib_verify_precompacted_func(m: backend.ir.Module, fi: u64, mut flow: b
     })
 }
 
-priv fn olib_verify_precompacted_all(m: backend.ir.Module) -> Option<Error> {
-    let flow = backend.ir.FlowGraph.new()
-    let nf = m.funcs.len()
-    for fi in 0..nf {
-        if olib_verify_precompacted_func(m, fi, mut flow) is .Some(e) {
-            return .Some(e.clone())
-        }
-    }
-    .None
-}
-
 priv fn olib_driver_finish_stats(mut d: ModuleDriver, m: backend.ir.Module) {
     if d.options.collect_stats {
         if d.known_unchanged && !d.lv_changed {
@@ -1145,12 +1201,28 @@ priv fn olib_driver_finish_stats(mut d: ModuleDriver, m: backend.ir.Module) {
     d.stats.precompacted = olib_driver_is_precompacted(d)
 }
 
+// Finalize stats and, under `verify_gates`, check `is_compact_with_flow` on
+// every Late-eligible function in the processed scope when `precompacted` holds.
+priv fn olib_driver_finish_and_verify(mut d: ModuleDriver, m: backend.ir.Module, scope: LateScope, fis: [u32]) -> Option<Error> {
+    olib_driver_finish_stats(mut d, m)
+    if !d.options.verify_gates || !d.stats.precompacted { return .None }
+    let flow = backend.ir.FlowGraph.new()
+    let n = if scope == .WholeModule { m.funcs.len() } else { fis.len() }
+    for i in 0..n {
+        let fi = if scope == .WholeModule { i } else { fis[i].to_u64() }
+        if olib_verify_precompacted_func(m, fi, mut flow) is .Some(e) {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
 @inline(always)
 priv fn olib_driver_set_late_lv_clean(mut d: ModuleDriver, fi: u64, clean: bool) {
     if d.stage != .Late { return }
-    d.late_lv_clean = clean
-    if fi < d.late_lv_clean_funcs.len() {
-        d.late_lv_clean_funcs[fi] = clean
+    d.late_state.lv_clean = clean
+    if fi < d.late_state.lv_clean_funcs.len() {
+        d.late_state.lv_clean_funcs[fi] = clean
     }
 }
 
@@ -1174,11 +1246,11 @@ priv fn olib_needs_post_late_legalize(mut d: ModuleDriver, m: backend.ir.Module,
 }
 
 priv fn olib_driver_next_legalize(mut d: ModuleDriver, m: backend.ir.Module) -> Option<Pass> {
-    if m.arch() == .Some(.Arm64) {
+    if olib_needs_vec128_legalize(m.arch()) {
         let nf = m.funcs.len()
         while d.fi < nf {
             let fi = d.fi
-            let clean = d.late_done && fi < d.late_lv_clean_funcs.len() && d.late_lv_clean_funcs[fi]
+            let clean = d.late_state.done && fi < d.late_state.lv_clean_funcs.len() && d.late_state.lv_clean_funcs[fi]
             if olib_needs_post_late_legalize(mut d, m, fi, clean) {
                 d.pending = .Some(.LegalizeVec128)
                 return .Some(.LegalizeVec128)
@@ -1189,14 +1261,12 @@ priv fn olib_driver_next_legalize(mut d: ModuleDriver, m: backend.ir.Module) -> 
     if d.options.pass_list is .None && olib_should_run_dedup_rodata(d.options) {
         d.stage = .DedupRodata
     } else {
-        olib_driver_finish_stats(mut d, m)
         d.stage = .Done
-        if d.options.verify_gates && d.stats.precompacted {
-            if olib_verify_precompacted_all(m) is .Some(e) {
-                d.gate_error = .Some(e.clone())
-                d.pending = .Some(.Compact)
-                return .Some(.Compact)
-            }
+        let empty: Vec<u32> = []
+        if olib_driver_finish_and_verify(mut d, m, .WholeModule, empty.view_of()) is .Some(e) {
+            d.gate_error = .Some(e.clone())
+            d.pending = .Some(.Compact)
+            return .Some(.Compact)
         }
     }
     .None
@@ -1296,20 +1366,14 @@ pub fn ModuleDriver.next(mut d: ModuleDriver, m: backend.ir.Module) -> Option<Pa
             }
             .LateInit => {
                 olib_driver_refresh_libc(mut d, m)
-                d.late_nf = m.funcs.len()
-                d.late_base_ng = m.globals.len()
                 let ro_bounds = collect_ro_param_bounds(m)
-                olib_driver_begin_func_stage(mut d, .Late, move ro_bounds)
-                d.late_lv_clean = false
-                if m.arch() == .Some(.Arm64) {
-                    d.late_lv_clean_funcs = Vec.filled<bool>(d.late_nf, false)
-                }
+                olib_driver_begin_late(mut d, m, move ro_bounds, .WholeModule)
             }
             .Late => {
                 if olib_driver_next_late(mut d, m) is .Some(p) { return .Some(p) }
             }
             .DedupRodata => {
-                if m.globals.len() <= d.late_base_ng {
+                if m.globals.len() <= d.late_state.base_ng {
                     d.stage = .MergeFuncs
                 } else {
                     d.pending = .Some(.DedupRodata)
@@ -1378,7 +1442,7 @@ priv fn olib_driver_step_global_dce0(mut d: ModuleDriver, mut m: backend.ir.Modu
 priv fn olib_driver_step_dedup_luts(mut d: ModuleDriver, mut m: backend.ir.Module) -> bool fails { Error } {
     d.cache.reset_func()
     d.custom_cache_fi = OLIB_NO_FUNC
-    let (deduped, _remap) = dedup_rodata_luts_remap(mut m, d.late_base_ng)
+    let (deduped, _remap) = dedup_rodata_luts_remap(mut m, d.late_state.base_ng)
     olib_driver_finish_module(mut d, m, .DedupRodata, deduped > 0, .MergeFuncs)?
 }
 
@@ -1539,7 +1603,7 @@ priv fn olib_driver_dispatch_func_step(mut d: ModuleDriver, mut m: backend.ir.Mo
         d.pi += 1
         olib_driver_exec_step_on_func(mut d, m, fi, mut f, ps)?
     }
-    if d.late_lv_clean && (ch || f.epoch != ep0) {
+    if d.late_state.lv_clean && (ch || f.epoch != ep0) {
         olib_driver_set_late_lv_clean(mut d, fi, false)
     }
     ch
@@ -1627,13 +1691,29 @@ priv fn olib_driver_legalize_func(mut d: ModuleDriver, mut m: backend.ir.Module,
             fail e.clone()
         }
     }
-    if ch && d.options.verify_each {
-        if olib_check_module(m, "legalize_vec128") is .Some(e) {
-            d.stage = .Done
-            fail e.clone()
+    if ch {
+        d.late_state.post_lv_changed = true
+        if d.options.verify_each {
+            if olib_check_module(m, "legalize_vec128") is .Some(e) {
+                d.stage = .Done
+                fail e.clone()
+            }
         }
     }
     ch
+}
+
+// Run the shared post-Late Arm64 LegalizeVec128 gate and pass for one function,
+// propagating any `verify_gates` error before running legalization.
+priv fn olib_driver_post_late_legalize_one(mut d: ModuleDriver, mut m: backend.ir.Module, fi: u64, clean: bool) fails { Error } {
+    let need = olib_needs_post_late_legalize(mut d, m, fi, clean)
+    if olib_driver_take_gate_error(mut d) is .Some(e) {
+        d.stage = .Done
+        fail e.clone()
+    }
+    if need {
+        let _ = olib_driver_legalize_func(mut d, mut m, fi)?
+    }
 }
 
 pub fn ModuleDriver.step(mut d: ModuleDriver, mut m: backend.ir.Module) -> bool fails { Error } {
@@ -1746,20 +1826,16 @@ pub fn ModuleDriver.step(mut d: ModuleDriver, mut m: backend.ir.Module) -> bool 
         .DedupRodata => olib_driver_step_dedup_luts(mut d, mut m)?,
         .MergeFuncs => {
             let ch = olib_driver_step_module(mut d, mut m, .MergeFuncs, .Done)?
-            olib_driver_finish_stats(mut d, m)
-            if d.options.verify_gates && d.stats.precompacted {
-                if olib_verify_precompacted_all(m) is .Some(e) {
-                    fail e.clone()
-                }
+            let empty: Vec<u32> = []
+            if olib_driver_finish_and_verify(mut d, m, .WholeModule, empty.view_of()) is .Some(e) {
+                fail e.clone()
             }
             ch
         }
         .LegalizeVec128 => {
             let fi = d.fi
             d.fi += 1
-            let ch = olib_driver_legalize_func(mut d, mut m, fi)?
-            if ch && d.late_done { d.post_late_lv_changed = true }
-            ch
+            olib_driver_legalize_func(mut d, mut m, fi)?
         }
         .EarlyInit | .LateInit | .Done => false,
     }
@@ -1841,7 +1917,7 @@ priv fn olib_collect_early_ro_bounds(m: backend.ir.Module, early: [PipeStep], ea
 pub fn run_early_subset(mut m: backend.ir.Module, fis: [u32], has_deep_frame_addr: bool, options: Options) -> (Vec<EarlyFuncState>, Stats) fails { Error } {
     olib_require_staged_options(options, "run_early_subset")?
     let early = olib_early_steps(options)
-    let early_light = olib_early_light_steps()
+    let early_light = olib_early_light_steps(options.level)
     let ro_bounds = olib_collect_early_ro_bounds(m, early.view_of(), early_light.view_of())
     run_early_subset_with_bounds(mut m, fis, has_deep_frame_addr, move ro_bounds, options)?
 }
@@ -1910,7 +1986,7 @@ pub fn run_ipo_stage(mut m: backend.ir.Module, early: [EarlyFuncState], options:
     olib_driver_run_all(mut d, mut m)?
     olib_driver_refresh_libc(mut d, m)
     let late_nf = m.funcs.len()
-    d.late_nf = late_nf
+    d.late_state.nf = late_nf
     let seeds: Vec<LateFuncSeed> = Vec.with_capacity<LateFuncSeed>(late_nf)
     for fi in 0..late_nf {
         let seed = if olib_is_late_eligible(m, fi) {
@@ -1946,6 +2022,8 @@ pub fn run_pre_inline_ipo(mut m: backend.ir.Module, options: Options) -> Stats f
 }
 
 priv fn olib_driver_run_late_one(mut d: ModuleDriver, mut m: backend.ir.Module, fi: u64, seed: LateFuncSeed) fails { Error } {
+    d.late_state.lv_clean = false
+    if !olib_is_late_eligible(m, fi) { return }
     let body_opt = std.mem.replace(mut m.funcs[fi].body, .None)
     let .Some(f) = body_opt else { return }
     d.fi = fi
@@ -1989,10 +2067,9 @@ pub fn run_late_subset_with_bounds(
     }
     m.ensure_tbaa_index()
     let d = olib_driver_new(m, options, .Some(has_deep_frame_addr))?
-    let nf = m.funcs.len()
-    d.late_nf = nf
-    olib_driver_begin_func_stage(mut d, .Late, move ro_bounds)
-    let is_arm64 = m.arch() == .Some(.Arm64)
+    olib_driver_begin_late(mut d, m, move ro_bounds, .Subset)
+    let nf = d.late_state.nf
+    let legalize_vec128 = olib_needs_vec128_legalize(m.arch())
     let out: Vec<LateFuncOut> = Vec.with_capacity<LateFuncOut>(fis.len())
     for i in 0..fis.len() {
         let fi = fis[i].to_u64()
@@ -2000,16 +2077,11 @@ pub fn run_late_subset_with_bounds(
             fail Error { pass: "run_late_subset", func: "", msg: "function index out of range" }
         }
         let lut_start = m.globals.len()
-        d.late_lv_clean = false
-        if olib_is_late_eligible(m, fi) {
-            olib_driver_run_late_one(mut d, mut m, fi, seeds[i])?
-        }
+        olib_driver_run_late_one(mut d, mut m, fi, seeds[i])?
         let lut_count = m.globals.len() - lut_start
-        if is_arm64 && olib_needs_post_late_legalize(mut d, m, fi, d.late_lv_clean) {
-            if olib_driver_take_gate_error(mut d) is .Some(e) { fail e.clone() }
-            if olib_driver_legalize_func(mut d, mut m, fi)? {
-                d.post_late_lv_changed = true
-            }
+        if legalize_vec128 {
+            let clean = d.late_state.lv_clean
+            olib_driver_post_late_legalize_one(mut d, mut m, fi, clean)?
         }
         let icf_hash = lto_icf_coarse_hash(m, fi)
         out.push(LateFuncOut {
@@ -2018,18 +2090,11 @@ pub fn run_late_subset_with_bounds(
             icf_hash,
         })
     }
-    d.late_done = m.funcs.len() == d.late_nf
-    d.stats.precompacted = olib_driver_is_precompacted(d)
-    if d.options.verify_gates && d.stats.precompacted {
-        let flow = backend.ir.FlowGraph.new()
-        for i in 0..fis.len() {
-            if olib_verify_precompacted_func(m, fis[i].to_u64(), mut flow) is .Some(e) {
-                fail e.clone()
-            }
-        }
+    olib_driver_finish_late(mut d, m)
+    if olib_driver_finish_and_verify(mut d, m, .Subset, fis) is .Some(e) {
+        fail e.clone()
     }
-    let st = olib_driver_finish_staged(move d, m)
-    (out, st)
+    (out, d.finish())
 }
 
 /// Step-driven Stage 1 (`PruneDeadFuncs -> FnAttr -> Early`) stopping before `FnAttr1`.

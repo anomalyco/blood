@@ -661,3 +661,585 @@ test "shrink_outputs compacts oversized answer slack and preserves bytes and var
         }
     }
 }
+
+priv fn demote_test_setup(
+    root: str,
+) -> (str, str) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, blood.store_v2.DiskFault }
+{
+    let store_dir = std.path.join(root, "store")
+    let cache_dir = std.path.join(root, "cache")
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize(store_dir, IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+    (store_dir, cache_dir)
+}
+
+priv fn demote_test_owner(
+    store_dir: str, source: str,
+) -> blood.store_v2.Session needs { std.sys.Fs }
+    fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault }
+{
+    let unit = blood.ingest.SourceUnit {
+        path: "main.blood", batch: "app", text: "namespace app;\n$source\n",
+    }
+    let owner = blood.store_v2.recover_tip(store_dir)?
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let delta = blood.ingest.IngestDelta { ops: [.Upsert { unit }] }
+    let edits = blood.drive.import_query_edits(
+        mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1,
+        Map.new<blood.PackageId, str>(), mut registry, mut sites,
+    )?
+    let _ = ingest_k2(mut owner, move edits)?
+    owner
+}
+
+priv fn demote_test_edit_src(base_src: str, ck: u64, ak: u64) -> str {
+    let c = "pub fn caller(x: u64) -> u64 { leaf(x) + $ck }"
+    "$base_src\n$c\npub fn added(x: u64) -> u64 { x + $ak }\n"
+}
+
+priv fn demote_test_link_req(
+    cache_dir: str, id: blood_core.DefId, roots: Vec<blood_core.Product>,
+) -> QueryRequest {
+    let req = QueryRequest {
+        cache_dir: cache_dir.clone(), scope: .Roots(roots.clone()), copy_answers: false,
+        ..image_request(id, .Link)
+    }
+    let target = blood_core.packed(CloseTarget { triple: "x86_64-unknown-linux-gnu" })
+    req.parameters.insert(close_target_key(), target)
+    req
+}
+
+/// Seeds an incompressible base and an open tail-edit session adding `added` in `intern.a`.
+priv fn demote_test_seed_tail(
+    store_dir: str, req: QueryRequest,
+) -> (str, QuerySession, QueryIndex, PackSlot, blood_core.DefId, blood_core.DefId)
+    needs { std.sys.Fs, std.sys.Process }
+    fails {
+        QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, NotFound
+    }
+{
+    let pad = std.text.to_hex(std.rand.stream_bytes(7u64, 16_384u64))
+    let base_src = "pub fn pad() -> str { \"$pad\" }\nfn leaf(x: u64) -> u64 { x + 1 }"
+    let o0 = demote_test_owner(store_dir, "$base_src\npub fn caller(x: u64) -> u64 { leaf(x) }\n")?
+    let cs0 = QuerySession.check(move o0, req)?
+    assert cs0.is_clean()
+    cs0.close()
+    let o1 = demote_test_owner(store_dir, demote_test_edit_src(base_src, 1u64, 7u64))?
+    let entries = o1.admit_catalog()?
+    let id_caller = lf_find_id(entries.view_of(), "caller")?
+    let id_added = lf_find_id(entries.view_of(), "added")?
+    let cs1 = QuerySession.check(move o1, req)?
+    assert cs1.is_clean() && cs1.result.stats.install_failures == 0u64
+    let seal = cs1.pinned_seal() ?? fail NotFound {}
+    let .Some(tail) = seal.image.tail else { fail NotFound {} }
+    let sdir = seal.image.slot.dir(req.cache_dir)
+    assert std.sys.Fs.exists(pack_path(sdir, "memo", .Some(tail)))?
+    assert std.sys.Fs.exists(pack_path(sdir, "intern", .Some(tail)))?
+    (base_src, move cs1, seal, tail, id_caller, id_added)
+}
+
+priv fn demote_test_fold_tail(
+    store_dir: str, req: QueryRequest, base_src: str, s1_seal: QueryIndex, s1_tail: PackSlot,
+) needs { std.sys.Fs, std.sys.Process }
+    fails {
+        QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, NotFound
+    }
+{
+    let s1_dir = s1_seal.image.slot.dir(req.cache_dir)
+    let folded = false
+    for step in 1u64..20u64 {
+        let k = 10u64 + step
+        let tag = std.text.to_hex(std.rand.stream_bytes(100u64 + step, 2_048u64))
+        let body = demote_test_edit_src(base_src, k, k)
+        let o2 = demote_test_owner(store_dir, "${body}pub fn churn() -> str { \"$tag\" }\n")?
+        let cs2 = QuerySession.check(move o2, req)?
+        assert cs2.is_clean() && cs2.result.stats.install_failures == 0u64
+        assert cs2.result.stats.work.staged_rebases == 0u64
+        let did_fold = cs2.result.stats.work.staged_folds == 1u64
+        let seal2 = cs2.pinned_seal() ?? fail NotFound {}
+        cs2.close()
+        if did_fold {
+            assert seal2.image.slot == s1_seal.image.slot && seal2.image.tail != .Some(s1_tail)
+            folded = true
+            break
+        }
+    }
+    assert folded
+    assert !std.sys.Fs.exists(pack_path(s1_dir, "memo", .Some(s1_tail)))?
+    assert !std.sys.Fs.exists(pack_path(s1_dir, "intern", .Some(s1_tail)))?
+}
+
+priv fn demote_test_pin_and_drop(mut cs: QuerySession, image: Image) needs { std.sys.Fs } {
+    if cs.reader.cache.cache_cap_bytes == 0u64 {
+        assert cs.reader.cache.packs_pinned && cs.reader.wave.demoted
+        return
+    }
+    assert !cs.reader.cache.packs_pinned && !cs.reader.wave.demoted
+    cs.reader.cache.set_cache_cap_bytes(0u64)
+    assert demote_installed_body_facets(cs.reader.cache, mut cs.reader.wave, .ForDemote) == 0u64
+    pin_installed_packs(mut cs.reader.cache, image)
+    assert cs.reader.cache.packs_pinned && can_demote_installed(cs.reader.cache, cs.reader.wave)
+    assert demote_installed_body_facets(cs.reader.cache, mut cs.reader.wave, .ForDemote) > 0u64
+}
+
+test "demote_installed_body_facets honors cap and keeps evidence, order, and presence" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test } {
+        let root = std.os.temp_dir(pack_test_tmp_root(), "b2_demote_ev")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let (store_dir, cache_dir) = demote_test_setup(root)?
+        let leaf = "fn leaf(x: u64) -> u64 { x + 1 }"
+        let o1 = demote_test_owner(store_dir, "$leaf\npub fn caller(x: u64) -> u64 { leaf(x) }\n")?
+        let id_caller = lf_find_id(o1.admit_catalog()?.view_of(), "caller")?
+        let check = member_product(id_caller, .Check)
+        let access = member_product(id_caller, .Access)
+        let (typed_key, slots_key) = (output_key(check, .TypedCore), output_key(check, .SlotRefs))
+        let unit_key = output_key(access, .CheckedUnit)
+        let req = QueryRequest { cache_dir, copy_answers: false, ..cutoff_request() }
+        let cs = QuerySession.check(move o1, req)?
+        assert cs.is_clean()
+        let base_seal = cs.pinned_seal() ?? fail NotFound {}
+        let want_core = cs.output(check, .TypedCore)? ?? fail NotFound {}
+        let want_core_d = cs.output_digest(check, .TypedCore)? ?? fail NotFound {}
+        let want_unit_d = cs.output_digest(access, .CheckedUnit)? ?? fail NotFound {}
+        let want_obs_check = observed_facets(mut cs.reader, check, true)?
+        let want_obs_access = observed_facets(mut cs.reader, access, true)?
+        let want_packed: Vec<u8> = []
+        cs.pack_memo_facets(check, mut want_packed)?
+        let want_memo_ev = cs.memo_replay_evidence()?.0
+        // Under BLOOD_QUERY_CACHE_MB=0, install_log already pinned and demoted.
+        if cs.reader.cache.cache_cap_bytes == 0u64 {
+            assert cs.reader.cache.packs_pinned && cs.reader.wave.demoted
+        } else {
+            assert !cs.reader.cache.packs_pinned
+            pin_installed_packs(mut cs.reader.cache, base_seal.image)
+            assert !resident_lazy_body_exceeds(cs.reader.wave, cs.reader.cache.cache_cap_bytes)
+            assert demote_installed_body_facets(
+                cs.reader.cache, mut cs.reader.wave, .Lazy,
+            ) == 0u64
+            cs.reader.cache.set_cache_cap_bytes(0u64)
+            assert resident_lazy_body_exceeds(cs.reader.wave, cs.reader.cache.cache_cap_bytes)
+            let _ = cs.reader.cache.dirty.insert(0u32)
+            assert demote_installed_body_facets(
+                cs.reader.cache, mut cs.reader.wave, .ForDemote,
+            ) == 0u64
+            let _ = cs.reader.cache.dirty.remove(0u32)
+            assert demote_installed_body_facets(
+                cs.reader.cache, mut cs.reader.wave, .ForDemote,
+            ) > 0u64
+        }
+        assert cs.reader.wave.lazy_facets.contains(typed_key)
+        assert cs.reader.wave.lazy_facets.contains(unit_key)
+        assert resident_facet(cs.reader.wave, typed_key) is .None
+        assert resident_facet(cs.reader.wave, unit_key) is .None
+        assert !cs.reader.wave.lazy_facets.contains(slots_key)
+        assert resident_facet(cs.reader.wave, slots_key) is .Some(_)
+        let cr = cs.reader.wave.computed.get_view(check) ?? fail NotFound {}
+        let ar = cs.reader.wave.computed.get_view(access) ?? fail NotFound {}
+        assert settled_output_presence(cs.reader.wave, check, cr.view_of(), .TypedCore) ==
+            .Present(want_core_d)
+        assert settled_output_presence(cs.reader.wave, access, ar.view_of(), .CheckedUnit) ==
+            .Present(want_unit_d)
+        let blobs_before = cs.reader.cache.stats.work.blobs_read
+        assert cs.output_digest(check, .TypedCore)? == .Some(want_core_d)
+        assert cs.memo_replay_evidence()?.0 == want_memo_ev
+        assert cs.reader.cache.stats.work.blobs_read == blobs_before
+        // Reopening appends to wave.computed, yet evidence keeps canonical memo-slot order.
+        assert cs.output(check, .TypedCore)? == .Some(want_core)
+        open_facet(mut cs.reader.cache, mut cs.reader.wave, typed_key)?
+        assert !cs.reader.wave.lazy_facets.contains(typed_key)
+        assert observed_facets(mut cs.reader, check, true)? == want_obs_check
+        assert observed_facets(mut cs.reader, access, true)? == want_obs_access
+        let got_packed: Vec<u8> = []
+        cs.pack_memo_facets(check, mut got_packed)?
+        assert got_packed == want_packed
+        cache_unmap_idle(mut cs.reader.cache)
+        assert !cs.reader.cache.packs_pinned &&
+            !can_demote_installed(cs.reader.cache, cs.reader.wave)
+        cs.close()
+        let src2 = "$leaf\npub fn caller(x: u64) -> u64 { leaf(x) + 1 }\n"
+        let cs2 = QuerySession.check(demote_test_owner(store_dir, src2)?, req)?
+        defer cs2.close()
+        assert cs2.is_clean() && cs2.reader.wave.produced.contains(access)
+        let seal2 = cs2.pinned_seal() ?? fail NotFound {}
+        let ev_before = cs2.access_evidence_since(base_seal.image.root, 64u64)? ?? fail NotFound {}
+        assert ev_before.entries.len() > 0u64
+        demote_test_pin_and_drop(mut cs2, seal2.image)
+        let ev_after = cs2.access_evidence_since(base_seal.image.root, 64u64)? ?? fail NotFound {}
+        assert ev_after.products_read == ev_before.products_read
+        assert ev_after.entries == ev_before.entries
+        // Drive the >= RELEASE_PAR_MIN deferred-drop path through the production entry point.
+        assert cs2.reader.cache.graph.blocks.len() >= 1u64
+        let _ = demote_installed_body_facets(cs2.reader.cache, mut cs2.reader.wave, .ForDemote)
+        let batch_count = RELEASE_PAR_MIN + 4u64
+        let sample = blood_core.Output {
+            facet: .TypedCore, answer: .Ready(Vec.filled(8u64, 0x61u8)),
+        }
+        let sample_d = blood_core.projection(sample).digest
+        let check_dom = cs2.reader.wave.domains.at(.Check)
+        let synth_memos: Vec<Memo> = Vec.with_capacity(batch_count)
+        for i in 0..batch_count {
+            let p = member_product(blood_core.DefId { hi: 0x7777_0000u64, lo: i + 1u64 }, .Check)
+            cs2.reader.wave.computed.insert(p, [sample.clone()])
+            synth_memos.push(Memo {
+                probe: blood_core.Probe { product: p, domain: check_dom },
+                reads: [],
+                peers: [],
+                outputs: [CachedFacet {
+                    facet: .TypedCore, blob: BlobRef { block: 1, len: 8, digest: sample_d },
+                }],
+            })
+        }
+        cs2.reader.cache.rows.push(Row { ordinal: 0x7fff_0000u32, memos: move synth_memos })
+        assert demote_installed_body_facets(
+            cs2.reader.cache, mut cs2.reader.wave, .Lazy,
+        ) == 0u64
+        let freed_batch = demote_installed_body_facets(
+            cs2.reader.cache, mut cs2.reader.wave, .ForDemote,
+        )
+        let _ = cs2.reader.cache.rows.pop()?
+        assert freed_batch == batch_count * 8u64
+        for lo in [1u64, batch_count] {
+            let p = member_product(blood_core.DefId { hi: 0x7777_0000u64, lo }, .Check)
+            let row = cs2.reader.wave.computed.get_view(p) ?? fail NotFound {}
+            assert row.len() == 0 && row.cap() == 0
+            assert cs2.reader.wave.lazy_facets.contains(output_key(p, .TypedCore))
+        }
+    }
+}
+
+test "prepare_close_predecoded demotes installed Instance.CheckedUnit above cache_cap_bytes" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test } {
+        let root = std.os.temp_dir(pack_test_tmp_root(), "b2_demote_close")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let (store_dir, cache_dir) = demote_test_setup(root)?
+        let src = std.text.join([
+            "fn add_one(x: u64) -> u64 { x + 1 }", "fn add_two(x: u64) -> u64 { x + 2 }",
+            "pub fn main_a() -> u64 { add_one(41) }", "pub fn main_b() -> u64 { add_two(40) }",
+        ], "\n")
+        let owner = demote_test_owner(store_dir, src)?
+        let entries = owner.admit_catalog()?
+        let id_a = lf_find_id(entries.view_of(), "main_a")?
+        let id_b = lf_find_id(entries.view_of(), "main_b")?
+        let (root_a, root_b) = (member_product(id_a, .Link), member_product(id_b, .Link))
+        let req = demote_test_link_req(cache_dir, id_a, [root_a, root_b])
+        let cs = QuerySession.check(move owner, req)?
+        defer cs.close()
+        assert cs.is_clean()
+        let seal = cs.pinned_seal() ?? fail NotFound {}
+        let (link_a, link_b) = (cs.selected_link(root_a)?, cs.selected_link(root_b)?)
+        assert link_a.units.len() >= 2u64 && link_b.units.len() >= 2u64
+        let (inst_a, inst_b) = (link_a.units[0].key.instance(), link_b.units[0].key.instance())
+        assert inst_a != inst_b
+        let (key_a, key_b) = (output_key(inst_a, .CheckedUnit), output_key(inst_b, .CheckedUnit))
+        let want_ca = cs.output(inst_a, .CheckedUnit)? ?? fail NotFound {}
+        let want_cb = cs.output(inst_b, .CheckedUnit)? ?? fail NotFound {}
+        demote_test_pin_and_drop(mut cs, seal.image)
+        assert resident_facet(cs.reader.wave, output_key(root_a, .LinkInputs)) is .Some(_)
+        assert resident_facet(cs.reader.wave, key_a) is .Some(_)
+        assert resident_facet(cs.reader.wave, key_b) is .Some(_)
+        let blocks_before = cs.reader.cache.stats.work.answer_blocks
+        let got_a = cs.closed(root_a)?
+        assert cs.reader.cache.stats.work.answer_blocks == blocks_before
+        assert cs.reader.wave.lazy_facets.contains(key_a)
+        assert resident_facet(cs.reader.wave, key_a) is .None
+        assert resident_facet(cs.reader.wave, key_b) is .Some(_)
+        let got_b = cs.closed(root_b)?
+        assert cs.reader.cache.stats.work.answer_blocks == blocks_before
+        assert cs.reader.wave.lazy_facets.contains(key_b)
+        assert resident_facet(cs.reader.wave, key_b) is .None
+        // Re-closing root_a at cap=0 loads each distinct CheckedUnit answer block once.
+        let inst_dom = cs.reader.wave.domains.at(.Instance)
+        let seen_blocks = Set.new<u32>()
+        for u in link_a.units.view_of() {
+            let pr = blood_core.Probe { product: u.key.instance(), domain: inst_dom }
+            let (rr, mm) = read_memo_slot(mut cs.reader.cache, pr)? ?? fail NotFound {}
+            for sv in cs.reader.cache.rows[rr].memos[mm].outputs {
+                if sv.facet is .CheckedUnit { let _ = seen_blocks.insert(sv.blob.block) }
+            }
+        }
+        assert seen_blocks.len() == 1u64 && link_a.units.len() >= 2u64
+        let re_before = cs.reader.cache.stats.work.answer_blocks
+        let re_seeds: Vec<blood_core.DefId> = []
+        let (pre_a2, _) = prepare_close_predecoded(
+            mut cs.reader.cache, mut cs.reader.wave, link_a.units.view_of(), mut re_seeds, false,
+        )?
+        assert pre_a2.index.len() == link_a.units.len()
+        assert cs.reader.cache.stats.work.answer_blocks == re_before + 1u64
+        assert cs.reader.cache.blocks.len() == 0u64
+        // Large-close resident slot index skips small closes and indexes matching .Instance rows.
+        assert index_resident_instance_slots(cs.reader.cache, inst_dom, 63u64).len() == 0u64
+        let big_idx = index_resident_instance_slots(cs.reader.cache, inst_dom, 64u64)
+        let pr_a = blood_core.Probe { product: inst_a, domain: inst_dom }
+        let pr_b = blood_core.Probe { product: inst_b, domain: inst_dom }
+        let (ra, ma) = read_memo_slot(mut cs.reader.cache, pr_a)? ?? fail NotFound {}
+        let (rb, mb) = read_memo_slot(mut cs.reader.cache, pr_b)? ?? fail NotFound {}
+        assert big_idx.get_cloned(inst_a) == .Some((ra.to_u32(), ma.to_u32()))
+        assert big_idx.get_cloned(inst_b) == .Some((rb.to_u32(), mb.to_u32()))
+        assert !big_idx.contains(root_a)
+        let other_dom = blood_core.DomainDigest {
+            space: inst_dom.space, policy: blood_core.input_digest(b"other-inst-domain"),
+        }
+        assert index_resident_instance_slots(cs.reader.cache, other_dom, 64u64).len() == 0u64
+        assert cs.output(inst_a, .CheckedUnit)? == .Some(want_ca)
+        assert cs.output(inst_b, .CheckedUnit)? == .Some(want_cb)
+        let tip = blood.store_v2.recover_tip(store_dir)?
+        let cold_cs = QuerySession.check(move tip, QueryRequest { mode: .Cold, ..req.clone() })?
+        defer cold_cs.close()
+        let (want_a, want_b) = (cold_cs.closed(root_a)?, cold_cs.closed(root_b)?)
+        assert got_a.units.len() == want_a.units.len() && got_a.unit_by_hash == want_a.unit_by_hash
+        assert got_b.units.len() == want_b.units.len() && got_b.unit_by_hash == want_b.unit_by_hash
+    }
+}
+
+test "demote pins installed tail packs across a second session fold" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test } {
+        let root = std.os.temp_dir(pack_test_tmp_root(), "b2_demote_fold")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let (store_dir, cache_dir) = demote_test_setup(root)?
+        let req = QueryRequest { cache_dir, copy_answers: false, ..cutoff_request() }
+        let (base_src, cs1, s1_seal, s1_tail, id_caller, id_added) =
+            demote_test_seed_tail(store_dir, req)?
+        defer cs1.close()
+        let caller_check = member_product(id_caller, .Check)
+        let (added_check, added_access) =
+            (member_product(id_added, .Check), member_product(id_added, .Access))
+        // Read expected bytes from a separate cold session so cs1's ordinal/block caches stay cold.
+        let tip1 = blood.store_v2.recover_tip(store_dir)?
+        let ref_cs = QuerySession.check(move tip1, QueryRequest { mode: .Cold, ..req.clone() })?
+        let want_added_core = ref_cs.output(added_check, .TypedCore)? ?? fail NotFound {}
+        let want_added_unit = ref_cs.output(added_access, .CheckedUnit)? ?? fail NotFound {}
+        let want_caller_core = ref_cs.output(caller_check, .TypedCore)? ?? fail NotFound {}
+        ref_cs.close()
+        demote_test_pin_and_drop(mut cs1, s1_seal.image)
+        assert resident_facet(cs1.reader.wave, output_key(added_check, .TypedCore)) is .None
+        assert resident_facet(cs1.reader.wave, output_key(added_access, .CheckedUnit)) is .None
+        assert resident_facet(cs1.reader.wave, output_key(caller_check, .TypedCore)) is .None
+        assert cs1.reader.cache.ordinals.to_ord.len() == 0u64
+        assert cs1.reader.cache.ordinals.values.len() == 0u64
+        demote_test_fold_tail(store_dir, req, base_src, s1_seal, s1_tail)?
+        let blocks_before = cs1.reader.cache.stats.work.answer_blocks
+        assert cs1.output(added_check, .TypedCore)? == .Some(want_added_core)
+        assert cs1.output(added_access, .CheckedUnit)? == .Some(want_added_unit)
+        assert cs1.output(caller_check, .TypedCore)? == .Some(want_caller_core)
+        assert cs1.reader.cache.stats.work.answer_blocks > blocks_before
+        cs1.close()
+        assert !cs1.reader.cache.packs_pinned
+    }
+}
+
+test "demote retains resident facets when backing cannot be pinned" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let (store_dir, cache_dir) = demote_test_setup("/")?
+        let req = QueryRequest { copy_answers: false, ..cutoff_request() }
+        let (base_src, cs1, s1_seal, s1_tail, _, id_added) =
+            demote_test_seed_tail(store_dir, req)?
+        defer cs1.close()
+        let added_check = member_product(id_added, .Check)
+        let want_core = cs1.output(added_check, .TypedCore)? ?? fail NotFound {}
+        // SimFs uses path-based ReadAt, so pinning stays false and bytes remain resident.
+        cs1.reader.cache.set_cache_cap_bytes(0u64)
+        pin_installed_packs(mut cs1.reader.cache, s1_seal.image)
+        assert !cs1.reader.cache.packs_pinned &&
+            !can_demote_installed(cs1.reader.cache, cs1.reader.wave)
+        assert demote_installed_body_facets(
+            cs1.reader.cache, mut cs1.reader.wave, .ForDemote,
+        ) == 0u64
+        assert !cs1.reader.wave.demoted
+        assert resident_facet(cs1.reader.wave, output_key(added_check, .TypedCore)) is .Some(_)
+        demote_test_fold_tail(store_dir, req, base_src, s1_seal, s1_tail)?
+        assert cs1.output(added_check, .TypedCore)? == .Some(want_core)
+        // Close-time demotion also retains Instance.CheckedUnit when packs are unpinned.
+        let lowner = demote_test_owner(store_dir, "pub fn entry() -> u64 { 42 }\n")?
+        let id_entry = lf_find_id(lowner.admit_catalog()?.view_of(), "entry")?
+        let lroot = member_product(id_entry, .Link)
+        let lreq = demote_test_link_req(cache_dir, id_entry, [lroot])
+        let lcs = QuerySession.check(move lowner, lreq)?
+        defer lcs.close()
+        let inst = lcs.selected_link(lroot)?.units[0].key.instance()
+        lcs.reader.cache.set_cache_cap_bytes(0u64)
+        let _ = lcs.closed(lroot)?
+        assert !lcs.reader.wave.demoted
+        assert resident_facet(lcs.reader.wave, output_key(inst, .CheckedUnit)) is .Some(_)
+        let empty_ix = OrdinalInterner {}
+        let frame = InternFrame { base: 0u32, count: 1u32, pages: [] }
+        let split_ix = OrdinalInterner { base_path: "/a", path: "/b", frames: [frame] }
+        assert intern_pin_maps(mut empty_ix)? && !intern_pin_maps(mut split_ix)?
+    }
+}
+
+test "close_predecode_chunk and resident slot scan threshold stay bounded" {
+    assert close_predecode_chunk(512u64, 8u64) == 16u64
+    assert close_predecode_chunk(512u64, 32u64) == 4u64
+    assert close_predecode_chunk(20_000u64, 8u64) == CLOSE_PREDECODE_CHUNK
+    assert close_predecode_chunk(512u64, 0u64) == CLOSE_PREDECODE_CHUNK
+    assert close_predecode_chunk(1u64, 64u64) == 1u64
+    assert !should_scan_resident_instance_slots(64u64, 0u64)
+    assert !should_scan_resident_instance_slots(63u64, 100u64)
+    assert should_scan_resident_instance_slots(64u64, 512u64)
+    assert !should_scan_resident_instance_slots(64u64, 513u64)
+    assert should_scan_resident_instance_slots(std.u64.MAX, std.u64.MAX)
+}
+
+test "predecode_resident_close_units uses slot index and falls back for unloaded rows" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test } {
+        let root = std.os.temp_dir(pack_test_tmp_root(), "b2_demote_idx64")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let (store_dir, cache_dir) = demote_test_setup(root)?
+        let sum = "0"
+        let helpers = ""
+        for i in 0..CLOSE_DEMOTE_SCAN_MIN + 2u64 {
+            sum = "$sum + h$i()"
+            helpers = "${helpers}fn h$i() -> u64 { $i }\n"
+        }
+        let src = "pub fn main_big() -> u64 { $sum }\n$helpers"
+        let owner = demote_test_owner(store_dir, src)?
+        let entries = owner.admit_catalog()?
+        let id_main = lf_find_id(entries.view_of(), "main_big")?
+        let root_p = member_product(id_main, .Link)
+        let req = demote_test_link_req(cache_dir, id_main, [root_p])
+        let cs = QuerySession.check(move owner, req)?
+        defer cs.close()
+        assert cs.is_clean()
+        let seal = cs.pinned_seal() ?? fail NotFound {}
+        let link = cs.selected_link(root_p)?
+        let keys: Vec<DevKey> = [row.key for row in link.units]
+        assert keys.len() >= CLOSE_DEMOTE_SCAN_MIN + 3u64
+        demote_test_pin_and_drop(mut cs, seal.image)
+
+        // Open a fresh incremental cache with only one leaf page loaded so keys on that page hit
+        // `index_resident_instance_slots` while the remaining pages fall back to `read_memo_slot`.
+        let tip = blood.store_v2.recover_tip(store_dir)?
+        let warm = open_cache(CacheStamp.of(tip), req)?
+        defer warm.close()
+        load_directory(mut warm)?
+        warm.set_cache_cap_bytes(0u64)
+        pin_installed_packs(mut warm, seal.image)
+        assert can_demote_installed(warm, cs.reader.wave)
+        let inst_dom = cs.reader.wave.domains.at(.Instance)
+        let first_probe = blood_core.Probe { product: keys[0].instance(), domain: inst_dom }
+        assert read_memo_slot(mut warm, first_probe)? is .Some(_)
+        let rows_before = warm.rows.len()
+        assert rows_before > 0u64 && rows_before < keys.len()
+        assert should_scan_resident_instance_slots(keys.len(), rows_before)
+        let blocks_before = warm.stats.work.answer_blocks
+
+        let pre = predecode_resident_close_units(
+            mut warm, mut cs.reader.wave, keys.view_of(), 1u64,
+        )?
+        assert pre.index.len() == keys.len()
+        assert warm.rows.len() > rows_before
+        assert warm.stats.work.answer_blocks == blocks_before
+        for k in keys.view_of() {
+            let ok = output_key(k.instance(), .CheckedUnit)
+            assert cs.reader.wave.lazy_facets.contains(ok)
+            assert resident_facet(cs.reader.wave, ok) is .None
+        }
+    }
+}
+
+test "demote_row_facets_into compacts in place, preserves order, and releases batches" {
+    let req = cutoff_request()
+    let wave = Wave { domains: req.domains, parameters: Map.new() }
+    wave.task_facets = [.Diagnostics, .Body, .CheckedUnit, .Abi, .Failure]
+    let p_mix = member_product(blood_core.DefId { hi: 77, lo: 1 }, .Instance)
+    let p_all = member_product(blood_core.DefId { hi: 77, lo: 2 }, .Instance)
+    let p_ref = member_product(blood_core.DefId { hi: 77, lo: 3 }, .Instance)
+    let p_head = member_product(blood_core.DefId { hi: 77, lo: 4 }, .Instance)
+    let out_diag = blood_core.Output { facet: .Diagnostics, answer: .Ready([1u8, 2u8]) }
+    let out_body = blood_core.Output { facet: .Body, answer: .Ready(Vec.filled(10u64, 0x41u8)) }
+    let out_unit = blood_core.Output { facet: .CheckedUnit, answer: .Ready([3u8, 4u8, 5u8]) }
+    let out_abi = blood_core.Output { facet: .Abi, answer: .Ready(Vec.filled(6u64, 0x42u8)) }
+    let out_fail = blood_core.Output { facet: .Failure, answer: .Ready(Vec.filled(4u64, 0x43u8)) }
+    let d_body = blood_core.projection(out_body).digest
+    let d_abi = blood_core.projection(out_abi).digest
+    let d_fail = blood_core.projection(out_fail).digest
+    let d_unit = blood_core.projection(out_unit).digest
+    let d_wrong = blood_core.input_digest(b"demote-mismatch")
+    let memo = Memo {
+        probe: blood_core.Probe { product: p_mix, domain: req.domains.at(.Instance) },
+        reads: [],
+        peers: [],
+        outputs: [
+            CachedFacet { facet: .Body, blob: BlobRef { block: 1, len: 10, digest: d_body } },
+            CachedFacet {
+                facet: .CheckedUnit, blob: BlobRef { block: 1, len: 3, digest: d_unit },
+            },
+            CachedFacet { facet: .Abi, blob: BlobRef { block: 1, len: 6, digest: d_abi } },
+            CachedFacet { facet: .Failure, blob: BlobRef { block: 1, len: 4, digest: d_fail } },
+        ],
+    }
+
+    // `resident_lazy_body_exceeds` counts only body-lane lazy facets (10 + 3 + 6 + 4 = 23, not
+    // Diagnostics) and checks strict `>` with early exit at `u64.MAX`.
+    assert !resident_lazy_body_exceeds(wave, 0u64)
+    wave.computed.insert(p_mix, [
+        out_diag.clone(), out_body.clone(), out_unit.clone(), out_abi.clone(), out_fail.clone(),
+    ])
+    assert resident_lazy_body_exceeds(wave, 0u64)
+    assert resident_lazy_body_exceeds(wave, 22u64)
+    assert !resident_lazy_body_exceeds(wave, 23u64)
+    assert !resident_lazy_body_exceeds(wave, std.u64.MAX)
+
+    // Interleaved kept/dropped (first > 0): Body has a matching digest, Abi is missing, Failure
+    // mismatches so it stays resident; Diagnostics and CheckedUnit stay in original order.
+    wave.memo.digests.insert(output_key(p_mix, .Body), d_body)
+    wave.memo.digests.insert(output_key(p_mix, .Failure), d_wrong)
+    let dropped: Vec<Vec<u8>> = []
+    let idx_mix = wave.computed.index_of_opt(p_mix) ?? fail NotFound {}
+    let freed_mix = demote_row_facets_into(
+        mut wave, idx_mix, p_mix, memo, 1u64, .NonCloseBody, .Defer, mut dropped,
+    )
+    assert freed_mix == 16u64 && wave.demoted
+    assert dropped == [Vec.filled(10u64, 0x41u8), Vec.filled(6u64, 0x42u8)]
+    assert wave.computed.get_cloned(p_mix) == .Some([
+        out_diag.clone(), out_unit.clone(), out_fail.clone(),
+    ])
+    assert wave.memo.digests.get_cloned(output_key(p_mix, .Body)) == .Some(d_body)
+    assert wave.memo.digests.get_cloned(output_key(p_mix, .Abi)) == .Some(d_abi)
+    assert wave.memo.digests.get_cloned(output_key(p_mix, .Failure)) == .Some(d_wrong)
+    assert wave.lazy_facets.contains(output_key(p_mix, .Body))
+    assert wave.lazy_facets.contains(output_key(p_mix, .Abi))
+    assert !wave.lazy_facets.contains(output_key(p_mix, .Failure))
+    assert !wave.lazy_facets.contains(output_key(p_mix, .CheckedUnit))
+
+    // Immediate drop with first == 0 leaves `dropped` empty and shifts trailing kept outputs down.
+    wave.computed.insert(p_head, [out_body.clone(), out_diag.clone(), out_unit.clone()])
+    let idx_head = wave.computed.index_of_opt(p_head) ?? fail NotFound {}
+    let imm: Vec<Vec<u8>> = []
+    assert demote_row_facets_into(
+        mut wave, idx_head, p_head, memo, 1u64, .NonCloseBody, .Now, mut imm,
+    ) == 10u64
+    assert imm.len() == 0 && imm.cap() == 0
+    assert wave.computed.get_cloned(p_head) == .Some([out_diag.clone(), out_unit.clone()])
+
+    // Dropping every output releases the row's Vec buffer (len == 0 && cap == 0).
+    wave.computed.insert(p_all, [out_body.clone(), out_abi.clone()])
+    let idx_all = wave.computed.index_of_opt(p_all) ?? fail NotFound {}
+    assert demote_row_facets(mut wave, idx_all, p_all, memo, 1u64, .NonCloseBody) == 16
+    let empty_row = wave.computed.get_view(p_all) ?? fail NotFound {}
+    assert empty_row.len() == 0 && empty_row.cap() == 0
+
+    // Refused rows stay untouched.
+    let out_rej = blood_core.Output { facet: .Diagnostics, answer: .Rejected([9u8]) }
+    wave.computed.insert(p_ref, [out_body.clone(), out_rej.clone()])
+    let idx_ref = wave.computed.index_of_opt(p_ref) ?? fail NotFound {}
+    assert demote_row_facets(mut wave, idx_ref, p_ref, memo, 1u64, .NonCloseBody) == 0
+    assert wave.computed.get_cloned(p_ref) == .Some([out_body, out_rej])
+
+    // Parallel and serial batch release clear >= RELEASE_PAR_MIN queued payloads cleanly.
+    for width in [1u64, 4u64] {
+        let batch: Vec<Vec<u8>> = Vec.with_capacity(RELEASE_PAR_MIN + 7u64)
+        for i in 0..(RELEASE_PAR_MIN + 7u64) {
+            batch.push(Vec.filled((i % 16u64) + 1u64, 0x55u8))
+        }
+        release_demoted_bytes(mut batch, width)
+        assert batch.len() == 0 && batch.cap() >= RELEASE_PAR_MIN + 7u64
+    }
+}

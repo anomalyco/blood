@@ -825,8 +825,108 @@ assert_ok "build-linux-compiler-release.sh calls resolve_pgo_train_jobs" \
     grep -q '^resolve_pgo_train_jobs "\$jobs" "\${BLOOD_PGO_TRAIN_JOBS:-}"$' "$blcr"
 assert_ok "build-linux-compiler-release.sh calls log_cpu_topology" grep -qx 'log_cpu_topology' "$blcr"
 assert_ok "build-linux-compiler-release.sh calls run_pgo_train" grep -qx '    run_pgo_train' "$blcr"
-assert_ok "build-linux-compiler-release.sh unsets BLOOD_PGO_TRAIN_JOBS and BLOOD_THREADS" \
-    grep -q '^unset .*BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS' "$blcr"
+assert_ok "build-linux-compiler-release.sh cleans env before probes and clears inputs before first compile" \
+    awk '
+        /^reexec_clean_env "\$@"$/ && !re { re = NR }
+        /^seed_version=/ && !sv { sv = NR }
+        /hb_raw=/ && !hb { hb = NR }
+        /^resolve_pgo_train_jobs / && !rp { rp = NR }
+        /^tmpbase=/ && !tb { tb = NR }
+        /^clear_release_input_env$/ && !cl { cl = NR }
+        /^export HOME="\$work\/home" TMPDIR="\$work\/tmp"$/ && !hm { hm = NR }
+        /^sh "\$root\/tools\/stage-bootstrap-ws\.sh"/ && !st { st = NR }
+        /^compat_obj=/ && !co { co = NR }
+        /rt_build_x86_64_v3_isa_note / && !ia { ia = NR }
+        /^run_seed_build\(\)/ && !rb { rb = NR }
+        END {
+            exit !(re > 0 && re < sv && re < hb && rp < cl && tb < cl &&
+                   cl < hm && hm < st && hm < co && hm < ia && hm < rb)
+        }
+    ' "$blcr"
+{
+    printf 'set -eu\nunset IFS\nLC_ALL=C\nTZ=UTC\nexport LC_ALL TZ\n'
+    grep '^release_input_vars=' "$blcr"
+    sed -n '/^release_env_is_clean() {$/,/^}$/p' "$blcr"
+    sed -n '/^reexec_clean_env() {$/,/^}$/p' "$blcr"
+    sed -n '/^clear_release_input_env() {$/,/^}$/p' "$blcr"
+    cat <<'SCRUB_EOF'
+reexec_clean_env "$@"
+[ "$#" -eq 2 ] && [ "$1" = "arg 1" ] && [ "$2" = "arg2" ] || { echo "lost argv" >&2; exit 1; }
+for v in BLOOD_TOOLCHAIN_AUTO BLOOD_NATIVE_TARGET BLOOD_LD BLOOD_LINKER BLOOD_EMIT_RELOCS \
+         BLOOD_THREADS BLOOD_CC BLOOD_VERIFY BLOOD_TOOLCHAIN \
+         LLVM_PROFILE_FILE XDG_CACHE_HOME XDG_STATE_HOME CPATH LD_LIBRARY_PATH \
+         AWKPATH AWKLIBPATH MULTI MixedCase http_proxy https_proxy all_proxy no_proxy \
+         jobs _BLOOD_RELEASE_REEXEC; do
+    if eval "[ -n \"\${$v+set}\" ]"; then
+        printf 'leaked %s\n' "$v" >&2
+        exit 1
+    fi
+done
+if env | grep -q '^a-b='; then
+    echo "leaked non-identifier a-b" >&2
+    exit 1
+fi
+[ "${BLOOD_JOBS:-}" = "4" ] || { echo "lost BLOOD_JOBS" >&2; exit 1; }
+[ "${BLOOD_PGO_TRAIN_JOBS:-}" = "2" ] || { echo "lost BLOOD_PGO_TRAIN_JOBS" >&2; exit 1; }
+[ "${BLOOD_CLANG:-}" = 'clang $(echo bad) * "q"' ] || { echo "lost BLOOD_CLANG" >&2; exit 1; }
+[ -n "${BLOOD_META_OUT+set}" ] && [ -z "$BLOOD_META_OUT" ] || { echo "lost empty BLOOD_META_OUT" >&2; exit 1; }
+[ -z "${BLOOD_HOST_BLOOD+set}" ] || { echo "invented BLOOD_HOST_BLOOD" >&2; exit 1; }
+[ "${SOURCE_DATE_EPOCH:-}" = "123" ] || { echo "lost SOURCE_DATE_EPOCH" >&2; exit 1; }
+[ "${TMPDIR:-}" = "/tmp" ] || { echo "lost TMPDIR" >&2; exit 1; }
+clear_release_input_env
+for v in BLOOD_CLANG BLOOD_RELEASE_LTO BLOOD_RELEASE_PGO BLOOD_RELEASE_PROFDATA \
+         BLOOD_RELEASE_PROFDATA_OUT BLOOD_JOBS BLOOD_PGO_TRAIN_JOBS BLOOD_KEEP_WORK \
+         BLOOD_PREV_SIGS_DIR BLOOD_REQUIRE_UPGRADE BLOOD_META_OUT \
+         BLOOD_AARCH64_RUN_SYSROOT BLOOD_HOST_BLOOD; do
+    if eval "[ -n \"\${$v+set}\" ]"; then
+        printf 'input remained exported: %s\n' "$v" >&2
+        exit 1
+    fi
+done
+[ -n "${PATH:-}" ] && [ "${LC_ALL:-}" = "C" ] && [ "${TZ:-}" = "UTC" ] && [ "${SOURCE_DATE_EPOCH:-}" = "123" ]
+SCRUB_EOF
+} > "$blcr_dir/scrub.sh" || exit 2
+run_ok "reexec_clean_env and clear_release_input_env isolate full env and preserve documented inputs" \
+    env -i PATH="$PATH" TMPDIR=/tmp SOURCE_DATE_EPOCH=123 \
+    BLOOD_JOBS=4 BLOOD_PGO_TRAIN_JOBS=2 BLOOD_CLANG='clang $(echo bad) * "q"' BLOOD_META_OUT="" \
+    BLOOD_TOOLCHAIN_AUTO=1 BLOOD_NATIVE_TARGET=wasm32-wasi BLOOD_LD=/bin/false BLOOD_LINKER=mold \
+    BLOOD_EMIT_RELOCS=1 BLOOD_THREADS=9 BLOOD_CC=/bin/false BLOOD_VERIFY=1 \
+    BLOOD_TOOLCHAIN=0.0.1 LLVM_PROFILE_FILE=/tmp/x XDG_CACHE_HOME=/tmp/x XDG_STATE_HOME=/tmp/x \
+    CPATH=/tmp/bad LD_LIBRARY_PATH=/tmp/bad AWKPATH=/tmp/bad AWKLIBPATH=/tmp/bad \
+    MULTI="$(printf 'a\nPATH=/bad')" MixedCase=1 jobs=99 a-b=1 \
+    http_proxy=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 \
+    all_proxy=http://127.0.0.1:1 no_proxy=localhost \
+    sh "$blcr_dir/scrub.sh" "arg 1" "arg2"
+_re_rc=0
+env -i PATH="$PATH" _BLOOD_RELEASE_REEXEC=1 CPATH=/tmp/bad sh "$blcr_dir/scrub.sh" "arg 1" "arg2" >"$last_out" 2>"$last_err" || _re_rc=$?
+assert_ok "reexec_clean_env fails closed (exit 2) when guard is preset with dirty env" test "$_re_rc" -eq 2
+# End-to-end check against the real script: a stub seed sees no ambient CPATH or overrides.
+# Stage the preflight-checked paths in a scratch root so sparse checkouts (e.g. !/apps/ in
+# skill-drift) still reach the seed --version probe without touching the checkout.
+blcr_root=$blcr_dir/repo
+mkdir -p "$blcr_root/compiler/ir" "$blcr_root/apps/bdev" "$blcr_root/pkg/binfmt" "$blcr_root/pkg/tar" "$blcr_root/tools" || exit 2
+cp "$blcr" "$blcr_root/tools/build-linux-compiler-release.sh" || exit 2
+cp "$here/release-tarball-lib.sh" "$blcr_root/tools/release-tarball-lib.sh" || exit 2
+cp "$here/../compiler/ir/version.blood" "$blcr_root/compiler/ir/version.blood" || exit 2
+for _pf in apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood \
+    tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c \
+    tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh; do
+    : > "$blcr_root/$_pf" || exit 2
+done
+cat > "$blcr_dir/bin/stub-seed" <<'SEED_EOF'
+#!/bin/sh
+env > "$0.env"
+echo "blood 0.0.0-stub"
+SEED_EOF
+chmod +x "$blcr_dir/bin/stub-seed" || exit 2
+env -i PATH="$PATH" CPATH=/tmp/bad BLOOD_EMIT_RELOCS=1 BLOOD_TOOLCHAIN_AUTO=1 \
+    BLOOD_NATIVE_TARGET=wasm32-wasi BLOOD_LD=/bin/false BLOOD_LINKER=mold MixedCase=1 a-b=1 \
+    sh "$blcr_root/tools/build-linux-compiler-release.sh" "$blcr_dir/bin/stub-seed" "$blcr_dir/no-such-sysroot" "$blcr_dir/out" >"$last_out" 2>"$last_err" || true
+assert_ok "build-linux-compiler-release.sh strips ambient env and sets BLOOD_TOOLCHAIN=local for seed --version" \
+    sh -c '[ -s "$1" ] && grep -qx "BLOOD_TOOLCHAIN=local" "$1" && ! grep -qE "^(CPATH|BLOOD_EMIT_RELOCS|BLOOD_TOOLCHAIN_AUTO|BLOOD_NATIVE_TARGET|BLOOD_LD|BLOOD_LINKER|MixedCase|a-b)=" "$1"' _ "$blcr_dir/bin/stub-seed.env"
+[ -s "$blcr_dir/bin/stub-seed.env" ] || sed 's/^/      stderr: /' "$last_err" >&2
+assert_ok "build-linux-compiler-release.sh sets BLOOD_TOOLCHAIN=local on BLOOD_HOST_BLOOD --version" \
+    grep -qF 'hb_raw=$(BLOOD_TOOLCHAIN=local "$host_blood" --version 2>&1)' "$blcr"
 assert_ok "build-linux-compiler-release.sh binds and defers INT trap (130)" \
     sh -c 'grep -qF "trap '\''trap \"\" HUP INT TERM; exit 130'\'' INT" "$1" && grep -qF "pgo_pending_sig=130'\'' INT" "$1"' _ "$blcr"
 
