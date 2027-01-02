@@ -211,24 +211,6 @@ The shorter-interval check for exact powers of two and register layout conventio
   (both texts below).
 - Source: <https://github.com/jk-jeon/dragonbox>
 
-## 1BRC — Apache License 2.0
-
-The 413 weather station names and mean temperatures in `bench/1brc/gen_1brc.c` are taken from
-`gunnarmorling/1brc`'s `CreateMeasurements.java`.
-
-- Copyright 2023 The original authors
-- Licensed under the Apache License, Version 2.0 (text below)
-- Source: <https://github.com/gunnarmorling/1brc>
-
-## Zoekt — Apache License 2.0
-
-The behavioral parity tests in `bench/zoekt/blood/parity_tests.blood` are adapted from upstream Go
-tests in `sourcegraph/zoekt/index/*_test.go` using fresh synthetic data.
-
-- Copyright 2016 Google Inc. and Zoekt contributors
-- Licensed under the Apache License, Version 2.0 (text below)
-- Source: <https://github.com/sourcegraph/zoekt>
-
 ## wayland-protocols — MIT License
 
 The generated Wayland protocol client stubs in `pkg/ui/linux/third_party/`
