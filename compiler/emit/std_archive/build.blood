@@ -220,20 +220,34 @@ priv fn std_archive_pack_a(
     tmp_a_path
 }
 
+/// Canonical `LinkKind` used to resolve compile flags for a sealed `std` archive in `rt_mode`.
+/// `RtMode.Library` uses `StaticLib` (matching `CDylib` when `lto = Off` on glibc Linux and macOS;
+/// x86_64 Linux musl `CDylib` adds `-mtls-dialect=gnu2` and cleanly misses on `BackingObjSpec`).
+priv fn std_archive_link_kind(rt_mode: compiler.RtMode) -> blood.drive_core.LinkKind fails { EmitFault } {
+    match rt_mode {
+        .Program => .Executable
+        .Library => .StaticLib
+        .HostExport | .Shared | .Resident => fail EmitFault.BodyGap {
+            item: "std-archive",
+            reason: "std archive supports only RtMode.Program and RtMode.Library",
+        }
+    }
+}
+
 pub fn std_archive_resolve_cc(
     cc_path: str,
     triple: str,
     purpose: blood.drive_core.EmitPurpose,
     opt: blood.drive_core.OptLevel,
+    rt_mode: compiler.RtMode = compiler.RtMode.Program,
 ) -> (CcIdentity, BackingObjSpec, compiler.RangeAttr) needs { std.os.Libc } fails { EmitFault } {
+    let kind = std_archive_link_kind(rt_mode)?
     let knobs = blood.drive_core.BuildKnobs {
         lto: Option.Some(blood.drive_core.LtoMode.Off),
         pgo: Option.Some(blood.drive_core.PgoMode.Off),
         opt: Option.Some(opt),
     }
-    let info = emit_cc_digest_with_knobs(
-        cc_path, triple, purpose, blood.drive_core.LinkKind.Executable, knobs,
-    )?
+    let info = emit_cc_digest_with_knobs(cc_path, triple, purpose, kind, knobs)?
     let clang_range = info.range_attr
     let cc = cc_identity_from_digest(info)
     let spec = emit_backing_spec_for_std_archive(cc, purpose, false)
@@ -254,6 +268,7 @@ priv struct StdArchiveFnLayout {
     priv arch_shards: Vec<ShardSpec>
     priv fn_idxs: Vec<u64>
     priv rt_member_by_name: Map<str, u32>
+    priv rt_members: Set<u32>
 }
 
 priv struct StdArchiveEmittedFns {
@@ -261,7 +276,12 @@ priv struct StdArchiveEmittedFns {
     priv pending_consts: Map<u8, Vec<ConstShardRow>>
     priv modules: Vec<(str, EmittedUnit)>
     priv pool: GluePool
-    priv member_glue_buckets: Vec<Set<u32>>
+    priv member_glue_syms: Vec<Vec<str>>
+}
+
+priv struct StdArchiveGlueBuckets {
+    priv fn_deps: Vec<Set<u32>>
+    priv sym_to_bucket: Map<str, u32>
 }
 
 priv struct StdArchiveConstBuckets {
@@ -366,16 +386,7 @@ priv fn std_archive_drop_rt_hook_cone(
             }
         }
         if !any_hook { return [] }
-        let owner_of = Map.with_capacity<blood.link.UnitId, u32>(n)
-        let raw_refs: Vec<Vec<blood.link.UnitId>> = Vec.with_capacity(n)
-        for i in 0..n {
-            owner_of.insert(fn_vals[i].id, i.to_u32())
-            let refs: Vec<blood.link.UnitId> = []
-            std_archive_push_unit_refs(fn_vals[i], mut refs)
-            raw_refs.push(move refs)
-        }
-        let rt_owner = std_archive_rt_owner_map(table, owner_of)
-        let fwd = std_archive_collect_structured_deps(n, nodes, owner_of, rt_owner, raw_refs)
+        let (_, fwd) = std_archive_unit_graph(nodes, table, fn_vals)
         let rev: Vec<Vec<u32>> = [Vec.new<u32>() for _ in 0..n]
         for p in 0..n {
             for q in fwd[p].items_view() { rev[q.to_u64()].push(p.to_u32()) }
@@ -416,17 +427,91 @@ priv fn std_archive_check_no_dropped_refs(
     }
 }
 
+priv const STD_ARCHIVE_RT_MAX_BUCKETS: u32 = 8u32
+
+/// Build the per-unit structured forward dependency graph and runtime-name owner map.
+priv fn std_archive_unit_graph(
+    nodes: Vec<blood.query.ClosedNodeEntry>,
+    table: EmitFrozenTable,
+    fn_vals: [DirectFnUnit],
+) -> (Map<str, u32>, Vec<Set<u32>>) {
+    let n = fn_vals.len()
+    let owner_of = Map.with_capacity<blood.link.UnitId, u32>(n)
+    let raw_refs: Vec<Vec<blood.link.UnitId>> = Vec.with_capacity(n)
+    for i in 0..n {
+        owner_of.insert(fn_vals[i].id, i.to_u32())
+        let refs: Vec<blood.link.UnitId> = []
+        std_archive_push_unit_refs(fn_vals[i], mut refs)
+        raw_refs.push(move refs)
+    }
+    let rt_owner = std_archive_rt_owner_map(table, owner_of)
+    let fwd = std_archive_collect_structured_deps(n, nodes, owner_of, rt_owner, raw_refs)
+    (rt_owner, fwd)
+}
+
+/// Forward-reachable closure of unconditional `blood.link.rt_roots()` across `fn_vals`, so minimal
+/// programs and libraries never co-bucket core runtime units with unrelated `std` modules.
+priv fn std_archive_rt_cone(
+    nodes: Vec<blood.query.ClosedNodeEntry>,
+    table: EmitFrozenTable,
+    fn_vals: [DirectFnUnit],
+) -> (Vec<bool>, u64) {
+    let n = fn_vals.len()
+    let is_rt: Vec<bool> = [false for _ in 0..n]
+    if n == 0u64 || table.rt_by_name.is_empty() { return (is_rt, 0u64) }
+    let (rt_owner, fwd) = std_archive_unit_graph(nodes, table, fn_vals)
+    let work = std.Worklist.with_capacity(n)
+    for rname in blood.link.rt_roots() {
+        if rt_owner.get_cloned(rname) is .Some(idx) {
+            let _ = work.push(idx.to_u64())
+        }
+    }
+    let count: u64 = 0u64
+    while work.pop() is .Some(cur) {
+        if is_rt[cur] { continue }
+        is_rt[cur] = true
+        count += 1u64
+        for q in fwd[cur].items_view() { let _ = work.push(q.to_u64()) }
+    }
+    (is_rt, count)
+}
+
 priv fn std_archive_partition_fns(
+    nodes: Vec<blood.query.ClosedNodeEntry>,
     fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
     table: EmitFrozenTable,
     dep: ShardDepIndex,
 ) -> StdArchiveFnLayout fails { EmitFault } {
-    let width = std_archive_bucket_count(fn_units.len())
-    let by_bucket = Map.new<u8, Vec<(blood.query.CloseNode, str)>>()
     let fn_keys = fn_units.keys_view()
     let fn_vals = fn_units.values_view()
-    for i: u64 in 0..fn_keys.len() {
-        let bucket = compiler.shard_index(fn_vals[i].fname, width).to_u8()
+    let n = fn_keys.len()
+    let (is_rt, rt_count) = std_archive_rt_cone(nodes, table, fn_vals)
+    let rest_count = n - rt_count
+    let rt_base_end: u32 = if rt_count > 0u64 && rest_count > 0u64 {
+        let total_w = std_archive_bucket_count(n)
+        if total_w > STD_ARCHIVE_RT_MAX_BUCKETS { STD_ARCHIVE_RT_MAX_BUCKETS } else { total_w }
+    } else {
+        0u32
+    }
+    let assigned: Vec<u8> = [0u8 for _ in 0..n]
+    if rt_base_end == 0u32 {
+        let width = std_archive_bucket_count(n)
+        for i in 0..n {
+            assigned[i] = compiler.shard_index(fn_vals[i].fname, width).to_u8()
+        }
+    } else {
+        let rest_w = std_archive_bucket_count(rest_count)
+        for i in 0..n {
+            assigned[i] = if is_rt[i] {
+                compiler.shard_index(fn_vals[i].fname, rt_base_end).to_u8()
+            } else {
+                (rt_base_end + compiler.shard_index(fn_vals[i].fname, rest_w)).to_u8()
+            }
+        }
+    }
+    let by_bucket = Map.new<u8, Vec<(blood.query.CloseNode, str)>>()
+    for i: u64 in 0..n {
+        let bucket = assigned[i]
         let list = by_bucket.remove(bucket) ?? Vec.new<(blood.query.CloseNode, str)>()
         list.push((fn_keys[i], fn_vals[i].fname.clone()))
         by_bucket.insert(bucket, list)
@@ -473,10 +558,16 @@ priv fn std_archive_partition_fns(
         arch_shards.push(ShardSpec { kind: ShardKind.FnShard { bucket: ShardBucket.std_archive(bucket) }, spec_digest: blood.zero_hash(), members })
     }
 
+    let rt_members = Set.new<u32>()
+    for m_idx: u64 in 0..nm {
+        if bucket_ids[m_idx].to_u32() < rt_base_end {
+            let _ = rt_members.insert(m_idx.to_u32())
+        }
+    }
     let rt_member_by_name = std_archive_rt_owner_map(table, unit_member)
     StdArchiveFnLayout {
         bucket_ids, unit_member, raw_sym_member, member_names, member_syms,
-        member_raw_refs, units_out, arch_shards, fn_idxs, rt_member_by_name,
+        member_raw_refs, units_out, arch_shards, fn_idxs, rt_member_by_name, rt_members,
     }
 }
 
@@ -519,13 +610,12 @@ priv fn std_archive_emit_fn_shards(
     let nm = layout.bucket_ids.len()
     let modules: Vec<(str, EmittedUnit)> = []
     let pool = GluePool {}
-    let member_glue_buckets: Vec<Set<u32>> = [Set.new<u32>() for _: u64 in 0..nm]
+    let member_glue_syms: Vec<Vec<str>> = [Vec.new<str>() for _: u64 in 0..nm]
     for m_idx: u64 in 0..nm {
         let bucket = layout.bucket_ids[m_idx]
         let built = ordered.remove(ShardBucket.std_archive(bucket)) ?? fail EmitFault.BodyGap { item: "std-archive", reason: "missing fn shard $bucket" }
         for gd in built.glue_defs {
-            let gb = compiler.shard_index(gd.sym, EMIT_GLUE_SHARD_COUNT)
-            let _ = member_glue_buckets[m_idx].insert(gb)
+            member_glue_syms[m_idx].push(compiler.sym_ident(gd.sym))
         }
         emit_record_glue_pool(mut pool, built.glue_defs, built.glue_support)?
         let unit = EmittedUnit {
@@ -542,7 +632,7 @@ priv fn std_archive_emit_fn_shards(
         pending_consts: pending.consts,
         modules,
         pool,
-        member_glue_buckets,
+        member_glue_syms,
     }
 }
 
@@ -637,22 +727,75 @@ priv fn std_archive_emit_const_buckets(
     StdArchiveConstBuckets { fn_deps, id_to_bucket, sym_to_bucket }
 }
 
-/// Partition hoisted glue into 16 deterministic `weak_odr` buckets and close glue references.
+/// Identify glue definitions that transitively reach any non-`rt` function member (directly,
+/// through a `const` bucket, or through another glue definition).
+priv fn std_archive_glue_non_rt_flags(
+    defs: [(str, compiler.IrGlueDef)],
+    layout: StdArchiveFnLayout,
+    consts: StdArchiveConstBuckets,
+) -> Vec<bool> {
+    let nd = defs.len()
+    let non_rt: Vec<bool> = [false for _ in 0..nd]
+    if nd == 0u64 || layout.rt_members.is_empty() { return non_rt }
+    let idx_of = Map.with_capacity<str, u32>(nd)
+    for i in 0..nd {
+        idx_of.insert(compiler.sym_ident(defs[i].0), i.to_u32())
+    }
+    let rev: Vec<Vec<u32>> = [Vec.new<u32>() for _ in 0..nd]
+    let work = std.Worklist.with_capacity(nd)
+    for i in 0..nd {
+        let hits_non_rt = false
+        for s in defs[i].1.used_syms {
+            let ident = compiler.sym_ident(s)
+            if layout.raw_sym_member.get_cloned(ident) is .Some(m) && !layout.rt_members.contains(m) {
+                hits_non_rt = true
+            }
+            if consts.sym_to_bucket.get_cloned(ident) is .Some(cb) {
+                for q in consts.fn_deps[cb.to_u64()].items_view() {
+                    if !layout.rt_members.contains(q) { hits_non_rt = true }
+                }
+            }
+            if idx_of.get_cloned(ident) is .Some(j) && j.to_u64() != i {
+                rev[j.to_u64()].push(i.to_u32())
+            }
+        }
+        if hits_non_rt { let _ = work.push(i) }
+    }
+    while work.pop() is .Some(cur) {
+        if non_rt[cur] { continue }
+        non_rt[cur] = true
+        for caller in rev[cur] { let _ = work.push(caller.to_u64()) }
+    }
+    non_rt
+}
+
+/// Partition hoisted glue into deterministic `weak_odr` buckets and close glue references. When
+/// `layout.rt_members` is non-empty, glue that transitively reaches any non-`rt` function member is
+/// isolated in buckets `16..32` so core runtime glue never drags in unrelated `std` modules.
 priv fn std_archive_emit_glue_buckets(
     mut pool: GluePool,
-    raw_sym_member: Map<str, u32>,
-    const_sym_to_bucket: Map<str, u32>,
-    const_fn_deps: Vec<Set<u32>>,
+    layout: StdArchiveFnLayout,
+    consts: StdArchiveConstBuckets,
     triple: str,
     emitter: compiler.UnitEmitterId,
     mut modules: Vec<(str, EmittedUnit)>,
-) -> Vec<Set<u32>> fails { EmitFault } {
-    let n_gb = EMIT_GLUE_SHARD_COUNT.to_u64()
+) -> StdArchiveGlueBuckets fails { EmitFault } {
+    let sorted_syms = compiler.sorted_text(pool.defs.keys_view())
+    let ordered_defs: Vec<(str, compiler.IrGlueDef)> = Vec.with_capacity(sorted_syms.len())
+    for sym in move sorted_syms {
+        let Option.Some(def) = pool.defs.remove(sym) else { continue }
+        ordered_defs.push((move sym, move def))
+    }
+    let non_rt = std_archive_glue_non_rt_flags(ordered_defs.view_of(), layout, consts)
+    let tier_w = EMIT_GLUE_SHARD_COUNT
+    let n_gb = if layout.rt_members.is_empty() { tier_w.to_u64() } else { (tier_w * 2u32).to_u64() }
     let glue_buckets: Vec<Vec<compiler.IrGlueDef>> = [Vec.new<compiler.IrGlueDef>() for _: u64 in 0..n_gb]
     let glue_sym_to_bucket = Map.new<str, u32>()
-    for sym in compiler.sorted_text(pool.defs.keys_view()) {
-        let Option.Some(def) = pool.defs.remove(sym) else { continue }
-        let gb = compiler.shard_index(sym, EMIT_GLUE_SHARD_COUNT)
+    let di: u64 = 0u64
+    for (sym, def) in move ordered_defs {
+        let off = if non_rt[di] { tier_w } else { 0u32 }
+        di += 1u64
+        let gb = off + compiler.shard_index(sym, tier_w)
         glue_sym_to_bucket.insert(compiler.sym_ident(sym), gb)
         glue_buckets[gb.to_u64()].push(def)
     }
@@ -665,10 +808,10 @@ priv fn std_archive_emit_glue_buckets(
         for def in glue_buckets[gb] {
             for s in def.used_syms {
                 let ident = std_archive_record_bucket_sym_dep(
-                    s, gb_u, raw_sym_member, glue_sym_to_bucket, mut fn_deps[gb], mut edge_set,
+                    s, gb_u, layout.raw_sym_member, glue_sym_to_bucket, mut fn_deps[gb], mut edge_set,
                 )
-                if const_sym_to_bucket.get_cloned(ident) is Option.Some(cb) {
-                    for q in const_fn_deps[cb.to_u64()].items_view() {
+                if consts.sym_to_bucket.get_cloned(ident) is Option.Some(cb) {
+                    for q in consts.fn_deps[cb.to_u64()].items_view() {
                         let _ = fn_deps[gb].insert(q)
                     }
                 }
@@ -680,7 +823,7 @@ priv fn std_archive_emit_glue_buckets(
         modules.push(("glue_${std_archive_pad2(gb.to_u8())}.o", gunit))
     }
     std_archive_close_bucket_deps(mut fn_deps, edges)
-    fn_deps
+    StdArchiveGlueBuckets { fn_deps, sym_to_bucket: glue_sym_to_bucket }
 }
 
 priv fn std_archive_insert_deps_except(src: Set<u32>, exclude: u32, mut dst: Set<u32>) {
@@ -697,10 +840,9 @@ priv fn std_archive_insert_deps_except(src: Set<u32>, exclude: u32, mut dst: Set
 priv fn std_archive_build_members(
     nodes: Vec<blood.query.ClosedNodeEntry>,
     mut layout: StdArchiveFnLayout,
-    const_id_to_bucket: Map<blood.link.UnitId, u32>,
-    const_fn_deps: Vec<Set<u32>>,
-    member_glue_buckets: Vec<Set<u32>>,
-    glue_fn_deps: Vec<Set<u32>>,
+    consts: StdArchiveConstBuckets,
+    member_glue_syms: Vec<Vec<str>>,
+    glue: StdArchiveGlueBuckets,
     modules: Vec<(str, EmittedUnit)>,
 ) -> Vec<StdArchiveMember> {
     let nm = layout.bucket_ids.len()
@@ -711,13 +853,15 @@ priv fn std_archive_build_members(
         let self_m = m_idx.to_u32()
         for rid in layout.member_raw_refs[m_idx] {
             if !layout.unit_member.contains(rid) {
-                if const_id_to_bucket.get_cloned(rid) is Option.Some(cb) {
-                    std_archive_insert_deps_except(const_fn_deps[cb.to_u64()], self_m, mut member_dep_sets[m_idx])
+                if consts.id_to_bucket.get_cloned(rid) is Option.Some(cb) {
+                    std_archive_insert_deps_except(consts.fn_deps[cb.to_u64()], self_m, mut member_dep_sets[m_idx])
                 }
             }
         }
-        for gb in member_glue_buckets[m_idx].items_view() {
-            std_archive_insert_deps_except(glue_fn_deps[gb.to_u64()], self_m, mut member_dep_sets[m_idx])
+        for gsym in member_glue_syms[m_idx] {
+            if glue.sym_to_bucket.get_cloned(gsym) is Option.Some(gb) {
+                std_archive_insert_deps_except(glue.fn_deps[gb.to_u64()], self_m, mut member_dep_sets[m_idx])
+            }
         }
     }
     let resolved_deps = std_archive_resolve_member_deps(nm, modules, member_dep_sets)
@@ -762,7 +906,9 @@ pub fn prepare_std_archive_ir(
     nominal_labels: Map<blood.link.LayoutId, str>,
     workers: u64,
     range_attr: compiler.RangeAttr = compiler.RangeAttr.Off,
+    rt_mode: compiler.RtMode = compiler.RtMode.Program,
 ) -> StdArchivePrepared fails { EmitFault } {
+    let _ = std_archive_link_kind(rt_mode)?
     let triple = prog.target.clone()
     let target = compiler.target_from_triple(triple) ?? fail EmitFault.InvalidTarget { target: triple.clone() }
     if !std_archive_supported_target(target) {
@@ -771,7 +917,7 @@ pub fn prepare_std_archive_ir(
     if !(prog.const_trap is blood.query.ConstTrap.None) {
         fail EmitFault.BodyGap { item: "std-archive", reason: "const trap bundle cannot be archived" }
     }
-    prog.rt_mode = compiler.RtMode.Program
+    prog.rt_mode = rt_mode
     prog.entry_abi = compiler.EntryAbi.Library
     let orig_n = prog.units.len()
     if std_archive_is_release(purpose) {
@@ -823,20 +969,18 @@ pub fn prepare_std_archive_ir(
         plan.nodes, inp.table, dep.label_by_id, mut inp.fn_units,
     )?
 
-    let layout = std_archive_partition_fns(inp.fn_units, inp.table, dep)?
+    let layout = std_archive_partition_fns(plan.nodes, inp.fn_units, inp.table, dep)?
     match move saved_noms {
         Option.Some(orig) => { let _ = std_archive_swap_nominals(mut dep, move orig) }
         Option.None => ()
     }
     inp.dep_index = Option.Some(move dep)
     if std_archive_is_release(purpose) { inp.leaf_policy = .StdArchive }
-    let StdArchiveEmittedFns { nodes, pending_consts, modules, pool, member_glue_buckets } =
+    let StdArchiveEmittedFns { nodes, pending_consts, modules, pool, member_glue_syms } =
         std_archive_emit_fn_shards(move plan, mut inp, mut layout, w)?
-    let StdArchiveConstBuckets { fn_deps: const_fn_deps, id_to_bucket: const_id_to_bucket, sym_to_bucket: const_sym_to_bucket } =
+    let consts =
         std_archive_emit_const_buckets(mut pending_consts, layout.raw_sym_member, triple, emitter, mut modules)?
-    let glue_fn_deps = std_archive_emit_glue_buckets(
-        mut pool, layout.raw_sym_member, const_sym_to_bucket, const_fn_deps, triple, emitter, mut modules,
-    )?
+    let glue = std_archive_emit_glue_buckets(mut pool, layout, consts, triple, emitter, mut modules)?
     if blames.len() > 0u64 {
         let blame_hex = emit_bytes_hex(blame_ir)
         let blame_key = compiler.unit_blob_key("b2.unit-blame-weak.v1", emitter, blame_hex)
@@ -846,13 +990,14 @@ pub fn prepare_std_archive_ir(
         std_archive_check_no_dropped_refs(modules, dropped_syms)?
     }
     let members_out = std_archive_build_members(
-        nodes, mut layout, const_id_to_bucket, const_fn_deps, member_glue_buckets, glue_fn_deps, modules,
+        nodes, mut layout, consts, member_glue_syms, glue, modules,
     )
     layout.units_out.sort_by(|a: StdArchiveUnit, b: StdArchiveUnit| -> Ordering { a.raw_sym.cmp(b.raw_sym) })
     StdArchivePrepared {
         target_triple: triple,
         target,
         purpose,
+        rt_mode,
         range_attr,
         emitter: emitter.clone(),
         shared_rt,
@@ -878,11 +1023,11 @@ pub fn build_prepared_std_archive_at(
         fail EmitFault.BodyGap { item: "std-archive", reason: "prepared IR purpose does not match archive spec" }
     }
     std_archive_check_pack_host(prepared.target, prepared.target_triple)?
-    let (cc, spec, clang_range) = std_archive_resolve_cc(cc_path, prepared.target_triple, purpose, opt)?
+    let (cc, spec, clang_range) = std_archive_resolve_cc(cc_path, prepared.target_triple, purpose, opt, prepared.rt_mode)?
     if prepared.range_attr is .On && cc_range_attr(cc, clang_range)? is .Off {
         fail EmitFault.BodyGap { item: "std-archive", reason: "prepared IR uses LLVM 19+ range attributes unsupported by compiler" }
     }
-    let key = std_archive_key(row_key, prepared.emitter, spec)
+    let key = std_archive_key(row_key, prepared.emitter, spec, prepared.rt_mode)
     let clean_out = emit_trim_slash(out_dir)
     let out_dfd = std_archive_ensure_dir(clean_out)?
     defer std.os.DirFd.close_quiet(move out_dfd)
@@ -936,6 +1081,7 @@ pub fn build_prepared_std_archive_at(
         key,
         row_key,
         target: spec.target.clone(),
+        rt_mode: emit_buf_rt_mode_tag(prepared.rt_mode),
         archive_name: archive_name.clone(),
         archive_digest,
         shared_rt: prepared.shared_rt,
