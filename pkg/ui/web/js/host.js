@@ -1657,7 +1657,9 @@ async function attachHost(surface, cfg, previewNodes) {
     }
     // Resizing a canvas clears its backing store even on DPR-only changes with unchanged logical size.
     needsPaint = true
-    send(ev.resize, 0, Math.round(width * 16), Math.round(height * 16))
+    // Pack clamped backing scale in milli-units (1000 = 1.0x) into EV_RESIZE mods; 0 keeps current.
+    const scaleMilli = Math.max(1, Math.min(0xffff, Math.round(scale * 1000)))
+    send(ev.resize, scaleMilli, Math.round(width * 16), Math.round(height * 16))
   }
 
   function readPoint(e) {

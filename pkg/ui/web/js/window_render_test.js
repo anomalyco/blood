@@ -4821,15 +4821,21 @@ await withGpuTextureUsage(async () => {
   await runHost({}, async ({ hDoc, body, html, surface, hAccess, hOv, extBtn, extLink, extArea, extInp, extDiv, fake, winObj, triggerResize, setScrollMax }) => {
     const [innerBtnA, innerBtnB, innerInp] = hAccess.children
 
-    // DPR clamped to 3 (5 -> 3), supports fractional 1.25 and falls back to 1 for 0/NaN.
+    // DPR clamped to 3 (5 -> 3), supports fractional 1.25 and falls back to 1 for 0/NaN;
+    // EV.resize forwards the clamped scale in milli-units via mods.
+    const lastResizeMods = () => fake.calls.steps.filter(s => s.kind === EV.resize).at(-1)?.mods
     assert.equal(hDoc.getElementById('back').width, 600)
     assert.equal(hDoc.getElementById('back').height, 300)
+    assert.equal(lastResizeMods(), 3000)
     globalThis.devicePixelRatio = 1.25; triggerResize()
     assert.equal(hDoc.getElementById('back').width, 250)
+    assert.equal(lastResizeMods(), 1250)
     globalThis.devicePixelRatio = 0; triggerResize()
     assert.equal(hDoc.getElementById('back').width, 200)
+    assert.equal(lastResizeMods(), 1000)
     globalThis.devicePixelRatio = NaN; triggerResize()
     assert.equal(hDoc.getElementById('back').width, 200)
+    assert.equal(lastResizeMods(), 1000)
 
     // wheel listener is registered with { passive: false }.
     const [wheelFn] = [...surface.listeners.get('wheel')]

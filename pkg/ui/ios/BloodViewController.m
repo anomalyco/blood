@@ -547,6 +547,25 @@ uint64_t blood_ui_image_release(uint64_t host, uint64_t image) {
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h; return 0; }
 
+uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap) {
+    BloodSurface *s = surface(host);
+    if (!s || !out || out_cap < 1u) return 0u;
+    float sc = (float)s.scale;
+    float w = (float)s.size.width;
+    float h = (float)s.size.height;
+    if (!isfinite(sc) || !(sc > 0.0f) || !isfinite(w) || !(w > 0.0f) || !isfinite(h) || !(h > 0.0f)) {
+        return 0u;
+    }
+    UiDisplayMetrics dm;
+    memset(&dm, 0, sizeof(dm));
+    dm.frame = (blood_f32x4){ 0.0f, 0.0f, w, h };
+    dm.visible = dm.frame;
+    dm.scale = sc;
+    dm.flags = UI_DISPLAY_IS_PRIMARY | UI_DISPLAY_TOP_LEFT_ORIGIN;
+    memcpy(out, &dm, sizeof(dm));
+    return 1u;
+}
+
 uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, const TriInst *tri, uint64_t nt,
     const IconRun *icons, uint64_t ni, const TextRun *runs, uint64_t nr, const uint8_t *bytes, uint64_t nb,
     const StrokeInst *lines, uint64_t nl, const ImageInst *images, uint64_t nm, const ClipRect *clips, uint64_t nc,
