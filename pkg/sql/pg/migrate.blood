@@ -6,6 +6,8 @@ namespace sql.pg
 /// `RESET` + `pg_advisory_unlock` I/O on a pinned migration connection, since task-scope
 /// cancellation is masked inside `defer`.
 priv const CLEANUP_TIMEOUT_MS: u64 = 5_000u64
+priv const LOCK_POLL_MIN_NS: u64 = 10_000_000u64
+priv const LOCK_POLL_MAX_NS: u64 = 100_000_000u64
 
 /// Session-level PostgreSQL advisory lock mode for [[Pool.migrate]], [[Pool.migrate_with_roots]],
 /// and [[Pg.migrate]].
@@ -13,7 +15,8 @@ priv const CLEANUP_TIMEOUT_MS: u64 = 5_000u64
 pub enum AdvisoryLock {
     /// Do not acquire an advisory lock; the caller coordinates concurrent migrators externally.
     Off,
-    /// Hold `pg_catalog.pg_advisory_lock` for this 64-bit key across the entire migration run.
+    /// Hold a session advisory lock for this 64-bit key (polled via
+    /// `pg_catalog.pg_try_advisory_lock`) across the entire migration run.
     Key(i64),
 }
 
@@ -22,15 +25,20 @@ pub enum AdvisoryLock {
 /// Timeout fields use [[pg.Timeout]]: `.Inherit` leaves the session default unchanged, `.Off` sets
 /// the PostgreSQL GUC to `0ms` (disabling that timeout), and `.Millis(ms)` sets a finite limit in
 /// `1..=2_147_483_647`. `.Millis(0)` and values above `2_147_483_647` fail with `sql.Error.Usage`
-/// before acquiring a connection.
+/// before acquiring a connection. Explicit `.Millis` values also bound the client-side
+/// `pg_try_advisory_lock` poll loop (`lock_timeout` -> `Busy`, `statement_timeout` -> `Timeout`,
+/// `lock_timeout` winning ties); `.Inherit` and `.Off` impose no client-side poll deadline (a
+/// server-side default GUC still applies to each individual query, not across poll sleeps).
 @derive(Copy, Eq, Show)
 pub struct MigrateOptions {
     /// Session-level advisory lock acquired before creating or reading `schema_migrations`.
     /// Defaults to `.Key(0x626c_6f6f_646d_6967)` (`7092166037418633575`, ASCII `bloodmig`).
     pub lock: AdvisoryLock = .Key(0x626c_6f6f_646d_6967i64),
-    /// Session `lock_timeout`, applied before acquiring the advisory lock.
+    /// Session `lock_timeout`, applied before polling the advisory lock (and bounding the poll
+    /// loop with `sql.Error.Busy` when `.Millis`).
     pub lock_timeout: pg.Timeout = .Inherit,
-    /// Session `statement_timeout`, applied before acquiring the advisory lock.
+    /// Session `statement_timeout`, applied before polling the advisory lock (and bounding the
+    /// poll loop with `sql.Error.Timeout` when `.Millis`).
     pub statement_timeout: pg.Timeout = .Inherit,
 }
 
@@ -260,25 +268,97 @@ priv fn pinned_setup(
         })
     }
     if options.lock is .Key(key) {
-        // Quote the literal before casting so `i64.MIN` does not overflow unary-minus `int8`,
-        // and qualify with `pg_catalog` to avoid `search_path` shadowing.
-        let lock_sql: str = "SELECT pg_catalog.pg_advisory_lock('${key}'::pg_catalog.int8)"
+        pinned_acquire_lock(p, pinned, key, options)?
+    }
+}
+
+@derive(Copy)
+priv struct LockDeadline {
+    priv at_ns: u64,
+    priv err: sql.Error,
+}
+
+/// Client-side poll deadline from explicit `.Millis` timeouts (already validated to
+/// `1..=2_147_483_647`, so `ms * NS_PER_MS` cannot overflow `u64`). On a tie, `lock_timeout`
+/// (`Busy`) wins over `statement_timeout` (`Timeout`).
+priv fn lock_poll_deadline(options: MigrateOptions, start_ns: u64) -> Option<LockDeadline> {
+    let (ms, err): (u64, sql.Error) = match (options.lock_timeout, options.statement_timeout) {
+        (.Millis(l), .Millis(s)) => if l <= s { (l, .Busy) } else { (s, .Timeout) },
+        (.Millis(l), _) => (l, .Busy),
+        (_, .Millis(s)) => (s, .Timeout),
+        _ => return .None,
+    }
+    .Some(LockDeadline { at_ns: start_ns.saturating_add(ms * NS_PER_MS), err })
+}
+
+priv fn parse_single_pg_bool(res: pg.QueryResult) -> Option<bool> {
+    if res.command_tag != "SELECT 1" { return .None }
+    if res.rows.len() != 1u64 || res.rows[0u64].len() != 1u64 { return .None }
+    match res.rows[0u64][0u64] {
+        .Some(bs) => {
+            if bs.len() != 1u64 { return .None }
+            if bs[0u64] == 't' { .Some(true) } else if bs[0u64] == 'f' { .Some(false) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Poll `pg_catalog.pg_try_advisory_lock` with bounded exponential backoff (10..=100 ms) instead
+/// of blocking in `pg_advisory_lock`. A blocked `SELECT pg_advisory_lock(...)` holds an active
+/// snapshot (`xmin`), which deadlocks (`40P01`) against `CREATE INDEX CONCURRENTLY`'s
+/// `WaitForOlderSnapshots` on another migrator and can leave an `INVALID` index behind.
+priv fn pinned_acquire_lock(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    key: i64,
+    options: MigrateOptions,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    // Quote the literal before casting so `i64.MIN` does not overflow unary-minus `int8`,
+    // and qualify with `pg_catalog` to avoid `search_path` shadowing.
+    let lock_sql: str = "SELECT pg_catalog.pg_try_advisory_lock('${key}'::pg_catalog.int8)"
+    let deadline: Option<LockDeadline> = lock_poll_deadline(options, std.sys.Clock.now())
+    let wait_ns: u64 = LOCK_POLL_MIN_NS
+    while true {
+        if std.tasks.scope_cancelled() { fail sql.Error.Connection }
         let lease: Lease = pinned_take_for(p, pinned, .Auto)?
         let ran: Result<Vec<pg.QueryResult>, pg.Error> = try lease.conn.simple_query(lock_sql)
         if ran is .Err(_) {
-            // In PostgreSQL, lock_timeout (55P03), statement_timeout (57014), or a cancel racing
-            // with lock grant can return ErrorResponse + ReadyForQuery('I') while the
-            // non-transactional session advisory lock remains held; discard the session.
+            // In PostgreSQL, a timeout (55P03/57014) or cancel racing with lock grant can return
+            // ErrorResponse + ReadyForQuery('I') while the non-transactional session advisory
+            // lock remains held; discard the session.
             pinned_mark_dirty(pinned)
         }
         let results: Vec<pg.QueryResult> = pinned_finish_auto(p, pinned, move lease, move ran)?
-        if results.len() != 1u64 || results[0u64].command_tag != "SELECT 1" || results[0u64].rows.len() != 1u64 {
-            pinned_mark_dirty(pinned)
-            fail sql.Error.Transaction
+        let got: Option<bool> = if results.len() == 1u64 {
+            parse_single_pg_bool(results[0u64])
+        } else {
+            .None
         }
-        std.sync.Shared.with_mutex<PinnedState, ()>(pinned, |mut st: PinnedState| {
-            st.held_lock = .Some(key)
-        })
+        match got {
+            .Some(true) => {
+                std.sync.Shared.with_mutex<PinnedState, ()>(pinned, |mut st: PinnedState| {
+                    st.held_lock = .Some(key)
+                })
+                return
+            }
+            .Some(false) => (),
+            .None => {
+                pinned_mark_dirty(pinned)
+                fail sql.Error.Transaction
+            }
+        }
+        let nap_ns: u64 = match deadline {
+            .Some(dl) => {
+                let now_ns: u64 = std.sys.Clock.now()
+                if now_ns >= dl.at_ns { fail dl.err }
+                let rem: u64 = dl.at_ns - now_ns
+                if rem < wait_ns { rem } else { wait_ns }
+            }
+            .None => wait_ns,
+        }
+        if std.tasks.scope_cancelled() { fail sql.Error.Connection }
+        std.sys.Clock.sleep(std.time.nanos(nap_ns))
+        wait_ns = if wait_ns >= LOCK_POLL_MAX_NS / 2u64 { LOCK_POLL_MAX_NS } else { wait_ns * 2u64 }
     }
 }
 
@@ -294,14 +374,7 @@ priv fn cleanup_reply_ok(results: [pg.QueryResult], resets: u64, held_lock: Opti
         if results[i].command_tag != "RESET" { return false }
     }
     if held_lock is .Some {
-        if results[resets].command_tag != "SELECT 1" { return false }
-        if results[resets].rows.len() != 1u64 || results[resets].rows[0u64].len() != 1u64 {
-            return false
-        }
-        match results[resets].rows[0u64][0u64] {
-            .Some(bs) => return bs.len() == 1u64 && bs[0u64] == 't',
-            .None => return false,
-        }
+        return parse_single_pg_bool(results[resets]) == .Some(true)
     }
     true
 }
@@ -351,13 +424,20 @@ priv fn cleanup_pinned(
 /// Validates `options` before acquiring a connection (failing `sql.Error.Usage` on `.Millis(0)` or
 /// values above `2_147_483_647` ms), and returns `0` without acquiring a connection when
 /// `migrations` is empty. Otherwise acquires a single `Lease` (so this works at `max_size = 1`),
-/// applies any configured session `SET lock_timeout` / `SET statement_timeout` before acquiring
-/// `pg_catalog.pg_advisory_lock`, and runs both `.Transactional` and `.Autocommit` migrations via
-/// [[sql.migrate]] on that connection.
+/// applies any configured session `SET lock_timeout` / `SET statement_timeout`, acquires the
+/// advisory lock by polling `pg_catalog.pg_try_advisory_lock` (10..=100 ms exponential backoff via
+/// `std.sys.Clock.sleep` so waiters hold no active snapshot and cannot deadlock with
+/// `CREATE INDEX CONCURRENTLY`), and runs both `.Transactional` and `.Autocommit` migrations via
+/// [[sql.migrate]] on that connection. Explicit `.Millis` timeouts bound the poll loop
+/// (`lock_timeout` -> `sql.Error.Busy`, `statement_timeout` -> `sql.Error.Timeout`, `lock_timeout`
+/// winning ties; `.Inherit` and `.Off` impose no client-side poll deadline), and task-scope
+/// cancellation aborts polling with `sql.Error.Connection`; on poll-deadline expiry or
+/// cancellation between attempts the lock is not held, so teardown resets applied GUCs and returns
+/// the lease to the pool.
 ///
 /// On exit (including failure), if the connection is closed, not `Idle`, or marked unhealthy after
-/// a failed `pg_advisory_lock` (which in PostgreSQL can race with a timeout or cancel and still
-/// hold the session lock), a failed rollback, or an unexpected control reply, it is discarded
+/// a failed `pg_try_advisory_lock` (which in PostgreSQL can race with a timeout or cancel and
+/// still hold the session lock), a failed rollback, or an unexpected control reply, it is discarded
 /// immediately via [[Pool.discard]] (dropping the session and releasing any advisory lock on the
 /// server). Otherwise any applied session timeouts are reset with `RESET` (restoring the
 /// session-startup default, not an earlier ad-hoc `SET`) and any held advisory lock is released

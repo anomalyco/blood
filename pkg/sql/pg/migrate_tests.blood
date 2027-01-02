@@ -6,6 +6,8 @@ priv enum MockCleanupMode {
     Ok,
     UnlockFalse,
     BadResetTag,
+    TryLockFalse(u64),
+    TryLockBad,
 }
 
 priv fn mock_take_sql_err(mut st: MockPgState, idx: u64, sql_text: str, mut reply: Vec<u8>) -> bool {
@@ -28,8 +30,24 @@ priv fn mock_run_migrate_simple(mut st: MockPgState, sql_text: str, mut reply: V
         srv_cmd_complete("SET", mut reply)
         return true
     }
-    if std.text.starts_with(sql_text, "SELECT pg_catalog.pg_advisory_lock(") {
-        srv_one_col_row("pg_advisory_lock", pg.UNSPECIFIED, .Some(""), "SELECT 1", mut reply)
+    if std.text.starts_with(sql_text, "SELECT pg_catalog.pg_try_advisory_lock(") {
+        match st.cleanup_mode {
+            .TryLockFalse(n) => {
+                if n > 0u64 {
+                    st.cleanup_mode = if n == 1u64 { .Ok } else { .TryLockFalse(n - 1u64) }
+                    srv_one_col_row("pg_try_advisory_lock", pg.BOOL, .Some("f"), "SELECT 1", mut reply)
+                    return true
+                }
+                st.cleanup_mode = .Ok
+            }
+            .TryLockBad => {
+                st.cleanup_mode = .Ok
+                srv_one_col_row("pg_try_advisory_lock", pg.BOOL, .Some("x"), "SELECT 1", mut reply)
+                return true
+            }
+            _ => (),
+        }
+        srv_one_col_row("pg_try_advisory_lock", pg.BOOL, .Some("t"), "SELECT 1", mut reply)
         return true
     }
     let is_cleanup: bool = std.text.starts_with(sql_text, "RESET statement_timeout") ||
@@ -111,7 +129,7 @@ test "Pool.migrate pins one lease at max_size 1 with timeouts, advisory lock, an
 
             let evs = MockPg.events()
             let ev = evs.view_of()
-            let lock_q = "QUERY:1:SELECT pg_catalog.pg_advisory_lock('7092166037418633575'::pg_catalog.int8)"
+            let lock_q = "QUERY:1:SELECT pg_catalog.pg_try_advisory_lock('7092166037418633575'::pg_catalog.int8)"
             let cleanup_q = "QUERY:1:RESET statement_timeout; RESET lock_timeout; SELECT pg_catalog.pg_advisory_unlock('7092166037418633575'::pg_catalog.int8)"
             let i_lt = event_pos(ev, "QUERY:1:SET lock_timeout = '500ms'") ?? 999u64
             let i_st = event_pos(ev, "QUERY:1:SET statement_timeout = '0ms'") ?? 999u64
@@ -147,7 +165,7 @@ test "Pool.migrate pins one lease at max_size 1 with timeouts, advisory lock, an
                 assert n == 0u64
             }
             let evs2 = MockPg.events()
-            assert has_event(evs2.view_of(), "QUERY:1:SELECT pg_catalog.pg_advisory_lock('-9223372036854775808'::pg_catalog.int8)")
+            assert has_event(evs2.view_of(), "QUERY:1:SELECT pg_catalog.pg_try_advisory_lock('-9223372036854775808'::pg_catalog.int8)")
             assert has_event(evs2.view_of(), "QUERY:1:SELECT pg_catalog.pg_advisory_unlock('-9223372036854775808'::pg_catalog.int8)")
             assert MockPg.connects() == 1u64
 
@@ -156,7 +174,7 @@ test "Pool.migrate pins one lease at max_size 1 with timeouts, advisory lock, an
             push_empty_schema_migrations()
             assert p.migrate([m1], MigrateOptions { lock: .Off })? == 1u64
             for e in MockPg.events() {
-                assert !e.contains("pg_advisory_") && !e.contains("RESET ")
+                assert !e.contains("advisory_") && !e.contains("RESET ")
             }
             assert p.stats().idle == 1u64 && p.stats().invalidated == 0u64
         }
@@ -175,9 +193,9 @@ test "Pool.migrate cleanup discards on false unlock, bad RESET, error, and bound
             let unlock_sql = "SELECT pg_catalog.pg_advisory_unlock('42'::pg_catalog.int8)"
             let opts42 = MigrateOptions { lock: .Key(42i64) }
 
-            // 1. pg_advisory_lock errors (55P03 -> Busy, 57014 -> Timeout) discard the lease
+            // 1. pg_try_advisory_lock errors (55P03 -> Busy, 57014 -> Timeout) discard the lease
             //    without RESET/unlock so a grant racing with cancel/timeout cannot leak the lock.
-            let lock_sql = "SELECT pg_catalog.pg_advisory_lock('42'::pg_catalog.int8)"
+            let lock_sql = "SELECT pg_catalog.pg_try_advisory_lock('42'::pg_catalog.int8)"
             MockPg.push_sql_err(lock_sql, "55P03")
             let r_lk = try p.migrate([m1.clone()], MigrateOptions { lock: .Key(42i64), lock_timeout: .Millis(100u64) })
             assert r_lk.err() == .Some(.Busy)
@@ -332,5 +350,124 @@ test "external sql.Db forwarding layer preserves is_in_tx for autocommit migrati
                 _ => (),
             }
         }
+    }
+}
+
+priv fn count_event(evs: [str], needle: str) -> u64 {
+    let n = 0u64
+    for e in evs {
+        if e == needle { n += 1u64 }
+    }
+    n
+}
+
+test "Pool.migrate polls pg_try_advisory_lock with backoff, deadlines, and cancellation" {
+    provide { tls.Unaudited } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, crypto.Unaudited, std.sys.TlsRoots.Empty, std.tasks.Tasks.Live } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let p: Pool = Pool.open(test_pool_cfg(port, 1u64, DEFAULT_STMT_CACHE_CAP))?
+            defer p.close()
+            let m1 = sql.Migration {
+                version: 1,
+                name: "idx",
+                up: "CREATE INDEX CONCURRENTLY idx_t ON t(id)",
+                tx: .Autocommit,
+            }
+            let try_q = "QUERY:1:SELECT pg_catalog.pg_try_advisory_lock('7'::pg_catalog.int8)"
+
+            // 1. Three 'f' replies back off 10 + 20 + 40 = 70 ms, then acquire on the 4th attempt.
+            push_empty_schema_migrations()
+            MockPg.set_cleanup_mode(.TryLockFalse(3u64))
+            let t0 = std.sys.Clock.now()
+            assert p.migrate([m1.clone()], MigrateOptions { lock: .Key(7i64) })? == 1u64
+            assert std.sys.Clock.now() - t0 == 70_000_000u64
+            let ev1 = MockPg.events()
+            assert count_event(ev1.view_of(), try_q) == 4u64
+            for e in ev1 { assert !e.contains("pg_advisory_lock(") }
+            assert p.stats().idle == 1u64 && p.stats().invalidated == 0u64
+
+            // 2. lock_timeout < statement_timeout -> Busy (clamped 10 + 15 = 25 ms), RESETs, keeps conn.
+            MockPg.clear_events()
+            MockPg.set_cleanup_mode(.TryLockFalse(100u64))
+            let t1 = std.sys.Clock.now()
+            let r_busy = try p.migrate([m1.clone()], MigrateOptions {
+                lock: .Key(7i64),
+                lock_timeout: .Millis(25u64),
+                statement_timeout: .Millis(100u64),
+            })
+            assert r_busy.err() == .Some(.Busy)
+            assert std.sys.Clock.now() - t1 == 25_000_000u64
+            let ev2 = MockPg.events()
+            assert count_event(ev2.view_of(), try_q) == 3u64
+            assert has_event(ev2.view_of(), "QUERY:1:RESET statement_timeout; RESET lock_timeout")
+            for e in ev2 { assert !e.contains("pg_advisory_unlock") }
+            assert p.stats().idle == 1u64 && p.stats().invalidated == 0u64
+
+            // 3. statement_timeout < lock_timeout -> Timeout (25 ms), RESETs, keeps conn.
+            MockPg.clear_events()
+            MockPg.set_cleanup_mode(.TryLockFalse(100u64))
+            let t2 = std.sys.Clock.now()
+            let r_to = try p.migrate([m1.clone()], MigrateOptions {
+                lock: .Key(7i64),
+                lock_timeout: .Millis(100u64),
+                statement_timeout: .Millis(25u64),
+            })
+            assert r_to.err() == .Some(.Timeout)
+            assert std.sys.Clock.now() - t2 == 25_000_000u64
+            assert has_event(MockPg.events().view_of(), "QUERY:1:RESET statement_timeout; RESET lock_timeout")
+            assert p.stats().idle == 1u64 && p.stats().invalidated == 0u64
+
+            // 4. Tie between lock_timeout and statement_timeout favors Busy.
+            MockPg.set_cleanup_mode(.TryLockFalse(100u64))
+            let r_tie = try p.migrate([m1.clone()], MigrateOptions {
+                lock: .Key(7i64),
+                lock_timeout: .Millis(25u64),
+                statement_timeout: .Millis(25u64),
+            })
+            assert r_tie.err() == .Some(.Busy)
+            assert p.stats().idle == 1u64 && p.stats().invalidated == 0u64
+
+            // 5. Backoff caps at 100 ms: 10 + 20 + 40 + 80 + 100 + 50 = 300 ms (7 attempts).
+            MockPg.clear_events()
+            MockPg.set_cleanup_mode(.TryLockFalse(100u64))
+            let t3 = std.sys.Clock.now()
+            let r_cap = try p.migrate([m1.clone()], MigrateOptions {
+                lock: .Key(7i64),
+                lock_timeout: .Millis(300u64),
+            })
+            assert r_cap.err() == .Some(.Busy)
+            assert std.sys.Clock.now() - t3 == 300_000_000u64
+            assert count_event(MockPg.events().view_of(), try_q) == 7u64
+            assert p.stats().idle == 1u64 && p.stats().invalidated == 0u64
+
+            // 6. Cancelled task scope stops polling with Error.Connection, RESETs (masked in defer), keeps conn.
+            if std.perf.steps() == 0 && !(std.os.target() is .Wasm) {
+                MockPg.clear_events()
+                MockPg.set_cleanup_mode(.TryLockFalse(100u64))
+                let r_can: Result<u64, sql.Error> = .Ok(0u64)
+                scope {
+                    let tok = std.tasks.scope_token()
+                    tok.cancel()
+                    r_can = try p.migrate([m1.clone()], MigrateOptions {
+                        lock: .Key(7i64),
+                        lock_timeout: .Millis(500u64),
+                    })
+                }
+                assert r_can.err() == .Some(.Connection)
+                assert count_event(MockPg.events().view_of(), try_q) == 0u64
+                assert has_event(MockPg.events().view_of(), "QUERY:1:RESET lock_timeout")
+                assert p.stats().idle == 1u64 && p.stats().invalidated == 0u64
+            }
+
+            // 7. Unexpected non-boolean reply discards the lease without RESET or unlock.
+            MockPg.clear_events()
+            MockPg.set_cleanup_mode(.TryLockBad)
+            let r_bad = try p.migrate([m1], MigrateOptions { lock: .Key(7i64), lock_timeout: .Millis(50u64) })
+            assert r_bad.err() == .Some(.Transaction)
+            for e in MockPg.events() { assert !e.contains("RESET ") && !e.contains("pg_advisory_unlock") }
+            assert p.stats().idle == 0u64 && p.stats().invalidated == 1u64
+        }
+    }
     }
 }
