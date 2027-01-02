@@ -58,6 +58,12 @@ pub const SLAB_VA_LIMIT: u64 = 0x1_0000_0000_0000u64;
 /// advising) or the chunk's next slab at its cursor, so every released slab lies behind both lists.
 pub const SLAB_MADV_RELEASE: i32 = if std.os.linux() { 4 } else { 7 };
 
+/// Anonymous `mmap` file descriptor for [[slab_chunk_new]]: on macOS,
+/// `VM_MAKE_TAG(VM_MEMORY_APPLICATION_SPECIFIC_1)` (`240 << 24`, `0xF000_0000` as `i32`, written
+/// directly so signed shift cannot trap) tags slab chunks so `vmmap` and `footprint` distinguish
+/// them from untagged mappings; other POSIX hosts take `-1`.
+priv const SLAB_MMAP_FD: i32 = if std.os.target() is .MacOs { -268435456i32 } else { -1i32 };
+
 /// Minimum kept-slab admission cap for a non-worker thread, pages and all: 4 MiB. A kept slab
 /// costs no page fault when it is carved again; at 4 or 64 the refaults ate the whole wall-clock
 /// gain on `map_str_insert`.
@@ -146,8 +152,8 @@ pub const BOX_STASH_PTR_AT: u64 = SLAB_CURSOR_AT + 48u64;
 /// Number of full 16-byte chains currently held in [[BOX_STASH_PTR_AT]] (word 31, bytes 248..256).
 pub const BOX_STASH_LEN_AT: u64 = SLAB_CURSOR_AT + 56u64;
 
-/// How many filled slabs a thread checks for one every block of which came back before it takes a
-/// new slab.
+/// How many filled slabs a thread scans per refill for slabs every block of which came back,
+/// reusing the first and retiring the rest before it takes a new slab.
 pub const SLAB_SCAN: u64 = 8u64;
 
 /// The `%BufCacheExt` word holding slab class `k`'s `list` head (`k < SLAB_ALL_CLASSES`, `list < 3`).
@@ -380,7 +386,7 @@ priv fn slab_chunk_new() -> u64 {
         return at
     }
     let got: u64 = provide { std.rt.RtSys } {
-        std.rt.RtSys.mmap(0u64, span, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+        std.rt.RtSys.mmap(0u64, span, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, SLAB_MMAP_FD, 0u64)
     }
     let at: u64 = if got == std.rt.MAP_FAILED { 0u64 } else { (got + SLAB_CHUNK_BYTES - 1u64) & SLAB_CHUNK_MASK }
     if at != 0u64 {
@@ -456,31 +462,61 @@ priv fn slab_chunk_claim(table: u64) -> bool {
     }
 }
 
-/// A slab for `table`'s thread: one it kept, else its chunk's next, else a new chunk's first; zero
-/// when no chunk could be had. A chunk a thread filled is given back whole ([[slab_chunk_unmap]]),
+/// Pops one kept slab from `table`'s `SLAB_KEPT` list, or returns zero when none is kept.
+@inline
+@overflow(trap)
+priv fn slab_pop_kept(table: u64) -> u64 {
+    let kept: u64 = rt_load_u64(table, SLAB_KEPT_AT)
+    if kept != 0u64 {
+        rt_store_u64(table, SLAB_KEPT_AT, rt_load_u64(kept, SLAB_NEXT))
+        rt_store_u64(table, SLAB_KEPT_N_AT, rt_load_u64(table, SLAB_KEPT_N_AT) - 1u64)
+        rt_prof_retain_slab_kept(-1)
+    }
+    kept
+}
+
+/// Bounded rotating sweep across every class's `SLAB_FULL` ring, retiring empty owned slabs into
+/// `SLAB_KEPT` (or releasing them to the host past [[slab_keep_limit]]).
+@cold
+@overflow(trap)
+priv fn slab_reap_all_full(table: u64, budget: u64, scrub: bool) {
+    for k: u64 in 0..SLAB_ALL_CLASSES {
+        let _ = slab_reap_full(table, k, budget, scrub, .RetireAll)
+    }
+}
+
+/// A slab for `table`'s thread: one it kept, else its chunk's next, else an empty slab reaped from
+/// a bounded sweep of all classes' `SLAB_FULL` rings, else a new chunk's first; zero when no chunk
+/// could be had. A chunk a thread filled is given back whole ([[slab_chunk_unmap]]),
 /// so its next one is new, and the only cursor left is one whose chunk has slabs still out: asking
 /// the host for this process's pid here (a syscall since glibc 2.25) bought nothing a cursor inside
 /// its own limit did not already say. A `fork()` copies the cursor and the chunk with it, so a child
 /// keeps carving the chunk it inherited, on its own copy of every page, and takes a fresh chunk when
 /// that one runs out.
 @overflow(trap)
-priv fn slab_page(table: u64) -> u64 {
-    let kept: u64 = rt_load_u64(table, SLAB_KEPT_AT)
-    if kept != 0u64 {
-        rt_store_u64(table, SLAB_KEPT_AT, rt_load_u64(kept, SLAB_NEXT))
-        rt_store_u64(table, SLAB_KEPT_N_AT, rt_load_u64(table, SLAB_KEPT_N_AT) - 1u64)
-        rt_prof_retain_slab_kept(-1)
-        kept
-    } else {
-        let cur: u64 = rt_load_u64(table, SLAB_CURSOR_AT)
-        let mine: bool = cur != 0u64 && cur < rt_load_u64(table, SLAB_LIMIT_AT)
-        if mine || slab_chunk_claim(table) {
-            let at: u64 = rt_load_u64(table, SLAB_CURSOR_AT)
-            rt_store_u64(table, SLAB_CURSOR_AT, at + SLAB_BYTES)
-            rt_store_u64(table, SLAB_OWNED_AT, rt_load_u64(table, SLAB_OWNED_AT) + 1u64)
-            at
-        } else { 0u64 }
+priv fn slab_page(table: u64, scrub: bool) -> u64 {
+    let kept: u64 = slab_pop_kept(table)
+    if kept != 0u64 { return kept }
+    let cur: u64 = rt_load_u64(table, SLAB_CURSOR_AT)
+    let mine: bool = cur != 0u64 && cur < rt_load_u64(table, SLAB_LIMIT_AT)
+    // Before mapping a fresh 1 MiB chunk, reap empty owned slabs across all classes (skipping
+    // spent threads and shrinking the budget at `SLAB_CHUNKS` so host-malloc fallback stays cheap).
+    if !mine && rt_load_u64(table, SLAB_SPENT_AT) != SLAB_SPENT {
+        let budget: u64 = if rt_atomic_load_u64(root_at(ROOT_SLAB_LIVE), 0u64) < SLAB_CHUNKS {
+            SLAB_CHUNK_SLABS
+        } else {
+            SLAB_SCAN
+        }
+        slab_reap_all_full(table, budget, scrub)
+        let reaped: u64 = slab_pop_kept(table)
+        if reaped != 0u64 { return reaped }
     }
+    if mine || slab_chunk_claim(table) {
+        let at: u64 = rt_load_u64(table, SLAB_CURSOR_AT)
+        rt_store_u64(table, SLAB_CURSOR_AT, at + SLAB_BYTES)
+        rt_store_u64(table, SLAB_OWNED_AT, rt_load_u64(table, SLAB_OWNED_AT) + 1u64)
+        at
+    } else { 0u64 }
 }
 
 /// Whether releasing a single [[SLAB_BYTES]] slab at `addr` can safely advise or reset its OS
@@ -633,7 +669,7 @@ priv fn slab_check_listed(s: u64, k: u64, scrub: bool) {
 @cold
 @overflow(trap)
 priv fn slab_fresh(table: u64, k: u64, scrub: bool) -> u64 {
-    let s: u64 = slab_page(table)
+    let s: u64 = slab_page(table, scrub)
     if s != 0u64 {
         slab_check_listed(s, slab_class(s), scrub)
         slab_set_class(s, k)
@@ -726,19 +762,55 @@ priv fn slab_pop(s: u64, k: u64, scrub: bool) -> u64 {
     }
 }
 
-/// The first of class `k`'s filled slabs, among the next [[SLAB_SCAN]], every block of which came
-/// back; zero when none did, and the ring then starts the next look where this one stopped.
+/// Whether [[slab_reap_full]] returns the first empty slab for immediate reuse or retires all of
+/// them.
+@derive(Copy)
+priv enum SlabReapMode {
+    RetireAll,
+    TakeOne,
+}
+
+/// Scans up to `budget` slabs of class `k`'s `SLAB_FULL` ring from its head, rotating the head to
+/// where the scan stops. Every slab whose blocks have all come back ([[slab_empty]]) is unlinked
+/// before any scrub check or release: under `.TakeOne` the first is returned (un-cleared, with
+/// `SLAB_LIST == SLAB_CUR`) for immediate reuse, and every other empty slab goes to [[slab_retire]].
+/// Stops once the ring empties or wraps to the first non-empty slab seen, so each slab is visited
+/// at most once.
+@cold
 @overflow(trap)
-priv fn slab_find_empty(table: u64, k: u64) -> u64 {
+priv fn slab_reap_full(table: u64, k: u64, budget: u64, scrub: bool, mode: SlabReapMode) -> u64 {
     let cell: u64 = slab_cell(k, SLAB_FULL)
-    let head: u64 = rt_load_u64(table, cell)
-    if head == 0u64 { 0u64 } else {
-        loop (s: u64 = head, left: u64 = SLAB_SCAN) {
-            if left == 0u64 { rt_store_u64(table, cell, s); break 0u64 }
-            else if slab_empty(s) { break s }
-            else {
-                let next: u64 = rt_load_u64(s, SLAB_NEXT)
-                if next == head { break 0u64 } else { continue(next, left - 1u64) }
+    let start: u64 = rt_load_u64(table, cell)
+    if start == 0u64 || budget == 0u64 { return 0u64 }
+    loop (s: u64 = start, left: u64 = budget, first_live: u64 = 0u64, picked: u64 = 0u64) {
+        if left == 0u64 {
+            rt_store_u64(table, cell, s)
+            break picked
+        }
+        let next: u64 = rt_load_u64(s, SLAB_NEXT)
+        let sole: bool = next == s
+        if slab_empty(s) {
+            ring_unlink(table, k, SLAB_FULL, s)
+            let next_picked: u64 = if (mode is .TakeOne) && picked == 0u64 {
+                s
+            } else {
+                slab_retire(table, s, k, scrub)
+                picked
+            }
+            if sole { break next_picked }
+            else if next == first_live {
+                rt_store_u64(table, cell, first_live)
+                break next_picked
+            } else {
+                continue(next, left - 1u64, first_live, next_picked)
+            }
+        } else {
+            let anchor: u64 = if first_live == 0u64 { s } else { first_live }
+            if next == anchor {
+                rt_store_u64(table, cell, anchor)
+                break picked
+            } else {
+                continue(next, left - 1u64, anchor, picked)
             }
         }
     }
@@ -756,9 +828,8 @@ priv fn slab_next(table: u64, k: u64, scrub: bool) -> u64 {
         if slab_empty(avail) { slab_check_listed(avail, k, scrub); slab_clear(avail) }
         avail
     } else {
-        let empty: u64 = slab_find_empty(table, k)
+        let empty: u64 = slab_reap_full(table, k, SLAB_SCAN, scrub, .TakeOne)
         if empty != 0u64 {
-            ring_unlink(table, k, SLAB_FULL, empty)
             slab_check_listed(empty, k, scrub)
             slab_clear(empty)
             empty
@@ -766,13 +837,27 @@ priv fn slab_next(table: u64, k: u64, scrub: bool) -> u64 {
     }
 }
 
-/// Cold refill arm of [[slab_take]] when no current slab exists or its last block was carved.
+/// Cold refill arm of [[slab_take]] when no current slab exists or its last block was carved. When
+/// `cur` was already emptied by remote frees, it is cleared and reused directly (after a bounded
+/// `SLAB_FULL` reap) if `SLAB_AVAIL` is empty, or retired if a partial slab waits on `SLAB_AVAIL`,
+/// instead of being parked back on `SLAB_FULL`.
 @cold
 @overflow(trap)
 priv fn slab_take_refill(table: u64, cur: u64, k: u64, scrub: bool) -> u64 {
     if cur != 0 {
         rt_store_u64(table, slab_cell(k, SLAB_CUR), 0)
-        ring_push(table, k, SLAB_FULL, cur)
+        if slab_empty(cur) {
+            if rt_load_u64(table, slab_cell(k, SLAB_AVAIL)) == 0u64 {
+                slab_check_listed(cur, k, scrub)
+                let _ = slab_reap_full(table, k, SLAB_SCAN, scrub, .RetireAll)
+                slab_clear(cur)
+                rt_store_u64(table, slab_cell(k, SLAB_CUR), cur)
+                return slab_pop(cur, k, scrub)
+            }
+            slab_retire(table, cur, k, scrub)
+        } else {
+            ring_push(table, k, SLAB_FULL, cur)
+        }
     }
     let next: u64 = slab_next(table, k, scrub)
     rt_store_u64(table, slab_cell(k, SLAB_CUR), next)

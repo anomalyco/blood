@@ -7,8 +7,8 @@
 > [`tls.awslc`](../../tls/awslc/README.md); upstream AWS-LC is maintained separately, while Blood's
 > thin wrappers are new and have not been audited separately.
 >
-> SCRAM-SHA-256 authentication requires `crypto.Crypto` (plus `std.crypto.sha256` and
-> `std.crypto.ct_eq`) even without TLS. `sql.pg` inherits that behavior via `pkg/pg`, and optional
+> SCRAM-SHA-256 authentication requires `crypto.Crypto` even without TLS.
+> `sql.pg` inherits that behavior via `pkg/pg`, and optional
 > TLS 1.3 `SSLRequest` upgrades run via `pkg/tls/io` over a caller-provided `tls.Tls` backend (see
 > below). See the [security policy](../../../.github/SECURITY.md).
 
