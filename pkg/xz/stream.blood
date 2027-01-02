@@ -1,0 +1,643 @@
+/// Bounded incremental XZ stream decoder: arbitrary-size input fragments, caller-drained
+/// output, direct sink events, partial-output and corrupt-chunk fallback/lookahead, real
+/// stream/block/index/footer validation, incremental CRC32/CRC64/SHA-256, streamed Delta/BCJ
+/// reverse filters, concatenated streams, single-stream, and check policy. Uses the package
+/// Options limits and retains only bounded framing/dictionary state.
+namespace xz
+
+/// Top-level XZ stream parser phase.
+@derive(Copy, Eq, Show)
+priv enum StreamPhase {
+    Header,
+    AfterStream,
+    BlockOrIndex,
+    BlockHeader,
+    BlockData,
+    BlockPad,
+    BlockCheck,
+    IndexCount,
+    IndexUnpadded,
+    IndexUncompressed,
+    IndexPad,
+    IndexCrc,
+    Footer,
+    Done,
+}
+
+/// LZMA2 chunk framing phase inside a block.
+@derive(Copy, Eq, Show)
+priv enum LzmaPhase {
+    Control,
+    StoredHeader,
+    StoredData,
+    CompressedHeader,
+    CompressedProps,
+    CompressedData,
+}
+
+/// LZMA2 compressed-chunk reset mode from the control byte.
+@derive(Copy, Eq, Show)
+priv enum LzmaReset {
+    Keep,
+    State,
+    StateProps,
+    DictStateProps,
+}
+
+/// Why a compressed chunk cannot complete under the declared block limits.
+@derive(Copy, Eq, Show)
+priv enum LzmaSalvage {
+    Normal,
+    CszOverrun,
+    UszOverrun,
+}
+/// Shared partial-output outcome for Vec and direct-sink feed/finish paths.
+@derive(Copy, Eq, Show)
+priv enum StreamPartialOutcome {
+    Done { delivered: u64 },
+    Rejected { delivered: u64 },
+    Failed { error: Error, delivered: u64 },
+}
+/// Incremental XZ stream decoder. Construct with Options limits and policy, feed arbitrary
+/// input fragments with feed (strict), feed_partial (partial output), or feed_sink/
+/// feed_sink_events (direct sink), and call finish, finish_partial, or finish_sink once at EOF.
+/// Strict decode fails immediately on trailing mismatches and malformed compressed chunks,
+/// marks the decoder terminally failed, and restores Vec output on failure. Partial and sink
+/// routes emit completed chunks before errors, defer exact-end corrupt chunk fallback until
+/// the next nonempty input or EOF, and classify buffered next-stream headers at 12 bytes or
+/// finish. Limits are lifetime limits for this decoder.
+pub struct StreamDecoder {
+    priv options: Options,
+    priv warning_count: u64,
+    priv warning_id: Option<u8>,
+    priv mode: StreamPhase,
+    priv failed: bool,
+    priv consumed: u64,
+    priv hdr: Vec<u8>,
+    priv after_stream: bool,
+    priv flags0: u8,
+    priv flags1: u8,
+    priv check: Check,
+    priv check_size: u64,
+    priv stream_index_size: u64,
+    priv block_records: Vec<u64>,
+    priv block_usizes: Vec<u64>,
+    priv blocks_used: u64,
+    priv total_decoded: u64,
+    priv idx_bytes: u64,
+    priv idx_crc: u32,
+    priv idx_count: u64,
+    priv idx_pos: u64,
+    priv idx_vli_value: u64,
+    priv idx_vli_shift: u64,
+    priv idx_vli_count: u64,
+    priv idx_pad_remaining: u64,
+    priv pad_mod: u64,
+    priv block_header_size: u64,
+    priv declared_csz: Option<std.NonZeroU64>,
+    priv declared_usz: Option<u64>,
+    priv block_decoded: u64,
+    priv block_out: u64,
+    priv emitted: u64,
+    priv emit_rejected: bool,
+    priv block_csz: u64,
+    priv block_actual_csz: u64,
+    priv block_pad_remaining: u64,
+    priv check_len: u64,
+    priv check_buf: [u8; 64],
+    priv crc32v: u32,
+    priv crc64v: u64,
+    priv sha: std.crypto.Sha256,
+    priv lz: LzmaDecoderState,
+    priv lz_need_dict_reset: bool,
+    priv lz_mode: LzmaPhase,
+    priv lz_control: u8,
+    priv lz_hdr: [u8; 4],
+    priv lz_hdr_len: u64,
+    priv lz_unpack: u64,
+    priv lz_comp: u64,
+    priv lz_salvage: LzmaSalvage,
+    priv lz_reset: LzmaReset,
+    priv lz_remaining: u64,
+    priv lz_deferred: bool,
+    priv lz_payload: Vec<u8>,
+    priv scratch: Vec<u8>,
+    priv transforms: Vec<Transform>,
+    priv pipe_a: Vec<u8>,
+    priv pipe_b: Vec<u8>,
+}
+
+/// Result of unsupported-check warnings observed by a decoder.
+@derive(Eq, Show, Copy)
+pub struct UnsupportedWarnings {
+    pub count: u64,
+    pub first_id: Option<u8>,
+}
+
+/// Final decoder counters returned by `finish`: input bytes consumed across all streams and
+/// unsupported-check warnings observed under `CheckPolicy.AllowUnsupported`.
+@derive(Eq, Show, Copy)
+pub struct StreamDecoder.Summary {
+    pub consumed: u64,
+    pub unsupported_warnings: UnsupportedWarnings,
+}
+
+/// Why a direct-sink call stopped: an XZ decode error or a sink rejection, with the exact
+/// logical byte count accepted by the sink during that call before the stop (the rejecting
+/// slice is excluded). Accepted counts slices that returned Ok during this call, not physical
+/// bytes persisted: a sink that writes part of a slice and then returns Err still excludes the
+/// whole triggering slice and should carry any physical progress in E.
+@derive(Copy, Eq, Show)
+pub enum StreamDecoder.SinkError<E> {
+    Decode { error: Error, accepted: u64 }
+    Sink { error: E, accepted: u64 }
+}
+
+/// Typed event delivered synchronously during a direct-sink decode call. Output slices are
+/// valid only for the duration of the callback; Warning is delivered when a stream header with
+/// an unsupported check ID is parsed under CheckPolicy.AllowUnsupported, before any output
+/// decoded after that header. Warning carries the decoder's exact consumed-input and
+/// total-decoded counters at that header boundary.
+@derive(Copy)
+pub enum StreamDecoder.SinkEvent {
+    Output { data: [u8] }
+    Warning { id: u8, consumed: u64, decoded: u64 }
+}
+
+priv fn stream_decoder_summary(d: StreamDecoder) -> StreamDecoder.Summary {
+    StreamDecoder.Summary {
+        consumed: d.consumed,
+        unsupported_warnings: UnsupportedWarnings {
+            count: d.warning_count, first_id: d.warning_id,
+        },
+    }
+}
+
+priv fn stream_decoder_new(options: Options) -> StreamDecoder {
+    StreamDecoder {
+        options: options,
+        warning_count: 0u64,
+        warning_id: .None,
+        mode: .Header,
+        failed: false,
+        consumed: 0u64,
+        hdr: Vec.new<u8>(),
+        after_stream: false,
+        flags0: 0u8,
+        flags1: 0u8,
+        check: Check.None,
+        check_size: 0u64,
+        stream_index_size: 0u64,
+        block_records: Vec.new<u64>(),
+        block_usizes: Vec.new<u64>(),
+        blocks_used: 0u64,
+        total_decoded: 0u64,
+        idx_bytes: 0u64,
+        idx_crc: 0u32,
+        idx_count: 0u64,
+        idx_pos: 0u64,
+        idx_vli_value: 0u64,
+        idx_vli_shift: 0u64,
+        idx_vli_count: 0u64,
+        idx_pad_remaining: 0u64,
+        pad_mod: 0u64,
+        block_header_size: 0u64,
+        declared_csz: .None,
+        declared_usz: .None,
+        block_decoded: 0u64,
+        block_out: 0u64,
+        emitted: 0u64,
+        emit_rejected: false,
+        block_csz: 0u64,
+        block_actual_csz: 0u64,
+        block_pad_remaining: 0u64,
+        check_len: 0u64,
+        check_buf: [0u8; 64],
+        crc32v: 0u32,
+        crc64v: 0u64,
+        sha: std.crypto.Sha256.new(),
+        lz: lzma_state_new(4096u64),
+        lz_need_dict_reset: true,
+        lz_mode: .Control,
+        lz_control: 0u8,
+        lz_hdr: [0u8; 4],
+        lz_hdr_len: 0u64,
+        lz_unpack: 0u64,
+        lz_comp: 0u64,
+        lz_salvage: .Normal,
+        lz_reset: .Keep,
+        lz_remaining: 0u64,
+        lz_deferred: false,
+        lz_payload: Vec.new<u8>(),
+        scratch: Vec.new<u8>(),
+        transforms: Vec.new<Transform>(),
+        pipe_a: Vec.new<u8>(),
+        pipe_b: Vec.new<u8>(),
+    }
+}
+
+/// Creates an incremental decoder. Options supplies max_out/max_dict/max_blocks/max_memusage
+/// limits plus single_stream and check_policy. Under `.Verify` an unsupported check ID fails
+/// UnsupportedCheck; `.AllowUnsupported` decodes it unverified and counts a warning;
+/// `.Ignore` skips payload verification and warnings.
+pub fn StreamDecoder.new(options: Options = Options {}) -> StreamDecoder {
+    stream_decoder_new(options)
+}
+
+/// Unsupported check warning count (one per stream header) and first unsupported check ID.
+/// Only `.AllowUnsupported` reports unsupported checks; `.Verify` fails before a warning is
+/// recorded and `.Ignore` suppresses both fields.
+pub fn StreamDecoder.unsupported_warnings(d: StreamDecoder) -> UnsupportedWarnings {
+    UnsupportedWarnings { count: d.warning_count, first_id: d.warning_id }
+}
+
+/// Total input bytes consumed monotonically by the parser so far (never decreases across
+/// calls; for single_stream, stops at the end of the first stream). Framing and successfully
+/// decoded compressed payloads count when committed; a failed strict chunk counts only its
+/// committed framing. Partial/sink corrupt-prefix fallback and EOF partial-chunk finish commit
+/// compressed bytes actually advanced by the range coder: a valid 1..4-byte payload prefix
+/// counts its available bytes, a nonzero first range byte counts none, and a lookahead byte is
+/// counted only when range normalization consumes it. Stored-chunk overrun recovery consumes
+/// at most the declared block compressed-size boundary and the declared uncompressed-size
+/// prefix, so bytes after a completed prefix are not consumed.
+pub fn StreamDecoder.consumed(d: StreamDecoder) -> u64 {
+    d.consumed
+}
+
+/// Whether a single_stream decoder has reached the end of its first stream. True once the
+/// first stream footer is parsed; feed variants then return 0 without consuming trailing bytes
+/// until finish. Multi-stream decoders report false.
+pub fn StreamDecoder.is_finished(d: StreamDecoder) -> bool {
+    d.mode is .Done
+}
+
+/// Feeds one arbitrary input fragment, appending newly decoded final bytes to out and
+/// returning the number appended. Caller may drain out after each feed. On failure out is
+/// restored to its length at entry and the decoder is marked terminally failed.
+/// Strict trailing-data policy: after a complete stream and valid padding, a non-magic or
+/// mismatching magic byte fails immediately as TrailingData, including across fragments.
+/// A malformed complete compressed chunk or a stored LZMA2 chunk exceeding remaining declared
+/// block csz or usz fails immediately (Corrupt/SizeMismatch) and restores out to its entry
+/// length.
+pub fn StreamDecoder.feed(mut d: StreamDecoder, input: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
+    let out_start: u64 = out.len()
+    errdefer out.truncate(out_start)
+    if d.failed { fail Error.Corrupt }
+    let r: Result<u64, Error> = try {
+        .Ok(stream_feed_inner(mut d, input, false, |event: StreamDecoder.SinkEvent| -> bool {
+            match event {
+                .Output { data } => { stream_out_append(mut out, data); true },
+                .Warning { .. } => true,
+            }
+        })?)
+    } catch { e => .Err(e) }
+    match r {
+        .Ok { value: n } => n,
+        .Err { error: e } => {
+            d.failed = true
+            fail e
+        },
+    }
+}
+
+/// Transactional feed's partial-output counterpart, returning bytes appended to out: completed
+/// chunks emitted before an error stay visible in out (bytes before this call are untouched),
+/// proven corruption errors release pending reverse-filter tails, and the decoder is marked
+/// failed (later feed_partial calls fail Corrupt).
+/// Partial trailing-data policy: post-stream non-padding bytes buffer as a candidate next stream
+/// header in the shared header parser; a complete 12-byte candidate with mismatching magic
+/// fails TrailingData (matching one-shot xz.blood), an incomplete non-matching prefix at
+/// finish_partial fails TrailingData, misaligned stream padding fails TrailingData, and an
+/// incomplete matching magic prefix fails Truncated (matching xz 5.8.4 timing).
+/// At an exact-end corrupt compressed chunk, the fast attempt is rolled back and fallback waits
+/// (without allocating or peeking) until the next nonempty feed supplies a real lookahead byte
+/// or finish_partial/finish_sink resolves EOF. Empty feeds do not resolve the wait. A stored
+/// LZMA2 chunk declaring more bytes than remaining declared block csz or usz recovers only the
+/// valid prefix: bytes inside declared csz (never reading past it), capped by remaining declared
+/// usz and max_out (OutputTooLarge), and fails Corrupt at the csz boundary or SizeMismatch at
+/// the usz prefix once an extra stored byte is available; EOF before the boundary or prefix
+/// keeps the available stored bytes and finish_partial reports Truncated.
+pub fn StreamDecoder.feed_partial(mut d: StreamDecoder, input: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
+    match stream_feed_partial_core(mut d, input, |event: StreamDecoder.SinkEvent| -> bool {
+        match event {
+            .Output { data } => { stream_out_append(mut out, data); true },
+            .Warning { .. } => true,
+        }
+    }) {
+        .Done { delivered } => delivered,
+        .Rejected { delivered: _ } => fail Error.Corrupt,
+        .Failed { error: e, delivered: _ } => fail e,
+    }
+}
+
+priv fn stream_sink_result<E>(
+    outcome: StreamPartialOutcome, move rejected: Option<E>,
+) -> Result<u64, StreamDecoder.SinkError<E>> {
+    match outcome {
+        .Done { delivered } => .Ok { value: delivered },
+        .Rejected { delivered } => match move rejected {
+            .Some { value: error } => .Err { error: StreamDecoder.SinkError<E>.Sink { error: error, accepted: delivered } },
+            .None => .Err { error: StreamDecoder.SinkError<E>.Decode { error: Error.Corrupt, accepted: delivered } },
+        },
+        .Failed { error: e, delivered } => .Err { error: StreamDecoder.SinkError<E>.Decode { error: e, accepted: delivered } },
+    }
+}
+
+priv fn stream_finish_sink_result<E>(
+    d: StreamDecoder, outcome: StreamPartialOutcome, move rejected: Option<E>,
+) -> Result<StreamDecoder.Summary, StreamDecoder.SinkError<E>> {
+    match outcome {
+        .Done { delivered: _ } => .Ok { value: stream_decoder_summary(d) },
+        .Rejected { delivered } => match move rejected {
+            .Some { value: error } => .Err { error: StreamDecoder.SinkError<E>.Sink { error: error, accepted: delivered } },
+            .None => .Err { error: StreamDecoder.SinkError<E>.Decode { error: Error.Corrupt, accepted: delivered } },
+        },
+        .Failed { error: e, delivered } => .Err { error: StreamDecoder.SinkError<E>.Decode { error: e, accepted: delivered } },
+    }
+}
+
+/// Processes one arbitrary input fragment, delivering typed events synchronously without an
+/// intermediate output buffer. Output slices are valid only during the callback. Warning { id,
+/// consumed, decoded } is delivered when a stream header with an unsupported check ID
+/// is parsed under CheckPolicy.AllowUnsupported, before any Output decoded after that header;
+/// consumed and decoded are the decoder counters at that header boundary. The
+/// decoder warning counter and first warning id are recorded before dispatching the Warning
+/// event, so they include a warning whose event callback rejects it. Rejecting either event
+/// excludes the triggering event/slice from accepted, stops immediately with no further callbacks,
+/// marks the decoder failed, and returns SinkError.Sink with the accepted byte count for this
+/// call; accepted counts only prior Output bytes accepted in this call (0 when the first warning
+/// is rejected, and the earlier stream's accepted bytes when a later warning is rejected).
+/// Subsequent feed_sink_events/feed_sink calls on the failed decoder are terminal: they return
+/// SinkError.Decode (Corrupt, accepted 0) with zero callbacks. Decoder errors mark the decoder
+/// failed and return SinkError.Decode with the accepted prefix; proven corruption errors first
+/// release pending reverse-filter tails, and a callback rejection during that release takes
+/// precedence as SinkError.Sink. Already accepted bytes stay delivered. A single_stream decoder
+/// already past its first stream returns Ok(0) without callbacks. Failures are terminal.
+/// Trailing-data and corrupt-chunk timing match feed_sink/feed_partial. finish_sink/finish_partial
+/// never parse stream headers and cannot deliver Warning events.
+pub fn StreamDecoder.feed_sink_events<E: std.Storable>(
+    mut d: StreamDecoder,
+    input: [u8],
+    on_event: StreamDecoder.SinkEvent -> Result<(), E>,
+) -> Result<u64, StreamDecoder.SinkError<E>> {
+    let rejected: Option<E> = .None
+    let outcome: StreamPartialOutcome = stream_feed_partial_core(mut d, input, |event: StreamDecoder.SinkEvent| -> bool {
+        match on_event(event) {
+            .Ok { value: _ } => true,
+            .Err { error } => {
+                rejected = .Some { value: error }
+                false
+            },
+        }
+    })
+    stream_sink_result<E>(outcome, move rejected)
+}
+
+/// Processes one arbitrary input fragment, delivering newly decoded final output slices directly
+/// to sink without an intermediate output buffer. Each slice is valid only during its sink call.
+/// The sink has type [u8] -> Result<(), E>: E must be an owning error independent of the sink's
+/// captures and its [u8] slice. The sink returns Ok(()) to accept the entire slice or Err(error)
+/// to reject it; rejection excludes the triggering slice, stops immediately with no further sink
+/// calls, marks the decoder failed, and returns SinkError.Sink with the logical accepted count
+/// for this call. That count excludes the triggering slice even if the sink partially wrote it
+/// before returning Err; carry physical progress in E when needed. Decoder errors mark the
+/// decoder failed and return SinkError.Decode with the accepted prefix; proven corruption
+/// errors first release pending reverse-filter tails, and a sink rejection during that release
+/// takes precedence as SinkError.Sink. Already accepted bytes stay delivered. A failed decoder
+/// returns Decode (Corrupt, accepted 0) without calling sink. A single_stream decoder already
+/// past its first stream returns Ok(0) without calling sink. Failures are terminal. Trailing-data
+/// timing matches feed_partial: bytes are classified at the complete 12-byte next header or EOF;
+/// accepted counts include decoded bytes delivered before a Corrupt failure in the same call,
+/// while terminal calls accept 0 without calling the sink. Corrupt-chunk fallback at an
+/// exact-end payload similarly waits only on partial/sink routes until the next nonempty feed or
+/// EOF; an empty feed is a no-op and does not call the sink. Stored-chunk csz and usz overrun
+/// follow the same partial/sink recovery bounds as feed_partial, with sink rejection taking
+/// precedence over the boundary Corrupt/SizeMismatch. Warning events are ignored by this
+/// convenience wrapper; use
+/// feed_sink_events to observe them synchronously, including the warning counter increment even
+/// when a Warning callback rejects. finish_sink never parses stream headers and cannot deliver
+/// Warning events.
+pub fn StreamDecoder.feed_sink<E: std.Storable>(
+    mut d: StreamDecoder,
+    input: [u8],
+    sink: [u8] -> Result<(), E>,
+) -> Result<u64, StreamDecoder.SinkError<E>> {
+    StreamDecoder.feed_sink_events<E>(mut d, input, |event: StreamDecoder.SinkEvent| -> Result<(), E> {
+        match event {
+            .Output { data } => sink(data),
+            .Warning { .. } => .Ok { value: () },
+        }
+    })
+}
+
+priv fn stream_finish_inner(mut d: StreamDecoder) -> () fails { Error } {
+    if d.mode is .Done {
+        return
+    }
+    if d.mode is .AfterStream {
+        require_stream_padding(d.pad_mod)?
+        return
+    }
+    if d.mode is .Header && d.after_stream {
+        if stream_header_magic_prefix_ok(d.hdr.view_of()) { fail Error.Truncated }
+        fail Error.TrailingData
+    }
+    if d.mode is .BlockData && d.lz_deferred {
+        if d.lz_salvage is .UszOverrun { fail Error.SizeMismatch }
+        fail Error.Corrupt
+    }
+    if d.mode is .BlockData && d.lz_mode is .StoredData && !(d.lz_salvage is .Normal) {
+        let salvage: LzmaSalvage = d.lz_salvage
+        d.lz_salvage = .Normal
+        fail stream_stored_overrun_error(salvage)
+    }
+    if d.mode is .BlockData && d.declared_csz is .Some(csz) && d.block_csz >= csz {
+        fail Error.Corrupt
+    }
+    fail Error.Truncated
+}
+
+priv fn stream_partial_chunk_eof(
+    mut d: StreamDecoder,
+    on_event: StreamDecoder.SinkEvent -> bool from { on_event },
+) -> Option<Error> {
+    if d.mode is .BlockData && d.lz_deferred {
+        let r: Result<(), Error> = try {
+            .Ok(stream_corrupt_chunk_fallback(mut d, .None, on_event)?)
+        } catch { e => .Err { error: e } }
+        return match r {
+            .Ok { value: _ } => .None,
+            .Err { error: e } => .Some { value: e },
+        }
+    }
+    if d.mode is .BlockData && d.lz_mode is .StoredData && !(d.lz_salvage is .Normal) {
+        d.lz_salvage = .Normal
+        if d.declared_csz is .Some(csz) && d.block_csz >= csz {
+            return .Some { value: Error.Corrupt }
+        }
+        return .Some { value: Error.Truncated }
+    }
+    if !(d.mode is .BlockData) || !(d.lz_mode is .CompressedData) || d.lz_remaining == 0u64 {
+        return .None
+    }
+    let payload_len: u64 = d.lz_payload.len()
+    if payload_len == 0u64 { return .None }
+    let cap: u64 = d.lz_unpack
+    let out_rem: u64 = d.options.max_out - d.total_decoded
+    if cap > out_rem { cap = out_rem }
+    if d.declared_usz is .Some(usz) {
+        let blk_rem: u64 = usz - d.block_decoded
+        if cap > blk_rem { cap = blk_rem }
+    }
+    // Zero output cap is a no-op: keep the chunk undecoded and let finish report truncation.
+    if cap == 0u64 { return .None }
+    let work_cap_limit: u64 = stream_partial_work_cap_limit(d, cap)
+    let chunk_data: Vec<u8> = std.mem.replace(mut d.scratch, Vec.new<u8>())
+    chunk_data.clear()
+    let progress: LzmaPartialProgress = lzma_decode_chunk_partial_lookahead_progress(
+        mut d.lz, d.lz_payload.view_of(), 0u64, payload_len, cap, work_cap_limit, .None, mut chunk_data)
+    let res: LzmaPartialResult = progress.result
+    let leftover: bool = progress.consumed < payload_len
+    d.consumed += progress.consumed
+    if res.written > 0u64 {
+        d.block_decoded += res.written
+        d.total_decoded += res.written
+        stream_feed_filtered(mut d, chunk_data.view_of(), on_event)
+    }
+    std.mem.swap<Vec<u8>>(mut d.scratch, mut chunk_data)
+    if res.corrupt || (cap == d.lz_unpack && res.written == cap && leftover) {
+        return .Some { value: Error.Corrupt }
+    }
+    .None
+}
+
+/// Shared partial-finish validation/terminal logic for finish_partial and finish_sink.
+/// Sink rejection during the EOF prefix stops immediately, marks the decoder failed, and returns
+/// Rejected with the accepted count; rejection takes precedence over corrupt/truncated EOF errors.
+priv fn stream_finish_partial_core(
+    mut d: StreamDecoder,
+    on_event: StreamDecoder.SinkEvent -> bool from { on_event },
+) -> StreamPartialOutcome {
+    if d.failed { return .Failed { error: Error.Corrupt, delivered: 0u64 } }
+    if d.mode is .Done {
+        return .Done { delivered: 0u64 }
+    }
+    if d.mode is .AfterStream && d.pad_mod == 0u64 {
+        return .Done { delivered: 0u64 }
+    }
+    let start: u64 = d.emitted
+    let partial_err: Option<Error> = stream_partial_chunk_eof(mut d, on_event)
+    if d.emit_rejected {
+        let delivered: u64 = d.emitted - start
+        d.failed = true
+        return .Rejected { delivered: delivered }
+    }
+    match partial_err {
+        .Some { value: e } => {
+            if stream_corrupt_tail_error(e) {
+                stream_finish_filters(mut d, on_event)
+            }
+            let delivered: u64 = d.emitted - start
+            d.failed = true
+            if d.emit_rejected {
+                return .Rejected { delivered: delivered }
+            }
+            return .Failed { error: e, delivered: delivered }
+        },
+        .None => (),
+    }
+    let r: Result<(), Error> = try { .Ok(stream_finish_inner(mut d)?) } catch { e => .Err { error: e } }
+    match r {
+        .Ok { value: _ } => {
+            let delivered: u64 = d.emitted - start
+            .Done { delivered: delivered }
+        },
+        .Err { error: e } => {
+            if stream_corrupt_tail_error(e) {
+                stream_finish_filters(mut d, on_event)
+            }
+            let delivered: u64 = d.emitted - start
+            d.failed = true
+            if d.emit_rejected {
+                .Rejected { delivered: delivered }
+            } else {
+                .Failed { error: e, delivered: delivered }
+            }
+        },
+    }
+}
+
+/// Partial-output finish: on EOF truncation inside a compressed LZMA2 chunk, or a deferred
+/// exact-end corrupt fallback, decodes every complete symbol available from the buffered partial
+/// payload (bounded by max_out and declared block size) into out before failing, including a
+/// symbol whose final bit finishes at the input boundary before the next range-normalization
+/// byte, without reading past the supplied input. Stored-chunk csz/usz overrun prefixes are
+/// delivered during feed; EOF before the declared boundary keeps that prefix and fails
+/// Truncated without tail release.
+/// Proven corruption/SizeMismatch errors release pending reverse-filter tails; clean
+/// truncation keeps them withheld. On success returns Summary and appends nothing (filter
+/// tails flush at each block end marker); output appended
+/// before an error stays visible in out. Consumes the decoder like finish; a failed decoder
+/// fails Corrupt.
+pub fn StreamDecoder.finish_partial(move d: StreamDecoder, mut out: Vec<u8>) -> StreamDecoder.Summary fails { Error } {
+    match stream_finish_partial_core(mut d, |event: StreamDecoder.SinkEvent| -> bool {
+        match event {
+            .Output { data } => { stream_out_append(mut out, data); true },
+            .Warning { .. } => true,
+        }
+    }) {
+        .Done { delivered: _ } => stream_decoder_summary(d),
+        .Rejected { delivered: _ } => fail Error.Corrupt,
+        .Failed { error: e, delivered: _ } => fail e,
+    }
+}
+
+/// Direct-sink counterpart to finish_partial: on EOF truncation inside a compressed LZMA2 chunk,
+/// delivers every complete symbol available from the buffered partial payload to sink, then
+/// reports corrupt/truncated EOF failure. Each slice is valid only during its sink call. The sink
+/// has the feed_sink [u8] -> Result<(), E> owning-error contract, and accepted is the same
+/// per-call logical acceptance count (a partially written slice that returns Err is excluded;
+/// carry physical progress in E if needed). Ok(()) accepts the entire slice; Err(error) rejects
+/// the triggering slice (excluded from accepted), stops immediately with no further sink calls,
+/// and marks the decoder failed. A sink rejection during the EOF prefix or corruption tail
+/// release takes precedence over decode errors and returns SinkError.Sink with the accepted
+/// prefix; if the sink accepts the prefix and decoding then fails, SinkError.Decode carries the
+/// accepted prefix. A failed decoder returns Decode (Corrupt, accepted 0) without calling sink.
+/// On success returns Summary; finish_sink never parses stream headers and cannot deliver
+/// Warning events because warnings are only produced during feed/feed_partial header parsing.
+/// Consumes the decoder like finish; a successful finish_sink delivers no output slices because
+/// block tails flush at each block end marker. Stored-chunk csz/usz overrun EOF truncation keeps
+/// the available prefix and fails Truncated without tail release.
+pub fn StreamDecoder.finish_sink<E: std.Storable>(
+    move d: StreamDecoder,
+    sink: [u8] -> Result<(), E>,
+) -> Result<StreamDecoder.Summary, StreamDecoder.SinkError<E>> {
+    let rejected: Option<E> = .None
+    let outcome: StreamPartialOutcome = stream_finish_partial_core(mut d, |event: StreamDecoder.SinkEvent| -> bool {
+        match event {
+            .Output { data } => match sink(data) {
+                .Ok { value: _ } => true,
+                .Err { error } => {
+                    rejected = .Some { value: error }
+                    false
+                },
+            },
+            .Warning { .. } => true,
+        }
+    })
+    stream_finish_sink_result<E>(d, outcome, move rejected)
+}
+
+/// Marks end of input, validating that all streams and padding are complete, and consumes the
+/// decoder like Transform.finish. Finish emits no bytes (filter tails flush at each block's
+/// end marker) and returns the final consumed-byte count and unsupported-check warnings in
+/// Summary. Read consumed and unsupported_warnings before calling finish when they are needed
+/// on failure. Rejects truncated streams, deferred corrupt chunks, and misaligned trailing
+/// padding (TrailingData, matching one-shot xz.blood). Single_stream finishes at the first
+/// stream and ignores trailing bytes; a matching incomplete next header is Truncated, while a
+/// mismatching prefix fails TrailingData.
+pub fn StreamDecoder.finish(move d: StreamDecoder) -> StreamDecoder.Summary fails { Error } {
+    if d.failed { fail Error.Corrupt }
+    stream_finish_inner(mut d)?
+    stream_decoder_summary(d)
+}

@@ -73,6 +73,11 @@ priv fn trim_line_stop_scratch(mut s: LineStopScratch) {
 /// Retained `GlyphStop`s for unshaped editable single-line fields across frames.
 priv struct FieldStopCache {
     priv entries: Vec<FieldStopEntry> = []
+    /// Displaced prior-frame suffix and `IdIndex` used only when keyed reconciliation mismatches.
+    priv prev_entries: Vec<Option<FieldStopEntry>> = []
+    priv prev_ids: Vec<ui.Id> = []
+    priv prev_next: Vec<u32> = []
+    priv prev_index: ui.engine.IdIndex = ui.engine.IdIndex { slots: [], mask: 0 }
     priv scratch_bytes: Vec<u64> = []
     priv scratch_x: Vec<f32> = []
     priv scratch_bidi: BidiScratch = BidiScratch {}
@@ -84,10 +89,20 @@ priv struct FieldStopCache {
     priv applied: bool = false
 }
 
+priv fn release_field_stop_prev_scratch(mut cache: FieldStopCache) {
+    if cache.prev_entries.cap() > 0 { cache.prev_entries = [] }
+    if cache.prev_ids.cap() > 0 { cache.prev_ids = [] }
+    if cache.prev_next.cap() > 0 { cache.prev_next = [] }
+    if cache.prev_index.slots.cap() > 0 {
+        cache.prev_index = ui.engine.IdIndex { slots: [], mask: 0 }
+    }
+}
+
 /// Drops retained stop entries and scratch buffers while preserving `caller_stops_len` so a later
 /// non-rebuild frame still strips previously appended auto stops before recomputing.
 priv fn clear_field_stop_cache(mut cache: FieldStopCache) {
     cache.entries = []
+    release_field_stop_prev_scratch(mut cache)
     cache.scratch_bytes = []
     cache.scratch_x = []
     cache.scratch_bidi = BidiScratch {}
@@ -97,6 +112,7 @@ priv fn clear_field_stop_cache(mut cache: FieldStopCache) {
 /// `.Pure`) enough scratch capacity for an immediate warm `Paint` or `Relayout`.
 priv fn trim_field_stop_cache(mut cache: FieldStopCache) {
     shrink_field_stop_entries(mut cache.entries)
+    release_field_stop_prev_scratch(mut cache)
     let want: u64 = 0
     if cache.last_source is .Pure {
         for e in cache.entries { want = std.num.max<u64>(want, e.text.len() + 1) }
@@ -357,6 +373,7 @@ priv fn sync_field_stops<T: ui.engine.TextSystem>(
     let used_bytes: u64 = 0
     let max_need: u64 = 0
     let remaining = auto_stop_budget(cache.caller_stops_len)
+    let indexed = false
     for fi in 0..fields.len() {
         if remaining < 2 { break }
         let f = fields[fi]
@@ -366,23 +383,35 @@ priv fn sync_field_stops<T: ui.engine.TextSystem>(
         max_need = std.num.max<u64>(max_need, len + 1)
         let key = FieldStopKey { id: f.id, source, font, line_w_bits }
         let span = all_bytes[base..base + len]
-        let found = Option<u64>.None
-        for k in out_ix..cache.entries.len() {
-            if cache.entries[k].key.id == f.id {
-                found = .Some(k)
-                break
-            }
-        }
-        let needs_fill = match found {
-            .Some(k) => {
-                if k != out_ix { cache.entries.swap(out_ix, k) }
-                !can_reuse || !field_stop_entry_matches(cache.entries[out_ix], key, span)
-            }
-            .None => {
-                let last = cache.entries.len()
+        let needs_fill = if !can_reuse {
+            // Positional refill when reuse is disabled: O(1) per field, reusing slot buffers.
+            if out_ix >= cache.entries.len() {
                 cache.entries.push(FieldStopEntry { key: key.clone() })
-                if last != out_ix { cache.entries.swap(out_ix, last) }
-                true
+            }
+            true
+        } else if !indexed && out_ix < cache.entries.len()
+            && cache.entries[out_ix].key.id == f.id
+        {
+            !field_stop_entry_matches(cache.entries[out_ix], key, span)
+        } else {
+            if !indexed && out_ix < cache.entries.len() {
+                index_field_stop_suffix(mut cache, out_ix)
+                indexed = true
+            }
+            let reused = if indexed {
+                take_indexed_field_stop(mut cache, f.id)
+            } else {
+                Option<FieldStopEntry>.None
+            }
+            match move reused {
+                .Some(old) => {
+                    cache.entries.push(move old)
+                    !field_stop_entry_matches(cache.entries[out_ix], key, span)
+                }
+                .None => {
+                    cache.entries.push(FieldStopEntry { key: key.clone() })
+                    true
+                }
             }
         }
         if needs_fill {
@@ -405,6 +434,16 @@ priv fn sync_field_stops<T: ui.engine.TextSystem>(
         clear_field_stop_cache(mut cache)
     } else {
         cache.entries.truncate(out_ix)
+        if cache.prev_entries.cap() > FIELD_STOP_SHRINK_MIN
+            && out_ix < cache.prev_entries.cap() / 4
+        {
+            release_field_stop_prev_scratch(mut cache)
+        } else if indexed {
+            cache.prev_entries.clear()
+            cache.prev_ids.clear()
+            let next_want = if cache.prev_index.duplicates { out_ix } else { 0 }
+            clear_or_shrink(mut cache.prev_next, next_want)
+        }
         let bidi_want = if source is .Host { handle, .. } && handle != 0 { 0 } else { max_need }
         shrink_field_stop_scratch(mut cache, max_need, bidi_want)
     }
@@ -413,6 +452,55 @@ priv fn sync_field_stops<T: ui.engine.TextSystem>(
     cache.last_source = source
     cache.applied = true
     true
+}
+
+/// Moves the unmatched suffix `cache.entries[from..]` into `prev_entries` and indexes it once via
+/// `ui.engine.IdIndex` so keyed reconciliation stays O(N) on reorders and disjoint replacements.
+/// Duplicate ids are linked in FIFO order through `prev_next` only when `duplicates` is set.
+priv fn index_field_stop_suffix(mut cache: FieldStopCache, from: u64) {
+    let tail = cache.entries.len() - from
+    cache.prev_entries.clear()
+    cache.prev_ids.clear()
+    cache.prev_entries.reserve(tail)
+    cache.prev_ids.reserve(tail)
+    while cache.entries.len() > from {
+        if (try cache.entries.pop()) is .Ok(old) {
+            cache.prev_ids.push(old.key.id)
+            cache.prev_entries.push(.Some(move old))
+        } else {
+            break
+        }
+    }
+    cache.prev_ids.reverse()
+    cache.prev_entries.reverse()
+    cache.prev_index.fill(cache.prev_ids)
+    if cache.prev_index.duplicates {
+        cache.prev_next.clear()
+        cache.prev_next.reserve(tail)
+        for _ in 0..tail { cache.prev_next.push(ui.engine.NO_SLOT) }
+        let i = tail
+        while i > 0 {
+            i -= 1
+            if cache.prev_index.find(cache.prev_ids, cache.prev_ids[i]) is .Some(first)
+                && first != i
+            {
+                cache.prev_next[i] = cache.prev_next[first]
+                cache.prev_next[first] = i.to_u32()
+            }
+        }
+    }
+}
+
+priv fn take_indexed_field_stop(mut cache: FieldStopCache, id: ui.Id) -> Option<FieldStopEntry> {
+    let .Some(first) = cache.prev_index.find(cache.prev_ids, id) else { return .None }
+    let head = std.mem.replace(mut cache.prev_entries[first], Option<FieldStopEntry>.None)
+    if head is .Some(old) { return .Some(move old) }
+    if !cache.prev_index.duplicates { return .None }
+    let nxt = cache.prev_next[first]
+    if nxt == ui.engine.NO_SLOT { return .None }
+    let at = nxt.to_u64()
+    cache.prev_next[first] = cache.prev_next[at]
+    std.mem.replace(mut cache.prev_entries[at], Option<FieldStopEntry>.None)
 }
 
 priv fn strip_auto_field_stops(

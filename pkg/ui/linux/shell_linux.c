@@ -1221,6 +1221,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
             } else {
                 s->custom_headless = true;
                 s->max_frames = s->live_frame_limit;
+                if (s->max_frames == 0) s->max_frames = 1;
             }
         }
         s->scale = (kind & UI_WINDOW_SCALE_1X) != 0 ? 1.0f : 2.0f;

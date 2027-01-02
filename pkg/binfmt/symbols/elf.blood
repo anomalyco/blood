@@ -1,0 +1,260 @@
+/// ELF64 (little-endian, ET_EXEC / ET_DYN) symbol and image-metadata readers for binfmt.
+namespace binfmt
+
+priv fn elf_shdr_at(ehdr: Ehdr, idx: u64) -> u64 {
+    ehdr.e_shoff + idx * ehdr.e_shentsize.to_u64()
+}
+
+priv fn elf_name_is_plt(shstrtab: [u8], off: u64, shdr_at: u64) -> bool fails { Symbols.Error } {
+    if off >= shstrtab.len() { fail .Malformed { at: shdr_at } }
+    let rem = shstrtab.len() - off
+    if rem >= 4 && std.bytes.eq(shstrtab[off..off + 4], b".plt") {
+        if rem == 4 { fail .Malformed { at: shdr_at } }
+        if shstrtab[off + 4] == 0u8 || shstrtab[off + 4] == '.' { return true }
+    }
+    if rem >= 5 && std.bytes.eq(shstrtab[off..off + 5], b".iplt") {
+        if rem == 5 { fail .Malformed { at: shdr_at } }
+        return shstrtab[off + 5] == 0u8
+    }
+    false
+}
+
+priv fn scan_elf_notes(
+    notes: [u8],
+    base_off: u64,
+    use_align8: bool,
+    mut note_budget: u64,
+    mut build_id: Vec<u8>,
+) fails { Symbols.Error } {
+    let at: u64 = 0
+    loop {
+        match next_elf_note(notes, mut at, use_align8, mut note_budget) {
+            .Done => break,
+            .BudgetExhausted => fail .TooLarge { message: "ELF notes exceed 1024 entries" },
+            .Malformed { at: rel } => fail .Malformed { at: base_off + rel },
+            .Note { note } => {
+                if note.kind == NT_GNU_BUILD_ID && elf_note_is_gnu(notes, note) {
+                    if note.desc_len > MAX_BUILD_ID_BYTES {
+                        fail .TooLarge { message: "ELF build ID exceeds 128 bytes" }
+                    }
+                    let desc = notes[note.desc_off..note.desc_off + note.desc_len]
+                    if note.desc_len > 0 && !all_zero(desc) {
+                        record_build_id(mut build_id, desc, base_off + note.at)?
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn find_elf_shndx_table(image: [u8], file: Elf64File, symtab_idx: u64, count: u64) -> Option<[u8]> from { image } fails { Symbols.Error } {
+    let found: Option<[u8]> = .None
+    for i in 0..file.shdrs.len() {
+        let sh = file.shdrs[i]
+        if sh.sh_type != SHT_SYMTAB_SHNDX || sh.sh_link.to_u64() != symtab_idx { continue }
+        let at = elf_shdr_at(file.ehdr, i)
+        if found is .Some { fail .Malformed { at } }
+        if (sh.sh_flags & SHF_COMPRESSED) != 0 { fail .Malformed { at } }
+        if sh.sh_size > 0 && (sh.sh_entsize != 4 || sh.sh_size % 4 != 0) { fail .Malformed { at } }
+        if sh.sh_size / 4 < count { fail .Malformed { at } }
+        let .Some(raw) = section_bytes(image, file, i) else { fail .Malformed { at } }
+        found = .Some(raw)
+    }
+    found
+}
+
+priv fn elf_symbol_rank(st_bind: u8, st_type: u8, src_rank: u8) -> u8 {
+    let bind_rank: u8 = if st_bind == STB_GLOBAL {
+        0u8
+    } else if st_bind == STB_WEAK {
+        1u8
+    } else if st_bind == STB_LOCAL {
+        2u8
+    } else {
+        3u8
+    }
+    let type_rank: u8 = if st_type == STT_FUNC { 0u8 } else { 1u8 }
+    bind_rank * 4u8 + type_rank * 2u8 + src_rank
+}
+
+priv fn read_elf_symtab(
+    image: [u8],
+    file: Elf64File,
+    si: u64,
+    src_rank: u8,
+    secs: [ExecSection],
+    mut c: SymbolCollector,
+) fails { Symbols.Error } {
+    let sh = file.shdrs[si]
+    let shdr_at = elf_shdr_at(file.ehdr, si)
+    if (sh.sh_flags & SHF_COMPRESSED) != 0 { fail .Malformed { at: shdr_at } }
+    let .Some(syms) = section_bytes(image, file, si) else { fail .Malformed { at: shdr_at } }
+    if sh.sh_size == 0 { return }
+    if sh.sh_entsize < ELF64_SYM_BYTES || sh.sh_size % sh.sh_entsize != 0 {
+        fail .Malformed { at: shdr_at }
+    }
+    let str_idx = sh.sh_link.to_u64()
+    if str_idx == 0 || str_idx >= file.shdrs.len() { fail .Malformed { at: shdr_at } }
+    let str_sh = file.shdrs[str_idx]
+    if str_sh.sh_type != SHT_STRTAB || (str_sh.sh_flags & SHF_COMPRESSED) != 0 {
+        fail .Malformed { at: shdr_at }
+    }
+    let .Some(strtab) = section_bytes(image, file, str_idx) else { fail .Malformed { at: shdr_at } }
+    let entsize = sh.sh_entsize
+    let count = syms.len() / entsize
+    let xindex = find_elf_shndx_table(image, file, si, count)?
+    // Symbol 0 is reserved `STN_UNDEF` in the ELF gABI.
+    for k in 1..count {
+        let rel = k * entsize
+        let entry_at = sh.sh_offset + rel
+        let st_info = syms[rel + 4]
+        let st_type = st_info & 0xFu8
+        if st_type != STT_FUNC && st_type != STT_GNU_IFUNC && st_type != STT_OBJECT { continue }
+        let raw_shndx = std.bytes.load_u16_le(syms, rel + 6)
+        let sec_idx: u64 = if raw_shndx == SHN_UNDEF {
+            continue
+        } else if raw_shndx == SHN_XINDEX {
+            let .Some(xt) = xindex else { fail .Malformed { at: entry_at } }
+            let idx = std.bytes.load_u32_le(xt, k * 4).to_u64()
+            if idx == 0 { continue }
+            idx
+        } else if raw_shndx >= SHN_LORESERVE {
+            continue
+        } else {
+            raw_shndx.to_u64()
+        }
+        if sec_idx >= secs.len() { fail .Malformed { at: entry_at } }
+        let sec = secs[sec_idx]
+        if !sec.usable { continue }
+        let st_value = std.bytes.load_u64_le(syms, rel + 8)
+        if st_value < sec.start || st_value >= sec.end { continue }
+        if st_type == STT_OBJECT {
+            push_extra_boundary(mut c, st_value)?
+            continue
+        }
+        let st_name = std.bytes.load_u32_le(syms, rel).to_u64()
+        if st_name == 0 {
+            push_extra_boundary(mut c, st_value)?
+            continue
+        }
+        let name = read_symbol_name(strtab, entry_at, st_name, mut c)?
+        if name.is_empty() {
+            push_extra_boundary(mut c, st_value)?
+            continue
+        }
+        let st_size = std.bytes.load_u64_le(syms, rel + 16)
+        let (size, bound): (u64, Symbols.Bound) = if st_size == 0 {
+            (0, .Inferred)
+        } else {
+            let .Some(raw_end) = checked_add(st_value, st_size) else { fail .Malformed { at: entry_at } }
+            if raw_end <= sec.end { (st_size, .Exact) } else { (sec.end - st_value, .Inferred) }
+        }
+        let rank = elf_symbol_rank(st_info >> 4u8, st_type, src_rank)
+        push_raw_symbol(mut c, RawSymbol { name: move name, start: st_value, size, sec_end: sec.end, bound, rank })?
+    }
+}
+
+priv fn parse_elf_symbols(image: [u8], options: Symbols.Options) -> Symbols fails { Symbols.Error } {
+    if image.len() < 16 { fail .Malformed { at: 0 } }
+    if image[4] == ELF_CLASS32 || image[5] == ELF_DATA_2MSB { fail .UnknownFormat }
+    if image[4] != ELF_CLASS64 || image[5] != ELF_DATA_2LSB || image[6] != ELF_VERSION_CURRENT {
+        fail .Malformed { at: 4 }
+    }
+    let .Some(file) = parse_elf64(image) else { fail .Malformed { at: 0 } }
+    if file.ehdr.e_version != 1 || file.ehdr.e_ehsize < 64 { fail .Malformed { at: 20 } }
+    if file.ehdr.e_type != ET_EXEC && file.ehdr.e_type != ET_DYN { fail .UnknownFormat }
+
+    let segments: Vec<SegmentRange> = []
+    let build_id: Vec<u8> = []
+    let note_budget: u64 = MAX_ELF_NOTES
+    for i in 0..file.phdrs.len() {
+        let ph = file.phdrs[i]
+        let phdr_at = file.ehdr.e_phoff + i * file.ehdr.e_phentsize.to_u64()
+        if ph.p_type == PT_LOAD {
+            if ph.p_memsz < ph.p_filesz || checked_add(ph.p_vaddr, ph.p_memsz) is .None {
+                fail .Malformed { at: phdr_at }
+            }
+            // `--only-keep-debug` images zero `p_filesz` while leaving `p_offset` untouched.
+            if ph.p_filesz > 0 {
+                if span(image, ph.p_offset, ph.p_filesz) is .None { fail .Malformed { at: phdr_at } }
+                segments.push(SegmentRange {
+                    file_off: ph.p_offset,
+                    file_size: ph.p_filesz,
+                    vaddr: ph.p_vaddr,
+                    exec: (ph.p_flags & PF_X) != 0,
+                })
+            }
+        } else if ph.p_type == PT_NOTE && ph.p_filesz > 0 {
+            let .Some(notes) = span(image, ph.p_offset, ph.p_filesz) else { fail .Malformed { at: phdr_at } }
+            scan_elf_notes(notes, ph.p_offset, ph.p_align == 8, mut note_budget, mut build_id)?
+        }
+    }
+
+    let shstrtab: Option<[u8]> = if file.ehdr.e_shstrndx != 0 {
+        let si = file.ehdr.e_shstrndx
+        if si >= file.shdrs.len() { fail .Malformed { at: 62 } }
+        let at = elf_shdr_at(file.ehdr, si)
+        let sh = file.shdrs[si]
+        if sh.sh_type != SHT_STRTAB || (sh.sh_flags & SHF_COMPRESSED) != 0 { fail .Malformed { at } }
+        let .Some(raw) = section_bytes(image, file, si) else { fail .Malformed { at } }
+        .Some(raw)
+    } else {
+        .None
+    }
+
+    let c = new_collector(options)
+    let secs: Vec<ExecSection> = Vec.with_capacity(file.shdrs.len())
+    let symtab_idx: Option<u64> = .None
+    let dynsym_idx: Option<u64> = .None
+    // Separate budget from `PT_NOTE` so allocated notes present in both tables are not charged
+    // twice; non-alloc note sections (for example `.note.stapsdt` / `.gnu.build.attributes`) are
+    // skipped because `.note.gnu.build-id` is always `SHF_ALLOC`.
+    let sh_note_budget: u64 = MAX_ELF_NOTES
+    for i in 0..file.shdrs.len() {
+        let sh = file.shdrs[i]
+        let shdr_at = elf_shdr_at(file.ehdr, i)
+        if sh.sh_type == SHT_SYMTAB {
+            if symtab_idx is .Some { fail .Malformed { at: shdr_at } }
+            symtab_idx = .Some(i)
+        } else if sh.sh_type == SHT_DYNSYM {
+            if dynsym_idx is .Some { fail .Malformed { at: shdr_at } }
+            dynsym_idx = .Some(i)
+        } else if sh.sh_type == SHT_NOTE && sh.sh_size > 0
+            && (sh.sh_flags & SHF_ALLOC) != 0 && (sh.sh_flags & SHF_COMPRESSED) == 0 {
+            let .Some(notes) = section_bytes(image, file, i) else { fail .Malformed { at: shdr_at } }
+            scan_elf_notes(notes, sh.sh_offset, sh.sh_addralign == 8, mut sh_note_budget, mut build_id)?
+        }
+        let is_exec = sh.sh_type != 0 && sh.sh_size > 0 && (sh.sh_flags & (SHF_ALLOC | SHF_EXECINSTR)) == (SHF_ALLOC | SHF_EXECINSTR)
+        if is_exec {
+            let .Some(end) = checked_add(sh.sh_addr, sh.sh_size) else { fail .Malformed { at: shdr_at } }
+            let is_plt = match shstrtab {
+                .Some(tab) => elf_name_is_plt(tab, sh.sh_name.to_u64(), shdr_at)?,
+                .None => false,
+            }
+            if is_plt { push_extra_boundary(mut c, sh.sh_addr)? }
+            secs.push(ExecSection { start: sh.sh_addr, end, usable: !is_plt })
+        } else {
+            secs.push(ExecSection { start: 0, end: 0, usable: false })
+        }
+    }
+
+    if symtab_idx is .Some(si) {
+        read_elf_symtab(image, file, si, 0u8, secs.view_of(), mut c)?
+    }
+    if dynsym_idx is .Some(si) {
+        read_elf_symtab(image, file, si, 1u8, secs.view_of(), mut c)?
+    }
+
+    let debug_line: Option<[u8]> = if options.include_lines && find_section(image, file, ".debug_line") is .Some(di) {
+        let dsh = file.shdrs[di]
+        if dsh.sh_type != SHT_NOBITS && (dsh.sh_flags & SHF_COMPRESSED) == 0 && dsh.sh_size > 0 {
+            let .Some(raw) = section_bytes(image, file, di) else { fail .Malformed { at: elf_shdr_at(file.ehdr, di) } }
+            .Some(raw)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    finalize_symbols(move c, move segments, move build_id, debug_line)?
+}

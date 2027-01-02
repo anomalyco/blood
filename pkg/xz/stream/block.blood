@@ -1,0 +1,394 @@
+/// Compressed-chunk setup, corrupt-chunk fallback, and block-data decoding for XZ streams.
+namespace xz
+
+priv fn stream_prepare_compressed(mut d: StreamDecoder) -> () fails { Error } {
+    match d.lz_reset {
+        .DictStateProps => {
+            lzma_state_reset_dictionary(mut d.lz)
+            d.lz_need_dict_reset = false
+            lzma_state_reset_state(mut d.lz)?
+        },
+        .StateProps => {
+            if d.lz_need_dict_reset { fail Error.Corrupt }
+            lzma_state_reset_state(mut d.lz)?
+        },
+        .State => {
+            if d.lz_need_dict_reset { fail Error.Corrupt }
+            if !lzma_state_props_set(d.lz) { fail Error.Corrupt }
+            lzma_state_reset_state(mut d.lz)?
+        },
+        .Keep => {
+            if d.lz_need_dict_reset { fail Error.Corrupt }
+            if !lzma_state_state_set(d.lz) || !lzma_state_props_set(d.lz) { fail Error.Corrupt }
+        },
+    }
+    if d.lz_unpack > d.options.max_out - d.total_decoded { fail Error.OutputTooLarge }
+    d.lz_salvage = .Normal
+    let remaining: u64 = d.lz_comp
+    if d.declared_csz is .Some(csz) {
+        let csz_rem: u64 = csz - d.block_csz
+        if d.lz_comp > csz_rem {
+            d.lz_salvage = .CszOverrun
+            remaining = csz_rem
+        }
+    }
+    if d.declared_usz is .Some(usz) && d.lz_unpack > usz - d.block_decoded &&
+        d.lz_salvage is .Normal {
+        d.lz_salvage = .UszOverrun
+    }
+    if remaining == 0u64 {
+        if d.lz_salvage is .CszOverrun { fail Error.Corrupt }
+        if d.lz_salvage is .UszOverrun { fail Error.SizeMismatch }
+    }
+    d.lz_payload.clear()
+    if d.lz_payload.cap() < d.lz_comp { d.lz_payload.reserve_u8(d.lz_comp) }
+    d.lz_remaining = remaining
+    d.lz_deferred = false
+    d.lz_mode = .CompressedData
+}
+
+/// Work-capacity bound for EOF partial chunk decode: dictionary history plus trim slack
+/// and the chunk output budget, capped by the block output limit.
+priv fn stream_partial_work_cap_limit(d: StreamDecoder, cap: u64) -> u64 {
+    let dict: u64 = lzma_state_dict_size(d.lz)
+    let slack: u64 = lzma_stream_trim_slack(dict)
+    let block_limit: u64 =
+        d.declared_usz ?? (d.options.max_out - d.total_decoded + d.block_decoded)
+    stream_block_work_cap_limit(dict, block_limit, slack, cap)
+}
+
+priv fn stream_corrupt_chunk_fallback(
+    mut d: StreamDecoder,
+    lookahead: Option<u8>,
+    on_event: StreamDecoder.SinkEvent -> bool from { on_event },
+) -> () fails { Error } {
+    let comp: u64 = d.lz_payload.len()
+    let unpack: u64 = d.lz_unpack
+    let salvage: LzmaSalvage = d.lz_salvage
+    let cap: u64 = unpack
+    let out_rem: u64 = d.options.max_out - d.total_decoded
+    if cap > out_rem { cap = out_rem }
+    if d.declared_usz is .Some(usz) {
+        let blk_rem: u64 = usz - d.block_decoded
+        if cap > blk_rem { cap = blk_rem }
+    }
+    let work_cap_limit: u64 = stream_partial_work_cap_limit(d, cap)
+    let chunk_data: Vec<u8> = std.mem.replace(mut d.scratch, Vec.new<u8>())
+    chunk_data.clear()
+    let progress: LzmaPartialProgress = lzma_decode_chunk_partial_lookahead_progress(
+        mut d.lz, d.lz_payload.view_of(), 0u64, comp, cap, work_cap_limit, lookahead, mut chunk_data)
+    let res: LzmaPartialResult = progress.result
+    d.consumed += progress.consumed
+    d.lz_payload.clear()
+    d.lz_deferred = false
+    if res.written > 0u64 {
+        d.block_decoded += res.written
+        d.total_decoded += res.written
+        stream_feed_filtered(mut d, chunk_data.view_of(), on_event)
+    }
+    std.mem.swap<Vec<u8>>(mut d.scratch, mut chunk_data)
+    if d.emit_rejected { return }
+    if salvage is .CszOverrun { fail Error.Corrupt }
+    if salvage is .UszOverrun { fail Error.SizeMismatch }
+    if !res.exact || res.written != unpack {
+        let csz_open: bool = match d.declared_csz {
+            .Some(csz) => d.block_csz < csz,
+            .None => true,
+        }
+        if !res.corrupt && lookahead is .None && res.written < unpack && csz_open {
+            fail Error.Truncated
+        }
+        fail Error.Corrupt
+    }
+    d.lz_mode = .Control
+}
+
+/// Maps a stored-chunk overrun salvage kind to the streaming boundary error.
+priv fn stream_stored_overrun_error(salvage: LzmaSalvage) -> Error {
+    if salvage is .UszOverrun { Error.SizeMismatch } else { Error.Corrupt }
+}
+
+priv fn stream_handle_block_data(
+    mut d: StreamDecoder, input: [u8], mut at: u64, partial_output: bool,
+    on_event: StreamDecoder.SinkEvent -> bool from { on_event },
+) -> u64 fails { Error } {
+    while at < input.len && d.mode is .BlockData {
+        if d.lz_mode is .StoredData {
+            if d.lz_remaining == 0u64 {
+                // A stored overrun prefix is complete: an extra payload byte confirms the
+                // overrun, while an exact input boundary waits for more input or finish.
+                if at < input.len() {
+                    let salvage: LzmaSalvage = d.lz_salvage
+                    d.lz_salvage = .Normal
+                    d.lz_mode = .Control
+                    fail stream_stored_overrun_error(salvage)
+                }
+                return at
+            }
+            let take: u64 = std.num.min<u64>(d.lz_remaining, input.len - at)
+            let part: [u8] = input[at..at + take]
+            let stored_dict: u64 = lzma_state_dict_size(d.lz)
+            let stored_slack: u64 = lzma_stream_trim_slack(stored_dict)
+            let stored_cap_limit: u64 = stream_block_work_cap_limit(
+                stored_dict,
+                d.declared_usz ?? (d.options.max_out - d.total_decoded + d.block_decoded),
+                stored_slack,
+                65_536u64,
+            )
+            lzma_append_stored_history_limited(mut d.lz, part, stored_cap_limit, stored_slack)?
+            d.block_csz += take
+            at += take
+            d.consumed += take
+            d.lz_remaining -= take
+            let salvage: LzmaSalvage = if d.lz_remaining == 0u64 { d.lz_salvage } else { .Normal }
+            let overrun_end: bool = !(salvage is .Normal)
+            let overrun_usz: bool = salvage is .UszOverrun
+            let wait_overrun: bool = overrun_end && overrun_usz && at >= input.len()
+            if d.lz_remaining == 0u64 && !wait_overrun {
+                d.lz_salvage = .Normal
+                d.lz_mode = .Control
+            }
+            stream_feed_filtered(mut d, part, on_event)
+            if d.emit_rejected {
+                d.lz_salvage = .Normal
+                if wait_overrun { d.lz_mode = .Control }
+                return at
+            }
+            if overrun_end {
+                if overrun_usz {
+                    if at < input.len() { fail stream_stored_overrun_error(salvage) }
+                    return at
+                }
+                fail stream_stored_overrun_error(salvage)
+            }
+            continue
+        }
+        if d.lz_mode is .CompressedData {
+            let take: u64 = std.num.min<u64>(d.lz_remaining, input.len - at)
+            d.lz_payload.push_bytes(input[at..at + take])
+            at += take
+            d.block_csz += take
+            d.lz_remaining -= take
+            if d.lz_remaining == 0u64 {
+                let comp: u64 = d.lz_payload.len()
+                let unpack: u64 = d.lz_unpack
+                let salvage: LzmaSalvage = d.lz_salvage
+                let cap: u64 = unpack
+                let out_rem: u64 = d.options.max_out - d.total_decoded
+                if cap > out_rem { cap = out_rem }
+                if d.declared_usz is .Some(usz) {
+                    let blk_rem: u64 = usz - d.block_decoded
+                    if cap > blk_rem { cap = blk_rem }
+                }
+                let fast: bool = salvage is .Normal && cap == unpack
+                let done_fast: bool = false
+                if fast && lzma_state_dict_size(d.lz) != 0u64 && lzma_state_props_set(d.lz) && lzma_state_state_set(d.lz) {
+                    let old_len: u64 = d.lz.work.len()
+                    if d.lz.total >= old_len {
+                        let old_total: u64 = d.lz.total
+                        let origin: u64 = old_total - old_len
+                        let chunk_dict: u64 = lzma_state_dict_size(d.lz)
+                        let chunk_slack: u64 = lzma_stream_trim_slack(chunk_dict)
+                        let work_cap_limit: u64 = stream_block_work_cap_limit(
+                            chunk_dict,
+                            d.declared_usz ??
+                                (d.options.max_out - d.total_decoded + d.block_decoded),
+                            chunk_slack,
+                            LZMA2_MAX_UNPACK,
+                        )
+                        let rollback: LzmaRollback = if partial_output {
+                            if d.lz_reset is .Keep { .Restore } else { .Reset }
+                        } else {
+                            .Discard
+                        }
+                        let dec: Result<(), Error> = lzma_decode_chunk_attempt(
+                            mut d.lz, d.lz_payload.view_of(), unpack, origin, work_cap_limit, rollback)
+                        match dec {
+                            .Ok { value: _ } => {
+                                d.lz.total = old_total + unpack
+                                let decoded: [u8] = d.lz.work.view_of()[old_len..old_len + unpack]
+                                d.lz_payload.clear()
+                                d.block_decoded += unpack
+                                d.total_decoded += unpack
+                                d.consumed += comp
+                                stream_feed_filtered(mut d, decoded, on_event)
+                                if d.emit_rejected { return at }
+                                lzma_state_trim_chunk(mut d.lz)
+                                d.lz_mode = .Control
+                                done_fast = true
+                            },
+                            .Err { error: _ } => (),
+                        }
+                    }
+                }
+                if !done_fast {
+                    if partial_output {
+                        // Partial/sink routes may defer exact-end corrupt fallback for the next
+                        // real lookahead byte or EOF, preserving the rolled-back state.
+                        let next_permitted: bool = match d.declared_csz {
+                            .Some(csz) => d.block_csz < csz,
+                            .None => true,
+                        }
+                        if at >= input.len && next_permitted {
+                            d.lz_deferred = true
+                            return at
+                        }
+                        let lookahead: Option<u8> = .None
+                        if at < input.len && next_permitted {
+                            lookahead = .Some { value: input[at] }
+                        }
+                        stream_corrupt_chunk_fallback(mut d, lookahead, on_event)?
+                        if d.emit_rejected { return at }
+                    } else {
+                        // Strict feed never defers or emits corrupt prefixes: fail immediately
+                        // and rollback this call's output, keeping the fast-path state rollback.
+                        if salvage is .UszOverrun { fail Error.SizeMismatch }
+                        fail Error.Corrupt
+                    }
+                }
+            }
+            continue
+        }
+        if d.declared_csz is .Some(csz) && d.block_csz >= csz { fail Error.Corrupt }
+        let b: u8 = input[at]
+        if d.lz_mode is .Control {
+            at += 1u64
+            d.consumed += 1u64
+            d.block_csz += 1u64
+            if b == 0u8 {
+                if d.declared_csz is .Some(csz) && d.block_csz != csz { fail Error.Corrupt }
+                let actual: u64 = d.block_csz
+                d.block_actual_csz = actual
+                stream_finish_filters(mut d, on_event)
+                if d.emit_rejected { return at }
+                if d.block_out != d.block_decoded { fail Error.Corrupt }
+                if d.declared_usz is .Some(usz) && usz != d.block_decoded {
+                    fail Error.SizeMismatch
+                }
+                d.block_pad_remaining = (4u64 - (actual % 4u64)) % 4u64
+                if d.block_pad_remaining > 0u64 {
+                    d.mode = .BlockPad
+                } else {
+                    d.check_len = 0u64
+                    if d.check_size == 0u64 {
+                        stream_finalize_block(mut d)?
+                    } else {
+                        d.mode = .BlockCheck
+                    }
+                }
+            } else if b == 1u8 || b == 2u8 {
+                d.lz_control = b
+                d.lz_hdr_len = 0u64
+                d.lz_mode = .StoredHeader
+            } else if b < 0x80u8 {
+                fail Error.Corrupt
+            } else {
+                d.lz_control = b
+                d.lz_hdr_len = 0u64
+                d.lz_mode = .CompressedHeader
+            }
+            continue
+        }
+        if d.lz_mode is .StoredHeader {
+            d.lz_hdr[d.lz_hdr_len] = b
+            d.lz_hdr_len += 1u64
+            at += 1u64
+            d.consumed += 1u64
+            d.block_csz += 1u64
+            if d.lz_hdr_len == 2u64 {
+                let size: u64 = std.bytes.load_u16_be(d.lz_hdr[0u64..4u64], 0u64).to_u64() + 1u64
+                if d.lz_control == 1u8 {
+                    lzma_state_reset_dictionary(mut d.lz)
+                    lzma_state_clear_props_and_state(mut d.lz)
+                    d.lz_need_dict_reset = false
+                } else if d.lz_need_dict_reset {
+                    fail Error.Corrupt
+                }
+                d.lz_salvage = .Normal
+                let csz_rem: u64 = 0u64
+                let csz_overrun: bool = false
+                if d.declared_csz is .Some(csz) {
+                    csz_rem = csz - d.block_csz
+                    csz_overrun = size > csz_rem
+                }
+                let usz_rem: Option<u64> = match d.declared_usz {
+                    .Some(usz) => .Some(usz - d.block_decoded),
+                    .None => .None,
+                }
+                if csz_overrun {
+                    // Strict routes fail now and roll back; partial/sink routes recover only
+                    // bytes inside declared csz, never reading past it, respecting usz/max_out.
+                    if !partial_output { fail Error.Corrupt }
+                    if csz_rem == 0u64 { fail Error.Corrupt }
+                    let take: u64 = csz_rem
+                    let salvage: LzmaSalvage = .CszOverrun
+                    if usz_rem is .Some(rem) && rem < take {
+                        take = rem
+                        salvage = .UszOverrun
+                    }
+                    if take > d.options.max_out - d.total_decoded { fail Error.OutputTooLarge }
+                    d.block_decoded += take
+                    d.total_decoded += take
+                    d.lz_remaining = take
+                    d.lz_salvage = salvage
+                    d.lz_mode = .StoredData
+                } else if usz_rem is .Some(rem) && size > rem {
+                    // Strict routes reject immediately; partial/sink routes deliver the declared
+                    // prefix through filters and report SizeMismatch at the usz boundary.
+                    if !partial_output { fail Error.SizeMismatch }
+                    if rem > d.options.max_out - d.total_decoded { fail Error.OutputTooLarge }
+                    d.block_decoded += rem
+                    d.total_decoded += rem
+                    d.lz_remaining = rem
+                    d.lz_salvage = .UszOverrun
+                    d.lz_mode = .StoredData
+                } else {
+                    if size > d.options.max_out - d.total_decoded { fail Error.OutputTooLarge }
+                    d.block_decoded += size
+                    d.total_decoded += size
+                    d.lz_remaining = size
+                    d.lz_mode = .StoredData
+                }
+            }
+            continue
+        }
+        if d.lz_mode is .CompressedHeader {
+            d.lz_hdr[d.lz_hdr_len] = b
+            d.lz_hdr_len += 1u64
+            at += 1u64
+            d.consumed += 1u64
+            d.block_csz += 1u64
+            if d.lz_hdr_len == 4u64 {
+                let unpack_m1: u64 = ((d.lz_control & 0x1fu8).to_u64() << 16u64)
+                    + std.bytes.load_u16_be(d.lz_hdr[0u64..4u64], 0u64).to_u64()
+                d.lz_unpack = unpack_m1 + 1u64
+                d.lz_comp = std.bytes.load_u16_be(d.lz_hdr[0u64..4u64], 2u64).to_u64() + 1u64
+                let reset_code: u64 = (d.lz_control.to_u64() >> 5u64) & 3u64
+                if reset_code == 3u64 {
+                    d.lz_reset = .DictStateProps
+                } else if reset_code == 2u64 {
+                    d.lz_reset = .StateProps
+                } else if reset_code == 1u64 {
+                    d.lz_reset = .State
+                } else {
+                    d.lz_reset = .Keep
+                }
+                if reset_code >= 2u64 {
+                    d.lz_mode = .CompressedProps
+                } else {
+                    stream_prepare_compressed(mut d)?
+                }
+            }
+            continue
+        }
+        if d.lz_mode is .CompressedProps {
+            at += 1u64
+            d.consumed += 1u64
+            d.block_csz += 1u64
+            lzma_state_set_props(mut d.lz, b)?
+            stream_prepare_compressed(mut d)?
+            continue
+        }
+    }
+    at
+}

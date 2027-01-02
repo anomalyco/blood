@@ -1,0 +1,487 @@
+/// Partial and full LZMA chunk decoders, range-end checks, and raw LZMA1 stream decoding.
+namespace xz
+
+/// Result of an EOF partial-chunk decode: bytes appended and whether invalid (not merely
+/// truncated) compressed data was encountered after those bytes.
+@derive(Eq, Show, Copy)
+priv struct LzmaPartialResult {
+    priv written: u64,
+    priv corrupt: bool,
+    /// True only when the entire requested chunk was decoded and the range coder consumed
+    /// exactly data_start..data_end with a zero final code (a complete valid compressed chunk).
+    priv exact: bool,
+}
+
+/// Internal partial-decode result plus the compressed bytes actually advanced by the range coder.
+/// A supplied lookahead byte is counted only when range normalization consumes it; empty/prefix
+/// results of 1..4 valid zero-first bytes consume those available bytes, invalid first bytes 0.
+@derive(Copy)
+priv struct LzmaPartialProgress {
+    priv result: LzmaPartialResult,
+    priv consumed: u64,
+}
+
+priv fn lzma_partial_empty_result() -> LzmaPartialResult {
+    LzmaPartialResult { written: 0u64, corrupt: false, exact: false }
+}
+
+priv fn lzma_partial_corrupt_result() -> LzmaPartialResult {
+    LzmaPartialResult { written: 0u64, corrupt: true, exact: false }
+}
+
+priv fn lzma_partial_progress(result: LzmaPartialResult, consumed: u64) -> LzmaPartialProgress {
+    LzmaPartialProgress { result: result, consumed: consumed }
+}
+
+/// Maps a failed partial-decode range state through the shared error classifier and answers
+/// whether it was a range invariant violation (Corrupt) rather than exhausted input.
+priv fn lzma_partial_range_corrupt(rc: RangeDec) -> bool {
+    if !(rc.corrupt || rc.overrun) { return false }
+    let r: Result<(), Error> = try { .Ok(rc_require_ok(rc)?) } catch { e => .Err { error: e } }
+    match r {
+        .Ok { value: _ } => false,
+        .Err { error: e } => e is Error.Corrupt,
+    }
+}
+
+/// Shared partial-chunk decoder core. Reads only src[data_start..data_end] and never src past
+/// data_end; `lookahead` is an explicit caller-supplied real byte within the caller's allowed
+/// span after the declared chunk payload, consumed at most once by range normalization when the
+/// range coder reaches data_end. A nonzero first payload byte reports corrupt with consumed 0
+/// without touching lookahead; valid 1..4-byte prefixes return the empty result consuming their
+/// available bytes. Writes never exceed max_unpack; on exit work is truncated to its original
+/// length plus written. Reuses the shared range coder, literal, distance, rep, and state-table
+/// helpers.
+@overflow(wrap)
+priv fn lzma_decode_chunk_partial_inner(
+    src: [u8],
+    data_start: u64,
+    data_end: u64,
+    max_unpack: u64,
+    cap_limit: u64,
+    pos_origin: u64,
+    lookahead: Option<u8>,
+    mut probs: Lzma2,
+    mut st: LzmaState,
+    mut work: Vec<u8>,
+) -> LzmaPartialProgress {
+    if max_unpack == 0u64 {
+        return lzma_partial_progress(lzma_partial_empty_result(), 0u64)
+    }
+    if data_end < data_start || data_end > src.len {
+        return lzma_partial_progress(lzma_partial_empty_result(), 0u64)
+    }
+    let data_len: u64 = data_end - data_start
+    if data_len > 0u64 && src[data_start] != 0u8 {
+        return lzma_partial_progress(lzma_partial_corrupt_result(), 0u64)
+    }
+    if data_len < 5u64 {
+        return lzma_partial_progress(lzma_partial_empty_result(), data_len)
+    }
+    let data: [u8] = src[data_start..data_end]
+    let start_pos: u64 = work.len()
+    if max_unpack > std.u64.MAX - start_pos {
+        return lzma_partial_progress(lzma_partial_corrupt_result(), 0u64)
+    }
+    let rc_res: Result<RangeDec, Error> = try {
+        .Ok(rc_init(data, 0u64, data.len)?)
+    } catch { e => .Err { error: e } }
+    let rc: RangeDec = match rc_res {
+        .Ok { value: v } => v,
+        .Err { error: _ } => return lzma_partial_progress(lzma_partial_corrupt_result(), 0u64),
+    }
+    rc.lookahead = lookahead
+    let chunk_goal: u64 = start_pos + max_unpack
+    let comp_size: u64 = data.len
+    let comp_scaled: u64 = if comp_size > max_unpack / 4u64 { max_unpack } else { comp_size * 4u64 }
+    let step: u64 = std.num.min<u64>(max_unpack, std.num.max<u64>(LZMA_INIT_GROW, comp_scaled))
+    let pos: u64 = start_pos
+    let corrupt: bool = false
+    let stopped: bool = false
+    while pos < chunk_goal && !rc.overrun && !rc.corrupt && !corrupt && !stopped {
+        let cur_end: u64 = work.len()
+        let rem: u64 = chunk_goal - cur_end
+        if rem > 0u64 && cur_end - pos < LZMA_MAX_MATCH {
+            let grow: u64 = std.num.min<u64>(rem, std.num.max<u64>(step, LZMA_MAX_MATCH - (cur_end - pos)))
+            lzma_ensure_cap_limited(mut work, cur_end + grow, cap_limit)
+            lzma_extend_output(mut work, grow)
+            let next_rem: u64 = rem - grow
+            step = if step > next_rem / 2u64 { next_rem } else { step * 2u64 }
+        }
+        let committed: u64 = work.len()
+        let stop: u64 = if committed < chunk_goal { committed - (LZMA_MAX_MATCH - 1u64) } else { chunk_goal }
+        let dst: [u8] = work.items.slice_u8_mut(0u64, committed)
+        while pos < stop && !rc.overrun && !rc.corrupt && !corrupt && !stopped {
+            let produced_dict: u64 = pos
+            let produced_pos: u64 = pos_origin + produced_dict
+            let pos_state: u64 = produced_pos & ((1u64 << st.pb) - 1u64)
+            let state: u64 = st.state
+            let is_match: u64 = rc_bit(data, mut rc, mut probs, OFF_IS_MATCH + state * 16u64 + pos_state)
+            if rc.overrun || rc.corrupt { break }
+            if is_match == 0u64 {
+                let lit_res: Result<u8, Error> = try {
+                    .Ok(lzma_decode_literal(
+                        data, mut rc, mut probs, dst, pos, produced_pos, produced_dict, state,
+                        st.lc, st.lp, st.rep0, st.dict_size)?)
+                } catch { e => .Err { error: e } }
+                let byte: u8 = match lit_res {
+                    .Ok { value: b } => b,
+                    .Err { error: _ } => { corrupt = true; break },
+                }
+                if rc.overrun || rc.corrupt {
+                    if lzma_partial_range_corrupt(rc) { corrupt = true }
+                    break
+                }
+                st.state = STATE_LIT_NEXT[state & 15u64]
+                dst[pos] = byte
+                pos += 1u64
+            } else {
+                let is_rep: u64 = rc_bit(data, mut rc, mut probs, OFF_IS_REP + state)
+                if rc.overrun || rc.corrupt { break }
+                let len: u64 = 0u64
+                let dist: u64 = 0u64
+                if is_rep == 0u64 {
+                    st.state = STATE_MATCH_NEXT[state & 15u64]
+                    len = lzma2_decode_len(data, mut rc, mut probs, OFF_LEN, pos_state)
+                    if rc.overrun || rc.corrupt { break }
+                    dist = lzma_decode_distance(data, mut rc, mut probs, len)
+                    if rc.overrun || rc.corrupt { break }
+                    if dist == LZMA_EOS_DIST || dist >= produced_dict || dist >= st.dict_size {
+                        corrupt = true
+                        break
+                    }
+                    st.rep3 = st.rep2
+                    st.rep2 = st.rep1
+                    st.rep1 = st.rep0
+                    st.rep0 = dist
+                } else {
+                    let rep: LzmaRep = lzma_decode_rep(
+                        data, mut rc, mut probs, state, pos_state,
+                        mut st.rep0, mut st.rep1, mut st.rep2, mut st.rep3)
+                    if rc.overrun || rc.corrupt { break }
+                    st.state = rep.state
+                    len = rep.len
+                    dist = rep.dist
+                }
+                if dist >= produced_dict || dist >= st.dict_size { corrupt = true; break }
+                let clipped: bool = len > chunk_goal - pos
+                let copy_len: u64 = if clipped { chunk_goal - pos } else { len }
+                if copy_len > 0u64 {
+                    lzma_copy_match(mut dst, pos, dist, copy_len)
+                    pos += copy_len
+                }
+                if clipped {
+                    stopped = true
+                    break
+                }
+            }
+        }
+    }
+    if !rc.overrun && !rc.corrupt && rc.range < RANGE_TOP {
+        rc_normalize(data, mut rc)
+    }
+    work.truncate(pos)
+    if lzma_partial_range_corrupt(rc) { corrupt = true }
+    let exact: bool = !corrupt && !stopped && !rc.overrun && !rc.corrupt &&
+        pos - start_pos == max_unpack && rc.at == data.len && rc.code == 0u32
+    let consumed: u64 = rc.at
+    lzma_partial_progress(
+        LzmaPartialResult { written: pos - start_pos, corrupt: corrupt, exact: exact }, consumed)
+}
+
+/// Decodes one LZMA chunk of exactly `unpack_size` bytes into `out`. `pos_origin` is the
+/// absolute decoded offset of `out[0]` since the last dictionary reset; `cap_limit` bounds
+/// speculative output capacity growth.
+@overflow(wrap)
+priv fn lzma_decode_chunk(
+    src: [u8],
+    data_start: u64,
+    data_end: u64,
+    unpack_size: u64,
+    dict_start: u64,
+    pos_origin: u64,
+    cap_limit: u64,
+    mut probs: Lzma2,
+    mut st: LzmaState,
+    mut out: Vec<u8>,
+) fails { Error } {
+    if data_end < data_start || data_end > src.len || data_end - data_start < 5u64 {
+        fail Error.Corrupt
+    }
+    let data: [u8] = src[data_start..data_end]
+    let rc: RangeDec = rc_init(data, 0u64, data.len)?
+    let start_pos: u64 = out.len()
+    if unpack_size > std.u64.MAX - start_pos { fail Error.OutputTooLarge }
+    let chunk_goal: u64 = start_pos + unpack_size
+    let comp_size: u64 = data.len
+    let comp_scaled: u64 = if comp_size > unpack_size / 4u64 { unpack_size } else { comp_size * 4u64 }
+    let step: u64 = std.num.min<u64>(unpack_size, std.num.max<u64>(LZMA_INIT_GROW, comp_scaled))
+    let safe_grow: u64 = if comp_size > std.u64.MAX / 16u64 { std.u64.MAX } else { comp_size * 16u64 }
+    let pre_grow: u64 = if safe_grow > LZMA_INIT_GROW { std.num.min<u64>(unpack_size, safe_grow) } else { std.num.min<u64>(unpack_size, LZMA_INIT_GROW) }
+    lzma_ensure_cap_limited(mut out, start_pos + pre_grow, cap_limit)
+    let s_state: u64 = st.state
+    let s_rep0: u64 = st.rep0
+    let s_rep1: u64 = st.rep1
+    let s_rep2: u64 = st.rep2
+    let s_rep3: u64 = st.rep3
+    let s_lc: u64 = st.lc
+    let s_lp: u64 = st.lp
+    let s_pb_mask: u64 = (1u64 << st.pb) - 1u64
+    let s_dict_size: u64 = st.dict_size
+    let pos: u64 = start_pos
+    while pos < chunk_goal && !rc.overrun && !rc.corrupt {
+        let cur_end: u64 = out.len()
+        let rem: u64 = chunk_goal - cur_end
+        if rem > 0u64 && cur_end - pos < LZMA_MAX_MATCH {
+            let grow: u64 = std.num.min<u64>(rem, std.num.max<u64>(step, LZMA_MAX_MATCH - (cur_end - pos)))
+            lzma_ensure_cap_limited(mut out, out.len() + grow, cap_limit)
+            lzma_extend_output(mut out, grow)
+            let next_rem: u64 = rem - grow
+            step = if step > next_rem / 2u64 { next_rem } else { step * 2u64 }
+        }
+        let committed: u64 = out.len()
+        let stop: u64 = if committed < chunk_goal { committed - (LZMA_MAX_MATCH - 1u64) } else { chunk_goal }
+        let dst: [u8] = out.items.slice_u8_mut(0u64, committed)
+        while pos < stop {
+            let produced_dict: u64 = pos - dict_start
+            let produced_pos: u64 = pos_origin + produced_dict
+            let pos_state: u64 = produced_pos & s_pb_mask
+            let state: u64 = s_state
+            let is_match: u64 = rc_bit(data, mut rc, mut probs, OFF_IS_MATCH + state * 16u64 + pos_state)
+            if is_match == 0u64 {
+                let byte: u8 = lzma_decode_literal(
+                    data, mut rc, mut probs, dst, pos, produced_pos, produced_dict, state,
+                    s_lc, s_lp, s_rep0, s_dict_size)?
+                s_state = STATE_LIT_NEXT[state & 15u64]
+                dst[pos] = byte
+                pos += 1u64
+            } else {
+                let is_rep: u64 = rc_bit(data, mut rc, mut probs, OFF_IS_REP + state)
+                let len: u64 = 0u64
+                let dist: u64 = 0u64
+                if is_rep == 0u64 {
+                    s_state = STATE_MATCH_NEXT[state & 15u64]
+                    len = lzma2_decode_len(data, mut rc, mut probs, OFF_LEN, pos_state)
+                    dist = lzma_decode_distance(data, mut rc, mut probs, len)
+                    if dist == LZMA_EOS_DIST { fail Error.Corrupt }
+                    s_rep3 = s_rep2
+                    s_rep2 = s_rep1
+                    s_rep1 = s_rep0
+                    s_rep0 = dist
+                } else {
+                    let rep: LzmaRep = lzma_decode_rep(
+                        data, mut rc, mut probs, state, pos_state,
+                        mut s_rep0, mut s_rep1, mut s_rep2, mut s_rep3)
+                    s_state = rep.state
+                    len = rep.len
+                    dist = rep.dist
+                }
+                let produced_dict2: u64 = pos - dict_start
+                if dist >= produced_dict2 || dist >= s_dict_size { fail Error.Corrupt }
+                if len > chunk_goal - pos { fail Error.Corrupt }
+                lzma_copy_match(mut dst, pos, dist, len)
+                pos += len
+            }
+            if rc.overrun || rc.corrupt { break }
+        }
+    }
+    if !rc.overrun && !rc.corrupt && rc.range < RANGE_TOP {
+        rc_normalize(data, mut rc)
+    }
+    if rc.overrun || rc.corrupt { fail Error.Corrupt }
+    if rc.at != data.len { fail Error.Corrupt }
+    if rc.code != 0u32 { fail Error.Corrupt }
+    if pos != chunk_goal { fail Error.Corrupt }
+    st.state = s_state
+    st.rep0 = s_rep0
+    st.rep1 = s_rep1
+    st.rep2 = s_rep2
+    st.rep3 = s_rep3
+}
+
+priv const LZMA_EOS_DIST: u64 = 0xffff_ffffu64
+
+/// Maps range-coder failure state to the public error: an invariant violation
+/// (`code >= range`) is always Corrupt, while exhausted input is Truncated.
+priv fn rc_require_ok(rc: RangeDec) -> () fails { Error } {
+    if rc.corrupt { fail Error.Corrupt }
+    if rc.overrun { fail Error.Truncated }
+}
+
+/// Raw LZMA1 callers preserve eager post-bit normalization before classifying failures, so
+/// exhausted input still reports Truncated rather than observing a pending step.
+@overflow(wrap)
+priv fn lzma1_require_ok(src: [u8], mut rc: RangeDec) -> () fails { Error } {
+    if !rc.overrun && !rc.corrupt && rc.range < RANGE_TOP {
+        rc_normalize(src, mut rc)
+    }
+    rc_require_ok(rc)?
+}
+
+@overflow(wrap)
+priv fn rc_normalize_final(src: [u8], mut rc: RangeDec) fails { Error } {
+    rc_require_ok(rc)?
+    if rc.range < RANGE_TOP {
+        if rc.at >= src.len { fail Error.Truncated }
+        rc.range = rc.range << 8u32
+        rc.code = (rc.code << 8u32) | src[rc.at].to_u32()
+        rc.at += 1u64
+    }
+}
+
+priv fn rc_require_finished(src: [u8], mut rc: RangeDec) fails { Error } {
+    rc_normalize_final(src, mut rc)?
+    if rc.code != 0u32 { fail Error.Corrupt }
+}
+
+/// Consumes one symbol at a known-size limit and requires it to be an end-of-payload
+/// marker (a new match whose distance is 0xFFFFFFFF). Output-producing symbols fail.
+@overflow(wrap)
+priv fn lzma1_expect_eos(
+    src: [u8],
+    mut rc: RangeDec,
+    mut probs: Lzma2,
+    mut st: LzmaState,
+    produced: u64,
+) fails { Error } {
+    let pos_state: u64 = produced & ((1u64 << st.pb) - 1u64)
+    let state: u64 = st.state
+    let is_match: u64 = rc_bit(src, mut rc, mut probs, OFF_IS_MATCH + state * 16u64 + pos_state)
+    lzma1_require_ok(src, mut rc)?
+    if is_match == 0u64 { fail Error.SizeMismatch }
+    let is_rep: u64 = rc_bit(src, mut rc, mut probs, OFF_IS_REP + state)
+    lzma1_require_ok(src, mut rc)?
+    if is_rep != 0u64 { fail Error.SizeMismatch }
+    st.state = STATE_MATCH_NEXT[state & 15u64]
+    let len: u64 = lzma2_decode_len(src, mut rc, mut probs, OFF_LEN, pos_state)
+    lzma1_require_ok(src, mut rc)?
+    let dist: u64 = lzma_decode_distance(src, mut rc, mut probs, len)
+    lzma1_require_ok(src, mut rc)?
+    if dist != LZMA_EOS_DIST { fail Error.SizeMismatch }
+}
+
+/// Decodes one raw LZMA1 stream from src[data_start..data_end] into out, with the dictionary
+/// reset at out's current end. Returns the absolute input position where the stream ended
+/// (rc.at) and bytes written. A known size accepts an optional end marker after exactly
+/// `known_size` bytes; an unknown size requires an end marker.
+@overflow(wrap)
+priv fn lzma1_decode_stream(
+    src: [u8],
+    data_start: u64,
+    data_end: u64,
+    dict_size: u64,
+    props: Lzma1Props,
+    known_size: Option<u64>,
+    max_out: u64,
+    mut out: Vec<u8>,
+) -> DecodeResult fails { Error } {
+    let _: u8 = lzma1_props_byte(props.lc, props.lp, props.pb)?
+    if dict_size == 0u64 { fail Error.Malformed }
+    let eff_dict: u64 = lzma_effective_dict_size(dict_size)
+    let base: u64 = out.len()
+    let cap_abs: u64 = std.u64.saturating_add(base, max_out)
+    let known: bool = known_size is .Some(_)
+    let target: u64 = match known_size {
+        .Some(size) => {
+            if size > max_out { fail Error.OutputTooLarge }
+            if size > std.u64.MAX - base { fail Error.OutputTooLarge }
+            base + size
+        },
+        .None => cap_abs,
+    }
+    let hard_cap: u64 = if known { target } else { cap_abs }
+    let tmp_end: u64 = std.u64.saturating_add(hard_cap, LZMA_MAX_MATCH)
+
+    if data_end < data_start || data_end > src.len || data_end - data_start < 5u64 { fail Error.Truncated }
+    let data: [u8] = src[data_start..data_end]
+    let rc: RangeDec = rc_init(data, 0u64, data.len)?
+    let probs: Lzma2 = lzma2_new()
+    let st: LzmaState = lzma2_state_new(eff_dict)
+    lzma_apply_props(mut st, props)
+    lzma2_reset_state(mut probs, mut st)
+
+    let pos: u64 = base
+    let step: u64 = LZMA_INIT_GROW
+    while true {
+        if known && pos == target {
+            rc_normalize_final(data, mut rc)?
+            if rc.code == 0u32 {
+                out.truncate(pos)
+                return DecodeResult { consumed: data_start + rc.at, written: pos - base }
+            }
+            lzma1_expect_eos(data, mut rc, mut probs, mut st, pos - base)?
+            rc_require_finished(data, mut rc)?
+            out.truncate(pos)
+            return DecodeResult { consumed: data_start + rc.at, written: pos - base }
+        }
+
+        let want: u64 = std.u64.saturating_add(pos, LZMA_MAX_MATCH)
+        if out.len() < want {
+            if out.len() >= tmp_end { fail Error.OutputTooLarge }
+            let grow_target: u64 = tmp_end
+            if step < tmp_end - out.len() { grow_target = out.len() + step }
+            if grow_target < want { grow_target = want }
+            if grow_target > tmp_end { grow_target = tmp_end }
+            let grow: u64 = grow_target - out.len()
+            if grow > 0u64 { lzma_extend_output(mut out, grow) }
+            if step < 1_048_576u64 { step = step + step }
+        }
+        let dst: [u8] = out.items.slice_u8_mut(0u64, out.len())
+
+        let produced: u64 = pos - base
+        let pos_state: u64 = produced & ((1u64 << st.pb) - 1u64)
+        let state: u64 = st.state
+        let is_match: u64 = rc_bit(data, mut rc, mut probs, OFF_IS_MATCH + state * 16u64 + pos_state)
+        lzma1_require_ok(data, mut rc)?
+        if is_match == 0u64 {
+            if pos >= hard_cap { fail Error.OutputTooLarge }
+            let byte: u8 = lzma_decode_literal(
+                data, mut rc, mut probs, dst, pos, produced, produced, state,
+                st.lc, st.lp, st.rep0, st.dict_size)?
+            lzma1_require_ok(data, mut rc)?
+            st.state = STATE_LIT_NEXT[state & 15u64]
+            dst[pos] = byte
+            pos += 1u64
+        } else {
+            let is_rep: u64 = rc_bit(data, mut rc, mut probs, OFF_IS_REP + state)
+            lzma1_require_ok(data, mut rc)?
+            let len: u64 = 0u64
+            let dist: u64 = 0u64
+            if is_rep == 0u64 {
+                st.state = STATE_MATCH_NEXT[state & 15u64]
+                len = lzma2_decode_len(data, mut rc, mut probs, OFF_LEN, pos_state)
+                lzma1_require_ok(data, mut rc)?
+                dist = lzma_decode_distance(data, mut rc, mut probs, len)
+                lzma1_require_ok(data, mut rc)?
+                if dist == LZMA_EOS_DIST {
+                    if known { fail Error.SizeMismatch }
+                    rc_require_finished(data, mut rc)?
+                    out.truncate(pos)
+                    return DecodeResult { consumed: data_start + rc.at, written: pos - base }
+                }
+                st.rep3 = st.rep2
+                st.rep2 = st.rep1
+                st.rep1 = st.rep0
+                st.rep0 = dist
+            } else {
+                let rep: LzmaRep = lzma_decode_rep(
+                    data, mut rc, mut probs, state, pos_state,
+                    mut st.rep0, mut st.rep1, mut st.rep2, mut st.rep3)
+                lzma1_require_ok(data, mut rc)?
+                st.state = rep.state
+                len = rep.len
+                dist = rep.dist
+            }
+            if dist >= produced || dist >= st.dict_size { fail Error.Corrupt }
+            if known {
+                if len > target - pos { fail Error.SizeMismatch }
+            } else {
+                if len > cap_abs - pos { fail Error.OutputTooLarge }
+            }
+            lzma_copy_match(mut dst, pos, dist, len)
+            pos += len
+        }
+        lzma1_require_ok(data, mut rc)?
+    }
+    DecodeResult { consumed: data_start + rc.at, written: pos - base }
+}

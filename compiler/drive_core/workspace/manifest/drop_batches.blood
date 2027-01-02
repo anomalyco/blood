@@ -87,6 +87,7 @@ priv struct LocalManifestTarget {
     priv role: ManifestRole
     priv selected: bool
     priv need_dirs: bool
+    priv ws_lint_rules: str = ""
 }
 
 priv fn make_manifest_note(
@@ -149,13 +150,24 @@ pub fn manifest_remap_note(
     make_manifest_note(note.rel, base, off, note.message)
 }
 
-priv fn make_drop_note(
+/// Resolve byte offsets in one forward pass and append notes in input order.
+priv fn push_drop_notes(
     rel: str,
     text: str,
-    offset: u64,
-    message: str,
-) -> ManifestRewritePlan.Note {
-    make_manifest_note(rel, text, offset, message)
+    move items: Vec<(u64, str)>,
+    mut out: Vec<ManifestRewritePlan.Note>,
+) {
+    if items.len() == 0 { return }
+    let offsets: Vec<u64> = [off for (off, _) in items]
+    let lcs = byte_to_line_cols(text, offsets.view_of())
+    let i: u64 = 0
+    for (offset, message) in move items {
+        let lc = lcs[i]
+        out.push(ManifestRewritePlan.Note {
+            rel: rel.clone(), line: lc.line, col: lc.col, offset, message,
+        })
+        i += 1
+    }
 }
 
 priv fn manifest_matches_in_dirs(rel: str, in_dirs: [str]) -> bool {
@@ -201,16 +213,24 @@ priv fn slice_has_comment(src: str, from: u64, to: u64) -> bool {
     cursor < slice.len && slice[cursor..slice.len].contains("//")
 }
 
+/// Byte range `[from, to)` removing one field, tagged by whether a comment would be dropped or
+/// orphaned on the field's closing line.
+@derive(Copy, Eq)
+priv enum FieldRemoval {
+    Clean { from: u64, to: u64 },
+    HasComment { from: u64, to: u64 },
+}
+
 /// Compute the byte range `[from, to)` removing field `idx` (starting at `name_at`) from a
-/// `me_inspect`-validated `Package { .. }`, or `.None` when a comment would be dropped or orphaned
-/// on the field's closing line.
-priv fn field_removal_range(
+/// `me_inspect`-validated `Package { .. }`, reporting whether a comment would be dropped or
+/// orphaned on the field's closing line.
+priv fn field_removal_span(
     src: str,
     field_vals: [MeSpan],
     idx: u64,
     name_at: u64,
     close_brace: u64,
-) -> Option<(u64, u64)> {
+) -> FieldRemoval {
     let val_hi = field_vals[idx].raw.hi.to_u64()
     let n = field_vals.len()
     let next_limit = if idx + 1 < n {
@@ -224,7 +244,7 @@ priv fn field_removal_range(
     }
     let comma_after = me_find_comma(src, val_hi, next_limit)
     let own_end = me_own_line_end(src, val_hi, next_limit)
-    if own_end is .Some(le) && le.has_comment { return .None }
+    let trail_comment = own_end is .Some(tle) && tle.has_comment
     let (from, to): (u64, u64) = if me_only_hspace_before(src, name_at)
         && own_end is .Some(le)
         && (match comma_after { .Some(cp) => cp < le.before_eol, .None => true })
@@ -256,8 +276,27 @@ priv fn field_removal_range(
         let end = match comma_after { .Some(cp) => cp + 1, .None => val_hi }
         (name_at, end)
     }
-    if slice_has_comment(src, from, to) { return .None }
-    .Some((from, to))
+    if trail_comment || slice_has_comment(src, from, to) {
+        .HasComment { from, to }
+    } else {
+        .Clean { from, to }
+    }
+}
+
+/// Compute the byte range `[from, to)` removing field `idx` (starting at `name_at`) from a
+/// `me_inspect`-validated `Package { .. }`, or `.None` when a comment would be dropped or orphaned
+/// on the field's closing line.
+priv fn field_removal_range(
+    src: str,
+    field_vals: [MeSpan],
+    idx: u64,
+    name_at: u64,
+    close_brace: u64,
+) -> Option<(u64, u64)> {
+    match field_removal_span(src, field_vals, idx, name_at, close_brace) {
+        .Clean { from, to } => .Some((from, to))
+        .HasComment { .. } => .None
+    }
 }
 
 priv fn is_canonical_test_exclude(src_dir: str, norm_spec: str) -> bool {
@@ -285,28 +324,70 @@ priv fn spec_matches_any(sorted: Vec<str>, spec: str) -> bool {
     false
 }
 
-priv fn find_matching_exclude(
-    batches: [(Batch, u64)],
-    base: str,
-    path: str,
-) -> Option<str> {
-    for (b, _) in batches {
-        for raw in b.exclude {
-            if manifest_match(pkg_spec_at(base, raw), path) { return .Some(raw.clone()) }
+/// Keep only pathspecs matching at least one walked file, recording the same
+/// `ManifestRefusal.NamesNothing` blocker as `claim_plan` for each unmatched spec so later
+/// batches and files are still checked in the same run.
+priv fn filter_matched_specs(
+    specs: [PathSpec],
+    sorted: Vec<str>,
+    manifest: str,
+    at: u64,
+    mut blocked: Vec<(u64, str)>,
+) -> Vec<PathSpec> {
+    let kept: Vec<PathSpec> = Vec.with_capacity(specs.len())
+    for spec in specs {
+        if spec_matches_any(sorted, spec.spec) {
+            kept.push(spec.clone())
+        } else {
+            let err = blood.drive.ManifestRefusal.NamesNothing {
+                manifest: manifest.clone(),
+                line: spec.line,
+                spec: spec.spec.clone(),
+                implicit: spec.implicit,
+            }
+            let detail = pkg_manifest_refusal_text(err)
+            blocked.push((at, "$detail; fix or remove `batches:` manually"))
         }
     }
-    .None
+    kept
+}
+
+/// Map each path in sorted `omitted` to the first raw `exclude:` entry matching it in
+/// `(batch, entry)` order, reusing the already-normalized specs in `plan_batches`.
+priv fn first_matching_excludes(
+    batches: [(Batch, u64)],
+    plan_batches: [ManifestBatch],
+    omitted: Vec<str>,
+) -> Map<str, str> {
+    let matched = Map.new<str, str>()
+    let seen_specs = Set.new<str>()
+    for i in 0..batches.len() {
+        let (b, _) = batches[i]
+        for j in 0..b.exclude.len() {
+            let norm = plan_batches[i].exclude[j].spec
+            if !seen_specs.insert_str_view(norm) { continue }
+            let cs = compile_spec(omitted, norm)
+            for k in cs.lo..omitted.len() {
+                let p = omitted[k]
+                if cs.prefix.len() > 0u64 && !p.starts_with(cs.prefix) { break }
+                if compiled_matches(cs, norm, p) && !matched.contains_str(p) {
+                    matched.insert_str_view(p, b.exclude[j].clone())
+                    if matched.len() == omitted.len() { return matched }
+                }
+            }
+        }
+    }
+    matched
 }
 
 /// Check whether `batches` selects the same `(prod, test)` file sets (ignoring load order) as
 /// omitting `batches:` from `decoded`, with one exception: a `.Leaf`-only batch claiming solely
 /// canonical test files is accepted and moves those files from `LoadPurpose.Ordinary` into the
-/// inferred `.Test` batch (recording a note to run `blood build`). Returns
-/// `.Some((offset, message))` on the first refusal, or `.None` when safe to drop.
+/// inferred `.Test` batch (recording a note to run `blood build`). Returns every
+/// `(offset, message)` refusal found, or an empty list when safe to drop.
 priv fn check_batches_equivalent(
-    dir: str,
+    found: PkgFound,
     rel: str,
-    decoded: PackageManifest,
     base: str,
     src_dir: str,
     batches: [(Batch, u64)],
@@ -314,24 +395,34 @@ priv fn check_batches_equivalent(
     paths: Vec<str>,
     unnamed: Vec<str>,
     mut pending_notes: Vec<(u64, str)>,
-) -> Option<(u64, str)> {
+) -> Vec<(u64, str)> {
+    let blocked: Vec<(u64, str)> = []
     for (b, at) in batches {
+        let seen_early = false
+        let seen_group = false
         for m in b.marks {
-            match m {
-                .Early => return .Some((at, "batch `${b.name}` uses `.Early`, which has no inferred equivalent; remove `batches:` manually"))
-                .Group => return .Some((at, "batch `${b.name}` uses `.Group`, which has no inferred equivalent; remove `batches:` manually"))
-                .Leaf | .Test => ()
+            let mark_name: Option<str> = match m {
+                .Early => if seen_early { .None } else { seen_early = true; .Some(".Early") }
+                .Group => if seen_group { .None } else { seen_group = true; .Some(".Group") }
+                .Leaf | .Test => .None
+            }
+            if mark_name is .Some(label) {
+                let msg = "batch `${b.name}` uses `$label`, which has no inferred equivalent;"
+                msg.push(" remove `batches:` manually")
+                blocked.push((at, msg))
             }
         }
         if b.include.len() == 0 {
-            return .Some((at, "batch `${b.name}` has an empty `include:` list; remove `batches:` manually"))
+            let msg = "batch `${b.name}` has an empty `include:` list;"
+            msg.push(" remove `batches:` manually")
+            blocked.push((at, msg))
         }
     }
 
     let explicit_plan = ManifestPlan {
         name: rel.clone(),
         roots: [src_dir.clone()],
-        unloaded: pkg_specs(base, decoded.unloaded),
+        unloaded: pkg_specs(base, found.manifest.unloaded),
     }
     let idx_by_tag = Map.with_capacity<str, u64>(batches.len())
     for i in 0..batches.len() {
@@ -347,36 +438,75 @@ priv fn check_batches_equivalent(
             exclude: pkg_specs(base, b.exclude),
         })
     }
-    let inferred_plan = pkg_plan(
-        PkgFound { dir: dir.clone(), manifest: decoded.clone() }, base, paths.view_of(),
-    )
+    let inferred_plan = pkg_plan(found, base, paths.view_of())
+    // Inspect non-UTF-8 paths before stripping specs that match zero UTF-8 files.
     if unnamed.len() > 0 {
         let exp_bad = pkg_unnameable_kept(explicit_plan, unnamed, .Tool)
         let inf_bad = pkg_unnameable_kept(inferred_plan, unnamed, .Tool)
-        if exp_bad.len() > 0 {
-            return .Some((field_at, "cannot verify `batches:` with non-UTF-8 source path `${exp_bad[0]}`"))
+        exp_bad.sort()
+        inf_bad.sort()
+        let seen_bad = Set.new<str>()
+        for p in exp_bad {
+            if seen_bad.insert(p.clone()) {
+                blocked.push((
+                    field_at,
+                    "cannot verify `batches:` with non-UTF-8 source path `$p`",
+                ))
+            }
         }
-        if inf_bad.len() > 0 {
-            return .Some((field_at, "dropping `batches:` would load non-UTF-8 source path `${inf_bad[0]}`; add it to `unloaded:` or remove `batches:` manually"))
+        for p in inf_bad {
+            if seen_bad.insert(p.clone()) {
+                let msg = "dropping `batches:` would load non-UTF-8 source path `$p`;"
+                msg.push(" add it to `unloaded:` or remove `batches:` manually")
+                blocked.push((field_at, msg))
+            }
         }
     }
 
     let order = blood.sort_order<str>(paths)
     let sorted = blood.permute<str>(paths, order)
+    // Both plans share `pkg_specs(base, decoded.unloaded)`; filter once so unmatched `unloaded:`
+    // specs are not reported twice.
+    let matched_unloaded = filter_matched_specs(
+        explicit_plan.unloaded.view_of(), sorted, rel, field_at, mut blocked,
+    )
+    explicit_plan.unloaded = matched_unloaded.clone()
+    inferred_plan.unloaded = matched_unloaded
+    for i in 0..batches.len() {
+        let (_, at) = batches[i]
+        let kept = filter_matched_specs(
+            explicit_plan.batches[i].include.view_of(), sorted, rel, at, mut blocked,
+        )
+        explicit_plan.batches[i].include = kept
+    }
+
     let exp_claims = Claims { owners: Map.new<str, str>() }
     let exp_files: Vec<ManifestFile> = []
     let exp_unloaded: Vec<str> = []
-    match (try claim_plan(explicit_plan, .Tool, sorted, mut exp_claims, mut exp_files, mut exp_unloaded)) {
-        .Ok(()) => ()
-        .Err(err) => return .Some((field_at, "${pkg_manifest_refusal_text(err)}; fix or remove `batches:` manually"))
+    let exp_ok = match (try claim_plan(
+        explicit_plan, .Tool, sorted, mut exp_claims, mut exp_files, mut exp_unloaded,
+    )) {
+        .Ok(()) => true
+        .Err(err) => {
+            let detail = pkg_manifest_refusal_text(err)
+            blocked.push((field_at, "$detail; fix or remove `batches:` manually"))
+            false
+        }
     }
     let inf_claims = Claims { owners: Map.new<str, str>() }
     let inf_files: Vec<ManifestFile> = []
     let inf_unloaded: Vec<str> = []
-    match (try claim_plan(inferred_plan, .Tool, sorted, mut inf_claims, mut inf_files, mut inf_unloaded)) {
-        .Ok(()) => ()
-        .Err(err) => return .Some((field_at, "inferred default failed: ${pkg_manifest_refusal_text(err)}"))
+    let inf_ok = match (try claim_plan(
+        inferred_plan, .Tool, sorted, mut inf_claims, mut inf_files, mut inf_unloaded,
+    )) {
+        .Ok(()) => true
+        .Err(err) => {
+            let detail = pkg_manifest_refusal_text(err)
+            blocked.push((field_at, "inferred default failed: $detail"))
+            false
+        }
     }
+    if !exp_ok { return blocked }
 
     let claimed_by: Vec<Vec<str>> = Vec.with_capacity(batches.len())
     for _ in 0..batches.len() { claimed_by.push([]) }
@@ -388,51 +518,76 @@ priv fn check_batches_equivalent(
 
     let exp_prod = Set.new<str>()
     let exp_test = Set.new<str>()
+    // Paths already reported as assigned to the opposite prod/test kind, so the set-diff loops
+    // below do not also report them as omitted or mismatched when the inferred plan contains them.
+    let misclassified = Set.new<str>()
     let prod_batches: u64 = 0
     let test_batches: u64 = 0
     let effective_tests: Vec<bool> = Vec.with_capacity(batches.len())
     for i in 0..batches.len() {
         let (b, at) = batches[i]
-        let first_prod: Option<str> = .None
-        let first_test: Option<str> = .None
-        for p in claimed_by[i] {
-            if is_test_file_path(pkg_rel_to_src(src_dir, p)) {
-                if first_test is .None { first_test = .Some(p.clone()) }
-            } else if first_prod is .None {
-                first_prod = .Some(p.clone())
-            }
-        }
         let is_test_batch = manifest_batch_is_test(explicit_plan.batches[i])
         let has_leaf = for m in b.marks { if m is .Leaf { break true } } else { false }
+        let has_prod = false
+        let prod_files: Vec<str> = []
+        let test_files: Vec<str> = []
+        for p in claimed_by[i] {
+            if is_test_file_path(pkg_rel_to_src(src_dir, p)) {
+                if !is_test_batch { test_files.push(p.clone()) }
+            } else {
+                has_prod = true
+                if is_test_batch { prod_files.push(p.clone()) }
+            }
+        }
         let leaf_test = false
         if is_test_batch {
-            if first_prod is .Some(p) {
-                return .Some((at, "batch `${b.name}` is marked `.Test` but matches non-test file `$p`; rename it to a canonical test filename or remove `batches:` manually"))
+            for p in prod_files {
+                let _ = misclassified.insert(p.clone())
+                let msg = "batch `${b.name}` is marked `.Test` but matches non-test file `$p`;"
+                msg.push(" rename it to a canonical test filename or remove `batches:` manually")
+                blocked.push((at, msg))
             }
         } else if has_leaf {
-            if first_prod is .Some(_) && first_test is .Some(tp) {
-                return .Some((at, "batch `${b.name}` mixes production and canonical test file `$tp` without `.Test`; dropping `batches:` moves test files into the inferred `.Test` batch"))
-            }
-            if first_test is .Some(tp) {
+            if has_prod {
+                for tp in test_files {
+                    let _ = misclassified.insert(tp.clone())
+                    let msg = "batch `${b.name}` mixes production and canonical test file `$tp`"
+                    msg.push(" without `.Test`; dropping `batches:` moves test files into the")
+                    msg.push(" inferred `.Test` batch")
+                    blocked.push((at, msg))
+                }
+                let msg = "batch `${b.name}` uses `marks: [.Leaf]` on non-test files; verify no"
+                msg.push(" caller relies on `.Leaf` isolation and remove `batches:` manually")
+                blocked.push((at, msg))
+            } else if test_files.len() > 0 {
+                let tp = test_files[0]
                 leaf_test = true
-                pending_notes.push((
-                    at,
-                    "batch `${b.name}` used `marks: [.Leaf]` without `.Test` on canonical test files (e.g. `$tp`); dropping `batches:` moves them into the inferred `.Test` batch (run `blood build` to verify no production or downstream code references them)",
-                ))
-            } else if first_prod is .Some(_) {
-                return .Some((at, "batch `${b.name}` uses `marks: [.Leaf]` on non-test files; verify no caller relies on `.Leaf` isolation and remove `batches:` manually"))
-            } else {
-                return .Some((at, "batch `${b.name}` uses `marks: [.Leaf]` and claims no loaded files; remove `batches:` manually"))
+                let msg = "batch `${b.name}` used `marks: [.Leaf]` without `.Test` on canonical"
+                msg.push(" test files (e.g. `$tp`); dropping `batches:` moves them into the")
+                msg.push(" inferred `.Test` batch (run `blood build` to verify no production or")
+                msg.push(" downstream code references them)")
+                pending_notes.push((at, msg))
+            } else if explicit_plan.batches[i].include.len() > 0 {
+                let msg = "batch `${b.name}` uses `marks: [.Leaf]` and claims no loaded files;"
+                msg.push(" remove `batches:` manually")
+                blocked.push((at, msg))
             }
-        } else if first_test is .Some(tp) {
-            return .Some((at, "batch `${b.name}` includes canonical test file `$tp` in a non-`.Test` batch; dropping `batches:` moves it into the inferred `.Test` batch"))
+        } else {
+            for tp in test_files {
+                let _ = misclassified.insert(tp.clone())
+                let msg = "batch `${b.name}` includes canonical test file `$tp` in a non-`.Test`"
+                msg.push(" batch; dropping `batches:` moves it into the inferred `.Test` batch")
+                blocked.push((at, msg))
+            }
         }
         let effective_test = is_test_batch || leaf_test
         effective_tests.push(effective_test)
         // `unit_default_ns` and std-fault attribution treat batch name `"std"` specially.
-        let inferred_is_std = !effective_test && decoded.name == "std"
+        let inferred_is_std = !effective_test && found.manifest.name == "std"
         if (b.name == "std") != inferred_is_std {
-            return .Some((at, "batch `${b.name}` would change whether its batch name is `std` (affecting the default `std` namespace); remove `batches:` manually"))
+            let msg = "batch `${b.name}` would change whether its batch name is `std`"
+            msg.push(" (affecting the default `std` namespace); remove `batches:` manually")
+            blocked.push((at, msg))
         }
         if effective_test {
             test_batches += 1
@@ -443,7 +598,10 @@ priv fn check_batches_equivalent(
         }
     }
     if prod_batches > 1 {
-        return .Some((field_at, "manifest declares $prod_batches production batches; dropping `batches:` merges them into one batch (move any batch-name ordering or DAG checks to subpackages or path rules, then remove `batches:` manually)"))
+        let msg = "manifest declares $prod_batches production batches; dropping `batches:` merges"
+        msg.push(" them into one batch (move any batch-name ordering or DAG checks to subpackages")
+        msg.push(" or path rules, then remove `batches:` manually)")
+        blocked.push((field_at, msg))
     }
 
     // Refuse unmatched `exclude:` patterns so guards for currently-empty paths are not dropped
@@ -458,40 +616,78 @@ priv fn check_batches_equivalent(
             if !spec_matches_any(sorted, norm) {
                 let raw = b.exclude[j]
                 if is_test {
-                    return .Some((at, "test batch `${b.name}` has `exclude:` pattern `$raw` matching no current files; verify it is obsolete and remove `batches:` manually"))
+                    let msg = "test batch `${b.name}` has `exclude:` pattern `$raw` matching no"
+                    msg.push(" current files; verify it is obsolete and remove `batches:` manually")
+                    blocked.push((at, msg))
+                } else {
+                    let msg = "`exclude:` pattern `$raw` matches no current files and is not a"
+                    msg.push(" canonical test pattern; verify it is obsolete and remove `batches:`")
+                    msg.push(" manually")
+                    blocked.push((at, msg))
                 }
-                return .Some((at, "`exclude:` pattern `$raw` matches no current files and is not a canonical test pattern; verify it is obsolete and remove `batches:` manually"))
             }
         }
     }
+    if !inf_ok { return blocked }
 
     let inf_prod = Set.new<str>()
     let inf_test = Set.new<str>()
-    for mf in inf_files {
+    let omitted_idx: Vec<u64> = []
+    for i in 0..inf_files.len() {
+        let mf = inf_files[i]
         if mf.is_test { let _ = inf_test.insert(mf.path.clone()) }
         else { let _ = inf_prod.insert(mf.path.clone()) }
-        let in_exp = if mf.is_test { exp_test.contains(mf.path) } else { exp_prod.contains(mf.path) }
-        if !in_exp {
-            if find_matching_exclude(batches, base, mf.path) is .Some(spec) {
+        let in_exp = if mf.is_test {
+            exp_test.contains(mf.path)
+        } else {
+            exp_prod.contains(mf.path)
+        }
+        if !in_exp && !misclassified.contains(mf.path) {
+            omitted_idx.push(i)
+        }
+    }
+    if omitted_idx.len() > 0 {
+        let omitted_sorted: Vec<str> = [inf_files[i].path.clone() for i in omitted_idx]
+        omitted_sorted.sort()
+        let excluded_by = first_matching_excludes(
+            batches, explicit_plan.batches.view_of(), omitted_sorted,
+        )
+        for i in omitted_idx {
+            let mf = inf_files[i]
+            if excluded_by.get_view(mf.path) is .Some(spec) {
                 let kind = if mf.is_test { "test" } else { "non-test" }
-                return .Some((field_at, "`exclude:` pattern `$spec` omits $kind file `${mf.path}`; move it to `unloaded:` before removing `batches:`"))
+                let msg = "`exclude:` pattern `$spec` omits $kind file `${mf.path}`;"
+                msg.push(" move it to `unloaded:` before removing `batches:`")
+                blocked.push((field_at, msg))
+            } else {
+                let msg = "`batches:` omits sibling file `${mf.path}` (not listed in `unloaded:`);"
+                msg.push(" add it to `unloaded:` or remove `batches:` manually")
+                blocked.push((field_at, msg))
             }
-            return .Some((field_at, "`batches:` omits sibling file `${mf.path}` (not listed in `unloaded:`); add it to `unloaded:` or remove `batches:` manually"))
         }
     }
     for mf in exp_files {
-        let in_inf = if exp_test.contains(mf.path) { inf_test.contains(mf.path) } else { inf_prod.contains(mf.path) }
+        let in_inf = if exp_test.contains(mf.path) {
+            inf_test.contains(mf.path)
+        } else {
+            inf_prod.contains(mf.path)
+        }
         if !in_inf {
-            return .Some((field_at, "`batches:` selects `${mf.path}` differently from the inferred default; remove `batches:` manually"))
+            let already_reported = misclassified.contains(mf.path)
+                && (inf_test.contains(mf.path) || inf_prod.contains(mf.path))
+            if !already_reported {
+                let msg = "`batches:` selects `${mf.path}` differently from the inferred default;"
+                msg.push(" remove `batches:` manually")
+                blocked.push((field_at, msg))
+            }
         }
     }
-    if test_batches > 1 {
-        pending_notes.push((
-            field_at,
-            "manifest declares $test_batches test batches; once `batches:` is dropped they merge into the single inferred test batch",
-        ))
+    if blocked.len() == 0 && test_batches > 1 {
+        let msg = "manifest declares $test_batches test batches; once `batches:` is dropped they"
+        msg.push(" merge into the single inferred test batch")
+        pending_notes.push((field_at, msg))
     }
-    .None
+    blocked
 }
 
 priv struct MemberWalk {
@@ -535,14 +731,15 @@ priv fn plan_one_manifest(
     mut disk: Disk,
     clean: str,
     vouched: bool,
-    dir: str,
-    rel: str,
-    role: ManifestRole,
-    selected: bool,
-    record_dirs: bool,
+    target: LocalManifestTarget,
     overrides: [(str, str)],
     mut plan: ManifestRewritePlan,
 ) needs { std.os.Libc } fails { WorkspaceFault } {
+    let dir = target.dir
+    let rel = target.rel
+    let role = target.role
+    let selected = target.selected
+    let record_dirs = target.need_dirs
     let (path, text) = read_local_manifest(mut disk, clean, dir, rel, overrides)?
     let (tree, root_id) = try { blood.parse_data_expr(text)? } catch {
         blood.Rejected { diags } => fail WorkspaceFault.Malformed {
@@ -589,61 +786,82 @@ priv fn plan_one_manifest(
     let val_raw = info.field_vals[bi].raw
     let name_at = info.field_start ?? val_raw.lo.to_u64()
     let close_brace = info.pkg.raw.hi.to_u64() - 1
-    let .Some((from, to)) = field_removal_range(text, info.field_vals.view_of(), bi, name_at, close_brace) else {
-        if is_member && record_dirs {
-            let _ = walk_member_src(mut disk, clean, dir, declared_src, true, false, mut plan.walk_dirs)?
-        }
-        plan.blocked.push(make_drop_note(
-            rel, text, name_at,
-            "`batches:` contains or ends with a comment that would be dropped; move or remove the comment, then re-run",
-        ))
-        return
+    let removal = field_removal_span(text, info.field_vals.view_of(), bi, name_at, close_brace)
+    let (from, to, has_comment) = match removal {
+        .Clean { from, to } => (from, to, false)
+        .HasComment { from, to } => (from, to, true)
     }
-    let next = try { me_splice(text, from, to, "", val_raw, "batches")? } catch {
-        err => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_error_at(text, err) }
+    let blocked: Vec<(u64, str)> = []
+    if has_comment {
+        let msg = "`batches:` contains or ends with a comment that would be dropped;"
+        msg.push(" move or remove the comment, then re-run")
+        blocked.push((name_at, msg))
     }
-    let decoded = pkg_decode_at(path, next)?
-    if batches.len() == 0 {
-        if is_member {
-            let walk = walk_member_src(mut disk, clean, dir, decoded.src, record_dirs, false, mut plan.walk_dirs)?
-            if !walk.walked_ok {
-                plan.blocked.push(make_drop_note(
-                    rel, text, name_at,
-                    "cannot rewrite `batches:` because `src` directory `${walk.src_dir}` is excluded from strict workspace walks; remove `batches:` manually",
-                ))
-                return
+    // When `batches:` has a comment, still try splicing and decoding so remaining blockers on the
+    // same manifest are reported together; if decoding fails, keep just the comment blocker.
+    let (next, decoded) = try {
+        let spliced = try { me_splice(text, from, to, "", val_raw, "batches")? } catch {
+            err => fail WorkspaceFault.Malformed {
+                path: path.clone(), at: pkg_error_at(text, err),
             }
         }
-        plan.edits.push(ManifestRewritePlan.Edit { rel: rel.clone(), base: text, next })
-        return
+        let dec = pkg_decode_at(path, spliced)?
+        (spliced, dec)
+    } catch {
+        err => {
+            if !has_comment { fail err }
+            if is_member && record_dirs {
+                let _ = walk_member_src(
+                    mut disk, clean, dir, declared_src, true, false, mut plan.walk_dirs,
+                )?
+            }
+            push_drop_notes(rel, text, move blocked, mut plan.blocked)
+            return
+        }
     }
-    if !is_member {
-        plan.blocked.push(make_drop_note(
-            rel, text, name_at,
-            "root `package.blood` is not listed in `workspace.blood` `members` and declares non-empty `batches:`; remove `batches:` manually",
-        ))
-        return
-    }
-    let walk = walk_member_src(mut disk, clean, dir, decoded.src, record_dirs, true, mut plan.walk_dirs)?
-    if !walk.walked_ok {
-        plan.blocked.push(make_drop_note(
-            rel, text, name_at,
-            "cannot verify `batches:` because `src` directory `${walk.src_dir}` is excluded from strict workspace walks; remove `batches:` manually",
-        ))
-        return
-    }
-    let base = pkg_spec_base(clean, vouched, dir)
     let pending_notes: Vec<(u64, str)> = []
-    if check_batches_equivalent(
-        dir, rel, decoded, base, walk.src_dir, batches.view_of(), name_at,
-        walk.paths, walk.unnamed, mut pending_notes,
-    ) is .Some((off, msg)) {
-        plan.blocked.push(make_drop_note(rel, text, off, msg))
+    if batches.len() == 0 {
+        if is_member {
+            let walk = walk_member_src(
+                mut disk, clean, dir, decoded.src, record_dirs, false, mut plan.walk_dirs,
+            )?
+            if !walk.walked_ok {
+                let msg = "cannot rewrite `batches:` because `src` directory `${walk.src_dir}`"
+                msg.push(" is excluded from strict workspace walks; remove `batches:` manually")
+                blocked.push((name_at, msg))
+            }
+        }
+    } else if !is_member {
+        let msg = "root `package.blood` is not listed in `workspace.blood` `members`"
+        msg.push(" and declares non-empty `batches:`; remove `batches:` manually")
+        blocked.push((name_at, msg))
+    } else {
+        let walk = walk_member_src(
+            mut disk, clean, dir, decoded.src, record_dirs, true, mut plan.walk_dirs,
+        )?
+        if !walk.walked_ok {
+            let msg = "cannot verify `batches:` because `src` directory `${walk.src_dir}`"
+            msg.push(" is excluded from strict workspace walks; remove `batches:` manually")
+            blocked.push((name_at, msg))
+        } else {
+            let base = pkg_spec_base(clean, vouched, dir)
+            let found = PkgFound {
+                dir: dir.clone(),
+                manifest: decoded,
+                ws_lint_rules: target.ws_lint_rules.clone(),
+            }
+            let equiv_blocked = check_batches_equivalent(
+                found, rel, base, walk.src_dir, batches.view_of(), name_at,
+                walk.paths, walk.unnamed, mut pending_notes,
+            )
+            blocked.append_move(move equiv_blocked)
+        }
+    }
+    if blocked.len() > 0 {
+        push_drop_notes(rel, text, move blocked, mut plan.blocked)
         return
     }
-    for (off, msg) in move pending_notes {
-        plan.notes.push(make_drop_note(rel, text, off, msg))
-    }
+    push_drop_notes(rel, text, move pending_notes, mut plan.notes)
     plan.edits.push(ManifestRewritePlan.Edit { rel: rel.clone(), base: text, next })
 }
 
@@ -683,6 +901,7 @@ priv fn collect_local_manifests(
 ) -> (str, bool, Vec<LocalManifestTarget>) needs { std.os.Libc } fails { WorkspaceFault } {
     let clean = pkg_clean(root)
     let shape = pkg_shape(mut disk, clean)?
+    let ws_lint_rules = pkg_ws_lint_rules(shape.lint)
     let out: Vec<LocalManifestTarget> = []
     let seen = Set.new<str>()
     let has_listed_root = false
@@ -700,7 +919,9 @@ priv fn collect_local_manifests(
         if !at_root && pkg_walk_dir_prefixes(mut disk, clean, pkg_dir, .Strict)? is .Excluded {
             continue
         }
-        out.push(LocalManifestTarget { dir, rel, role: .Member, selected, need_dirs })
+        out.push(LocalManifestTarget {
+            dir, rel, role: .Member, selected, need_dirs, ws_lint_rules: ws_lint_rules.clone(),
+        })
     }
     if shape.root && !has_listed_root && manifest_matches_in_dirs("package.blood", in_dirs) {
         out.push(LocalManifestTarget {
@@ -724,10 +945,7 @@ pub fn manifest_plan_drop_batches(
     let (clean, vouched, targets) = collect_local_manifests(mut disk, root, in_dirs)?
     let plan = ManifestRewritePlan {}
     for target in targets {
-        plan_one_manifest(
-            mut disk, clean, vouched, target.dir, target.rel, target.role, target.selected,
-            target.need_dirs, overrides, mut plan,
-        )?
+        plan_one_manifest(mut disk, clean, vouched, target, overrides, mut plan)?
     }
     plan.walk_dirs.sort()
     plan

@@ -25,10 +25,21 @@ pub struct StreamFrames {
     pub finished: bool
 }
 
+@derive(Copy, Eq, Ord)
+priv struct ExpiryKey {
+    priv last_seen_ns: u64
+    priv seq: u64
+}
+
 priv struct LegacySession {
     priv session: mcp.Session
     priv version: mcp.Version
     priv last_seen_ns: u64
+    priv expiry_seq: u64
+    /// Open `LegacyListen` stream IDs for this session, ordered ascending.
+    priv listen_streams: std.BTreeSet<u64>
+    /// Open `LegacyCall` stream IDs keyed by server-assigned monotonic `mcp.CallId`.
+    priv call_streams: std.Map<mcp.CallId, u64>
 }
 
 priv enum StreamKind {
@@ -85,8 +96,10 @@ pub struct Server {
     priv config: Server.Config
     priv catalog: mcp.Catalog
     priv sessions: std.BTreeMap<str, LegacySession>
+    priv expiry: std.BTreeMap<ExpiryKey, str>
     priv streams: std.BTreeMap<u64, StreamEntry>
     priv next_stream_id: u64
+    priv next_expiry_seq: u64
 }
 
 priv fn require_positive_cfg(value: u64, name: str) fails { Error } {
@@ -118,8 +131,10 @@ pub fn Server.new(move config: Server.Config, move catalog: mcp.Catalog) -> Serv
         config: cfg,
         catalog,
         sessions: std.BTreeMap.new(),
+        expiry: std.BTreeMap.new(),
         streams: std.BTreeMap.new(),
         next_stream_id: 1,
+        next_expiry_seq: 1,
     }
 }
 
@@ -137,33 +152,41 @@ pub fn Server.stream_count(s: Server) -> u64 {
 /// emitted `*/list_changed` notifications to one open legacy `GET` stream per session.
 pub fn Server.set_catalog(mut s: Server, move catalog: mcp.Catalog) {
     s.catalog = catalog
-    let keys = s.sessions.keys_cloned()
-    for i in 0..keys.len() {
-        let sid = keys[i].clone()
-        if s.sessions.remove(sid) is .Some(entry) {
-            let e = move entry
-            e.session.set_catalog(s.catalog.clone())
-            let frames = e.session.take_outbound()
-            s.sessions.insert(sid.clone(), move e)
-            let _ = route_legacy_outbound(mut s, sid, move frames)
-        }
+    if s.sessions.is_empty() {
+        return
     }
+    let prev = std.mem.replace(mut s.sessions, std.BTreeMap.new<str, LegacySession>())
+    let next: std.BTreeMap<str, LegacySession> = std.BTreeMap.new()
+    while prev.pop_first() is .Some((sid, entry)) {
+        let e = move entry
+        e.session.set_catalog(s.catalog.clone())
+        let frames = e.session.take_outbound()
+        let _ = route_legacy_outbound(mut s, e, move frames)
+        next.insert(move sid, move e)
+    }
+    s.sessions = move next
 }
 
 /// Evicts all legacy sessions whose idle time at `now_ns` is at least `session_ttl_ns`, returning
 /// the IDs of any streams closed as a result.
 pub fn Server.evict_expired(mut s: Server, now_ns: u64) -> Vec<u64> {
+    if s.expiry.is_empty() || now_ns < s.config.session_ttl_ns {
+        return []
+    }
+    let cutoff = now_ns - s.config.session_ttl_ns
+    let hi = ExpiryKey { last_seen_ns: cutoff, seq: std.u64.MAX }
+    let expired_count: u64 = 0
+    s.expiry.for_each_range(.Unbounded, .Included { value: hi }) { _k, _v =>
+        expired_count += 1
+    }
+    if expired_count == 0 {
+        return []
+    }
     let closed: Vec<u64> = []
-    let keys = s.sessions.keys_cloned()
-    for i in 0..keys.len() {
-        let sid = keys[i].clone()
-        let expired = match s.sessions.get_view(sid) {
-            .Some(entry) => is_expired(entry.last_seen_ns, now_ns, s.config.session_ttl_ns),
-            .None => false,
-        }
-        if expired {
-            let _ = s.sessions.remove(sid)
-            close_session_streams(mut s, sid, mut closed)
+    for _ in 0..expired_count {
+        let .Some((_k, sid)) = s.expiry.pop_first() else { break }
+        if s.sessions.remove(sid) is .Some(entry) {
+            close_session_streams(mut s, move entry, mut closed)
         }
     }
     closed
@@ -174,8 +197,9 @@ pub fn Server.evict_expired(mut s: Server, now_ns: u64) -> Vec<u64> {
 /// closed.
 pub fn Server.close_session(mut s: Server, session_id: str) -> Vec<u64> {
     let closed: Vec<u64> = []
-    if s.sessions.remove(session_id) is .Some(_) {
-        close_session_streams(mut s, session_id, mut closed)
+    if s.sessions.remove(session_id) is .Some(entry) {
+        let _ = s.expiry.remove(session_expiry_key(entry))
+        close_session_streams(mut s, move entry, mut closed)
     }
     closed
 }
@@ -233,15 +257,13 @@ pub fn Server.handle(
 /// slot.
 pub fn Server.disconnect(mut s: Server, stream_id: u64) -> Option<mcp.CallId> {
     let .Some(entry) = s.streams.remove(stream_id) else { return .None }
-    if entry.finished {
+    let finished = entry.finished
+    detach_legacy_stream(mut s, entry.kind, stream_id, !finished)
+    if finished {
         return .None
     }
-    match move entry.kind {
-        .Stateless { call_id, .. } => .Some(call_id),
-        .LegacyCall { session_id, call_id } => {
-            cancel_legacy_session_call(mut s, session_id, call_id)
-            .Some(call_id)
-        }
+    match entry.kind {
+        .Stateless { call_id, .. } | .LegacyCall { call_id, .. } => .Some(call_id),
         .LegacyListen => .None,
     }
 }
@@ -250,11 +272,7 @@ pub fn Server.disconnect(mut s: Server, stream_id: u64) -> Option<mcp.CallId> {
 /// its `mcp.Session` so its in-flight slot is freed). Returns `true` if the stream existed.
 pub fn Server.finish_stream(mut s: Server, stream_id: u64) -> bool {
     let .Some(entry) = s.streams.remove(stream_id) else { return false }
-    if !entry.finished {
-        if entry.kind is .LegacyCall { session_id, call_id } {
-            cancel_legacy_session_call(mut s, session_id, call_id)
-        }
-    }
+    detach_legacy_stream(mut s, entry.kind, stream_id, !entry.finished)
     true
 }
 
@@ -280,7 +298,9 @@ pub fn Server.take_stream_frames(mut s: Server, stream_id: u64) -> StreamFrames 
         }
         bytes.append_move(move framed)
     }
-    if !finished {
+    if finished {
+        detach_legacy_stream(mut s, e.kind, stream_id, false)
+    } else {
         s.streams.insert(stream_id, move e)
     }
     StreamFrames { bytes, finished }
@@ -295,6 +315,7 @@ pub fn Server.take_json_reply(mut s: Server, stream_id: u64) -> Option<Vec<u8>> 
     let e = move entry
     if e.finished && !e.saw_notification {
         if std.mem.replace(mut e.raw_reply, .None) is .Some(raw) {
+            detach_legacy_stream(mut s, e.kind, stream_id, false)
             return .Some(move raw)
         }
     }
@@ -453,8 +474,8 @@ pub fn Server.with_session<R>(
             let l = move ls
             defer {
                 let frames = l.session.take_outbound()
-                s.sessions.insert(sid.clone(), move l)
-                let _ = route_legacy_outbound(mut s, sid, move frames)
+                let _ = route_legacy_outbound(mut s, l, move frames)
+                s.sessions.insert(move sid, move l)
             }
             .Some(f(mut l.session, call_id)?)
         }
@@ -544,8 +565,8 @@ priv fn run_call_op(
             let l = move ls
             let res = try exec_call_op(mut l.session, call_id, move op)
             let frames = l.session.take_outbound()
-            s.sessions.insert(sid.clone(), move l)
-            let kept = route_legacy_outbound(mut s, sid, move frames)
+            let kept = route_legacy_outbound(mut s, l, move frames)
+            s.sessions.insert(move sid, move l)
             match res {
                 .Ok(out) => match out {
                     .Notify { ok } => .Notify { ok: ok && kept },
@@ -697,10 +718,11 @@ priv fn handle_post_notification(
         s.sessions.insert(sid, move l)
         return Outcome { response: move resp, closed_streams: closed }
     }
+    touch_session(mut s, mut l, now_ns)
     let event = l.session.feed(req.body)
     let frames = l.session.take_outbound()
+    let _ = route_legacy_outbound(mut s, l, move frames)
     s.sessions.insert(sid.clone(), move l)
-    let _ = route_legacy_outbound(mut s, sid, move frames)
     Outcome {
         response: empty_response(202),
         event,
@@ -949,9 +971,18 @@ priv fn handle_legacy_initialize(
         .Uninitialized => .None,
     }
     if negotiated is .Some(version) {
+        let expiry_seq = alloc_expiry_seq(mut s)
+        s.expiry.insert(ExpiryKey { last_seen_ns: now_ns, seq: expiry_seq }, sid.clone())
         s.sessions.insert(
             sid.clone(),
-            LegacySession { session: move session, version, last_seen_ns: now_ns },
+            LegacySession {
+                session: move session,
+                version,
+                last_seen_ns: now_ns,
+                expiry_seq,
+                listen_streams: std.BTreeSet.new(),
+                call_streams: std.Map.new(),
+            },
         )
         return Outcome {
             response: json_response(200, move reply_bytes, .Some(sid.clone())),
@@ -987,9 +1018,9 @@ priv fn handle_legacy_request(
         s.sessions.insert(sid, move l)
         return Outcome { response: move resp, closed_streams: closed }
     }
+    touch_session(mut s, mut l, now_ns)
     let event = l.session.feed(req.body)
     let frames = l.session.take_outbound()
-    s.sessions.insert(sid.clone(), move l)
 
     let immediate: Option<Vec<u8>> = .None
     let rest: Vec<mcp.Outbound> = []
@@ -1001,7 +1032,8 @@ priv fn handle_legacy_request(
             rest.push(move f)
         }
     }
-    let _ = route_legacy_outbound(mut s, sid, move rest)
+    let _ = route_legacy_outbound(mut s, l, move rest)
+    s.sessions.insert(sid.clone(), move l)
 
     if immediate is .Some(reply_bytes) {
         return Outcome {
@@ -1026,6 +1058,7 @@ priv fn handle_legacy_request(
                 call_id,
             }
             s.streams.insert(stream_id, new_stream_entry(move kind, omit))
+            register_legacy_call_stream(mut s, sid, call_id, stream_id)
             return Outcome {
                 response: sse_response(stream_id),
                 event: .Some(move ev),
@@ -1082,8 +1115,10 @@ priv fn handle_get(mut s: Server, req: Request, now_ns: u64) -> Outcome {
         s.sessions.insert(sid, move l)
         return Outcome { response: move resp, closed_streams: closed }
     }
+    touch_session(mut s, mut l, now_ns)
+    let listen_count = l.listen_streams.len()
     s.sessions.insert(sid.clone(), move l)
-    if count_listen_streams(s, sid) >= s.config.max_listen_streams_per_session {
+    if listen_count >= s.config.max_listen_streams_per_session {
         return Outcome {
             response: json_error_response(
                 429,
@@ -1107,6 +1142,7 @@ priv fn handle_get(mut s: Server, req: Request, now_ns: u64) -> Outcome {
         stream_id,
         new_stream_entry(.LegacyListen { session_id: sid.clone() }, omit),
     )
+    register_legacy_listen_stream(mut s, sid, stream_id)
     Outcome {
         response: sse_response(stream_id),
         stream_id: .Some(stream_id),
@@ -1133,7 +1169,8 @@ priv fn handle_delete(mut s: Server, req: Request, now_ns: u64) -> Outcome {
         s.sessions.insert(sid, move l)
         return Outcome { response: move resp, closed_streams: closed }
     }
-    close_session_streams(mut s, sid, mut closed)
+    let _ = s.expiry.remove(session_expiry_key(l))
+    close_session_streams(mut s, move l, mut closed)
     Outcome {
         response: empty_response(204),
         session_id: .Some(sid),
@@ -1236,17 +1273,44 @@ priv fn ensure_stream_capacity(mut s: Server, now_ns: u64, mut closed: Vec<u64>)
     s.streams.len() < s.config.max_streams
 }
 
-priv fn count_listen_streams(s: Server, sid: str) -> u64 {
-    let ids = s.streams.keys_cloned()
-    let count: u64 = 0
-    for i in 0..ids.len() {
-        if s.streams.get_view(ids[i]) is .Some(entry) {
-            if entry.kind is .LegacyListen { session_id } && session_id == sid {
-                count += 1
+priv fn register_legacy_call_stream(
+    mut s: Server,
+    sid: str,
+    call_id: mcp.CallId,
+    stream_id: u64,
+) {
+    let .Some(ls) = s.sessions.remove(sid) else { return }
+    let l = move ls
+    l.call_streams.insert(call_id, stream_id)
+    s.sessions.insert(sid.clone(), move l)
+}
+
+priv fn register_legacy_listen_stream(mut s: Server, sid: str, stream_id: u64) {
+    let .Some(ls) = s.sessions.remove(sid) else { return }
+    let l = move ls
+    let _ = l.listen_streams.insert(stream_id)
+    s.sessions.insert(sid.clone(), move l)
+}
+
+priv fn detach_legacy_stream(mut s: Server, kind: StreamKind, stream_id: u64, cancel: bool) {
+    match kind {
+        .Stateless => {}
+        .LegacyCall { session_id, call_id } => {
+            let .Some(ls) = s.sessions.remove(session_id) else { return }
+            let l = move ls
+            let _ = l.call_streams.remove(call_id)
+            if cancel {
+                let _ = l.session.cancel(call_id)
             }
+            s.sessions.insert(session_id.clone(), move l)
+        }
+        .LegacyListen { session_id } => {
+            let .Some(ls) = s.sessions.remove(session_id) else { return }
+            let l = move ls
+            let _ = l.listen_streams.remove(stream_id)
+            s.sessions.insert(session_id.clone(), move l)
         }
     }
-    count
 }
 
 priv fn cancel_legacy_session_call(mut s: Server, sid: str, call_id: mcp.CallId) {
@@ -1267,6 +1331,20 @@ priv fn is_expired(last_seen_ns: u64, now_ns: u64, ttl_ns: u64) -> bool {
     now_ns >= last_seen_ns && (now_ns - last_seen_ns) >= ttl_ns
 }
 
+priv fn session_expiry_key(entry: LegacySession) -> ExpiryKey {
+    ExpiryKey { last_seen_ns: entry.last_seen_ns, seq: entry.expiry_seq }
+}
+
+priv fn touch_session(mut s: Server, mut entry: LegacySession, now_ns: u64) {
+    if now_ns > entry.last_seen_ns {
+        let old_key = session_expiry_key(entry)
+        entry.last_seen_ns = now_ns
+        if s.expiry.remove(old_key) is .Some(sid) {
+            s.expiry.insert(session_expiry_key(entry), move sid)
+        }
+    }
+}
+
 priv fn take_live_session(
     mut s: Server,
     sid: str,
@@ -1275,30 +1353,24 @@ priv fn take_live_session(
 ) -> Option<LegacySession> {
     let .Some(entry) = s.sessions.remove(sid) else { return .None }
     if is_expired(entry.last_seen_ns, now_ns, s.config.session_ttl_ns) {
-        close_session_streams(mut s, sid, mut closed)
+        let _ = s.expiry.remove(session_expiry_key(entry))
+        close_session_streams(mut s, move entry, mut closed)
         return .None
     }
-    let e = move entry
-    if now_ns > e.last_seen_ns {
-        e.last_seen_ns = now_ns
-    }
-    .Some(e)
+    .Some(move entry)
 }
 
-priv fn close_session_streams(mut s: Server, sid: str, mut closed: Vec<u64>) {
-    let ids = s.streams.keys_cloned()
-    for i in 0..ids.len() {
-        let id = ids[i]
-        let belongs = match s.streams.get_view(id) {
-            .Some(entry) => match entry.kind {
-                .LegacyCall { session_id, .. } => session_id == sid,
-                .LegacyListen { session_id } => session_id == sid,
-                .Stateless => false,
-            },
-            .None => false,
+priv fn close_session_streams(mut s: Server, move entry: LegacySession, mut closed: Vec<u64>) {
+    let e = move entry
+    while e.listen_streams.pop_first() is .Some(id) {
+        if s.streams.remove(id) is .Some(_) {
+            closed.push(id)
         }
-        if belongs {
-            let _ = s.streams.remove(id)
+    }
+    let call_ids = e.call_streams.values_view()
+    for i in 0..call_ids.len() {
+        let id = call_ids[i]
+        if s.streams.remove(id) is .Some(_) {
             closed.push(id)
         }
     }
@@ -1308,6 +1380,12 @@ priv fn alloc_stream_id(mut s: Server) -> u64 {
     let id = s.next_stream_id
     s.next_stream_id += 1
     id
+}
+
+priv fn alloc_expiry_seq(mut s: Server) -> u64 {
+    let seq = s.next_expiry_seq
+    s.next_expiry_seq += 1
+    seq
 }
 
 priv fn is_modern_version(raw: str) -> bool {
@@ -1399,62 +1477,50 @@ priv fn apply_call_frames(
 /// Routes outbound frames for a legacy session. Unsolicited `.Notification` frames are delivered
 /// to at most one open `LegacyListen` stream (never broadcast). Returns `false` if any
 /// `CallNotification` was dropped.
-priv fn route_legacy_outbound(mut s: Server, sid: str, move frames: Vec<mcp.Outbound>) -> bool {
+priv fn route_legacy_outbound(
+    mut s: Server,
+    ls: LegacySession,
+    move frames: Vec<mcp.Outbound>,
+) -> bool {
     if frames.is_empty() {
         return true
     }
     let max_buf = s.config.max_stream_buffer_bytes
     let all_kept = true
-    let ids = s.streams.keys_cloned()
+    let listen_id = ls.listen_streams.first_cloned()
     for i in 0..frames.len() {
         let line = frames[i].bytes.view_of()
         match frames[i].kind {
             .CallNotification { call } => {
-                for j in 0..ids.len() {
-                    let id = ids[j]
-                    if is_legacy_call_stream(s, id, sid, call) {
-                        if s.streams.remove(id) is .Some(entry) {
-                            let e = move entry
-                            if push_sse_notification(mut e.sse_buf, line, max_buf) {
-                                e.saw_notification = true
-                            } else {
-                                all_kept = false
-                            }
-                            s.streams.insert(id, move e)
+                if ls.call_streams.get_cloned(call) is .Some(id) {
+                    if s.streams.remove(id) is .Some(entry) {
+                        let e = move entry
+                        if push_sse_notification(mut e.sse_buf, line, max_buf) {
+                            e.saw_notification = true
+                        } else {
+                            all_kept = false
                         }
-                        break
+                        s.streams.insert(id, move e)
                     }
                 }
             }
             .Reply { call } => {
-                for j in 0..ids.len() {
-                    let id = ids[j]
-                    if is_legacy_call_stream(s, id, sid, call) {
-                        if s.streams.remove(id) is .Some(entry) {
-                            let e = move entry
-                            e.raw_reply = .Some(line.to_vec())
-                            e.finished = true
-                            s.streams.insert(id, move e)
-                        }
-                        break
+                if ls.call_streams.get_cloned(call) is .Some(id) {
+                    if s.streams.remove(id) is .Some(entry) {
+                        let e = move entry
+                        e.raw_reply = .Some(line.to_vec())
+                        e.finished = true
+                        s.streams.insert(id, move e)
                     }
                 }
             }
             .Notification => {
                 // Deliver to a single connected GET stream per MCP 2025-06-18 / 2025-11-25.
-                for j in 0..ids.len() {
-                    let id = ids[j]
-                    let is_listen = match s.streams.get_view(id) {
-                        .Some(e) => e.kind is .LegacyListen { session_id } && session_id == sid,
-                        .None => false,
-                    }
-                    if is_listen {
-                        if s.streams.remove(id) is .Some(entry) {
-                            let e = move entry
-                            let _ = push_sse_notification(mut e.sse_buf, line, max_buf)
-                            s.streams.insert(id, move e)
-                        }
-                        break
+                if listen_id is .Some(id) {
+                    if s.streams.remove(id) is .Some(entry) {
+                        let e = move entry
+                        let _ = push_sse_notification(mut e.sse_buf, line, max_buf)
+                        s.streams.insert(id, move e)
                     }
                 }
             }
@@ -1462,16 +1528,6 @@ priv fn route_legacy_outbound(mut s: Server, sid: str, move frames: Vec<mcp.Outb
         }
     }
     all_kept
-}
-
-priv fn is_legacy_call_stream(s: Server, id: u64, sid: str, call: mcp.CallId) -> bool {
-    match s.streams.get_view(id) {
-        .Some(e) => match e.kind {
-            .LegacyCall { session_id, call_id, .. } => session_id == sid && call_id == call,
-            .Stateless | .LegacyListen => false,
-        },
-        .None => false,
-    }
 }
 
 priv fn is_modern_stream(s: Server, id: u64) -> bool {

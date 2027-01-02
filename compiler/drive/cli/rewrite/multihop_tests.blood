@@ -1,0 +1,1325 @@
+/// Tests for sequential in-memory rewrite segment planning and `blood rewrite --to` chaining.
+namespace blood.drive
+
+/// Test-only standalone `.Rename`/`.Note` planner adapters forwarding to
+/// `build_rewrite_plan_for_segment`.
+priv fn build_rewrite_plan_with_std(
+    mut disk: blood.drive_core.Disk, root: str, move discovered: blood.drive_core.ToolDiscovery,
+    lib: QueryStd, migration_path: str, migration: blood.rewrite.Migration,
+    exclude_id: Option<std.sys.FileId>, filters: [(str, str)], fmt: blood.diag.RenderFormat,
+    retired_policy: RetiredPolicy = .Ignore,
+    release_opts: RewriteReleaseOptions = RewriteReleaseOptions {},
+) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
+    let empty_digests: std.BTreeMap<str, blood_core.ContentDigest> = std.BTreeMap.new()
+    let prof = blood.drive_core.RunProfile.off()
+    match build_rewrite_plan_for_segment(
+        mut disk, root, move discovered, lib, migration, filters,
+        RenamePlanOptions {
+            migration_path: migration_path.clone(), fmt, retired_policy, exclude_id,
+        },
+        empty_digests, mut prof, release_opts,
+    ) {
+        .Ok(.Planned(rp)) => .Ok(rp)
+        .Ok(.DeferredUnbound) =>
+            .Err(rewrite_error("resolve_failed", "unexpected deferred rename segment", fmt, 1))
+        .Ok(.NeedsFullWorkspace) =>
+            .Err(rewrite_error("resolve_failed", "unexpected widen request", fmt, 1))
+        .Err(err) => .Err(err)
+    }
+}
+
+priv fn build_rewrite_plan(
+    mut disk: blood.drive_core.Disk, root: str, move discovered: blood.drive_core.ToolDiscovery,
+    migration_path: str, migration: blood.rewrite.Migration, exclude_id: Option<std.sys.FileId>,
+    filters: [(str, str)], fmt: blood.diag.RenderFormat,
+) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
+    let lib = match load_rewrite_std(mut disk, root, .ReadOnly) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+    }
+    build_rewrite_plan_with_std(
+        mut disk, root, move discovered, lib, migration_path, migration, exclude_id, filters, fmt,
+    )
+}
+
+test "rewrite segment planner folds prior layers, unshifts notes, blocks, and checks drift" {
+    let empty_prior = PlannedFile { prior_passes: [[]] }
+    assert !planned_file_has_edits_at(empty_prior, .PreRename)
+    assert planned_file_is_empty(empty_prior)
+
+    assert !replace_has_incomplete_sites(ReplaceHold {
+        unbound: ["app.x"], stub_conflicts: ["app.y"],
+        stage_rejected: true, stub_check_failed: true,
+    })
+    assert replace_has_incomplete_sites(ReplaceHold { comment_skipped: 1u32 })
+
+    // "aa\nbb\ncc\n" -> "a\na\na\nbb\ncc\n" -> "a\na\na\nb\nb\ncc\n" (`cc` shifts 6 -> 9 -> 10).
+    let base = "aa\nbb\ncc\n"
+    let pf = PlannedFile {
+        edits: [blood.rewrite.SpanEdit { lo: 0, hi: 2, after: "a\na\na" }],
+        replace_passes: [[], [blood.rewrite.SpanEdit { lo: 6, hi: 8, after: "b\nb" }]],
+    }
+    fold_active_planned_layers(mut pf)
+    assert pf.prior_passes.len() == 2u64 && pf.edits.len() == 0u64
+    assert pf.replace_passes.len() == 0u64
+    assert apply_planned_file_edits(base.clone(), pf, .PreRename)? == ("a\na\na\nb\nb\ncc\n", 2u64)
+    pf.notes = [blood.rewrite.Migration.Note { at: .Some(10), symbol: "app.cc", message: "hit" }]
+    let unshifted: Vec<RewriteNoteJson> = []
+    push_planned_file_notes(mut unshifted, "app/a.blood", base, pf, .Json)
+    assert unshifted.len() == 1u64 && unshifted[0].line == 3u64 && unshifted[0].col == 1u64
+
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.test.TempDir.with_prefix("blood-rewrite-seg-plan")?
+        defer { let _ = try tmp.close() }
+        let disk = blood.drive_core.system_disk()
+        let ws = "${tmp.path}/ws"
+        let db = "${tmp.path}/db"
+        b2b_put(ws, "workspace.blood", "Workspace { members: [\"app\"] }\n")
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
+        let src = """
+            namespace app
+            pub fn a() -> u64 { 1u64 }
+            pub fn keep() -> u64 { 2u64 }
+            pub fn use_it() -> u64 { a() + keep() }
+            """
+        b2b_put(ws, "app/lib.blood", src)
+        let opts = RewriteOptions {
+            target: .To { version: "9999.9.3", from: .None },
+            apply: .DryRun, dirty: .AllowDirty, in_dirs: [],
+            root_override: .Some(ws.clone()), current_version: "9999.9.9",
+            db, db_explicit: true, db_from_flag: true,
+        }
+        let m1 = blood.rewrite.Migration.parse("""
+            Migration { rules: [
+                .Rename { from: "app.a", to: "app.much_longer_name", origin: .Workspace }
+                .Note { symbol: "app.a", message: "first", origin: .Workspace }
+            ] }
+            """)?
+        let m2 = blood.rewrite.Migration.parse("""
+            Migration { rules: [
+                .Rename { from: "app.much_longer_name", to: "app.final_name", origin: .Workspace }
+                .Note { symbol: "app.keep", message: "second", origin: .Workspace }
+            ] }
+            """)?
+        let segs: Vec<RewriteSegment> = [
+            RewriteSegment {
+                loaded: .Some(LoadedMigration { path: "s1", migration: m1, identity: .None }),
+                passes: [],
+            },
+            RewriteSegment {
+                loaded: .Some(LoadedMigration { path: "s2", migration: m2, identity: .None }),
+                passes: [],
+            },
+        ]
+        let assert .Ok(d1) = discover_rewrite_program(mut disk, ws)
+        let prof = blood.drive_core.RunProfile.off()
+        let assert .Ok(out) = plan_rewrite_segments(
+            mut disk, ws, move d1, segs.view_of(), [], opts, .Json, mut prof,
+        )
+        assert out.plan.blocked.len() == 0u64
+        let assert .Some(apf) = out.plan.files.get_cloned("app/lib.blood")
+        assert apf.prior_passes.len() == 2u64 && apf.notes.len() == 0u64
+        let (spliced, _) = apply_planned_file_edits(src.clone(), apf, .All)?
+        assert spliced.contains("pub fn final_name() -> u64")
+        assert spliced.contains("final_name() + keep()")
+        assert out.plan.notes.any(|n| n.message == "first")
+        // `keep` starts at column 32 on line 4 of the on-disk text (before `much_longer_name`).
+        assert out.plan.notes.any(|n| n.message == "second" && n.line == 4u64 && n.col == 32u64)
+
+        // A blocked second segment clears planned files while keeping earlier flushed notes and
+        // unshifting its own note coordinates back to on-disk bytes.
+        let mb = blood.rewrite.Migration.parse(
+            """
+            Migration { rules: [
+                .Rename { from: "app.much_longer_name", to: "app.clash", origin: .Workspace }
+                .Rename { from: "app.keep", to: "app.clash", origin: .Workspace }
+                .Note { symbol: "app.keep", message: "blocked note", origin: .Workspace }
+            ] }
+            """,
+        )?
+        let b1 = blood.rewrite.Migration.parse("""
+            Migration { rules: [
+                .Rename { from: "app.a", to: "app.much_longer_name", origin: .Workspace }
+                .Note { symbol: "app.a", message: "earlier note", origin: .Workspace }
+            ] }
+            """)?
+        let bsegs: Vec<RewriteSegment> = [
+            RewriteSegment {
+                loaded: .Some(LoadedMigration { path: "b1", migration: b1, identity: .None }),
+                passes: [],
+            },
+            RewriteSegment {
+                loaded: .Some(LoadedMigration { path: "b2", migration: mb, identity: .None }),
+                passes: [],
+            },
+        ]
+        let assert .Ok(d2) = discover_rewrite_program(mut disk, ws)
+        let assert .Ok(bout) = plan_rewrite_segments(
+            mut disk, ws, move d2, bsegs.view_of(), [], opts, .Json, mut prof,
+        )
+        assert bout.plan.blocked.len() > 0u64 && bout.plan.files.is_empty()
+        assert bout.plan.notes.any(|n| n.message == "earlier note")
+        assert bout.plan.notes.any(|n| {
+            n.message == "blocked note" && n.line == 4u64 && n.col == 32u64
+        })
+
+        // `build_rewrite_plan_for_segment` rejects content and file-count drift under `.Verify`.
+        let note_mig = blood.rewrite.Migration.parse(
+            "Migration { rules: [.Note { symbol: \"app.a\", message: \"n\" }] }",
+        )?
+        let stale: std.BTreeMap<str, blood_core.ContentDigest> = std.BTreeMap.new()
+        stale.insert("app/lib.blood", blood.query.as_digest(blood.ingest.source_digest("x")))
+        let assert .Ok(d3) = discover_rewrite_program(mut disk, ws)
+        let drift_prof = blood.drive_core.RunProfile.off()
+        let drift = build_rewrite_plan_for_segment(
+            mut disk, ws, move d3, QueryStd {}, note_mig, [],
+            RenamePlanOptions { migration_path: "m", fmt: .Compact, digest_mode: .Verify },
+            stale, mut drift_prof,
+        )
+        assert drift is .Err(err) && err.text.contains("changed during rewrite")
+        let empty: std.BTreeMap<str, blood_core.ContentDigest> = std.BTreeMap.new()
+        let assert .Ok(d4) = discover_rewrite_program(mut disk, ws)
+        let count_drift = build_rewrite_plan_for_segment(
+            mut disk, ws, move d4, QueryStd {}, note_mig, [],
+            RenamePlanOptions { migration_path: "m", fmt: .Compact, digest_mode: .Verify },
+            empty, mut drift_prof,
+        )
+        assert count_drift is .Err(err) && err.text.contains("workspace files changed")
+    }
+}
+
+priv fn line_of_substr(text: str, needle: str) -> u64 {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if lines[i].contains(needle) { return i + 1 }
+    }
+    0
+}
+
+test "rewrite compose_release_segments isolates .Replace and preserves per-step metadata" {
+    let from_sv = blood.drive_core.lock_semver("9999.9.1")?
+    let eff_sv = blood.drive_core.lock_semver("9999.9.7")?
+    let newer_sv = blood.drive_core.lock_semver("9999.9.9")?
+
+    let .Ok((empty_segs, empty_passes)) = compose_release_segments(
+        [], "9999.9.1", from_sv, "9999.9.7", eff_sv, eff_sv,
+    ) else { std.test.fail_msg("empty compose failed"); return }
+    assert empty_segs.len() == 0 && empty_passes.len() == 0
+
+    let s2 = blood.rewrite.Migration.parse(r##"Migration {
+        to: "9999.9.2"
+        rules: [
+            .Rename { from: "p.A", to: "p.B", origin: .Blood }
+            .Pass { name: "namespace-semicolon", from_before: "9999.9.2" }
+        ]
+    }"##)?
+    let s3 = blood.rewrite.Migration.parse(r##"Migration {
+        to: "9999.9.3"
+        rules: [
+            .Rename { from: "p.B", to: "p.C", origin: .Blood }
+            .Note {
+                symbol: "p.Old", message: "gone", origin: .Blood,
+                old_sig: "pub enum p.Old { One }",
+            }
+        ]
+    }"##)?
+    let s4 = blood.rewrite.Migration.parse(r##"Migration {
+        to: "9999.9.4"
+        rules: [
+            .Note {
+                symbol: "p.Tag", message: "use Kind", origin: .Blood,
+                old_sig: "pub enum p.Tag { A }",
+            }
+            .Replace { pattern: r#"p.Tag.A"#, to: r#"p.Kind.A"#, origin: .Blood }
+            .Pass { name: "attribute-syntax", from_before: "9999.9.2" }
+            .Pass { name: "namespace-semicolon" }
+        ]
+    }"##)?
+    let s5 = blood.rewrite.Migration.parse(r##"Migration {
+        to: "9999.9.5"
+        rules: [.Replace { pattern: r#"p.f($x)"#, to: r#"p.g($x)"#, origin: .Blood }]
+    }"##)?
+    let s6 = blood.rewrite.Migration.parse(r##"Migration {
+        to: "9999.9.6"
+        rules: [
+            .Rename { from: "p.D", to: "p.E", origin: .Blood }
+            .Pass { name: "callable-type", from_before: "9999.9.1" }
+        ]
+    }"##)?
+    let steps: Vec<blood.rewrite.Migration> = [s2, s3, s4, s5, s6]
+    let .Ok((segs, all_passes)) = compose_release_segments(
+        steps.view_of(), "9999.9.1", from_sv, "9999.9.7", eff_sv, eff_sv,
+    ) else { std.test.fail_msg("segment compose failed"); return }
+    assert segs.len() == 4
+    assert segs[0].label == "9999.9.1 -> 9999.9.3" && segs[0].allow_absent_std_dest
+    assert segs[1].label == "9999.9.3 -> 9999.9.4" && segs[1].allow_absent_std_dest
+    assert segs[2].label == "9999.9.4 -> 9999.9.5" && segs[2].allow_absent_std_dest
+    assert segs[3].label == "9999.9.5 -> 9999.9.7" && !segs[3].allow_absent_std_dest
+
+    // Adjacent non-.Replace steps fold and drop .Note.old_sig; isolated .Replace keeps it.
+    let folded_ac = segs[0].migration.rules.any({ r =>
+        r is .Rename { from, to, .. } && from == "p.A" && to == "p.C"
+    })
+    let dropped_sig = segs[0].migration.rules.any({ r =>
+        r is .Note { symbol, old_sig: .None, .. } && symbol == "p.Old"
+    })
+    let kept_sig = segs[1].migration.rules.any({ r =>
+        r is .Note { symbol, old_sig: .Some(s), .. }
+            && symbol == "p.Tag" && s == "pub enum p.Tag { A }"
+    })
+    assert folded_ac && dropped_sig && kept_sig
+    assert all_passes == [.NamespaceSemicolon, .AttributeSyntax]
+    assert segs[3].passes.len() == 0
+
+    let .Ok((segs_newer, _)) = compose_release_segments(
+        steps.view_of(), "9999.9.1", from_sv, "9999.9.7", eff_sv, newer_sv,
+    ) else { std.test.fail_msg("newer compose failed"); return }
+    assert segs_newer[3].allow_absent_std_dest
+}
+
+test "rewrite --to chains live .Replace, .Rename, passes, note unshifting, and bridge stop" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.test.TempDir.with_prefix("blood-rewrite-multihop-live")?
+        defer { let _ = try tmp.close() }
+        let disk = blood.drive_core.system_disk()
+        let ws = "${tmp.path}/ws"
+        let db = "${tmp.path}/db"
+        let migs = "${tmp.path}/migs"
+        b2b_put(ws, "workspace.blood", """
+            Workspace {
+                toolchain: "9999.9.1"
+                members: ["demo", "app"]
+            }
+            """)
+        b2b_put(ws, "demo/package.blood", "Package { name: \"demo\" }\n")
+        b2b_put(ws, "demo/lib.blood", """
+            namespace demo
+            pub struct Box { pub n: u64 }
+            pub fn Box.ping(b: Box) -> u64 { b.n }
+            pub struct Other { pub n: u64 }
+            pub fn Other.ping(o: Other) -> u64 { o.n }
+            pub fn watch(x: u64) -> u64 { x }
+            pub service Tick { fn now() -> u64 }
+            pub fn need_tick() -> u64 needs { Tick } { Tick.now() }
+            """)
+        b2b_put(ws, "app/package.blood", """
+            Package { name: "app", deps: [Dep { name: "demo" }] }
+            """)
+        let app_src = """
+            namespace app;
+            pub fn v1(x: u64) -> u64 { x }
+            pub fn v2(x: u64) -> u64 { x }
+            pub fn v3(x: u64) -> u64 { x }
+            pub fn v4(x: u64) -> u64 { x }
+            pub fn w1(x: u64) -> u64 { x }
+            pub fn w2(x: u64) -> u64 { x }
+            pub fn r1(x: u64) -> u64 { x }
+            pub fn r2(x: u64) -> u64 { x }
+            pub fn after_bridge(x: u64) -> u64 { x }
+            pub fn stay(x: u64) -> u64 { x }
+            pub fn run(o: demo.Other) -> u64 {
+                let w = w1(1u64)
+                let a = v1(w)
+                let b = r1(a)
+                let c = demo.watch(b)
+                let d = o.ping()
+                after_bridge(c + d)
+            }
+            priv fn helper() -> u64 { demo.need_tick() }
+            pub fn entry() -> u64 { helper() }
+            """
+        b2b_put(ws, "app/lib.blood", app_src)
+        let watch_line = line_of_substr(app_src, "demo.watch(b)")
+        let entry_line = line_of_substr(app_src, "pub fn entry()")
+        assert watch_line > 0 && entry_line > watch_line
+
+        // Prerelease .Replace inserts two newlines above `demo.watch`, `o.ping`, and `entry`.
+        b2b_put(migs, "to-9999.9.2-rc.1.blood", r##"Migration {
+            to: "9999.9.2-rc.1"
+            rules: [
+                .Replace {
+                    pattern: r#"app.w1($x)"#, to: "app.w2(\n        $$x,\n    )",
+                    origin: .Workspace,
+                }
+                .Replace { pattern: r#"app.v1($x)"#, to: r#"app.v2($x)"#, origin: .Workspace }
+                .Pass { name: "namespace-semicolon" }
+            ]
+        }"##)
+        b2b_put(migs, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [
+                .Replace { pattern: r#"app.v2($x)"#, to: r#"app.v3($x)"#, origin: .Workspace }
+            ]
+        }"##)
+        b2b_put(migs, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [
+                .Rename { from: "app.r1", to: "app.r2", origin: .Workspace }
+                .Note { symbol: "demo.watch", message: "check watch", origin: .Workspace }
+                .Note { symbol: "demo.Box.ping", message: "box only", origin: .Workspace }
+            ]
+        }"##)
+        b2b_put(migs, "to-9999.9.4.blood", r##"Migration {
+            to: "9999.9.4"
+            bridge: true
+            rules: [
+                .Replace { pattern: r#"app.v3($x)"#, to: r#"app.v4($x)"#, origin: .Workspace }
+                .Pass { name: "propagate-needs" }
+            ]
+        }"##)
+        b2b_put(migs, "to-9999.9.5.blood", r##"Migration {
+            to: "9999.9.5"
+            rules: [.Rename { from: "app.after_bridge", to: "app.stay", origin: .Workspace }]
+        }"##)
+
+        let prev = run_stub_to(mut disk, ws, db, migs, "9999.9.5", .DryRun, .Json)
+        std.test.assert_msg(prev.code == 0, "prev:\n${prev.text}")
+        assert prev.text.contains("\"to\":\"9999.9.4\"")
+        assert prev.text.contains("\"requested_to\":\"9999.9.5\"")
+        assert prev.text.contains("to-9999.9.2-rc.1.blood")
+        assert !prev.text.contains("to-9999.9.5.blood")
+        // Both segment-3 `.Note` and segment-4 `propagate-needs` boundary note unshift to disk.
+        let want_watch = "\"path\":\"app/lib.blood\",\"line\":$watch_line,"
+        let want_entry = "\"path\":\"app/lib.blood\",\"line\":$entry_line,"
+        std.test.assert_msg(prev.text.contains(want_watch), "watch line:\n${prev.text}")
+        std.test.assert_msg(prev.text.contains(want_entry), "entry line:\n${prev.text}")
+        // `refine_open_dot_notes` stages post-`prior_passes` text and drops `demo.Other.ping`.
+        std.test.assert_msg(!prev.text.contains("box only"), "dot FP:\n${prev.text}")
+
+        let applied = run_stub_to(mut disk, ws, db, migs, "9999.9.5", .Commit)
+        std.test.assert_msg(applied.code == 0, "applied:\n${applied.text}")
+        assert applied.text.contains("Stopped at bridge release 9999.9.4 (requested 9999.9.5)")
+        let after = b2b_read(ws, "app/lib.blood")
+        assert after.starts_with("namespace app\n")
+        assert after.contains("app.w2(\n        1u64,\n    )")
+        assert after.contains("let a = app.v4(w)")
+        assert after.contains("let b = r2(a)")
+        assert after.contains("after_bridge(c + d)")
+        assert after.contains("priv fn helper() -> u64 needs { demo.Tick }")
+        assert b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.4\"")
+
+        let again = run_stub_to(
+            mut disk, ws, db, migs, "9999.9.4", .DryRun, .Compact, .Some("9999.9.1"),
+        )
+        std.test.assert_msg(
+            again.code == 0 && again.text.contains("0 files would change"), again.text,
+        )
+    }
+}
+
+test "rewrite --to overlays sibling retired symbols, chains old_sig, and skips absent pkgs" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.test.TempDir.with_prefix("blood-rewrite-multihop-stubs")?
+        defer { let _ = try tmp.close() }
+        let disk = blood.drive_core.system_disk()
+        let ws = "${tmp.path}/ws"
+        let db = "${tmp.path}/db"
+        b2b_put(ws, "workspace.blood", """
+            Workspace {
+                toolchain: "9999.9.1"
+                members: ["demo", "app"]
+            }
+            """)
+        b2b_put(ws, "demo/package.blood", "Package { name: \"demo\" }\n")
+        b2b_put(ws, "demo/lib.blood", """
+            namespace demo
+            pub enum Mode { Read }
+            pub fn new_a() -> u64 { 1u64 }
+            pub fn new_b(x: u64) -> u64 { x + 1u64 }
+            pub fn v3(x: u64) -> u64 { x + 3u64 }
+            """)
+        b2b_put(ws, "app/package.blood", """
+            Package { name: "app", deps: [Dep { name: "demo" }] }
+            """)
+        b2b_put(ws, "app/lib.blood", """
+            namespace app
+            pub fn use_all() -> u64 {
+                let _ = demo.Access.Reader
+                demo.old_a() + demo.old_b(2u64)
+            }
+            """)
+
+        // Segment 0 (.Rename) stages past symbols deleted in segment 1 (.Note/.Replace old_sig),
+        // and segment 1 quietly skips an absent optional package rule with no note or pin hold.
+        let m1 = "${tmp.path}/m1"
+        b2b_put(m1, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [.Rename { from: "demo.old_a", to: "demo.new_a", origin: .Blood }]
+        }"##)
+        b2b_put(m1, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [
+                .Note {
+                    symbol: "demo.Access", message: "use Mode", origin: .Blood,
+                    old_sig: "pub enum demo.Access { Reader }",
+                }
+                .Replace {
+                    pattern: r#"demo.Access.Reader"#, to: r#"demo.Mode.Read"#, origin: .Blood,
+                }
+                .Replace {
+                    pattern: r#"demo.old_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Blood,
+                    old_sig: "pub fn demo.old_b(x: u64) -> u64",
+                }
+                .Replace {
+                    pattern: r#"unusedpkg.gone($x)"#, to: r#"unusedpkg.fresh($x)"#, origin: .Blood,
+                    old_sig: "pub fn unusedpkg.gone(x: u64) -> u64",
+                }
+            ]
+        }"##)
+        let r1 = run_stub_to(mut disk, ws, db, m1, "9999.9.3")
+        std.test.assert_msg(r1.code == 0, "r1:\n${r1.text}")
+        let after1 = b2b_read(ws, "app/lib.blood")
+        assert after1.contains("demo.Mode.Read")
+        assert after1.contains("demo.new_a() + demo.new_b(2u64)")
+        assert !r1.text.contains("use Mode")
+        assert !r1.text.contains("unusedpkg") && !r1.text.contains("no public definition is named")
+        std.test.assert_msg(
+            b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.3\""), r1.text,
+        )
+
+        // Two independent .Replace-only deletions (no .Rename/.Note in either segment) plus
+        // chained deleted v1 -> v2 -> v3 share later-segment old_sig stubs during staging and bump
+        // the pin once the final segment stages with zero stubs.
+        b2b_put(ws, "app/chain.blood", """
+            namespace app
+            pub fn ch() -> u64 { demo.ind_a() + demo.ind_b(4u64) + demo.v1(7u64) }
+            """)
+        let m2_unmatched = "${tmp.path}/m2_unmatched"
+        let s4_txt = r##"Migration {
+            to: "9999.9.4"
+            rules: [
+                .Replace {
+                    pattern: r#"demo.ind_a()"#, to: r#"demo.new_a()"#, origin: .Blood,
+                    old_sig: "pub fn demo.ind_a() -> u64",
+                }
+                .Replace {
+                    pattern: r#"demo.v1($x)"#, to: r#"demo.v2($x)"#, origin: .Blood,
+                    old_sig: "pub fn demo.v1(x: u64) -> u64",
+                }
+                .Replace {
+                    pattern: r#"demo.v2($x)"#, to: r#"demo.new_b($x)"#, origin: .Git,
+                    old_sig: "pub fn demo.v2(x: u64) -> u64",
+                }
+            ]
+        }"##
+        b2b_put(m2_unmatched, "to-9999.9.4.blood", s4_txt)
+        b2b_put(m2_unmatched, "to-9999.9.5.blood", r##"Migration {
+            to: "9999.9.5"
+            rules: [
+                .Replace {
+                    pattern: r#"demo.ind_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Blood,
+                    old_sig: "pub fn demo.ind_b(x: u64) -> u64",
+                }
+                .Replace {
+                    pattern: r#"demo.v2(0u64)"#, to: r#"demo.v3(0u64)"#, origin: .Blood,
+                    old_sig: "pub fn demo.v2(x: u64) -> u64",
+                }
+            ]
+        }"##)
+        let r2u = run_stub_to(mut disk, ws, db, m2_unmatched, "9999.9.5", .DryRun)
+        std.test.assert_msg(r2u.code == 0, "r2u:\n${r2u.text}")
+        assert r2u.text.contains("toolchain pin left at 9999.9.3")
+        assert r2u.text.contains("9999.9.4 -> 9999.9.5")
+        assert !r2u.text.contains("9999.9.3 -> 9999.9.4")
+
+        // Wrong-origin `.Git` candidates (active `v2` above, and sibling `ind_b` listed before
+        // `.Workspace` below) must not discard eligible sibling stubs before origin validation.
+        let m2 = "${tmp.path}/m2"
+        b2b_put(m2, "to-9999.9.4.blood", s4_txt)
+        b2b_put(m2, "to-9999.9.5.blood", r##"Migration {
+            to: "9999.9.5"
+            rules: [
+                .Replace {
+                    pattern: r#"demo.ind_b($x)"#, to: r#"demo.v3($x)"#, origin: .Git,
+                    old_sig: "pub fn demo.ind_b(x: u64) -> u64",
+                }
+                .Replace {
+                    pattern: r#"demo.ind_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Workspace,
+                    old_sig: "pub fn demo.ind_b(x: u64) -> u64",
+                }
+                .Replace {
+                    pattern: r#"demo.v2($x)"#, to: r#"demo.v3($x)"#, origin: .Blood,
+                    old_sig: "pub fn demo.v2(x: u64) -> u64",
+                }
+            ]
+        }"##)
+        let r2 = run_stub_to(mut disk, ws, db, m2, "9999.9.5")
+        std.test.assert_msg(r2.code == 0, "r2:\n${r2.text}")
+        let ch_after = b2b_read(ws, "app/chain.blood")
+        std.test.assert_msg(
+            ch_after.contains("demo.new_a() + demo.new_b(4u64) + demo.v3(7u64)"), ch_after,
+        )
+        std.test.assert_msg(
+            b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.5\""), r2.text,
+        )
+
+        // Mixed deleted-symbol chain: .Blood .Rename into a deleted intermediate function replaced
+        // by a later .Replace { old_sig } succeeds, while a .Workspace stub does not unlock it.
+        b2b_put(ws, "app/mix.blood", "namespace app\npub fn mx() -> u64 { demo.ren_a(5u64) }\n")
+        let m_mix_bad = "${tmp.path}/m_mix_bad"
+        let ren_step = r##"Migration {
+            to: "9999.9.6"
+            rules: [.Rename { from: "demo.ren_a", to: "demo.ren_b", origin: .Blood }]
+        }"##
+        b2b_put(m_mix_bad, "to-9999.9.6.blood", ren_step)
+        b2b_put(m_mix_bad, "to-9999.9.7.blood", r##"Migration {
+            to: "9999.9.7"
+            rules: [.Replace {
+                pattern: r#"demo.ren_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Workspace,
+                old_sig: "pub fn demo.ren_b(x: u64) -> u64",
+            }]
+        }"##)
+        let r_bad = run_stub_to(mut disk, ws, db, m_mix_bad, "9999.9.7", .DryRun)
+        std.test.assert_msg(r_bad.code == 1, "r_bad:\n${r_bad.text}")
+
+        let m_mix = "${tmp.path}/m_mix"
+        b2b_put(m_mix, "to-9999.9.6.blood", ren_step)
+        b2b_put(m_mix, "to-9999.9.7.blood", r##"Migration {
+            to: "9999.9.7"
+            rules: [.Replace {
+                pattern: r#"demo.ren_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Blood,
+                old_sig: "pub fn demo.ren_b(x: u64) -> u64",
+            }]
+        }"##)
+        let r_mix = run_stub_to(mut disk, ws, db, m_mix, "9999.9.7")
+        std.test.assert_msg(r_mix.code == 0, "r_mix:\n${r_mix.text}")
+        assert b2b_read(ws, "app/mix.blood").contains("demo.new_b(5u64)")
+        std.test.assert_msg(
+            b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.7\""), r_mix.text,
+        )
+
+        // A stubless .Replace after an unresolved .Replace output defers instead of exiting 1.
+        let m3 = "${tmp.path}/m3"
+        b2b_put(m3, "to-9999.9.8.blood", r##"Migration {
+            to: "9999.9.8"
+            rules: [.Replace {
+                pattern: r#"demo.v3($x)"#, to: r#"demo.missing($x)"#, origin: .Workspace,
+            }]
+        }"##)
+        b2b_put(m3, "to-9999.9.9.blood", r##"Migration {
+            to: "9999.9.9"
+            rules: [.Replace {
+                pattern: r#"demo.new_b($x)"#, to: r#"demo.v3($x)"#, origin: .Workspace,
+            }]
+        }"##)
+        let r3 = run_stub_to(mut disk, ws, db, m3, "9999.9.9", .DryRun)
+        std.test.assert_msg(r3.code == 0, "r3:\n${r3.text}")
+        assert r3.text.contains("deferred `.Replace` rules")
+        assert r3.text.contains("toolchain pin left at 9999.9.7")
+
+        // Wrong-origin active/sibling `.Note` and `.Replace` rules, a `.Blood` sibling shadowed by
+        // a same-segment `.Workspace` claim, and later `.Blood` type stubs sharing an earlier
+        // sibling/active const key or fn variant keep the earliest eligible signature.
+        b2b_put(ws, "workspace.blood",
+            "Workspace { toolchain: \"9999.9.6\", members: [\"demo\", \"app\"] }\n")
+        b2b_put(ws, "app/orig.blood", """
+            namespace app
+            pub fn og() -> u64 {
+                let _ = demo.OldTag.One
+                demo.pre_a(demo.Clash) + demo.orig_a() + demo.orig_b(3u64)
+                    + demo.orig_c(6u64) + demo.SibE.One()
+            }
+            """)
+        let m_orig = "${tmp.path}/m_orig"
+        b2b_put(m_orig, "to-9999.9.7.blood", r##"Migration { to: "9999.9.7", rules: [
+            .Replace { pattern: r#"demo.pre_a($x)"#, to: r#"demo.new_b($x)"#, origin: .Workspace,
+                old_sig: "pub fn demo.pre_a(x: u64) -> u64" }
+        ] }"##)
+        b2b_put(m_orig, "to-9999.9.8.blood", r##"Migration { to: "9999.9.8", rules: [
+            .Note { symbol: "demo.OldTag", message: "git tag", origin: .Git,
+                old_sig: "pub enum demo.OldTag { One }" }
+            .Replace { pattern: r#"demo.orig_a()"#, to: r#"demo.new_a()"#, origin: .Workspace,
+                old_sig: "pub fn demo.orig_a() -> u64" }
+            .Replace { pattern: r#"demo.orig_c($x)"#, to: r#"demo.v3($x)"#, origin: .Git,
+                old_sig: "pub fn demo.orig_c(x: u64) -> u64" }
+            .Replace { pattern: r#"demo.Clash"#, to: r#"1u64"#, origin: .Workspace,
+                old_sig: "pub const demo.Clash: u64 = 1u64" }
+            .Replace { pattern: r#"demo.SibE.One()"#, to: r#"demo.new_a()"#, origin: .Workspace,
+                old_sig: "pub fn demo.SibE.One() -> u64" }
+        ] }"##)
+        let s9_txt = r##"Migration { to: "9999.9.9", rules: [
+            .Note { symbol: "demo.OldTag", message: "git tag 2", origin: .Git,
+                old_sig: "pub enum demo.OldTag { One }" }
+            .Note { symbol: "demo.OldTag", message: "use Mode", origin: .Workspace,
+                old_sig: "pub enum demo.OldTag { One }" }
+            .Note { symbol: "demo.Clash", message: "later struct", origin: .Blood,
+                old_sig: "pub struct demo.Clash {}" }
+            .Note { symbol: "demo.SibE", message: "later enum", origin: .Blood,
+                old_sig: "pub enum demo.SibE { One }" }
+            .Replace { pattern: r#"demo.OldTag.One"#, to: r#"demo.Mode.Read"#, origin: .Workspace }
+            .Replace { pattern: r#"demo.orig_b($x)"#, to: r#"demo.v3($x)"#, origin: .Git,
+                old_sig: "pub fn demo.orig_b(x: u64) -> u64" }
+            .Replace { pattern: r#"demo.orig_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Workspace,
+                old_sig: "pub fn demo.orig_b(x: u64) -> u64" }
+            .Replace { pattern: r#"demo.orig_c()"#, to: r#"demo.new_a()"#, origin: .Blood,
+                old_sig: "pub fn demo.orig_c() -> u64" }
+            .Replace { pattern: r#"demo.orig_c($x)"#, to: r#"demo.new_b($x)"#, origin: .Workspace,
+                old_sig: "pub fn demo.orig_c(x: u64) -> u64" }
+        ] }"##
+        b2b_put(m_orig, "to-9999.9.9.blood", s9_txt)
+        let s9_lm = LoadedMigration {
+            path: "s9", migration: blood.rewrite.Migration.parse(s9_txt)?, identity: .None,
+        }
+        let s9_segs: Vec<RewriteSegment> = [
+            RewriteSegment { loaded: .None, passes: [] },
+            RewriteSegment { loaded: .Some(move s9_lm), passes: [] },
+        ]
+        let .Ok(s9_sibs) = collect_later_sibling_stubs(s9_segs.view_of(), 0u64, .Compact)
+            else { std.test.assert_msg(false, "collect_later_sibling_stubs failed"); return }
+        let kept_blood_c = for st in s9_sibs {
+            if st.sig.symbol == "demo.orig_c" && st.origin is .Some(.Blood) && st.ws_claimed {
+                break true
+            }
+        } else { false }
+        assert kept_blood_c && match_stub_origin(.Some(.Blood), .Blood, true) is .Some(.Blood)
+        let r_orig = run_stub_to(mut disk, ws, db, m_orig, "9999.9.9")
+        std.test.assert_msg(r_orig.code == 0, "r_orig:\n${r_orig.text}")
+        let og_after = b2b_read(ws, "app/orig.blood")
+        assert og_after.contains("demo.Mode.Read")
+        std.test.assert_msg(
+            og_after.contains("demo.new_b(1u64) + demo.new_a() + demo.new_b(3u64)")
+                && og_after.contains("+ demo.new_b(6u64) + demo.new_a()"),
+            og_after,
+        )
+        assert !r_orig.text.contains("git tag") && !r_orig.text.contains("use Mode")
+        std.test.assert_msg(
+            b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.9\""), r_orig.text,
+        )
+
+        // A colliding sibling (or active) enum stub with a live second variant must not reserve its
+        // first variant before rejection, so a later function stub for that variant and a later
+        // non-colliding enum signature for the same symbol still stage and rewrite.
+        b2b_put(ws, "demo/live_e.blood", "namespace demo.LiveE\npub fn Two() -> u64 { 2u64 }\n")
+        b2b_put(ws, "demo/live_f.blood", "namespace demo.LiveF\npub fn Two() -> u64 { 2u64 }\n")
+        b2b_put(ws, "demo/hidden.blood", "namespace demo\npriv struct Hidden {}\n")
+        b2b_put(ws, "workspace.blood",
+            "Workspace { toolchain: \"9999.9.6\", members: [\"demo\", \"app\"] }\n")
+        b2b_put(ws, "app/live_e.blood", """
+            namespace app
+            pub fn ev() -> u64 {
+                let _ = demo.LiveF.One
+                demo.pre_a(demo.LiveE.One()) + demo.Hidden.tag()
+            }
+            """)
+        let m_enum = "${tmp.path}/m_enum"
+        b2b_put(m_enum, "to-9999.9.7.blood", r##"Migration { to: "9999.9.7", rules: [
+            .Replace { pattern: r#"demo.pre_a($x)"#, to: r#"demo.new_b($x)"#, origin: .Workspace,
+                old_sig: "pub fn demo.pre_a(x: u64) -> u64" }
+            .Replace { pattern: r#"demo.Hidden.tag()"#, to: r#"demo.new_a()"#, origin: .Workspace,
+                old_sig: "pub fn demo.Hidden.tag() -> u64" }
+        ] }"##)
+        b2b_put(m_enum, "to-9999.9.8.blood", r##"Migration { to: "9999.9.8", rules: [
+            .Note { symbol: "demo.LiveE", message: "bad enum E", origin: .Workspace,
+                old_sig: "pub enum demo.LiveE { One, Two }" }
+            .Note { symbol: "demo.LiveF", message: "bad enum F", origin: .Workspace,
+                old_sig: "pub enum demo.LiveF { One, Two }" }
+            .Note { symbol: "demo.Hidden", message: "demoted", origin: .Workspace,
+                old_sig: "pub struct demo.Hidden {}" }
+            .Replace { pattern: r#"demo.orig_a()"#, to: r#"demo.new_a()"#, origin: .Workspace,
+                old_sig: "pub fn demo.orig_a() -> u64" }
+        ] }"##)
+        b2b_put(m_enum, "to-9999.9.9.blood", r##"Migration { to: "9999.9.9", rules: [
+            .Note { symbol: "demo.LiveF", message: "use Mode", origin: .Workspace,
+                old_sig: "pub enum demo.LiveF { One }" }
+            .Replace { pattern: r#"demo.LiveF.One"#, to: r#"demo.Mode.Read"#, origin: .Workspace }
+            .Replace { pattern: r#"demo.LiveE.One()"#, to: r#"demo.new_a()"#, origin: .Workspace,
+                old_sig: "pub fn demo.LiveE.One() -> u64" }
+        ] }"##)
+        let r_enum = run_stub_to(mut disk, ws, db, m_enum, "9999.9.9")
+        std.test.assert_msg(r_enum.code == 0, "r_enum:\n${r_enum.text}")
+        let ev_after = b2b_read(ws, "app/live_e.blood")
+        std.test.assert_msg(
+            ev_after.contains("demo.Mode.Read")
+                && ev_after.contains("demo.new_b(demo.new_a()) + demo.new_a()"),
+            ev_after,
+        )
+        assert r_enum.text.contains("demo.LiveE") && r_enum.text.contains("demo.LiveF")
+        assert b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.6\"")
+    }
+}
+
+test "rewrite --to defers past deferred .Replace, combines holds, and blocks atomically" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.test.TempDir.with_prefix("blood-rewrite-multihop-guards")?
+        defer { let _ = try tmp.close() }
+        let disk = blood.drive_core.system_disk()
+        let ws = "${tmp.path}/ws"
+        let db = "${tmp.path}/db"
+        let ws_manifest = """
+            Workspace {
+                toolchain: "9999.9.1"
+                members: ["demo", "app"]
+            }
+            """
+        b2b_put(ws, "workspace.blood", ws_manifest)
+        b2b_put(ws, "demo/package.blood", "Package { name: \"demo\" }\n")
+        b2b_put(ws, "demo/lib.blood", "namespace demo\npub fn ok() -> u64 { 1u64 }\n")
+        b2b_put(ws, "app/package.blood", """
+            Package { name: "app", deps: [Dep { name: "demo" }] }
+            """)
+        let defer_src = """
+            namespace app;
+            pub fn f(x: u64, y: u64) -> u64 { x + y }
+            pub fn f0(x: u64) -> u64 { x }
+            pub fn g(x: u64, y: u64) -> u64 { x + y }
+            pub fn go() -> u64 { demo.gone() + f(1u64, 0u64) }
+            """
+        b2b_put(ws, "app/lib.blood", defer_src)
+
+        // Deferred .Replace in segment 0 prevents segment 1 from renaming `app.f` or running its
+        // syntax-only pass out of order.
+        let m_def = "${tmp.path}/m_def"
+        b2b_put(m_def, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [
+                .Note { symbol: "demo.gone", message: "removed", origin: .Blood }
+                .Replace {
+                    pattern: r#"app.f($x, 0u64)"#, to: r#"app.f0($x)"#, origin: .Workspace,
+                }
+            ]
+        }"##)
+        b2b_put(m_def, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [
+                .Rename { from: "app.f", to: "app.g", origin: .Workspace }
+                .Pass { name: "namespace-semicolon" }
+            ]
+        }"##)
+        let r_def = run_stub_to(mut disk, ws, db, m_def, "9999.9.3")
+        std.test.assert_msg(r_def.code == 0, "r_def:\n${r_def.text}")
+        assert r_def.text.contains("deferred `.Replace` rules")
+        assert r_def.text.contains("deferred migration segment")
+        assert r_def.text.contains("toolchain pin left at 9999.9.1")
+        assert b2b_read(ws, "app/lib.blood") == defer_src
+        assert b2b_read(ws, "workspace.blood") == ws_manifest
+
+        // Combined pin-hold reasons across two .Replace segments, and atomic rollback when a
+        // later segment blocks (preserving the earlier segment's note).
+        let clean_src = """
+            namespace app
+            pub struct Bag { pub n: u64 }
+            pub fn Bag.cap(b: Bag) -> u64 { b.n }
+            pub fn f(x: u64, y: u64) -> u64 { x + y }
+            pub fn f0(x: u64) -> u64 { x }
+            pub fn g(x: u64, y: u64) -> u64 { x + y }
+            pub fn go() -> u64 {
+                let a = f(1u64, 0u64)
+                let b = f(
+                    // keep
+                    2u64,
+                    0u64,
+                )
+                a + b + f0(3u64)
+            }
+            """
+        b2b_put(ws, "app/lib.blood", clean_src)
+        let m_hold = "${tmp.path}/m_hold"
+        b2b_put(m_hold, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [.Replace {
+                pattern: r#"app.missing_fn($x)"#, to: r#"app.f0($x)"#, origin: .Workspace,
+            }]
+        }"##)
+        b2b_put(m_hold, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [.Replace {
+                pattern: r#"app.f($x, 0u64)"#, to: r#"app.f0($x)"#, origin: .Workspace,
+            }]
+        }"##)
+        b2b_put(m_hold, "to-9999.9.4.blood", r##"Migration {
+            to: "9999.9.4"
+            rules: [.Rename { from: "app.f", to: "app.g", origin: .Workspace }]
+        }"##)
+        let r_hold = run_stub_to(mut disk, ws, db, m_hold, "9999.9.4", .DryRun)
+        std.test.assert_msg(r_hold.code == 0, "r_hold:\n${r_hold.text}")
+        assert r_hold.text.contains("unbound symbol(s) (app.missing_fn)")
+        assert r_hold.text.contains("1 comment-bearing match(es)")
+        assert r_hold.text.contains("deferred migration segment")
+        assert !r_hold.text.contains("+    let b = g(")
+        assert r_hold.text.contains("toolchain pin left at 9999.9.1")
+
+        // Blocked later .Rename/.Note segment unshifts blocker and note line:col past newlines
+        // inserted by an earlier .Replace segment back to the untouched on-disk file.
+        let blk_src = """
+            namespace app
+            pub fn top() -> u64 { f0(1u64) }
+            pub struct Bag { pub n: u64 }
+            pub fn Bag.cap(b: Bag) -> u64 { b.n }
+            pub fn f(x: u64, y: u64) -> u64 { x + y }
+            pub fn f0(x: u64) -> u64 { x }
+            pub fn g(x: u64, y: u64) -> u64 { x + y }
+            pub fn go() -> u64 { f0(3u64) + g(1u64, 2u64) }
+            """
+        b2b_put(ws, "app/lib.blood", blk_src)
+        let bag_line = line_of_substr(blk_src, "pub struct Bag")
+        let go_line = line_of_substr(blk_src, "g(1u64, 2u64)")
+        let m_blk = "${tmp.path}/m_blk"
+        b2b_put(m_blk, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [
+                .Note { symbol: "app.f0", message: "earlier note", origin: .Workspace }
+                .Replace {
+                    pattern: r#"app.f0($x)"#,
+                    to: r#"app.f(
+    $x,
+    0u64)"#,
+                    origin: .Workspace,
+                }
+            ]
+        }"##)
+        b2b_put(m_blk, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [
+                .Rename { from: "app.Bag", to: "app.Sack", origin: .Workspace }
+                .Note { symbol: "app.g", message: "later note", origin: .Workspace }
+            ]
+        }"##)
+        let r_blk = run_stub_to(mut disk, ws, db, m_blk, "9999.9.3", .Commit, .Json)
+        std.test.assert_msg(r_blk.code == 1, "r_blk:\n${r_blk.text}")
+        assert r_blk.text.contains("earlier note")
+        let want_bag =
+            "\"path\":\"app/lib.blood\",\"line\":$bag_line,\"col\":12,\"symbol\":\"app.Bag\""
+        let want_note =
+            "\"line\":$go_line,\"col\":33,\"symbol\":\"app.g\",\"message\":\"later note\""
+        std.test.assert_msg(r_blk.text.contains(want_bag), "bag line:\n${r_blk.text}")
+        std.test.assert_msg(r_blk.text.contains(want_note), "note loc:\n${r_blk.text}")
+        assert b2b_read(ws, "app/lib.blood") == blk_src
+        assert b2b_read(ws, "workspace.blood") == ws_manifest
+
+        // Earlier .Note-only segment overlays a retired symbol for a later .Rename + .Replace
+        // segment (DeferredStepKind.Earlier) while deferring the later .Replace.
+        b2b_put(ws, "app/lib.blood", defer_src)
+        let m_early = "${tmp.path}/m_early"
+        b2b_put(m_early, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [.Note { symbol: "demo.gone", message: "removed earlier", origin: .Blood }]
+        }"##)
+        b2b_put(m_early, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [
+                .Rename { from: "app.f", to: "app.f_new", origin: .Workspace }
+                .Replace {
+                    pattern: r#"app.f0($x)"#, to: r#"app.g($x, 0u64)"#, origin: .Workspace,
+                }
+            ]
+        }"##)
+        let r_early = run_stub_to(mut disk, ws, db, m_early, "9999.9.3")
+        std.test.assert_msg(r_early.code == 0, "r_early:\n${r_early.text}")
+        assert r_early.text.contains("removed earlier")
+        assert r_early.text.contains("deferred `.Replace` rules")
+        assert r_early.text.contains("toolchain pin left at 9999.9.1")
+        assert b2b_read(ws, "app/lib.blood").contains("pub fn f_new(")
+        assert b2b_read(ws, "workspace.blood") == ws_manifest
+
+        // Unresolved .Replace output (stage_rejected) defers a later .Rename/.Note segment on
+        // unbound-only faults (keeping seg 0 edits and skipping seg 1's syntax pass), still runs
+        // a later .Rename that overlays the intermediate symbol, and fails closed on non-unbound
+        // binding faults.
+        let sr_src = """
+            namespace app;
+            pub fn f0(x: u64) -> u64 { x }
+            pub fn keep() -> u64 { 2u64 }
+            pub fn go() -> u64 { f0(1u64) + keep() }
+            """
+        b2b_put(ws, "app/lib.blood", sr_src)
+        let m_sr = "${tmp.path}/m_sr"
+        b2b_put(m_sr, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [.Replace {
+                pattern: r#"app.f0($x)"#, to: r#"demo.missing($x)"#, origin: .Workspace,
+            }]
+        }"##)
+        b2b_put(m_sr, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [
+                .Note { symbol: "demo.gone", message: "retired", origin: .Blood }
+                .Note { symbol: "app.keep", message: "must defer", origin: .Workspace }
+                .Rename { from: "app.keep", to: "app.kept", origin: .Workspace }
+                .Pass { name: "namespace-semicolon" }
+            ]
+        }"##)
+        let r_sr = run_stub_to(mut disk, ws, db, m_sr, "9999.9.3")
+        std.test.assert_msg(r_sr.code == 0, "r_sr:\n${r_sr.text}")
+        assert r_sr.text.contains("deferred migration segment")
+        assert !r_sr.text.contains("must defer")
+        assert r_sr.text.contains("toolchain pin left at 9999.9.1")
+        let sr_after = b2b_read(ws, "app/lib.blood")
+        std.test.assert_msg(
+            sr_after.contains("namespace app;") && sr_after.contains("demo.missing(1u64)")
+                && sr_after.contains("pub fn keep()"),
+            sr_after,
+        )
+
+        b2b_put(ws, "app/lib.blood", sr_src)
+        let m_sr_ok = "${tmp.path}/m_sr_ok"
+        b2b_put(m_sr_ok, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [.Replace {
+                pattern: r#"app.f0($x)"#, to: r#"demo.mid()"#, origin: .Workspace,
+            }]
+        }"##)
+        b2b_put(m_sr_ok, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [.Rename { from: "demo.mid", to: "demo.ok", origin: .Blood }]
+        }"##)
+        let r_sr_ok = run_stub_to(mut disk, ws, db, m_sr_ok, "9999.9.3")
+        std.test.assert_msg(r_sr_ok.code == 0, "r_sr_ok:\n${r_sr_ok.text}")
+        assert !r_sr_ok.text.contains("deferred migration segment")
+        assert b2b_read(ws, "app/lib.blood").contains("demo.ok() + keep()")
+
+        let m_note_only = blood.rewrite.Migration.parse(
+            r#"Migration { rules: [.Note { symbol: "demo.gone", message: "n", origin: .Blood }] }"#,
+        )?
+        b2b_put(ws, "app/lib.blood", """
+            namespace app
+            pub fn bad_ub() -> u64 { demo.gone() + demo.missing() }
+            pub fn bad_ty<T>() -> u64 { T.op() }
+            """)
+        let assert .Ok(d_bad) = discover_rewrite_program(mut disk, ws)
+        let empty_dig: std.BTreeMap<str, blood_core.ContentDigest> = std.BTreeMap.new()
+        let bad_prof = blood.drive_core.RunProfile.off()
+        let r_non_ub = build_rewrite_plan_for_segment(
+            mut disk, ws, move d_bad, QueryStd {}, m_note_only, [],
+            RenamePlanOptions {
+                migration_path: "m", fmt: .Compact,
+                retired_policy: .OverlayExternal { allow_absent_std_dest: false },
+                unbound_stage: .Defer,
+            },
+            empty_dig, mut bad_prof,
+        )
+        match r_non_ub {
+            .Err(err) => std.test.assert_msg(err.text.contains("has no trait bounds"), err.text)
+            .Ok(.DeferredUnbound) => std.test.assert_msg(false, "unexpected DeferredUnbound")
+            .Ok(.NeedsFullWorkspace) => std.test.assert_msg(false, "unexpected NeedsFullWorkspace")
+            .Ok(.Planned(_)) => std.test.assert_msg(false, "unexpected Planned")
+        }
+
+        // Mismatched-origin later sibling old_sig stubs do not suppress an active stubless
+        // .Replace rule's unbound note or --to pin hold, and an active .Workspace claim blocks a
+        // local-member .Blood sibling stub.
+        b2b_put(ws, "app/lib.blood", "namespace app\npub fn go() -> u64 { demo.x() }\n")
+        let m_sib_wb = "${tmp.path}/m_sib_wb"
+        b2b_put(m_sib_wb, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [.Replace { pattern: r#"demo.x()"#, to: r#"demo.ok()"#, origin: .Workspace }]
+        }"##)
+        b2b_put(m_sib_wb, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [.Replace {
+                pattern: r#"demo.x()"#, to: r#"demo.ok()"#, origin: .Blood,
+                old_sig: "pub fn demo.x() -> u64",
+            }]
+        }"##)
+        let r_wb = run_stub_to(mut disk, ws, db, m_sib_wb, "9999.9.3", .DryRun)
+        std.test.assert_msg(r_wb.code == 0, "r_wb:\n${r_wb.text}")
+        assert r_wb.text.contains("unbound symbol(s) (demo.x)")
+        assert r_wb.text.contains("toolchain pin left at 9999.9.1")
+
+        let m_sib_bw = "${tmp.path}/m_sib_bw"
+        b2b_put(m_sib_bw, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [.Replace { pattern: r#"demo.x()"#, to: r#"demo.ok()"#, origin: .Blood }]
+        }"##)
+        b2b_put(m_sib_bw, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [.Replace {
+                pattern: r#"demo.x()"#, to: r#"demo.ok()"#, origin: .Workspace,
+                old_sig: "pub fn demo.x() -> u64",
+            }]
+        }"##)
+        let r_bw = run_stub_to(mut disk, ws, db, m_sib_bw, "9999.9.3", .DryRun)
+        std.test.assert_msg(r_bw.code == 0, "r_bw:\n${r_bw.text}")
+        assert r_bw.text.contains("unbound symbol(s) (demo.x)")
+        assert r_bw.text.contains("toolchain pin left at 9999.9.1")
+
+        b2b_put(ws, "app/lib.blood", """
+            namespace app
+            pub fn f0() -> u64 { 1u64 }
+            pub fn go() -> u64 { f0() }
+            """)
+        let m_sib_ws = "${tmp.path}/m_sib_ws"
+        b2b_put(m_sib_ws, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [
+                .Note { symbol: "demo.x", message: "ws claim", origin: .Workspace }
+                .Replace { pattern: r#"app.f0()"#, to: r#"demo.x()"#, origin: .Workspace }
+            ]
+        }"##)
+        b2b_put(m_sib_ws, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [.Replace {
+                pattern: r#"demo.x()"#, to: r#"demo.ok()"#, origin: .Blood,
+                old_sig: "pub fn demo.x() -> u64",
+            }]
+        }"##)
+        let r_ws = run_stub_to(mut disk, ws, db, m_sib_ws, "9999.9.3", .DryRun)
+        std.test.assert_msg(r_ws.code == 0, "r_ws:\n${r_ws.text}")
+        assert r_ws.text.contains("left unresolved symbol(s) in rewritten output")
+        assert r_ws.text.contains("toolchain pin left at 9999.9.1")
+    }
+}
+
+priv fn find_note_index(notes: [RewriteNoteJson], needle: str) -> Option<u64> {
+    for i in 0..notes.len() {
+        if notes[i].message.contains(needle) { return .Some(i) }
+    }
+    .None
+}
+
+test "rewrite --to carries deferred propagate-needs and leading-dot across segments" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.test.TempDir.with_prefix("blood-rewrite-carry-pass")?
+        defer { tmp.close() ?? () }
+        let disk = blood.drive_core.system_disk()
+        let db = "${tmp.path}/absent_db"
+        let ws = "${tmp.path}/ws"
+        let ws_manifest = "Workspace { toolchain: \"9999.9.1\", members: [\"demo\", \"app\"] }\n"
+        b2b_put(ws, "workspace.blood", ws_manifest)
+        b2b_put(ws, "demo/package.blood", "Package { name: \"demo\" }\n")
+        b2b_put(ws, "demo/lib.blood", """
+            namespace demo
+            @derive(Copy)
+            pub enum Color { Red, Blue }
+            pub shareable service Clock default Clock.Live { fn now() -> u64 }
+            pub layer Clock.Live: Clock { fn now() -> u64 { 1u64 } }
+            pub fn tick() -> u64 needs { demo.Clock } { Clock.now() }
+            pub fn new_a(x: u64) -> u64 { x }
+            pub fn new_b(x: u64) -> u64 { x + 1u64 }
+            pub fn ok() -> u64 { 1u64 }
+            """)
+        b2b_put(
+            ws, "app/package.blood",
+            "Package { name: \"app\", deps: [Dep { name: \"demo\" }] }\n",
+        )
+        let seg0_label = "9999.9.1 -> 9999.9.2"
+        let seg1_label = "9999.9.2 -> 9999.9.3"
+
+        // 1. Later `old_sig` `.Replace` clears `retired_remaining`: carried `propagate-needs` runs
+        //    before carried `leading-dot` (fixing `helper` so `Color.Red` shortens), and the pin
+        //    advances with no deferral note.
+        b2b_put(ws, "app/lib.blood", """
+            namespace app
+            pub fn use_ab() -> u64 { demo.old_a(1u64) + demo.old_b(2u64) }
+            priv fn helper() -> u64 {
+                let c: demo.Color = demo.Color.Red
+                let _ = c
+                demo.tick()
+            }
+            pub fn run() -> u64 { provide { demo.Clock.Live } { helper() } }
+            """)
+        let m_stub = "${tmp.path}/m_stub"
+        b2b_put(m_stub, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [
+                .Replace {
+                    pattern: r#"demo.old_a($x)"#, to: r#"demo.new_a($x)"#, origin: .Blood,
+                    old_sig: "pub fn demo.old_a(x: u64) -> u64",
+                }
+                .Pass { name: "propagate-needs" }
+                .Pass { name: "leading-dot" }
+            ]
+        }"##)
+        b2b_put(m_stub, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [.Replace {
+                pattern: r#"demo.old_b($x)"#, to: r#"demo.new_b($x)"#, origin: .Blood,
+                old_sig: "pub fn demo.old_b(x: u64) -> u64",
+            }]
+        }"##)
+        let res_stub = run_stub_to(mut disk, ws, db, m_stub, "9999.9.3", .Commit, .Json)
+        std.test.assert_msg(res_stub.code == 0u8, "res_stub: ${res_stub.text}")
+        let got_stub = b2b_read(ws, "app/lib.blood")
+        std.test.assert_msg(
+            got_stub.contains("demo.new_a(1u64) + demo.new_b(2u64)")
+                && got_stub.contains("priv fn helper() -> u64 needs { demo.Clock } {")
+                && got_stub.contains("let c: demo.Color = .Red"),
+            "got_stub:\n$got_stub\nres_stub:\n${res_stub.text}",
+        )
+        let dec_stub = std.json.decode<RewriteSummaryJson>(res_stub.text)?
+        assert dec_stub.ok && find_note_index(dec_stub.notes.view_of(), "deferred ") is .None
+        std.test.assert_msg(
+            b2b_read(ws, "workspace.blood").contains("toolchain: \"9999.9.3\""), res_stub.text,
+        )
+
+        // 2. Later `.Rename`-only segment resolves a `stage_rejected` `.Replace` output and runs
+        //    both carried passes.
+        let mid_src = """
+            namespace app
+            pub struct Bag { pub n: u64 }
+            pub fn Bag.cap(b: Bag) -> u64 { b.n }
+            pub fn f0() -> u64 { 1u64 }
+            pub fn use_f0() -> u64 { f0() }
+            priv fn helper() -> u64 {
+                let c: demo.Color = demo.Color.Red
+                let _ = c
+                demo.tick()
+            }
+            pub fn run() -> u64 { provide { demo.Clock.Live } { helper() } }
+            """
+        let mid_both = r##"Migration {
+            to: "9999.9.2"
+            rules: [
+                .Replace { pattern: r#"app.f0()"#, to: r#"demo.mid()"#, origin: .Workspace }
+                .Pass { name: "propagate-needs" }
+                .Pass { name: "leading-dot" }
+            ]
+        }"##
+        b2b_put(ws, "workspace.blood", ws_manifest)
+        b2b_put(ws, "app/lib.blood", mid_src)
+        let m_ren = "${tmp.path}/m_ren"
+        b2b_put(m_ren, "to-9999.9.2.blood", mid_both)
+        b2b_put(m_ren, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [.Rename { from: "demo.mid", to: "demo.ok", origin: .Blood }]
+        }"##)
+        let res_ren = run_stub_to(mut disk, ws, db, m_ren, "9999.9.3", .Commit, .Json)
+        std.test.assert_msg(res_ren.code == 0u8, "res_ren: ${res_ren.text}")
+        let got_ren = b2b_read(ws, "app/lib.blood")
+        std.test.assert_msg(
+            got_ren.contains("demo.ok()")
+                && got_ren.contains("priv fn helper() -> u64 needs { demo.Clock } {")
+                && got_ren.contains("let c: demo.Color = .Red"),
+            "got_ren:\n$got_ren\nres_ren:\n${res_ren.text}",
+        )
+        let dec_ren = std.json.decode<RewriteSummaryJson>(res_ren.text)?
+        assert find_note_index(dec_ren.notes.view_of(), "deferred ") is .None
+
+        // 3. Later `.Rename` + `.Note` segment (with no checked pass of its own and a live rename
+        //    so `splice_candidate_delta` is `.Some`) must still probe `CheckRemaining` for each
+        //    carried pass independently, keeping the pass deferred instead of failing staging.
+        b2b_put(ws, "workspace.blood", ws_manifest)
+        b2b_put(ws, "app/lib.blood", mid_src)
+        for pass_name in ["propagate-needs", "leading-dot"] {
+            let m_keep = "${tmp.path}/m_keep_$pass_name"
+            let step0 = """
+                Migration {
+                    to: "9999.9.2"
+                    rules: [
+                        .Replace { pattern: "app.f0()", to: "demo.mid()", origin: .Workspace }
+                        .Pass { name: "$pass_name" }
+                    ]
+                }
+                """
+            b2b_put(m_keep, "to-9999.9.2.blood", step0)
+            b2b_put(m_keep, "to-9999.9.3.blood", r##"Migration {
+                to: "9999.9.3"
+                rules: [
+                    .Rename { from: "app.f0", to: "app.f1", origin: .Workspace }
+                    .Note { symbol: "demo.mid", message: "removed", origin: .Blood }
+                ]
+            }"##)
+            let res_keep = run_stub_to(mut disk, ws, db, m_keep, "9999.9.3", .DryRun, .Json)
+            std.test.assert_msg(res_keep.code == 0u8, "res_keep($pass_name): ${res_keep.text}")
+            let dec_keep = std.json.decode<RewriteSummaryJson>(res_keep.text)?
+            let needle = "deferred `$pass_name` pass"
+            let assert .Some(ni) = find_note_index(dec_keep.notes.view_of(), needle)
+            assert dec_keep.notes[ni].path == seg0_label
+            assert res_keep.text.contains("toolchain pin left at 9999.9.1")
+        }
+
+        // 4. Duplicate request in a still-retired later segment keeps one note on segment 0.
+        let m_dup = "${tmp.path}/m_dup"
+        b2b_put(m_dup, "to-9999.9.2.blood", mid_both)
+        b2b_put(m_dup, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [
+                .Note { symbol: "demo.mid", message: "removed", origin: .Blood }
+                .Pass { name: "propagate-needs" }
+                .Pass { name: "leading-dot" }
+            ]
+        }"##)
+        let res_dup = run_stub_to(mut disk, ws, db, m_dup, "9999.9.3", .DryRun, .Json)
+        std.test.assert_msg(res_dup.code == 0u8, "res_dup: ${res_dup.text}")
+        let dec_dup = std.json.decode<RewriteSummaryJson>(res_dup.text)?
+        for pass_name in ["propagate-needs", "leading-dot"] {
+            let needle = "deferred `$pass_name` pass"
+            let hits: u64 = 0
+            for n in dec_dup.notes {
+                if n.message.contains(needle) {
+                    assert n.path == seg0_label
+                    hits += 1
+                }
+            }
+            std.test.assert_msg(hits == 1u64, "dup($pass_name): ${res_dup.text}")
+        }
+
+        // 5. Trailing source-pass-only segment flushes pending passes after the loop;
+        //    `.DeferredUnbound` and in-segment `defer_later` flush them before segment 1's note;
+        //    a blocked later segment suppresses the pending-pass deferral note.
+        let m_src = "${tmp.path}/m_src"
+        b2b_put(m_src, "to-9999.9.2.blood", mid_both)
+        b2b_put(m_src, "to-9999.9.3.blood",
+            "Migration { to: \"9999.9.3\", rules: [.Pass { name: \"namespace-semicolon\" }] }\n")
+        let res_src = run_stub_to(mut disk, ws, db, m_src, "9999.9.3", .DryRun, .Json)
+        std.test.assert_msg(res_src.code == 0u8, "res_src: ${res_src.text}")
+        let needs_msg = "deferred `propagate-needs` pass"
+        let ldot_msg = "deferred `leading-dot` pass"
+        let seg_msg = "deferred migration segment"
+        let dec_src = std.json.decode<RewriteSummaryJson>(res_src.text)?
+        let assert .Some(sn) = find_note_index(dec_src.notes.view_of(), needs_msg)
+        let assert .Some(sl) = find_note_index(dec_src.notes.view_of(), ldot_msg)
+        assert dec_src.notes[sn].path == seg0_label && dec_src.notes[sl].path == seg0_label
+
+        let m_ub = "${tmp.path}/m_ub"
+        b2b_put(m_ub, "to-9999.9.2.blood", mid_both)
+        b2b_put(m_ub, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [.Note { symbol: "demo.other", message: "x", origin: .Blood }]
+        }"##)
+        let res_ub = run_stub_to(mut disk, ws, db, m_ub, "9999.9.3", .DryRun, .Json)
+        std.test.assert_msg(res_ub.code == 0u8, "res_ub: ${res_ub.text}")
+        let dec_ub = std.json.decode<RewriteSummaryJson>(res_ub.text)?
+        let assert .Some(un) = find_note_index(dec_ub.notes.view_of(), needs_msg)
+        let assert .Some(ul) = find_note_index(dec_ub.notes.view_of(), ldot_msg)
+        let assert .Some(us) = find_note_index(dec_ub.notes.view_of(), seg_msg)
+        assert un < ul && ul < us
+        assert dec_ub.notes[un].path == seg0_label && dec_ub.notes[ul].path == seg0_label
+        assert dec_ub.notes[us].path == seg1_label
+
+        let m_blk = "${tmp.path}/m_blk"
+        b2b_put(m_blk, "to-9999.9.2.blood", mid_both)
+        b2b_put(m_blk, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [
+                .Rename { from: "demo.mid", to: "demo.ok", origin: .Blood }
+                .Rename { from: "app.Bag", to: "app.Sack", origin: .Workspace }
+            ]
+        }"##)
+        let res_blk = run_stub_to(mut disk, ws, db, m_blk, "9999.9.3", .DryRun, .Json)
+        std.test.assert_msg(res_blk.code != 0u8, "res_blk: ${res_blk.text}")
+        assert res_blk.text.contains("app.Bag")
+        assert !res_blk.text.contains(needs_msg) && !res_blk.text.contains(ldot_msg)
+
+        b2b_put(ws, "app/lib.blood", """
+            namespace app
+            pub fn f0() -> u64 { 1u64 }
+            pub fn go() -> u64 { demo.gone() + f0() }
+            """)
+        let m_def = "${tmp.path}/m_def"
+        b2b_put(m_def, "to-9999.9.2.blood", r##"Migration {
+            to: "9999.9.2"
+            rules: [
+                .Note { symbol: "demo.gone", message: "removed", origin: .Blood }
+                .Replace { pattern: r#"app.f0()"#, to: r#"demo.ok()"#, origin: .Workspace }
+                .Pass { name: "propagate-needs" }
+            ]
+        }"##)
+        b2b_put(m_def, "to-9999.9.3.blood", r##"Migration {
+            to: "9999.9.3"
+            rules: [.Rename { from: "app.f0", to: "app.f1", origin: .Workspace }]
+        }"##)
+        let res_def = run_stub_to(mut disk, ws, db, m_def, "9999.9.3", .DryRun, .Json)
+        std.test.assert_msg(res_def.code == 0u8, "res_def: ${res_def.text}")
+        let dec_def = std.json.decode<RewriteSummaryJson>(res_def.text)?
+        let assert .Some(dn) = find_note_index(dec_def.notes.view_of(), needs_msg)
+        let assert .Some(ds) = find_note_index(dec_def.notes.view_of(), seg_msg)
+        assert dn < ds
+        assert dec_def.notes[dn].path == seg0_label && dec_def.notes[ds].path == seg1_label
+        assert res_def.text.contains("toolchain pin left at 9999.9.1")
+    }
+}

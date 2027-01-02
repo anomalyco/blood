@@ -1152,10 +1152,11 @@ bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4])
     SizedFont *f = get_font(t, slot, sm);
     if (!f) return false;
     float sc = (isfinite(t->scale) && t->scale > 0.0f) ? t->scale : 1.0f;
+    float desc_px = fmaxf(f->descent_px, 0.0f);
     float asc = f->ascent_px / sc;
-    float desc = fmaxf(f->descent_px / sc, 0.0f);
-    float line = fmaxf(f->line_px / sc, asc + desc);
-    float lead = fmaxf(line - asc - desc, 0.0f);
+    float desc = desc_px / sc;
+    // Subtract in device pixels before dividing so zero-leading fonts stay exact 0 at fractional scales.
+    float lead = fmaxf(f->line_px - (f->ascent_px + desc_px), 0.0f) / sc;
     float cap = fmaxf(f->cap_px / sc, 0.0f);
     if (!isfinite(asc) || !(asc > 0.0f) || !isfinite(desc) || !isfinite(lead) || !isfinite(cap)) {
         return false;

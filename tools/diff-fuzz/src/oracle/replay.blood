@@ -1,0 +1,310 @@
+/// Warm-step replay, cache-layer ablation bisection, and step-history shrinking.
+namespace diff_fuzz
+
+/// Single owner of the warm-step execution protocol (sleep, environment resolution, effective-root
+/// tracking, actions, workspace edit, optional cache-layer ablation, inactive-root snapshot,
+/// subprocess execution, routing check, and warm-hit/cache controls), shared by live runs and
+/// shrink/bisect replays.
+priv fn run_warm_step(
+    mut session: WarmSession,
+    config: IncrementalConfig,
+    step: EditStep,
+    ablation: Option<CacheLayer>,
+) -> WarmStepOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    if step.pre_sleep is .Some(delay) {
+        std.sys.Clock.sleep(delay)
+    }
+    let context = step_path_context(session.dirs, step)
+    let env_pairs = build_isolated_env_pairs(config, session.dirs, context, step, .Warm)
+    let current_roots = effective_cache_roots(env_pairs.view_of())
+    record_effective_roots(mut session.seen_roots, current_roots)
+    apply_step_actions(step.actions.view_of(), session.dirs.root, session.seen_roots.view_of(), context)?
+    apply_tree_edit(context.workspace, step.tree, step.write_mode, context)?
+    if ablation is .Some(layer) {
+        let disk_applied = apply_cache_layer(layer, session.dirs.root, session.seen_roots.view_of(), context.workspace, env_pairs.view_of())?
+        if !disk_applied {
+            return .AblationNoTarget
+        }
+        if env_ablation_override(layer) is .Some((key, value)) {
+            set_env_entry(mut env_pairs, key, value)
+        }
+    }
+    let inactive_before = snapshot_inactive_roots(step.routing_check, session.seen_roots.view_of(), current_roots)?
+    let env = format_env_pairs(env_pairs.view_of())
+    let observation = execute_step_with_env(config, session.dirs, context, step, env)?
+    let routing_issues = check_cache_routing(step.routing_check, current_roots, inactive_before.view_of(), context.workspace)?
+    let control_issues = check_warm_controls(mut session.previous_output_id, step, context, observation)
+    .Ran { observation, routing_issues, control_issues }
+}
+
+priv fn run_oracle_arm(
+    config: IncrementalConfig,
+    slot_root: str,
+    step: EditStep,
+    snapshot: Vec<FileEntry>,
+    arm: ArmKind,
+) -> Result<Observation, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let ran: Result<Observation, str> = try {
+        let dirs = create_slot_dirs(slot_root)?
+        let context = step_path_context(dirs, step)
+        apply_tree_edit(context.workspace, .Replace(snapshot.clone()), .Normal, context)?
+        let env_pairs = build_isolated_env_pairs(config, dirs, context, step, arm)
+        .Ok(execute_step_with_env(config, dirs, context, step, format_env_pairs(env_pairs.view_of()))?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err("$path: $kind")
+    }
+    let cleanup: Vec<str> = []
+    try {
+        std.sys.Fs.remove_tree(slot_root)?
+    } catch {
+        std.sys.IoError { kind, path } => cleanup.push("oracle slot cleanup failed ($path: $kind)")
+    }
+    match ran {
+        .Ok(observation) => if cleanup.len() > 0 { .Err(join_with_cleanup("", cleanup.view_of())) } else { .Ok(observation) }
+        .Err(message) => .Err(join_with_cleanup(message, cleanup.view_of()))
+    }
+}
+
+priv fn replay_warm_sequence_body(
+    mut session: WarmSession,
+    config: IncrementalConfig,
+    steps: [EditStep],
+    expected_prefix: Option<Vec<AcceptedWarmStep>>,
+    final_ablation: Option<CacheLayer>,
+) -> ReplayOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let outcome = ReplayOutcome {}
+    let prior_observations: Vec<Observation> = Vec.with_capacity(steps.len())
+    let last_index = steps.len() - 1
+    for index in 0..steps.len() {
+        let step = steps[index]
+        let ablation: Option<CacheLayer> = if index == last_index { final_ablation } else { .None }
+        let stepped = run_warm_step(mut session, config, step, ablation)?
+        let (observation, routing_issues, control_issues) = match stepped {
+            .Ran { observation, routing_issues, control_issues } => (observation, routing_issues, control_issues)
+            .AblationNoTarget => {
+                outcome.ablation_applied = false
+                return outcome
+            }
+        }
+        if index < last_index {
+            let expected: Option<AcceptedWarmStep> = match expected_prefix {
+                .Some(items) if index < items.len() => .Some(items[index].clone())
+                _ => .None
+            }
+            if validate_replay_prefix_step(
+                index,
+                step,
+                observation,
+                routing_issues.view_of(),
+                control_issues.view_of(),
+                prior_observations.view_of(),
+                expected,
+                config.byte_check,
+            ) is .Some(why) {
+                outcome.prefix_error = .Some(why)
+                return outcome
+            }
+            prior_observations.push(observation.clone())
+            outcome.prefix_steps.push(AcceptedWarmStep { observation, control_issues })
+        } else {
+            outcome.routing_issues = routing_issues
+            outcome.final_observation = observation
+        }
+    }
+    outcome
+}
+
+/// Runs `steps` in a fresh private warm slot and unconditionally removes `slot_root`, retaining
+/// both any body/I/O error and any slot-cleanup error across every exit path (including
+/// `NoTarget`, invalid prefix, and `IoError`).
+priv fn replay_warm_sequence(
+    config: IncrementalConfig,
+    slot_root: str,
+    steps: [EditStep],
+    expected_prefix: Option<Vec<AcceptedWarmStep>>,
+    final_ablation: Option<CacheLayer>,
+) -> ReplayOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let created: Result<SlotDirs, str> = try {
+        .Ok(create_slot_dirs(slot_root)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err("$path: $kind")
+    }
+    let outcome = match created {
+        .Ok(dirs) => {
+            let session = WarmSession { dirs }
+            try {
+                replay_warm_sequence_body(mut session, config, steps, expected_prefix, final_ablation)?
+            } catch {
+                std.sys.IoError { kind, path } => ReplayOutcome { io_error: .Some("$path: $kind") }
+            }
+        }
+        .Err(message) => ReplayOutcome { io_error: .Some(message) }
+    }
+    try {
+        std.sys.Fs.remove_tree(slot_root)?
+    } catch {
+        std.sys.IoError { kind, path } => outcome.cleanup_errors.push("slot cleanup failed ($path: $kind)")
+    }
+    outcome
+}
+
+priv fn classify_ablation_probe(
+    layer: CacheLayer,
+    failing: EditStep,
+    oracle: Observation,
+    wanted_signature: Vec<FailureFacet>,
+    byte_check: ByteCheckMode,
+    probe: ReplayOutcome,
+) -> AblationRecord {
+    let layer_name = cache_layer_name(layer)
+    let cleanup = probe.cleanup_errors.view_of()
+    if probe.io_error is .Some(message) {
+        return AblationRecord { layer: layer_name, status: .Error, detail: join_with_cleanup(message, cleanup) }
+    }
+    if probe.prefix_error is .Some(detail) {
+        let status: AblationStatus = if cleanup.len() > 0 { .Error } else { .Invalid }
+        return AblationRecord { layer: layer_name, status, detail: join_with_cleanup(detail, cleanup) }
+    }
+    if !probe.ablation_applied {
+        let reason = match env_ablation_override(layer) {
+            .Some((key, value)) => "$key=$value was already set"
+            .None => "no matching cache entries existed"
+        }
+        if cleanup.len() > 0 {
+            return AblationRecord {
+                layer: layer_name,
+                status: .Error,
+                detail: join_with_cleanup(reason, cleanup),
+            }
+        }
+        return AblationRecord { layer: layer_name, status: .NoTarget, detail: reason }
+    }
+    if cleanup.len() > 0 {
+        return AblationRecord { layer: layer_name, status: .Error, detail: join_with_cleanup("", cleanup) }
+    }
+    if hits_precondition_exit(failing, probe.final_observation) {
+        return AblationRecord {
+            layer: layer_name,
+            status: .Invalid,
+            detail: "probe hit unmet fixture precondition (${step_actual_exit(failing, probe.final_observation)})",
+        }
+    }
+    let actual = evaluate_step_mismatch(failing, probe.final_observation, oracle, byte_check, probe.routing_issues)
+    if actual.diffs.len() == 0 {
+        AblationRecord { layer: layer_name, status: .Fixed, detail: "" }
+    } else if actual.facets == wanted_signature {
+        AblationRecord { layer: layer_name, status: .StillFails, detail: truncate_text(actual.diffs[0], 200) }
+    } else {
+        AblationRecord {
+            layer: layer_name,
+            status: .Invalid,
+            detail: "probe changed failure signature: ${truncate_text(actual.diffs[0], 180)}",
+        }
+    }
+}
+
+priv fn replay_infra_error(label: str, probe: ReplayOutcome) -> Option<str> {
+    if probe.io_error is .Some(message) {
+        return .Some(join_with_cleanup("$label failed: $message", probe.cleanup_errors.view_of()))
+    }
+    if probe.cleanup_errors.len() > 0 {
+        return .Some(join_with_cleanup("$label cleanup failed", probe.cleanup_errors.view_of()))
+    }
+    .None
+}
+
+priv fn bisect_failing_step(
+    config: IncrementalConfig,
+    case_scratch: str,
+    steps: [EditStep],
+    move accepted_prefix: Vec<AcceptedWarmStep>,
+    oracle: Observation,
+    wanted_signature: Vec<FailureFacet>,
+) -> BisectOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let fail_index = steps.len() - 1
+    let failing = steps[fail_index]
+    let errors: Vec<str> = []
+    // First confirm the unmodified sequence reproduces the exact failure signature in a fresh
+    // scratch slot so transient failures or broken warm-ups cannot falsely blame a cache layer.
+    let control_slot = std.path.join(case_scratch, "b_ctrl")
+    let control = replay_warm_sequence(config, control_slot, steps, .Some(move accepted_prefix), .None)
+    if replay_infra_error("bisect control", control) is .Some(infra) {
+        errors.push(infra)
+    }
+    if control.io_error is .Some(message) {
+        let detail = join_with_cleanup(message, control.cleanup_errors.view_of())
+        return BisectOutcome { records: [AblationRecord { layer: "control", status: .ControlFailed, detail }], errors }
+    }
+    if control.prefix_error is .Some(message) {
+        let detail = join_with_cleanup(message, control.cleanup_errors.view_of())
+        return BisectOutcome { records: [AblationRecord { layer: "control", status: .ControlFailed, detail }], errors }
+    }
+    if control.cleanup_errors.len() > 0 {
+        let detail = join_with_cleanup("", control.cleanup_errors.view_of())
+        return BisectOutcome { records: [AblationRecord { layer: "control", status: .ControlFailed, detail }], errors }
+    }
+    if !matches_failure_signature(wanted_signature, failing, control.final_observation, oracle, config.byte_check, control.routing_issues) {
+        return BisectOutcome {
+            records: [AblationRecord {
+                layer: "control",
+                status: .ControlFailed,
+                detail: "unablated replay did not reproduce the original failure signature",
+            }],
+            errors,
+        }
+    }
+    let control_prefix = control.prefix_steps
+
+    let layers = plan_ablations(steps, fail_index)
+    let records: Vec<AblationRecord> = Vec.with_capacity(layers.len())
+    for index in 0..layers.len() {
+        let layer = layers[index]
+        let slot_root = std.path.join(case_scratch, "b$index")
+        let probe = replay_warm_sequence(config, slot_root, steps, .Some(control_prefix.clone()), .Some(layer))
+        let infra = replay_infra_error("bisect ${cache_layer_name(layer)}", probe)
+        records.push(classify_ablation_probe(layer, failing, oracle, wanted_signature, config.byte_check, probe))
+        if infra is .Some(message) {
+            errors.push(message)
+            break
+        }
+    }
+    BisectOutcome { records, errors }
+}
+
+priv fn shrink_failing_history(
+    config: IncrementalConfig,
+    case_scratch: str,
+    materialized: [EditStep],
+    warm_steps: [AcceptedWarmStep],
+    fail_index: u64,
+    oracle: Observation,
+    wanted_signature: Vec<FailureFacet>,
+) -> HistoryShrinkOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let failing = materialized[fail_index]
+    let state = ddmin_new(fail_index)
+    let probes: u64 = 0
+    let errors: Vec<str> = []
+    while probes < config.max_shrink_steps {
+        let .Some(candidate) = ddmin_next(mut state) else { break }
+        let slot_root = std.path.join(case_scratch, "k$probes")
+        probes += 1
+        let subset = select_materialized_steps(materialized, candidate.view_of(), fail_index)
+        let expected_prefix: Vec<AcceptedWarmStep> = Vec.with_capacity(candidate.len())
+        for index in candidate {
+            if index < fail_index && index < warm_steps.len() {
+                expected_prefix.push(warm_steps[index].clone())
+            }
+        }
+        let probe = replay_warm_sequence(config, slot_root, subset.view_of(), .Some(expected_prefix), .None)
+        if replay_infra_error("shrink probe $probes", probe) is .Some(message) {
+            errors.push(message)
+            break
+        }
+        let holds = probe.prefix_error is .None
+            && matches_failure_signature(wanted_signature, failing, probe.final_observation, oracle, config.byte_check, probe.routing_issues)
+        ddmin_record(mut state, holds)
+    }
+    let kept = ddmin_result(state)
+    kept.push(fail_index)
+    HistoryShrinkOutcome { kept, probes, errors }
+}

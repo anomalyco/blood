@@ -6,8 +6,8 @@ Wayland (xdg-shell and optional layer-shell, X11 fallback) or headless shell, a 
 
 ## The first check
 `blood test pkg/ui/linux_shell_tests.blood` (plain and `BLOOD_RT_SCRUB=1`): clang-23 `-std=c23 -Wall -Wextra -Wshadow -Werror`
-on the translation units in `linux_c()` (`shell_linux.c` includes the Wayland and X11 backends), then `smoke_linux.c` headless through real Vulkan into a checked PNG. On Linux these need
-`libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxcb1-dev` (plus optional `libxcb-randr0-dev`), wgpu-native v29 in
+on the translation units in `linux_c()` (`shell_linux.c` includes the Wayland and X11 backends), then `smoke_linux.c` headless through real Vulkan into a checked PNG, plus shared probe helpers. Run `blood test pkg/ui/linux_*_tests.blood` (or the matching sibling file) for the split clipboard, host, IME, input, keyboard, poll, scroll, text, text-glyph, Wayland, wgpu, and X11 suites. On Linux these need
+`libwayland-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libxcb1-dev` (plus optional `libxcb-randr0-dev`), Fontconfig defaults providing a monochrome fixed-width `monospace` face, a proportional `sans-serif` face, and a visible `U+05B0` glyph (for example `fonts-dejavu-core`, required by the live probes in `linux_text_tests.blood` and `linux_text_glyph_tests.blood`), and wgpu-native v29 in
 `/usr/local/{include/webgpu,lib}`, `pkg-config` (`wgpu-native`), or the compiler's default search
 paths; the compile check skips without the pkg-config flags or both `webgpu/{webgpu,wgpu}.h`, and
 the render check skips without those or `libwgpu_native.so`. The smoke also needs a Vulkan driver
