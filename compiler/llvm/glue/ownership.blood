@@ -5,8 +5,6 @@ namespace compiler;
 @derive(Copy)
 pub enum ValueStorage { Slot, Register }
 @derive(Copy)
-pub enum DropStorage { Keep, Clear }
-@derive(Copy)
 pub enum CopyMode { Deep, Move }
 /// Whether `replace_value` drops the destination's existing owned value before writing.
 @derive(Copy)
@@ -27,7 +25,7 @@ priv struct GlueInternIndex {
 
 /// Per-type ownership glue operation referenced by a unit; sets use `std.Flags8<TypeGlueOp>`.
 @derive(Copy, std.Eq, std.BitFlags)
-priv enum TypeGlueOp { Retain, Drop, BufCow, Rehome }
+priv enum TypeGlueOp { Retain, Drop, BufCow, Rehome, Clone }
 
 /// Shard-cache key for one type glue operation on `tag`.
 priv fn glue_op_shard_key(op: TypeGlueOp, tag: str) -> str {
@@ -36,6 +34,7 @@ priv fn glue_op_shard_key(op: TypeGlueOp, tag: str) -> str {
         .Drop => "td:"
         .BufCow => "tc:"
         .Rehome => "th:"
+        .Clone => "tk:"
     }
     "${pfx}${tag}"
 }
@@ -66,8 +65,18 @@ priv fn glue_child_ops(m: BirModule, mut memo: AbiMemo, ty: u32, added: std.Flag
             // Retain bumps only the refcount (or traps for SlabArena); only drop visits elem.
             if !(kind is RuntimeCellKind.SlabArena) && added.contains(.Drop) { std.Flags8.of(TypeGlueOp.Drop) } else { std.Flags8.empty<TypeGlueOp>() }
         }
+        BirTypeNode.Struct { def } if memo_struct_row(memo, def) is .Some(row) && m.structs[row.to_u64()].repr is .Foreign => {
+            // Foreign drop/clone thunks handle the entire value directly, without per-field glue.
+            if added.contains(.Rehome) && holds_inline_str(m, ty, mut memo) {
+                std.Flags8.of(TypeGlueOp.Rehome)
+            } else {
+                std.Flags8.empty<TypeGlueOp>()
+            }
+        }
         BirTypeNode.Array | BirTypeNode.Tuple | BirTypeNode.Struct | BirTypeNode.Enum => {
-            let rd = added.intersection(std.Flags8.of(TypeGlueOp.Retain).with(.Drop))
+            let rd = std.Flags8.empty<TypeGlueOp>()
+            if added.contains(.Retain) || added.contains(.Clone) { rd = rd.with(.Retain) }
+            if added.contains(.Drop) { rd = rd.with(.Drop) }
             if added.contains(.Rehome) && holds_inline_str(m, ty, mut memo) { rd.with(.Rehome) } else { rd }
         }
         _ => std.Flags8.empty<TypeGlueOp>()
@@ -75,8 +84,19 @@ priv fn glue_child_ops(m: BirModule, mut memo: AbiMemo, ty: u32, added: std.Flag
 }
 
 priv fn intern_glue_child(mut ids: Vec<u32>, mut ops: Vec<std.Flags8<TypeGlueOp>>, mut idx: GlueInternIndex, m: BirModule, mut memo: AbiMemo, kid: u32, child_ops: std.Flags8<TypeGlueOp>) {
-    let own_ops = child_ops.intersection(std.Flags8.of(TypeGlueOp.Retain).with(.Drop))
-    let kops = if !own_ops.is_empty() && owns_buf(m, kid, mut memo) { own_ops } else { std.Flags8.empty<TypeGlueOp>() }
+    let want_dup = child_ops.contains(.Retain) || child_ops.contains(.Clone)
+    let want_drop = child_ops.contains(.Drop)
+    let kops = std.Flags8.empty<TypeGlueOp>()
+    if (want_dup || want_drop) && owns_buf(m, kid, mut memo) {
+        if want_drop { kops = kops.with(.Drop) }
+        if want_dup && !has_uncloneable_foreign(m, kid, mut memo) {
+            if has_inline_foreign_clone(m, kid, mut memo) {
+                kops = kops.with(.Clone)
+            } else {
+                kops = kops.with(.Retain)
+            }
+        }
+    }
     if child_ops.contains(.Rehome) && holds_inline_str(m, kid, mut memo) { kops = kops.with(.Rehome) }
     if !kops.is_empty() {
         let _ = intern_glue_indexed(mut ids, mut ops, mut idx, m, mut memo, kid, kops)
@@ -147,12 +167,47 @@ priv fn intern_glue_indexed(mut ids: Vec<u32>, mut ops: Vec<std.Flags8<TypeGlueO
 
 pub fn glue_retain(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) fails { BodyGap } {
     if owns_buf(m, ty, mut memo.abi) {
+        if has_uncloneable_foreign(m, ty, mut memo.abi) {
+            fail BodyGap { reason: "cannot retain uncloneable foreign type" }
+        }
+        if has_inline_foreign_clone(m, ty, mut memo.abi) {
+            fail BodyGap { reason: "single-pointer retain of type with inline foreign clone; use two-pointer clone" }
+        }
         let id = glue_id(mut fe, c, m, mut memo.abi, ty, .Retain)
         let tag = memo_glue_tag(m, memo, id, ty)?
         let str_guarded = emit_guarded_str_glue_if_eligible(mut out, mut fe, m, memo, ty, tag, ptr, GlueOp.Retain)
         if !str_guarded && !emit_guarded_enum_glue_if_eligible(mut out, mut fe, m, mut memo, ty, tag, ptr, GlueOp.Retain) {
             inst_ir2(mut out, fe, "  call void @__blood_retain_~0(ptr nonnull ~1)", tag, ptr)
         }
+    }
+}
+
+/// Two-pointer deep clone of `ty` from live `src` into disjoint uninitialized `dst` without
+/// `memcpy`ing any inline `BirRepr.Foreign` value (so `!Freeze` Rust `Clone` impls observe and may
+/// mutate the real `src` address).
+pub fn glue_clone(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, dst: str, src: str) fails { BodyGap } {
+    if has_uncloneable_foreign_or_unknown(m, ty, mut memo.abi) {
+        fail BodyGap { reason: "cannot clone uncloneable foreign type" }
+    }
+    if dst == src {
+        fail BodyGap { reason: "in-place foreign clone aliases source and destination" }
+    }
+    let id = glue_id(mut fe, c, m, mut memo.abi, ty, .Clone)
+    let tag = memo_glue_tag(m, memo, id, ty)?
+    inst_ir3(mut out, fe, "  call void @__blood_clone_~0(ptr nonnull ~1, ptr nonnull ~2)", tag, dst, src)
+}
+
+/// Copies and acquires register `src` into disjoint uninitialized `dst_ptr`, routing inline
+/// foreign-clone types straight to two-pointer [[glue_clone]] without `memcpy`.
+priv fn clone_reg_into(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, src: u32, dst_ptr: str) fails { BodyGap } {
+    if has_inline_foreign_clone(m, ty, mut memo.abi) {
+        if cell_at(fe, src, dst_ptr) {
+            fail BodyGap { reason: "in-place foreign clone aliases source and destination" }
+        }
+        glue_clone(mut out, mut fe, c, m, mut memo, ty, dst_ptr, reg_cell(fe, src))?
+    } else {
+        push_store(mut out, mut fe, c, m, mut memo, src, dst_ptr)?
+        glue_retain(mut out, mut fe, c, m, mut memo, ty, dst_ptr)?
     }
 }
 
@@ -572,7 +627,7 @@ priv fn ty_wraps_std_box(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
         let BirTypeNode.Struct { def } = m.types[cur.to_u64()] else { return false }
         let Option.Some(at) = memo_struct_row(memo, def) else { return false }
         let s = m.structs[at.to_u64()]
-        if s.repr is BirRepr.Union || s.fields.len() != 1u64 { return false }
+        if s.repr is BirRepr.Union | BirRepr.Foreign || s.fields.len() != 1u64 { return false }
         if is_std_box_struct(s.fields, s.field_ranges, m.types) { return true }
         cur = s.fields[0].ty
     }
@@ -638,8 +693,12 @@ pub fn drop_reg(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut mem
         let owned = owns_buf(m, ty, mut memo.abi)
         if owned || flags.needs_zero {
             let ptr = reg_cell(fe, reg)
-            if owned { emit_drop_call(mut out, mut fe, c, m, mut memo, ty, ptr)? }
-            if flags.needs_zero { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Register) }
+            if reg_drop_flag(fe, reg) is .Some(fid) {
+                emit_flagged_drop_reg(mut out, mut fe, c, m, mut memo, fid, ty, ptr)?
+            } else {
+                if owned { emit_drop_call(mut out, mut fe, c, m, mut memo, ty, ptr)? }
+                if flags.needs_zero { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Register) }
+            }
         }
     }
 }
@@ -683,8 +742,12 @@ pub fn drop_slot(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut me
         let ty = c.f.slots[si].ty
         if owns_buf(m, ty, mut memo.abi) && !(fe.states[si] is SlotState.Uninit) && staged_def(c, slot) is Option.None && !is_str_lit_slot(fe, slot) {
             let p = slot_ptr(fe, slot)?
-            emit_drop_call(mut out, mut fe, c, m, mut memo, ty, p)?
-            if clear is DropStorage.Clear && flags.needs_zero { zero_value(mut out, fe, c, m, mut memo, ty, p, ValueStorage.Slot) }
+            if fe.drop_flags.active && fe.drop_flags.slots.lookup(slot) is .Some(nid) {
+                emit_drop_flag_node(mut out, mut fe, c, m, mut memo, nid, p, clear)?
+            } else {
+                emit_drop_call(mut out, mut fe, c, m, mut memo, ty, p)?
+                if clear is DropStorage.Clear && flags.needs_zero { zero_value(mut out, fe, c, m, mut memo, ty, p, ValueStorage.Slot) }
+            }
         }
     }
 }
@@ -901,7 +964,7 @@ pub fn moving(fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: AbiMemo, r: u32) 
 
 pub fn mark_move(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, r: u32) {
     fe.moved.push(r)
-    if c.ownership.regs[r.to_u64()].needs_zero { zero_value(mut out, fe, c, m, mut memo, body_reg_ty(c, r), reg_cell(fe, r), ValueStorage.Register) }
+    if c.ownership.regs[r.to_u64()].needs_zero { clear_reg_owned(mut out, fe, c, m, mut memo, r) }
 }
 
 pub fn finish_copy(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, src: u32, ptr: str, movable: CopyMode) fails { BodyGap } {
@@ -910,21 +973,39 @@ pub fn finish_copy(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
 }
 
 pub fn init_value(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, src: u32, ptr: str, movable: CopyMode) fails { BodyGap } {
+    let ty = body_reg_ty(c, src)
+    if !(movable is CopyMode.Move && moving(fe, c, m, mut memo.abi, src))
+        && has_inline_foreign_clone(m, ty, mut memo.abi)
+    {
+        clone_reg_into(mut out, mut fe, c, m, mut memo, ty, src, ptr)?
+        return
+    }
     push_store(mut out, mut fe, c, m, mut memo, src, ptr)?
     finish_copy(mut out, mut fe, c, m, mut memo, src, ptr, movable)?
+}
+
+priv fn drop_replace_old(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    ty: u32, dst_ptr: str, flag_node: Option<u32>,
+) fails { BodyGap } {
+    match flag_node {
+        .Some(nid) => emit_drop_flag_node(mut out, mut fe, c, m, mut memo, nid, dst_ptr, DropStorage.Keep)?
+        .None => glue_drop(mut out, mut fe, c, m, mut memo, ty, dst_ptr)?
+    }
 }
 
 /// Deep-copy-safe overwrite of `dst_ptr` from register `src`: when copying (not moving) over an
 /// existing owned value, clones `src` into an entry-block staging cell BEFORE dropping `dst_ptr`
 /// so `src` stays intact and self-borrowing assignments (e.g. `x = x.field`) never use-after-free.
-/// `ReplaceSrc.Move` is unconditional (see `ReplaceSrc`).
-priv fn replace_value(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, src: u32, dst_ptr: str, old: ReplaceOld, mode: ReplaceSrc) fails { BodyGap } {
+/// `ReplaceSrc.Move` is unconditional (see `ReplaceSrc`). When `flag_node` is `.Some`, the old
+/// value is dropped under its out-of-band drop flags and those flags are marked live after writing.
+priv fn replace_value(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32, src: u32, dst_ptr: str, old: ReplaceOld, mode: ReplaceSrc, flag_node: Option<u32> = .None) fails { BodyGap } {
     if !owns_buf(m, ty, mut memo.abi) {
         push_store(mut out, mut fe, c, m, mut memo, src, dst_ptr)?
     } else {
         match (old, mode) {
             (ReplaceOld.Drop, ReplaceSrc.Move) => {
-                glue_drop(mut out, mut fe, c, m, mut memo, ty, dst_ptr)?
+                drop_replace_old(mut out, mut fe, c, m, mut memo, ty, dst_ptr, flag_node)?
                 push_store(mut out, mut fe, c, m, mut memo, src, dst_ptr)?
                 mark_move(mut out, mut fe, c, m, mut memo, src)
             }
@@ -933,8 +1014,7 @@ priv fn replace_value(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
                 mark_move(mut out, mut fe, c, m, mut memo, src)
             }
             (ReplaceOld.Uninit, ReplaceSrc.Clone) => {
-                push_store(mut out, mut fe, c, m, mut memo, src, dst_ptr)?
-                glue_retain(mut out, mut fe, c, m, mut memo, ty, dst_ptr)?
+                clone_reg_into(mut out, mut fe, c, m, mut memo, ty, src, dst_ptr)?
             }
             (ReplaceOld.Drop, ReplaceSrc.Clone) => {
                 let n = fresh_tmp(mut fe)
@@ -942,11 +1022,13 @@ priv fn replace_value(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
                 let sa = type_size_align(m, mut memo.abi, ty)
                 let tmp = "%rpl_$n"
                 c_push_entry_alloca(mut fe, tmp, lty, al)
-                push_store(mut out, mut fe, c, m, mut memo, src, tmp)?
-                glue_retain(mut out, mut fe, c, m, mut memo, ty, tmp)?
-                glue_drop(mut out, mut fe, c, m, mut memo, ty, dst_ptr)?
+                clone_reg_into(mut out, mut fe, c, m, mut memo, ty, src, tmp)?
+                drop_replace_old(mut out, mut fe, c, m, mut memo, ty, dst_ptr, flag_node)?
                 push_memcpy(mut out, fe, dst_ptr, sa.align, tmp, sa.align, sa.size)
             }
+        }
+        if flag_node is .Some(nid) {
+            emit_set_drop_flag_node(mut out, fe, nid, .Live)
         }
     }
 }
@@ -968,7 +1050,7 @@ pub fn push_ownership_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModu
                 }
                 if place_has_union_field(at) { push_frozen_load(mut out, mut fe, c, m, mut memo, dst, ptr)? }
                 else { push_load(mut out, fe, c, m, mut memo, dst, ptr)? }
-                if owns_buf(m, ty, mut memo.abi) { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Slot) }
+                if owns_buf(m, ty, mut memo.abi) { clear_projected_owned_place(mut out, fe, c, m, mut memo, at, ty, ptr)? }
             }
             _ => fail BodyGap { reason: "take requires a whole slot" }
         }
@@ -1003,11 +1085,13 @@ pub fn push_solved_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
                 return
             }
             let is_replace = op is OwnershipOp.Replace
+            let flag_node = drop_flag_lookup_place(fe.drop_flags, place)
             match src {
-                BirValueUse.Acquire | BirValueUse.Consume => replace_value(mut out, mut fe, c, m, mut memo, ty, r, ptr, if is_replace { ReplaceOld.Drop } else { ReplaceOld.Uninit }, if src is BirValueUse.Consume { ReplaceSrc.Move } else { ReplaceSrc.Clone })?
+                BirValueUse.Acquire | BirValueUse.Consume => replace_value(mut out, mut fe, c, m, mut memo, ty, r, ptr, if is_replace { ReplaceOld.Drop } else { ReplaceOld.Uninit }, if src is BirValueUse.Consume { ReplaceSrc.Move } else { ReplaceSrc.Clone }, flag_node)?
                 BirValueUse.Inspect => {
-                    if is_replace { glue_drop(mut out, mut fe, c, m, mut memo, ty, ptr)? }
+                    if is_replace { drop_replace_old(mut out, mut fe, c, m, mut memo, ty, ptr, flag_node)? }
                     push_store(mut out, mut fe, c, m, mut memo, r, ptr)?
+                    if flag_node is .Some(nid) { emit_set_drop_flag_node(mut out, fe, nid, .Live) }
                 }
             }
             if (place_has_union_field(place) || place_targets_union_slice(fe, place)) && ty_may_have_padding(m, mut memo.abi, ty, 0) {
@@ -1024,8 +1108,7 @@ pub fn push_solved_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
             if place.projections.len() != 0 {
                 if flag is Option.Some { fail BodyGap { reason: "projected drop flag" } }
                 let (ptr, ty) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
-                glue_drop(mut out, mut fe, c, m, mut memo, ty, ptr)?
-                if owns_buf(m, ty, mut memo.abi) { zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Slot) }
+                emit_drop_place_at(mut out, mut fe, c, m, mut memo, place, ty, ptr, DropStorage.Clear)?
             } else if slot.ownership is BirSlotOwn.Lexical {
                 let ptr = slot_ptr(fe, id)?
                 let guarded = flag is Option.Some

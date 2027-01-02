@@ -28,10 +28,15 @@ fn NativeCode.counted(mut c: NativeCode, b: NativeBody, own: FnOwnership, mut st
             let operand: BirValueUse = if borrowed { .Inspect(src) } else if can_move_reg(own, info, src) { .Consume(src) } else { .Acquire(src) }
             c.store_owner(b, place, operand, replace)?
         }
+    } else if memo_has_foreign_struct(b.m, mut c.memo)
+        && c.counted_foreign_op(b, own, states, inst.op)? is .Some(fm)
+    {
+        fm
     } else {
         c.instruction(b, inst.op)?
         c.finish_owner(b, own, inst.op)?
     }
+    if b.frame.drop_flags.has_regs { c.set_def_reg_drop_flags(b, inst.op) }
     if info.changes.len() > 0 { step_ownership(mut states, info) }
     for r in info.dead_uses { c.reg_drop(b, own, r, native_consumed(own, info, inst.op, r, moved)) }
     if info.unused_def is .Some(r) { c.reg_drop(b, own, r, false) }
@@ -42,18 +47,288 @@ priv fn NativeCode.full(mut c: NativeCode, b: NativeBody, slot: u32, live: bool)
     c.imm(.Tmp, if live { 1 } else { 0 })
     c.write(.Fp, off, .Tmp, 1)
 }
+@inline
+priv fn native_drop_flag_off(b: NativeBody, id: u32) -> i32 {
+    b.frame.drop_flag_base + id.to_i32()
+}
+priv fn NativeCode.set_drop_flag(mut c: NativeCode, b: NativeBody, id: u32, state: DropFlagState) {
+    c.imm(.Tmp, match state { .Empty => 0u64, .Live => 1u64 })
+    c.write(.Fp, native_drop_flag_off(b, id), .Tmp, 1)
+}
+priv fn NativeCode.set_drop_flag_node(mut c: NativeCode, b: NativeBody, nid: u32, state: DropFlagState) {
+    match b.frame.drop_flags.nodes[nid.to_u64()] {
+        .Leaf { flag, .. } => c.set_drop_flag(b, flag, state)
+        .Fields { children, .. } => for ch in children {
+            if ch.node is .Some(cid) { c.set_drop_flag_node(b, cid, state) }
+        }
+        .Enum { init_flag, children, .. } => {
+            c.set_drop_flag(b, init_flag, state)
+            for ch in children {
+                if ch.node is .Some(cid) { c.set_drop_flag_node(b, cid, state) }
+            }
+        }
+    }
+}
+priv fn NativeCode.set_def_reg_drop_flags(mut c: NativeCode, b: NativeBody, op: BirOp) {
+    let (d0, d1) = op_defs(op)
+    if d0 is .Some(r0) && b.frame.drop_flags.regs.lookup(r0) is .Some(f0) {
+        c.set_drop_flag(b, f0, .Live)
+    }
+    if d1 is .Some(r1) && b.frame.drop_flags.regs.lookup(r1) is .Some(f1) {
+        c.set_drop_flag(b, f1, .Live)
+    }
+}
+priv fn NativeCode.load_saved_off(mut c: NativeCode, b: NativeBody, d: G, rel_off: u64) fails { NativeGap } {
+    let off = checked_i32(rel_off) ?? fail NativeGap.Place(.FieldDisplacement)
+    c.ld(d, .Fp, b.frame.saved)
+    if off != 0 { c.addr(d, d, off) }
+}
+/// Drops the subtree `nid` rooted at `[fp + b.frame.saved] + rel_off` using the shared
+/// [[DropFlags]] plan. Only reads `[fp + b.frame.saved]`, so recursive calls and `replace` keep the
+/// saved root pointer intact across every `__blood_drop_*` call.
+priv fn NativeCode.drop_flag_node(mut c: NativeCode, b: NativeBody, nid: u32, rel_off: u64, clear: DropStorage) fails { NativeGap } {
+    match b.frame.drop_flags.nodes[nid.to_u64()] {
+        .Leaf { flag, ty } => {
+            let skip = c.label()
+            c.read(.Acc, .Fp, native_drop_flag_off(b, flag), 1)
+            c.zero_flags(.Acc)
+            c.branch(.Eq, skip)
+            c.load_saved_off(b, .A0, rel_off)?
+            c.glue(b, ty, "drop")
+            if clear is .Clear { c.set_drop_flag(b, flag, .Empty) }
+            c.bind(skip)
+        }
+        .Fields { ty, children, .. } => {
+            for ch in children {
+                let foff = field_offset(b.m, mut c.memo, ty, ch.field) ?? fail NativeGap.Layout(ty)
+                let off = checked_add(rel_off, foff) ?? fail NativeGap.Place(.FieldDisplacement)
+                match ch.node {
+                    .Some(cid) => c.drop_flag_node(b, cid, off, clear)?
+                    .None => {
+                        c.load_saved_off(b, .A0, off)?
+                        c.glue(b, ch.ty, "drop")
+                        if clear is .Clear {
+                            let n = c.size(b, ch.ty)?
+                            c.load_saved_off(b, .Ptr, off)?
+                            c.zero(.Ptr, 0, n)
+                        }
+                    }
+                }
+            }
+        }
+        .Enum { ty, def, init_flag, children } => {
+            let done = c.label()
+            let clr = c.label()
+            c.read(.Acc, .Fp, native_drop_flag_off(b, init_flag), 1)
+            c.zero_flags(.Acc)
+            c.branch(.Eq, done)
+            let l = enum_layout(b.m, mut c.memo, def) ?? fail NativeGap.Layout(ty)
+            let row = memo_enum_row(c.memo, def) ?? fail NativeGap.Layout(ty)
+            let e = b.m.enums[row.to_u64()]
+            match l.encoding {
+                .Uninhabited => ()
+                .Fieldless => fail NativeGap.Layout(ty)
+                .Tagged => {
+                    c.load_saved_off(b, .Ptr, rel_off)?
+                    c.read(.Acc, .Ptr, 0, l.tag_size)
+                    for vi in 0..e.variants.len() {
+                        if !drop_flag_variant_owns(b.m, mut c.memo, e, vi) { continue }
+                        let next_v = c.label()
+                        c.imm(.Tmp, vi)
+                        c.cmp(.Acc, .Tmp)
+                        c.branch(.Ne, next_v)
+                        if !variant_has_inline_foreign_drop(b.m, mut c.memo, e, vi) {
+                            c.load_saved_off(b, .A0, rel_off)?
+                            c.glue(b, ty, "drop")
+                        } else {
+                            for ch in children {
+                                if ch.variant != vi.to_u32() { continue }
+                                let vfoff = variant_field_offset(b.m, mut c.memo, ty, vi.to_u32(), ch.field)
+                                    ?? fail NativeGap.Layout(ty)
+                                let off = checked_add(rel_off, vfoff) ?? fail NativeGap.Place(.FieldDisplacement)
+                                match ch.node {
+                                    .Some(cid) => c.drop_flag_node(b, cid, off, clear)?
+                                    .None => {
+                                        c.load_saved_off(b, .A0, off)?
+                                        c.glue(b, ch.ty, "drop")
+                                    }
+                                }
+                            }
+                        }
+                        c.jump(clr)
+                        c.bind(next_v)
+                    }
+                }
+                .Niche { niche } => {
+                    if !niche_uses_payload_cell(b.m, mut c.memo, def, l) { fail NativeGap.Layout(ty) }
+                    let noff = checked_add(rel_off, niche.offset) ?? fail NativeGap.Place(.FieldDisplacement)
+                    c.load_saved_off(b, .Ptr, noff)?
+                    c.read(.Acc, .Ptr, 0, l.tag_size)
+                    let dv = niche.dataful_variant.to_u64()
+                    for vi in 0..e.variants.len() {
+                        if vi == dv { continue }
+                        let raw = encoded_unit(l, vi.to_u32()) ?? fail NativeGap.Layout(ty)
+                        let next_v = c.label()
+                        c.imm(.Tmp, raw)
+                        c.cmp(.Acc, .Tmp)
+                        c.branch(.Ne, next_v)
+                        let fs = e.variants[vi].fields
+                        if fs.len() == 1u64 && owns_buf(b.m, fs[0].ty, mut c.memo) {
+                            if drop_flag_find_child(children, vi.to_u32(), 0u64) is .Some(cid) {
+                                c.drop_flag_node(b, cid, rel_off, clear)?
+                            } else {
+                                c.load_saved_off(b, .A0, rel_off)?
+                                c.glue(b, fs[0].ty, "drop")
+                            }
+                        }
+                        c.jump(clr)
+                        c.bind(next_v)
+                    }
+                    if drop_flag_find_child(children, niche.dataful_variant, 0u64) is .Some(cid) {
+                        c.drop_flag_node(b, cid, rel_off, clear)?
+                    } else if niche_payload_ty(b.m, c.memo, def, l) is .Some(pay) && owns_buf(b.m, pay, mut c.memo) {
+                        c.load_saved_off(b, .A0, rel_off)?
+                        c.glue(b, pay, "drop")
+                    }
+                }
+            }
+            c.bind(clr)
+            if clear is .Clear { c.set_drop_flag_node(b, nid, .Empty) }
+            c.bind(done)
+        }
+    }
+}
+priv fn native_variant_is_cell(m: BirModule, memo: AbiMemo, ty: u32, vi: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    let .Enum { def } = m.types[ty.to_u64()] else { return false }
+    let .Some(row) = memo_enum_row(memo, def) else { return false }
+    is_cell(m.enums[row.to_u64()], m, vi)
+}
+/// Stores or two-pointer clones register `src` into uninitialized memory at `dst_reg` (`.A0` or
+/// `.Ptr`), moving when `c.transfers(b, src)` holds and never `memcpy`ing an inline foreign-clone
+/// value.
+priv fn native_store_or_clone(mut c: NativeCode, b: NativeBody, dst_reg: G, src: u32, ty: u32) fails { NativeGap } {
+    if c.transfers(b, src) {
+        c.copy_to(b, dst_reg, 0, src)?
+        return
+    }
+    if has_uncloneable_foreign(b.m, ty, mut c.memo) { fail NativeGap.Ownership(.ForeignClone) }
+    if has_inline_foreign_clone(b.m, ty, mut c.memo) {
+        c.mov(.A0, dst_reg)
+        c.reg_addr(b, .A1, src)
+        c.glue(b, ty, "clone")
+        return
+    }
+    c.copy_to(b, dst_reg, 0, src)?
+    c.mov(.A0, dst_reg)
+    c.glue(b, ty, "retain")
+}
+/// Handles unannotated `counted` ops that would otherwise `memcpy` an inline foreign-clone value
+/// before `finish_owner` runs, or touch a drop-flagged slot directly. Returns `.None` to fall
+/// through to the standard `instruction` + `finish_owner` path.
+priv fn NativeCode.counted_foreign_op(
+    mut c: NativeCode, b: NativeBody, own: FnOwnership, states: Vec<SlotState>, op: BirOp,
+) -> Option<Option<u32>> fails { NativeGap } {
+    match op {
+        .Copy { dst, src } | .BlackBox { dst, src, .. } => {
+            let ty = b.ty(dst)
+            if !own.regs[dst.to_u64()].borrowed && !c.transfers(b, src) && has_inline_foreign_clone(b.m, ty, mut c.memo) {
+                if dst == src { fail NativeGap.Ownership(.ForeignClone) }
+                c.reg_addr(b, .A0, dst)
+                c.reg_addr(b, .A1, src)
+                c.glue(b, ty, "clone")
+                return .Some(.None)
+            }
+        }
+        .ExtractField { dst, base_ty, base, field_idx } => {
+            let ty = b.ty(dst)
+            if !own.regs[dst.to_u64()].borrowed && has_inline_foreign_clone(b.m, ty, mut c.memo)
+                && (!c.transfers(b, base) || ty_is_foreign_drop_struct(b.m, c.memo, base_ty))
+            {
+                let off = c.offset(b, base_ty, .None, field_idx)?
+                c.reg_addr(b, .A0, dst)
+                c.reg_addr(b, .A1, base)
+                if off != 0 { c.addr(.A1, .A1, off) }
+                c.glue(b, ty, "clone")
+                return .Some(.None)
+            }
+        }
+        .ExtractEnumField { dst, variant_idx, field_idx, src, .. } => {
+            let ty = b.ty(dst)
+            if !own.regs[dst.to_u64()].borrowed && has_inline_foreign_clone(b.m, ty, mut c.memo)
+                && (!c.transfers(b, src) || native_variant_is_cell(b.m, c.memo, b.ty(src), variant_idx))
+            {
+                c.reg_addr(b, .Ptr, src)
+                c.variant(b, b.ty(src), variant_idx, field_idx)?
+                c.mov(.A1, .Ptr)
+                c.reg_addr(b, .A0, dst)
+                c.glue(b, ty, "clone")
+                return .Some(.None)
+            }
+        }
+        .LoadPlace { dst, place } => {
+            let ty = b.ty(dst)
+            if !own.regs[dst.to_u64()].borrowed && has_inline_foreign_clone(b.m, ty, mut c.memo) {
+                c.place(b, place)?
+                c.mov(.A1, .Ptr)
+                c.reg_addr(b, .A0, dst)
+                c.glue(b, ty, "clone")
+                return .Some(.None)
+            }
+        }
+        .BufGet { dst, source, index, bounds, take: false } => {
+            let ty = b.ty(dst)
+            if !own.regs[dst.to_u64()].borrowed && has_inline_foreign_clone(b.m, ty, mut c.memo) {
+                native_buf_get_clone(mut c, b, dst, source, index, bounds)?
+                return .Some(.None)
+            }
+        }
+        .TakeSlot { dst, slot } => if b.frame.drop_flags.active && b.frame.drop_flags.slots.lookup(slot) is .Some(nid) {
+            c.slot_addr(b, .Ptr, slot)
+            c.copy_from(b, dst, .Ptr, 0)?
+            c.set_drop_flag_node(b, nid, .Empty)
+            if drop_flag_node_has_zeroed(b.frame.drop_flags, nid) {
+                let size = c.size(b, b.ty(dst))?
+                c.zero(.Ptr, 0, size)
+            }
+            return .Some(.None)
+        }
+        .DropSlot { slot } if b.frame.drop_flags.active && b.frame.drop_flags.slots.lookup(slot) is .Some => {
+            c.slot_drop(b, own, states, slot, true)?
+            return .Some(.None)
+        }
+        _ => ()
+    }
+    .None
+}
 fn NativeCode.init_owners(mut c: NativeCode, b: NativeBody, own: FnOwnership) fails { NativeGap } {
     for s in b.frame.snapshots { c.zero(.Fp, s.head, 8) }
+    if b.frame.drop_flags.active {
+        for i in 0..b.frame.drop_flags.flag_count.to_u64() {
+            c.set_drop_flag(b, i.to_u32(), if b.frame.drop_flags.init_live[i] { .Live } else { .Empty })
+        }
+    }
     for i in 0..b.f.slots.len() {
         let local = b.f.slots[i].kind is .Local | .Temp
-        c.full(b, i.to_u32(), !local)
-        if local && own.slots[i].needs_zero && b.slot(i.to_u32()).depth != 0 {
-            c.slot_addr(b, .Ptr, i.to_u32())
-            c.zero(.Ptr, 0, b.slot(i.to_u32()).size)
+        let sid = i.to_u32()
+        c.full(b, sid, !local)
+        if local && own.slots[i].needs_zero && b.slot(sid).depth != 0 {
+            let skip_zero = b.frame.drop_flags.active
+                && b.frame.drop_flags.slots.lookup(sid) is .Some(nid)
+                && !drop_flag_node_has_zeroed(b.frame.drop_flags, nid)
+            if !skip_zero {
+                c.slot_addr(b, .Ptr, sid)
+                c.zero(.Ptr, 0, b.slot(sid).size)
+            }
         }
     }
     for i in 0..b.f.reg_types.len() {
-        if own.regs[i].needs_zero && b.frame.homes.cells[i].depth != 0 { c.clear_reg(b, i.to_u32()) }
+        let r = i.to_u32()
+        if own.regs[i].needs_zero && b.frame.homes.cells[i].depth != 0
+            && !(b.frame.drop_flags.has_regs && b.frame.drop_flags.regs.lookup(r) is .Some)
+        {
+            c.clear_reg(b, r)
+        }
     }
 }
 fn NativeCode.glue(mut c: NativeCode, b: NativeBody, ty: u32, verb: str) {
@@ -62,9 +337,28 @@ fn NativeCode.glue(mut c: NativeCode, b: NativeBody, ty: u32, verb: str) {
 fn NativeCode.reg_glue(mut c: NativeCode, b: NativeBody, r: u32, verb: str) {
     if b.sites.glue.contains(b.ty(r)) { c.reg_addr(b, .A0, r); c.glue(b, b.ty(r), verb) }
 }
+priv fn native_require_retainable(mut c: NativeCode, b: NativeBody, ty: u32) fails { NativeGap } {
+    if has_uncloneable_foreign(b.m, ty, mut c.memo) || has_inline_foreign_clone(b.m, ty, mut c.memo) {
+        fail NativeGap.Ownership(.ForeignClone)
+    }
+}
 fn NativeCode.reg_drop(mut c: NativeCode, b: NativeBody, own: FnOwnership, r: u32, moved: bool) {
     let flags = own.regs[r.to_u64()]
     if flags.borrowed { return }
+    if b.frame.drop_flags.has_regs && b.frame.drop_flags.regs.lookup(r) is .Some(fid) {
+        if moved {
+            c.set_drop_flag(b, fid, .Empty)
+        } else {
+            let skip = c.label()
+            c.read(.Acc, .Fp, native_drop_flag_off(b, fid), 1)
+            c.zero_flags(.Acc)
+            c.branch(.Eq, skip)
+            c.reg_glue(b, r, "drop")
+            c.set_drop_flag(b, fid, .Empty)
+            c.bind(skip)
+        }
+        return
+    }
     if !moved { c.reg_glue(b, r, "drop") }
     if flags.needs_zero { c.clear_reg(b, r) }
 }
@@ -72,6 +366,12 @@ fn NativeCode.slot_drop(mut c: NativeCode, b: NativeBody, own: FnOwnership, stat
     let i = slot.to_u64()
     let ty = b.f.slots[i].ty
     if own.slots[i].borrowed || states[i] is .Uninit || !b.sites.glue.contains(ty) { return }
+    if b.frame.drop_flags.active && b.frame.drop_flags.slots.lookup(slot) is .Some(nid) {
+        c.slot_addr(b, .Ptr, slot)
+        c.st(.Fp, b.frame.saved, .Ptr)
+        c.drop_flag_node(b, nid, 0u64, if clear { .Clear } else { .Keep })?
+        return
+    }
     c.slot_addr(b, .A0, slot)
     c.glue(b, ty, "drop")
     if clear && own.slots[i].needs_zero {
@@ -89,15 +389,21 @@ fn NativeCode.copy_reg(mut c: NativeCode, b: NativeBody, dst: u32, src: u32) fai
 
 /// Ptr may point into an owner of the new value. Copy and acquire before
 /// dropping the old one. Do not repeat a projection through dead storage.
-fn NativeCode.replace(mut c: NativeCode, b: NativeBody, ty: u32, src: BirValueUse, taken: bool) fails { NativeGap } {
+fn NativeCode.replace(mut c: NativeCode, b: NativeBody, ty: u32, src: BirValueUse, taken: bool, flag_node: Option<u32> = .None) fails { NativeGap } {
     let r = operand_reg(src)
     let acquire = src is .Acquire
     let l = b.layout(mut c.memo, ty)?
     c.st(.Fp, b.frame.saved, .Ptr)
     if acquire {
+        if has_uncloneable_foreign(b.m, ty, mut c.memo) { fail NativeGap.Ownership(.ForeignClone) }
         c.home(.A0, .Fp, b.frame.stage, l.align)
-        c.copy_to(b, .A0, 0, r)?
-        c.glue(b, ty, "retain")
+        if has_inline_foreign_clone(b.m, ty, mut c.memo) {
+            c.reg_addr(b, .A1, r)
+            c.glue(b, ty, "clone")
+        } else {
+            c.copy_to(b, .A0, 0, r)?
+            c.glue(b, ty, "retain")
+        }
     }
     let write = c.label()
     if taken {
@@ -105,8 +411,13 @@ fn NativeCode.replace(mut c: NativeCode, b: NativeBody, ty: u32, src: BirValueUs
         c.zero_flags(.Acc)
         c.branch(.Ne, write)
     }
-    c.ld(.A0, .Fp, b.frame.saved)
-    c.glue(b, ty, "drop")
+    match flag_node {
+        .Some(nid) => c.drop_flag_node(b, nid, 0u64, .Keep)?
+        .None => {
+            c.ld(.A0, .Fp, b.frame.saved)
+            c.glue(b, ty, "drop")
+        }
+    }
     c.bind(write)
     c.ld(.Ptr, .Fp, b.frame.saved)
     if acquire {
@@ -120,12 +431,20 @@ priv fn NativeCode.store_owner(mut c: NativeCode, b: NativeBody, place: BirPlace
     if c.size(b, ty)? != c.bytes(b, r)? { fail NativeGap.Inst(.OwnerStoreSize) }
     let owns = b.sites.glue.contains(ty)
     if !owns && same_store_cell(b, place, r) { return .None }
+    let flag_node = drop_flag_lookup_place(b.frame.drop_flags, place)
     c.place_with(b, place, true)?
-    if owns && replace { c.replace(b, ty, src, false)? }
-    else {
+    if owns && replace { c.replace(b, ty, src, false, flag_node)? }
+    else if owns && src is .Acquire && has_inline_foreign_clone(b.m, ty, mut c.memo) {
+        if has_uncloneable_foreign(b.m, ty, mut c.memo) { fail NativeGap.Ownership(.ForeignClone) }
+        c.mov(.A0, .Ptr)
+        c.reg_addr(b, .A1, r)
+        c.glue(b, ty, "clone")
+    } else {
+        if owns && src is .Acquire { native_require_retainable(mut c, b, ty)? }
         c.copy_to(b, .Ptr, 0, r)?
         if owns && src is .Acquire { c.mov(.A0, .Ptr); c.glue(b, ty, "retain") }
     }
+    if flag_node is .Some(nid) { c.set_drop_flag_node(b, nid, .Live) }
     c.full(b, place.root, true)
     if owns && src is .Consume { .Some(r) } else { .None }
 }
@@ -134,11 +453,29 @@ priv fn NativeCode.solved(mut c: NativeCode, b: NativeBody, own: FnOwnership, st
         .Read { dst, access, .. } | .Copy { dst, access } | .Take { dst, access } => {
             let p = access_place(access)
             let ty = b.ty(dst)
+            if row is .Copy && has_inline_foreign_clone(b.m, ty, mut c.memo) {
+                if has_uncloneable_foreign(b.m, ty, mut c.memo) { fail NativeGap.Ownership(.ForeignClone) }
+                c.place(b, p)?
+                c.mov(.A1, .Ptr)
+                c.reg_addr(b, .A0, dst)
+                c.glue(b, ty, "clone")
+                return .None
+            }
+            if row is .Copy && b.sites.glue.contains(ty) { native_require_retainable(mut c, b, ty)? }
             c.load_place(b, dst, p)?
             if row is .Copy { c.reg_glue(b, dst, "retain") }
             else if native_deref_str(b.m, p) { return .None }
             else if row is .Take {
-                if b.sites.glue.contains(ty) { let size = c.size(b, ty)?; c.zero(.Ptr, 0, size) }
+                if drop_flag_lookup_place(b.frame.drop_flags, p) is .Some(nid) {
+                    c.set_drop_flag_node(b, nid, .Empty)
+                    if drop_flag_node_has_zeroed(b.frame.drop_flags, nid) {
+                        let size = c.size(b, ty)?
+                        c.zero(.Ptr, 0, size)
+                    }
+                } else if b.sites.glue.contains(ty) && !has_inline_foreign_drop(b.m, ty, mut c.memo) {
+                    let size = c.size(b, ty)?
+                    c.zero(.Ptr, 0, size)
+                }
                 if p.projections.len() == 0 { c.full(b, p.root, false) }
             } else if own.regs[dst.to_u64()].borrowed && b.sites.inline_strings.contains(ty) {
                 c.mov(.A1, .Ptr)
@@ -148,6 +485,18 @@ priv fn NativeCode.solved(mut c: NativeCode, b: NativeBody, own: FnOwnership, st
         .CopyReg { dst, src } => {
             let r = operand_reg(src)
             if dst == r { return .None }
+            let ty = b.ty(dst)
+            if src is .Acquire && (has_inline_foreign_clone(b.m, ty, mut c.memo) || has_uncloneable_foreign(b.m, ty, mut c.memo)) {
+                if c.transfers(b, r) {
+                    c.copy_reg(b, dst, r)?
+                    return .Some(r)
+                }
+                if has_uncloneable_foreign(b.m, ty, mut c.memo) { fail NativeGap.Ownership(.ForeignClone) }
+                c.reg_addr(b, .A0, dst)
+                c.reg_addr(b, .A1, r)
+                c.glue(b, ty, "clone")
+                return .None
+            }
             c.copy_reg(b, dst, r)?
             if src is .Acquire { c.reg_glue(b, dst, "retain") }
             if src is .Consume { return .Some(r) }
@@ -159,14 +508,20 @@ priv fn NativeCode.solved(mut c: NativeCode, b: NativeBody, own: FnOwnership, st
             let slot = b.f.slots[p.root.to_u64()]
             if p.projections.len() > 0 {
                 let ty = place_ty(b.f, p)
-                if b.sites.glue.contains(ty) {
+                if drop_flag_lookup_place(b.frame.drop_flags, p) is .Some(nid) {
+                    c.place(b, p)?
+                    c.st(.Fp, b.frame.saved, .Ptr)
+                    c.drop_flag_node(b, nid, 0u64, .Clear)?
+                } else if b.sites.glue.contains(ty) {
                     let n = c.size(b, ty)?
                     c.place(b, p)?
                     c.st(.Fp, b.frame.saved, .Ptr)
                     c.mov(.A0, .Ptr)
                     c.glue(b, ty, "drop")
-                    c.ld(.Ptr, .Fp, b.frame.saved)
-                    c.zero(.Ptr, 0, n)
+                    if !has_inline_foreign_drop(b.m, ty, mut c.memo) {
+                        c.ld(.Ptr, .Fp, b.frame.saved)
+                        c.zero(.Ptr, 0, n)
+                    }
                 }
             } else if slot.ownership is .Lexical {
                 let skip = c.label()
@@ -203,7 +558,18 @@ priv fn NativeCode.finish_fields(mut c: NativeCode, b: NativeBody, dst: u32, vi:
     for i in 0..fields.len() {
         let r = fields[i]
         let ty = b.ty(r)
-        if b.sites.glue.contains(ty) && !c.transfers(b, r) { c.field_glue(b, dst, vi, i, ty, "retain")? }
+        if b.sites.glue.contains(ty) && !c.transfers(b, r) {
+            if has_uncloneable_foreign(b.m, ty, mut c.memo) { fail NativeGap.Ownership(.ForeignClone) }
+            if has_inline_foreign_clone(b.m, ty, mut c.memo) {
+                let off = c.offset(b, b.ty(dst), vi, i)?
+                c.reg_addr(b, .A0, dst)
+                if off != 0 { c.addr(.A0, .A0, off) }
+                c.reg_addr(b, .A1, r)
+                c.glue(b, ty, "clone")
+            } else {
+                c.field_glue(b, dst, vi, i, ty, "retain")?
+            }
+        }
     }
 }
 
@@ -215,7 +581,9 @@ priv fn NativeCode.take_inline(mut c: NativeCode, b: NativeBody, r: u32, vi: Opt
     let fields = match b.m.types[ty.to_u64()] {
         .Struct { def } => {
             let row = memo_struct_row(c.memo, def) ?? fail NativeGap.Layout(ty)
-            [q.ty for q in b.m.structs[row.to_u64()].fields]
+            let s = b.m.structs[row.to_u64()]
+            if s.repr is .Foreign && s.foreign is .Some(sp) && sp.drop_sym is .Some { return false }
+            [q.ty for q in s.fields]
         }
         .Tuple { items } => items.clone()
         .Enum { def } => {
@@ -247,8 +615,10 @@ priv fn NativeCode.finish_owner(mut c: NativeCode, b: NativeBody, own: FnOwnersh
                 .Copy { src, .. } => if c.transfers(b, src) { return .Some(src) }
                 .ExtractField { base, field_idx, .. } => if c.take_inline(b, base, .None, field_idx)? { return .Some(base) }
                 .ExtractEnumField { src, variant_idx, field_idx, .. } => if c.take_inline(b, src, .Some(variant_idx), field_idx)? { return .Some(src) }
+                .MakeArrayRepeat { elem_ty, .. } => if has_inline_foreign_clone(b.m, elem_ty, mut c.memo) { return .None }
                 _ => ()
             }
+            native_require_retainable(mut c, b, b.ty(dst))?
             c.reg_glue(b, dst, "retain")
         }
         .BufIntoStr { dst, src, .. } => {

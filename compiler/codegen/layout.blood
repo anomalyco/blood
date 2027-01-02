@@ -182,6 +182,12 @@ pub struct AbiMemo {
     /// Cached `is_std_non_empty_vec_struct` scan state and per-type reachability table.
     priv has_non_empty_vec: MemoCell = .Unseen
     priv non_empty_vec_reach: Option<Vec<bool>> = .None
+    /// Cached result of whether any canonical `BirStructDef` row uses `BirRepr.Foreign`.
+    priv has_foreign_struct: MemoCell = .Unseen
+    /// Per-type caches for foreign ownership queries, lazily sized to `module.types.len()`.
+    priv inline_foreign_drop: LazyBuf<MemoCell> = LazyBuf.new()
+    priv inline_foreign_clone: LazyBuf<MemoCell> = LazyBuf.new()
+    priv uncloneable_foreign: LazyBuf<MemoCell> = LazyBuf.new()
     /// Per-type cache for `inline_interior_mut_in_with` (`Include`), lazily sized to `module.types.len()`.
     priv inline_mut: LazyBuf<MemoCell> = LazyBuf.new()
     /// Per-type cache for `inline_interior_mut_in_with` (`Exclude`), lazily sized to `module.types.len()`.
@@ -221,6 +227,22 @@ pub fn memo_has_non_empty_vec(m: BirModule, mut abi: AbiMemo) -> bool {
         abi.has_non_empty_vec = memo_cell(found)
     }
     abi.has_non_empty_vec is .Yes
+}
+
+/// Whether `m` contains any canonical `BirStructDef` row (first row per `def`, matching
+/// [[memo_struct_row]]) with `BirRepr.Foreign`. Scans `m.structs` at most once per `AbiMemo` and
+/// allocates nothing, keeping pure-Blood foreign-ownership checks O(1).
+pub fn memo_has_foreign_struct(m: BirModule, mut abi: AbiMemo) -> bool {
+    if abi.has_foreign_struct is .Unseen {
+        let found = for i in 0..m.structs.len() {
+            let s = m.structs[i]
+            if s.repr is .Foreign && memo_struct_row(abi, s.def) is .Some(ri) && ri.to_u64() == i {
+                break true
+            }
+        } else { false }
+        abi.has_foreign_struct = memo_cell(found)
+    }
+    abi.has_foreign_struct is .Yes
 }
 
 /// Cached `std.NonEmptyVec` reachability bit for `ty`, or `.None` when unset or sized for a
@@ -679,8 +701,8 @@ pub fn dense_layout_now(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
         BirTypeNode.Struct { def } => {
             let at = memo_struct_row(memo, def) ?? return false
             let s = m.structs[at.to_u64()]
-            // Which member a C union last held is C's to know: its other bytes may be undefined.
-            if s.repr is BirRepr.Union { return false }
+            // Which member a C union last held is C's to know; foreign structs may hold hidden padding.
+            if s.repr is BirRepr.Union | BirRepr.Foreign { return false }
             if is_std_box_struct(s.fields, s.field_ranges, m.types) { return true }
             let n = s.fields.len()
             if n == 0 { return false }
@@ -961,7 +983,10 @@ priv fn ensure_struct_plan(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<
     let at = memo_struct_row(memo, def) ?? return .None
     let s = m.structs[at.to_u64()]
     let is_union = s.repr is BirRepr.Union
-    let plan = if is_std_box_struct(s.fields, s.field_ranges, m.types) {
+    let is_foreign = s.repr is BirRepr.Foreign
+    let plan = if is_foreign {
+        foreign_struct_plan(m, mut memo, s)
+    } else if is_std_box_struct(s.fields, s.field_ranges, m.types) {
         let p: u64 = ptr_bytes(memo.ptr)
         Option.Some(LayoutPlan { total: TypeLayout { size: p, align: p }, offsets: [0u64], pads: [0u64], holes: 0u64, first_hole: 0u64, hole_before: 1u64, aligner: false })
     } else if is_union {
@@ -973,7 +998,7 @@ priv fn ensure_struct_plan(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<
     } else {
         plan_layout_ordered(m, mut memo, [f.ty for f in s.fields], [f.align for f in s.fields], s.field_ranges, s.align.to_u64(), s.repr)
     } ?? return .None
-    .Some(memo.struct_plans.put(def, cached_plan(move plan, is_union)))
+    .Some(memo.struct_plans.put(def, cached_plan(move plan, is_union || is_foreign)))
 }
 
 priv fn ensure_tuple_plan(m: BirModule, mut memo: AbiMemo, ty: u32) -> Option<u64> {
@@ -1041,6 +1066,58 @@ pub fn union_plan(m: BirModule, mut memo: AbiMemo, tys: Vec<u32>, min_align: u64
     .Some(LayoutPlan { total: TypeLayout { size, align }, offsets: Vec.filled(tys.len(), 0), pads: Vec.filled(tys.len(), 0), holes, first_hole: widest, hole_before: tys.len(), aligner: align > natural, order: Vec.new(), tail_holes: holes })
 }
 
+/// Validates and materializes the externally supplied layout of a `BirRepr.Foreign` struct:
+/// power-of-two alignment within `BIR_FOREIGN_MAX_ALIGN` and `memo.ptr`, `size` a multiple of
+/// `align`, every exposed field aligned and in bounds, and no overlapping non-empty exposed fields.
+priv fn foreign_struct_plan(m: BirModule, mut memo: AbiMemo, s: BirStructDef) -> Option<LayoutPlan> {
+    if !bir_foreign_struct_shape_ok(s) { return .None }
+    let .Some(spec) = s.foreign else { return .None }
+    let align = spec.align.to_u64()
+    let size = spec.size
+    if !layout_fits_ptr(size, align, memo.ptr) { return .None }
+    let n = s.fields.len()
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(n)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let covered: u64 = 0u64
+    for i in 0..n {
+        let fl = type_layout(m, mut memo, s.fields[i].ty) ?? return .None
+        let off = spec.field_offsets[i]
+        if fl.align == 0u64 || fl.align > align || off % fl.align != 0u64 { return .None }
+        let end = checked_add(off, fl.size) ?? return .None
+        if end > size { return .None }
+        if fl.size > 0u64 {
+            spans.push((off, end))
+            covered = checked_add(covered, fl.size) ?? return .None
+        }
+        order.push(i)
+    }
+    if spans.len() > 1u64 {
+        spans.sort_by(|a: (u64, u64), b: (u64, u64)| -> Ordering { a.0.cmp(b.0) })
+        for i in 1..spans.len() {
+            if spans[i].0 < spans[i - 1u64].1 { return .None }
+        }
+    }
+    if n > 1u64 {
+        order.sort_by(|a: u64, b: u64| -> Ordering {
+            let ord = spec.field_offsets[a].cmp(spec.field_offsets[b])
+            if ord is .Equal { a.cmp(b) } else { ord }
+        })
+    }
+    let identity = for i in 0..n { if order[i] != i { break false } } else { true }
+    let holes = if size > covered { size - covered } else { 0u64 }
+    .Some(LayoutPlan {
+        total: TypeLayout { size, align },
+        offsets: spec.field_offsets.clone(),
+        pads: Vec.filled(n, 0u64),
+        holes,
+        first_hole: 0u64,
+        hole_before: n,
+        aligner: false,
+        order: if identity { Vec.new() } else { move order },
+        tail_holes: 0u64,
+    })
+}
+
 /// Whether struct `def` is a C `union`, whose fields all sit at byte 0 of one LLVM member.
 pub fn struct_is_union(m: BirModule, def: u32) -> bool {
     match struct_at(m, def) { .Some(at) => m.structs[at.to_u64()].repr is BirRepr.Union, .None => false }
@@ -1078,7 +1155,7 @@ priv fn ty_may_have_padding_seen(m: BirModule, mut memo: AbiMemo, ty: u32, depth
             spill_u32_push(mut seen, mut spill, def)
             let Option.Some(row) = memo_struct_row(memo, def) else { return true }
             let s = m.structs[row.to_u64()]
-            if s.fields.len() == 0 { return true }
+            if s.repr is BirRepr.Foreign || s.fields.len() == 0 { return true }
             let Option.Some(plan) = struct_plan(m, mut memo, def) else { return true }
             if plan.holes > 0 { return true }
             if s.repr is BirRepr.Union { return false }
@@ -1213,7 +1290,7 @@ priv fn union_member_plain_memo(
         BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
             Option.Some(at) => {
                 let s: BirStructDef = m.structs[at.to_u64()]
-                if s.linear {
+                if s.linear || s.repr is BirRepr.Foreign {
                     Option<u32>.None
                 } else {
                     union_fields_plain(m, memo, s.fields, depth + 1u32, mut plain_heights, mut active)
@@ -1401,7 +1478,7 @@ pub fn nopad_hole_message(hole: NopadHole, subject: Option<str>, scope: NopadSco
 /// Whether `layout_fault` can reject a struct with `repr`.
 priv fn repr_has_layout_check(repr: BirRepr) -> bool {
     match repr {
-        .Union | .Transparent | .TargetInt => true
+        .Union | .Transparent | .TargetInt | .Foreign => true
         .C { nopad } => nopad
         .Default | .Tag => false
     }
@@ -1619,6 +1696,9 @@ pub fn layout_fault(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<str> {
             return .Some("@repr(C, union) field `${s.fields[i].name}` owns or lends memory: a union's fields share bytes, so each must be plain data (numbers, bool, Ptr<T>, handles, and arrays and records of them)")
         }
     }
+    if s.repr is BirRepr.Foreign {
+        return if struct_plan(m, mut memo, def) is .Some { .None } else { .Some("foreign struct has invalid size, alignment, or field offsets") }
+    }
     if s.repr is .C { nopad: true } {
         return match nopad_hole(m, mut memo, def, .Exact) {
             .Some(hole) => .Some(nopad_hole_message(hole, .None, .Exact))
@@ -1742,7 +1822,7 @@ priv fn uninhab_quick(m: BirModule, memo: AbiMemo, ty: u32, depth: u32) -> Optio
         BirTypeNode.Struct { def } => {
             let at = memo_struct_row(memo, def) ?? return Option<bool>.Some(false)
             let st = m.structs[at.to_u64()]
-            if depth == 32 || st.fields.len() == 0 || !uninhab_fields_any_composite(m, st.fields) { return Option<bool>.Some(false) }
+            if depth == 32 || st.repr is BirRepr.Foreign || st.fields.len() == 0 || !uninhab_fields_any_composite(m, st.fields) { return Option<bool>.Some(false) }
             if st.repr is BirRepr.Union && (for fd in st.fields { if !type_is_composite(m, fd.ty) { break true } } else { false }) { return Option<bool>.Some(false) }
         }
         _ => if depth == 32 { return Option<bool>.Some(false) }
@@ -1771,8 +1851,10 @@ priv fn uninhab_bfs(m: BirModule, memo: AbiMemo, ty: u32, depth: u32, mut g: Uni
             }
             BirTypeNode.Struct { def } => if d < 32 && memo_struct_row(memo, def) is .Some(at) {
                 let s = m.structs[at.to_u64()]
-                if s.repr is BirRepr.Union && s.fields.len() > 0 { g.rem[u] = s.fields.len() }
-                for f in s.fields { uninhab_link_child(m, mut g, f.ty, d, u) }
+                if !(s.repr is BirRepr.Foreign) {
+                    if s.repr is BirRepr.Union && s.fields.len() > 0 { g.rem[u] = s.fields.len() }
+                    for f in s.fields { uninhab_link_child(m, mut g, f.ty, d, u) }
+                }
             }
             BirTypeNode.Tuple { items } => if d < 32 { for t in items { uninhab_link_child(m, mut g, t, d, u) } }
             BirTypeNode.Array { elem, len } => if len > 0 && d < 32 { uninhab_link_child(m, mut g, elem, d, u) }

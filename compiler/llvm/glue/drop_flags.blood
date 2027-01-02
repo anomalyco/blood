@@ -1,0 +1,344 @@
+/// LLVM IR emission for the shared [[DropFlags]] plan in `compiler/codegen/drop_flags.blood`.
+/// Renders each flag as an entry-block `i1` alloca (`%df_<id>`). Inactive (zero allocations, zero
+/// IR bytes) when a module has no `BirRepr.Foreign` struct or a function has no flagged values.
+namespace compiler
+
+@inline
+priv fn drop_flag_ptr(id: u32) -> str {
+    ir_id("%df_", id.to_u64())
+}
+
+@inline
+priv fn slot_has_drop_flags(fe: FnEmitter, slot: u32) -> bool {
+    fe.drop_flags.active && fe.drop_flags.slots.lookup(slot) is .Some
+}
+
+@inline
+priv fn slot_has_zeroed_part(fe: FnEmitter, slot: u32) -> bool {
+    if !fe.drop_flags.active { return false }
+    match fe.drop_flags.slots.lookup(slot) {
+        .Some(nid) => drop_flag_node_has_zeroed(fe.drop_flags, nid)
+        .None => false
+    }
+}
+
+@inline
+priv fn reg_drop_flag(fe: FnEmitter, reg: u32) -> Option<u32> {
+    if !fe.drop_flags.has_regs { return .None }
+    fe.drop_flags.regs.lookup(reg)
+}
+
+@inline
+priv fn reg_has_drop_flag(fe: FnEmitter, reg: u32) -> bool {
+    reg_drop_flag(fe, reg) is .Some
+}
+
+/// Builds the shared [[DropFlags]] plan and emits entry-block `i1` allocas and initial stores.
+/// Returns immediately without allocating or emitting IR on pure-Blood modules.
+priv fn plan_and_emit_drop_flags(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut abi: AbiMemo,
+    ops: Vec<BirOp>, slot_homes: Vec<SlotHome>,
+) fails { BodyGap } {
+    if !memo_has_foreign_struct(m, mut abi) { return }
+    let skip_slots: Vec<bool> = [h is .Dead | .Staged | .BorrowPtr for h in slot_homes]
+    let skip_regs: Vec<bool> = [reg_dead(fe, i.to_u32()) for i in 0..c.f.reg_types.len()]
+    let df = plan_drop_flags(m, mut abi, c.f, c.ownership, ops, skip_slots.view_of(), skip_regs.view_of())?
+    if !df.active { return }
+    for i in 0..df.flag_count.to_u64() {
+        let name = drop_flag_ptr(i.to_u32())
+        c_push_entry_alloca(mut fe, name, "i1", 1u64)
+        let init_val = if df.init_live[i] { "true" } else { "false" }
+        push_ir_store(mut out, fe, "i1", init_val, name, 1)
+    }
+    fe.drop_flags = move df
+}
+
+priv fn emit_set_drop_flag_node(mut out: str, fe: FnEmitter, nid: u32, state: DropFlagState) {
+    let val = match state { .Empty => "false", .Live => "true" }
+    match fe.drop_flags.nodes[nid.to_u64()] {
+        .Leaf { flag, .. } => push_ir_store(mut out, fe, "i1", val, drop_flag_ptr(flag), 1)
+        .Fields { children, .. } => for ch in children {
+            if ch.node is .Some(cid) { emit_set_drop_flag_node(mut out, fe, cid, state) }
+        }
+        .Enum { init_flag, children, .. } => {
+            push_ir_store(mut out, fe, "i1", val, drop_flag_ptr(init_flag), 1)
+            for ch in children {
+                if ch.node is .Some(cid) { emit_set_drop_flag_node(mut out, fe, cid, state) }
+            }
+        }
+    }
+}
+
+priv fn emit_set_slot_drop_flags(mut out: str, fe: FnEmitter, slot: u32, state: DropFlagState) {
+    if !fe.drop_flags.active { return }
+    if fe.drop_flags.slots.lookup(slot) is .Some(nid) {
+        emit_set_drop_flag_node(mut out, fe, nid, state)
+    }
+}
+
+priv fn emit_set_place_drop_flags(mut out: str, fe: FnEmitter, place: BirPlace, state: DropFlagState) {
+    if drop_flag_lookup_place(fe.drop_flags, place) is .Some(nid) {
+        emit_set_drop_flag_node(mut out, fe, nid, state)
+    }
+}
+
+/// Clears a projected owning place after a `Take` (or escaping-block owning capture): clears its
+/// drop flags if flagged (and zeroes only when it holds an unguarded zero-droppable sibling), else
+/// zeroes non-foreign-drop owning storage as before.
+priv fn clear_projected_owned_place(
+    mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    place: BirPlace, ty: u32, ptr: str,
+) fails { BodyGap } {
+    if drop_flag_lookup_place(fe.drop_flags, place) is .Some(nid) {
+        emit_set_drop_flag_node(mut out, fe, nid, .Empty)
+        if drop_flag_node_has_zeroed(fe.drop_flags, nid) {
+            zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Slot)
+        }
+        return
+    }
+    if has_inline_foreign_drop(m, ty, mut memo.abi) {
+        // Non-`needs_zero` direct projected `Take` is strictly definite (verified by
+        // `verify_bir_own`); fail closed if an indirect or `needs_zero` place slipped through.
+        if slot_has_drop_flags(fe, place.root) {
+            fail BodyGap { reason: "missing drop flag for projected inline foreign-drop place" }
+        }
+        for p in place.projections {
+            if p is .Deref | .Index | .UnionField {
+                fail BodyGap { reason: "cannot clear inline foreign-drop value through index or deref" }
+            }
+        }
+        return
+    }
+    zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Slot)
+}
+
+/// Marks any flagged `needs_zero` register defined by `op` as live (called immediately after
+/// emitting `op` and before `post_kills` so `unused_def` drops it once).
+priv fn emit_set_def_reg_drop_flags(mut out: str, fe: FnEmitter, op: BirOp) {
+    if !fe.drop_flags.has_regs { return }
+    let (d0, d1) = op_defs(op)
+    if d0 is .Some(r0) && fe.drop_flags.regs.lookup(r0) is .Some(f0) {
+        push_ir_store(mut out, fe, "i1", "true", drop_flag_ptr(f0), 1)
+    }
+    if d1 is .Some(r1) && fe.drop_flags.regs.lookup(r1) is .Some(f1) {
+        push_ir_store(mut out, fe, "i1", "true", drop_flag_ptr(f1), 1)
+    }
+}
+
+/// Clears a moved register's drop flag (when flagged) or zeroes its cell (pure-Blood `needs_zero`).
+priv fn clear_reg_owned(
+    mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, reg: u32,
+) {
+    if reg_drop_flag(fe, reg) is .Some(fid) {
+        push_ir_store(mut out, fe, "i1", "false", drop_flag_ptr(fid), 1)
+    } else {
+        zero_value(mut out, fe, c, m, mut memo, body_reg_ty(c, reg), reg_cell(fe, reg), ValueStorage.Register)
+    }
+}
+
+priv fn emit_flagged_drop_reg(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    fid: u32, ty: u32, ptr: str,
+) fails { BodyGap } {
+    let n = fresh_tmp(mut fe)
+    let fp = drop_flag_ptr(fid)
+    let live = ir_id("%dfl_", n)
+    let run_lbl = ir_id("dfd_", n)
+    let done_lbl = ir_id("dfs_", n)
+    push_ir_load(mut out, fe, live, "i1", fp, 1)
+    push_ir_cond_br(mut out, fe, live, run_lbl, done_lbl)
+    push_ir_label(mut out, run_lbl)
+    emit_drop_call(mut out, mut fe, c, m, mut memo, ty, ptr)?
+    push_ir_store(mut out, fe, "i1", "false", fp, 1)
+    push_ir_br(mut out, fe, done_lbl)
+    push_ir_label(mut out, done_lbl)
+}
+
+priv fn emit_drop_flag_niche_enum(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    def: u32, layout: EnumLayout, children: Vec<DropFlagChild>,
+    ptr: str, clr_lbl: str, clear: DropStorage,
+) fails { BodyGap } {
+    let .Niche { niche } = layout.encoding else {
+        fail BodyGap { reason: "expected niche enum layout for foreign drop flags" }
+    }
+    let erow = body_enum_row(memo.abi, def)?
+    let e = m.enums[erow]
+    let pay = niche_payload_ty(m, memo.abi, def, layout)
+        ?? fail BodyGap { reason: "niche enum drop flag missing payload type" }
+    let n = fresh_tmp(mut fe)
+    let ity = llvm_scalar(layout.tag)
+    let np = byte_gep(mut out, fe, ir_id("%dfnp_", n), ptr, niche.offset)
+    let nw = ir_id("%ednw_", n)
+    let live = ir_id("%edwn_", n)
+    push_ir_load(mut out, fe, nw, ity, np, layout.tag_size)
+    push_niche_live_ir(mut out, fe, ity, niche, niche_run_tops(m, mut memo.abi, e, layout), .Inline { n })
+    let dv = niche.dataful_variant.to_u64()
+    let other_vs: Vec<u64> = Vec.new()
+    for vi in 0..e.variants.len() {
+        let fs = e.variants[vi].fields
+        if vi != dv && fs.len() == 1u64 && owns_buf(m, fs[0].ty, mut memo.abi) {
+            other_vs.push(vi)
+        }
+    }
+    let pay_lbl = ir_id("dfpay_", n)
+    let miss_lbl = if other_vs.len() == 0u64 { clr_lbl.clone() } else { ir_id("dfoth_", n) }
+    push_ir_cond_br(mut out, fe, live, pay_lbl, miss_lbl)
+    push_ir_label(mut out, pay_lbl)
+    if drop_flag_find_child(children, niche.dataful_variant, 0u64) is .Some(cid) {
+        emit_drop_flag_node(mut out, mut fe, c, m, mut memo, cid, ptr, clear)?
+    } else if owns_buf(m, pay, mut memo.abi) {
+        emit_drop_call(mut out, mut fe, c, m, mut memo, pay, ptr)?
+    }
+    push_ir_br(mut out, fe, clr_lbl)
+    if other_vs.len() > 0u64 {
+        push_ir_label(mut out, miss_lbl)
+        let k = ir_id("%dfk_", n)
+        inst_ir4(mut out, fe, "  ~0 = sub ~1 ~2, ~3", k, ity, nw, ir_id("", niche.first))
+        out.push("  switch "); out.push(ity); out.push(" "); out.push(k)
+        out.push(", label %"); out.push(clr_lbl); out.push(" [\n")
+        for vi in other_vs {
+            let j: u64 = if vi > dv { vi - 1u64 } else { vi }
+            out.push("    "); out.push(ity); out.push(" "); out.push_u64(j)
+            out.push(", label %dfnv_"); out.push_u64(n); out.push("_"); out.push_u64(vi); out.push("\n")
+        }
+        inst_push(mut out, fe, "  ]")
+        for vi in other_vs {
+            push_ir_label(mut out, ir_id2("dfnv_", n, vi))
+            let fty = e.variants[vi].fields[0].ty
+            if drop_flag_find_child(children, vi.to_u32(), 0u64) is .Some(cid) {
+                emit_drop_flag_node(mut out, mut fe, c, m, mut memo, cid, ptr, clear)?
+            } else {
+                emit_drop_call(mut out, mut fe, c, m, mut memo, fty, ptr)?
+            }
+            push_ir_br(mut out, fe, clr_lbl)
+        }
+    }
+}
+
+priv fn emit_drop_flag_node(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    nid: u32, ptr: str, clear: DropStorage,
+) fails { BodyGap } {
+    let node = fe.drop_flags.nodes[nid.to_u64()].clone()
+    match node {
+        .Leaf { flag, ty } => {
+            let n = fresh_tmp(mut fe)
+            let fp = drop_flag_ptr(flag)
+            let live = ir_id("%dfl_", n)
+            let run_lbl = ir_id("dfd_", n)
+            let done_lbl = ir_id("dfs_", n)
+            push_ir_load(mut out, fe, live, "i1", fp, 1)
+            push_ir_cond_br(mut out, fe, live, run_lbl, done_lbl)
+            push_ir_label(mut out, run_lbl)
+            emit_drop_call(mut out, mut fe, c, m, mut memo, ty, ptr)?
+            if clear is .Clear { push_ir_store(mut out, fe, "i1", "false", fp, 1) }
+            push_ir_br(mut out, fe, done_lbl)
+            push_ir_label(mut out, done_lbl)
+        }
+        .Fields { ty, children, .. } => {
+            for ch in children {
+                let name = ir_id("%dfp_", fresh_tmp(mut fe))
+                let fp = field_gep(mut out, fe, m, mut memo, ty, ch.field, name, ptr)
+                match ch.node {
+                    .Some(cid) => emit_drop_flag_node(mut out, mut fe, c, m, mut memo, cid, fp, clear)?
+                    .None => {
+                        emit_drop_call(mut out, mut fe, c, m, mut memo, ch.ty, fp)?
+                        if clear is .Clear {
+                            zero_value(mut out, fe, c, m, mut memo, ch.ty, fp, ValueStorage.Slot)
+                        }
+                    }
+                }
+            }
+        }
+        .Enum { ty, def, init_flag, children } => {
+            let n = fresh_tmp(mut fe)
+            let fp = drop_flag_ptr(init_flag)
+            let live = ir_id("%dfl_", n)
+            let chk_lbl = ir_id("dfe_", n)
+            let clr_lbl = ir_id("dfc_", n)
+            let done_lbl = ir_id("dfs_", n)
+            push_ir_load(mut out, fe, live, "i1", fp, 1)
+            push_ir_cond_br(mut out, fe, live, chk_lbl, done_lbl)
+            push_ir_label(mut out, chk_lbl)
+            match tagged_enum(m, mut memo, def) {
+                .Some(tagged) => {
+                    let e = m.enums[body_enum_row(memo.abi, def)?]
+                    let owned_vs: Vec<u64> = Vec.new()
+                    for vi in 0..e.variants.len() {
+                        if variant_needs_glue(m, mut memo.abi, e, vi) { owned_vs.push(vi) }
+                    }
+                    if owned_vs.len() == 0u64 {
+                        push_ir_br(mut out, fe, clr_lbl)
+                    } else {
+                        let ety = enum_type_name(tagged)
+                        let tag_lty = llvm_scalar(tagged.layout.tag)
+                        let tp = ir_id("%dftp_", n)
+                        let tg = ir_id("%dftg_", n)
+                        push_ir_gep_field(mut out, fe, tp, ety, ptr, 0)
+                        push_ir_load(mut out, fe, tg, tag_lty, tp, tagged.layout.tag_size)
+                        out.push("  switch "); out.push(tag_lty); out.push(" "); out.push(tg)
+                        out.push(", label %"); out.push(clr_lbl); out.push(" [\n")
+                        for vi in owned_vs {
+                            out.push("    "); out.push(tag_lty); out.push(" "); out.push_u64(vi)
+                            out.push(", label %dfv_"); out.push_u64(n); out.push("_"); out.push_u64(vi); out.push("\n")
+                        }
+                        inst_push(mut out, fe, "  ]")
+                        for vi in owned_vs {
+                            push_ir_label(mut out, ir_id2("dfv_", n, vi))
+                            if !variant_has_inline_foreign_drop(m, mut memo.abi, e, vi) {
+                                emit_drop_call(mut out, mut fe, c, m, mut memo, ty, ptr)?
+                            } else {
+                                let voff = require_variant_payload_offset(m, mut memo.abi, def, vi.to_u32())?
+                                for ch in children {
+                                    if ch.variant != vi.to_u32() { continue }
+                                    let foff = variant_field_byte_offset(m, mut memo.abi, def, vi.to_u32(), ch.field)
+                                        ?? fail BodyGap { reason: "enum drop flag field missing offset" }
+                                    let cptr = byte_gep(mut out, fe, ir_id("%dfp_", fresh_tmp(mut fe)), ptr, voff + foff)
+                                    match ch.node {
+                                        .Some(cid) => emit_drop_flag_node(mut out, mut fe, c, m, mut memo, cid, cptr, clear)?
+                                        .None => emit_drop_call(mut out, mut fe, c, m, mut memo, ch.ty, cptr)?
+                                    }
+                                }
+                            }
+                            push_ir_br(mut out, fe, clr_lbl)
+                        }
+                    }
+                }
+                .None => match enum_layout(m, mut memo.abi, def) {
+                    .Some(layout) => match layout.encoding {
+                        .Niche => {
+                            if !niche_uses_payload_cell(m, mut memo.abi, def, layout) {
+                                fail BodyGap { reason: "unsupported enum layout for foreign drop flags" }
+                            }
+                            emit_drop_flag_niche_enum(mut out, mut fe, c, m, mut memo, def, layout, children, ptr, clr_lbl, clear)?
+                        }
+                        .Uninhabited => push_ir_br(mut out, fe, clr_lbl)
+                        _ => fail BodyGap { reason: "unsupported enum layout for foreign drop flags" }
+                    }
+                    .None => fail BodyGap { reason: "missing enum layout for foreign drop flags" }
+                }
+            }
+            push_ir_label(mut out, clr_lbl)
+            if clear is .Clear { emit_set_drop_flag_node(mut out, fe, nid, .Empty) }
+            push_ir_br(mut out, fe, done_lbl)
+            push_ir_label(mut out, done_lbl)
+        }
+    }
+}
+
+/// Drops `place` at `ptr` using its out-of-band drop flags when present; otherwise calls
+/// `glue_drop` (and zeroes on `Clear` for zero-droppable owning types).
+priv fn emit_drop_place_at(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    place: BirPlace, ty: u32, ptr: str, clear: DropStorage,
+) fails { BodyGap } {
+    if drop_flag_lookup_place(fe.drop_flags, place) is .Some(nid) {
+        emit_drop_flag_node(mut out, mut fe, c, m, mut memo, nid, ptr, clear)?
+        return
+    }
+    glue_drop(mut out, mut fe, c, m, mut memo, ty, ptr)?
+    if clear is .Clear && owns_buf(m, ty, mut memo.abi) && !has_inline_foreign_drop(m, ty, mut memo.abi) {
+        zero_value(mut out, fe, c, m, mut memo, ty, ptr, ValueStorage.Slot)
+    }
+}
