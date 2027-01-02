@@ -439,3 +439,22 @@ Announcements (`blood_ui_a11y_announce`) are accepted only during an active
 event with a configured surface and accessibility enabled (`ANativeActivity`
 returns 0); returning 1 means queued on the render thread, not yet posted on
 the UI thread.
+
+### GPU timestamp tracing
+
+Set `BLOOD_UI_GPU_TRACE=1` (flush interval 120 frames) or `BLOOD_UI_GPU_TRACE=<N>` (clamped to
+256) to enable opt-in Vulkan GPU frame timestamps when the selected queue family reports
+`timestampValidBits > 0` and `timestampPeriod > 0`. On Android, flushed lines are written via
+`__android_log_print` at `ANDROID_LOG_INFO` under tag `BloodAndroid` (`adb logcat -s
+BloodAndroid`) as `ui gpu trace: seq=<S> offscreen=0 gpu_n=<N> gpu_p50_ns=<...> gpu_p95_ns=<...>
+gpu_p99_ns=<...> gpu_max_ns=<...>` (host C tests write the same line to `stderr`).
+
+Because `am start` cannot pass environment variables to a `hasCode="false"` `NativeActivity`, set
+`BLOOD_UI_GPU_TRACE` from a debuggable `wrap.sh` script, or call `Os.setenv` before creating a
+`BloodView`. `BLOOD_UI_METAL_TRACE` stays the combined CPU+GPU knob on Metal; `BLOOD_UI_GPU_TRACE`
+is the GPU-timestamp knob for non-Metal native backends.
+
+The start query is recorded at `VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT` and the end query at
+`VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT`, while `VkSubmitInfo` waits on `image_available` at
+`VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT`. On drivers that run `TOP_OF_PIPE` before
+`image_available` signals, the reported delta can include post-submit swapchain acquire wait.

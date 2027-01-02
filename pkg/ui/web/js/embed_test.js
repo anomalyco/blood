@@ -416,7 +416,7 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
     reset()
     assert.equal(isUrlObject(new URL('https://example.test/ui.wgsl')), true)
     assert.equal(isUrlObject({ href: 'https://example.test/ui.wgsl' }), false)
-    assert.deepEqual(normalizeRendererOptions(), { backend: 'auto', wgslUrl: undefined, device: undefined })
+    assert.deepEqual(normalizeRendererOptions(), { backend: 'auto', wgslUrl: undefined, device: undefined, gpuTrace: false })
     for (const bad of ['webgpu', '', null, 123, Symbol('b'), Object.create(null)]) {
       await assert.rejects(() => renderer(makeCanvas(), () => {}, null, { backend: bad }), RangeError)
     }

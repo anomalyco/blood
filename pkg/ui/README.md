@@ -285,6 +285,32 @@ test "clicking Add counts up" {
   advertises `zwp_text_input_manager_v3`; X11, headless, and builds without Wayland headers have
   none. Triangle edges are not antialiased.
 
+## Tracing
+
+Opt-in host timing traces stay off by default and emit no output when unset:
+
+- `BLOOD_UI_METAL_TRACE` (macOS and iOS Metal): set to `1` (interval 120 frames) or `<N>` (clamped
+  to 256) to write `ui metal trace:` lines to `stderr`. This stays the existing combined Metal CPU
+  and GPU trace knob; whenever completed `MTLCommandBuffer` GPU timestamps are available, each
+  flushed line appends `gpu_n`, `gpu_p50_ns`, `gpu_p95_ns`, `gpu_p99_ns`, and `gpu_max_ns`.
+- `BLOOD_UI_STARTUP_TRACE` (macOS): set to `1` to capture first-window startup phases. Read once
+  at image load in `shell_mac.m` (and forwarded to `metal_mac.m`), it writes one
+  `ui startup trace:` line to `stderr` after the first successful present containing `total_ns`
+  and its 10 component phases (`pre_open_ns`, `app_init_ns`, `window_ns`, `device_ns`,
+  `library_ns`, `pso_ns`, `metal_layer_ns`, `show_ns`, `first_frame_wait_ns`, `first_present_ns`).
+  Because initial window reveal is deferred to the first frame, `show_ns` covers post-Metal open
+  setup while `first_present_ns` includes the atomic order-front, `CATransaction` flush, and
+  activation; on a `START_HIDDEN` window whose initial flush is deferred, emission waits until that
+  flush runs (and after activation on `set_visible(1)`), so `first_present_ns` spans from present
+  entry through that flush.
+- `BLOOD_UI_GPU_TRACE` (non-Metal native backends; currently Android Vulkan): set to `1` (interval
+  120 frames) or `<N>` (clamped to 256) for GPU-timestamp-only `ui gpu trace:` lines (`seq`,
+  `offscreen`, `gpu_n`, `gpu_p50_ns`, `gpu_p95_ns`, `gpu_p99_ns`, `gpu_max_ns`). On Android it
+  logs to logcat under tag `BloodAndroid` and must be set via a debuggable `wrap.sh` or
+  `Os.setenv` before `BloodView` creation; see [`ui.android`](android/README.md).
+- Browser WebGPU uses `opts.gpuTrace` on `renderer()`, `start()`, and `mount()`; see
+  [`ui.web`](web/README.md).
+
 ## Further reading
 
 - [Native UI guide](../../docs/guide/ui.md): the short reference, also printed by `blood guide ui`.

@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "ui_abi.h"
 #include "../ui_host_table.h"
@@ -269,6 +270,7 @@ static NSMenu         *g_initial_main_menu = nil;
 static NSInteger       g_initial_main_menu_items = 0;
 static CFRunLoopObserverRef g_menu_modal_obs = NULL;
 static void ensure_native_menus(void);
+static void startup_trace_emit_pending(uint64_t host);
 static int32_t         g_launch_prev_pid = 0;
 static atomic_bool     g_launch_prev_pid_captured = false;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
@@ -2958,9 +2960,10 @@ static void shell_activate_after_flush(void) {
 }
 
 // Flushes a deferred hidden presentsWithTransaction drawable on the main thread's implicit
-// CATransaction. Callers activate NSApp afterwards when needed.
-static void shell_flush_pre_show(MacShell *s) {
-    if (!s || !s->pre_show_pending_flush || ![NSThread isMainThread]) return;
+// CATransaction without emitting a pending startup trace yet. Callers that activate NSApp right
+// after flushing call startup_trace_emit_pending() after shell_activate_after_flush().
+static bool shell_flush_pre_show_raw(MacShell *s) {
+    if (!s || !s->pre_show_pending_flush || ![NSThread isMainThread]) return false;
     uint32_t reason = s->pre_show_sync_reason;
     s->pre_show_pending_flush = false;
     s->pre_show_sync_reason = 0u;
@@ -2977,6 +2980,11 @@ static void shell_flush_pre_show(MacShell *s) {
     if (trace_on && reason != 0u && s->metal) {
         ui_metal_trace_sync_tx(s->metal, reason, true, flush_ns);
     }
+    return true;
+}
+
+static void shell_flush_pre_show(MacShell *s) {
+    if (shell_flush_pre_show_raw(s)) startup_trace_emit_pending(s->handle);
 }
 
 static void shell_flush_deferred_show(MacShell *s) {
@@ -3416,7 +3424,93 @@ static void print_percentiles(const char *label, uint64_t *arr, uint32_t n) {
     printf("%s: n=%u min=%llu us p50=%llu us p99=%llu us max=%llu us\n", label, n, mn, p50, p99, mx);
 }
 
+typedef struct {
+    atomic_bool         enabled;
+    atomic_bool         claimed;
+    atomic_bool         ready;
+    atomic_bool         pending_emit;
+    atomic_bool         emitted;
+    uint64_t            host;
+    uint64_t            ctor_ns;
+    uint64_t            open_enter_ns;
+    uint64_t            app_done_ns;
+    uint64_t            metal_enter_ns;
+    uint64_t            metal_done_ns;
+    uint64_t            open_done_ns;
+    uint64_t            present_enter_ns;
+    UiMetalStartupTrace metal;
+} UiStartupTrace;
+
+static UiStartupTrace g_startup;
+
+__attribute__((constructor)) static void ui_startup_trace_ctor(void) {
+    const char *v = getenv("BLOOD_UI_STARTUP_TRACE");
+    if (v && v[0] == '1' && v[1] == '\0') {
+        g_startup.ctor_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        atomic_store_explicit(&g_startup.enabled, true, memory_order_release);
+    }
+}
+
+static inline uint64_t startup_diff_ns(uint64_t t1, uint64_t t0) {
+    return t1 >= t0 ? (t1 - t0) : 0uLL;
+}
+
+static inline void startup_trace_release_claim(bool st_open) {
+    if (st_open) atomic_store_explicit(&g_startup.claimed, false, memory_order_release);
+}
+
+static void startup_trace_finish_open(uint64_t handle, const UiMetal *m) {
+    ui_metal_startup_trace(m, &g_startup.metal);
+    g_startup.open_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    g_startup.host = handle;
+    atomic_store_explicit(&g_startup.ready, true, memory_order_release);
+}
+
+static void startup_trace_emit(uint64_t present_enter_ns, uint64_t present_done_ns) {
+    if (atomic_exchange_explicit(&g_startup.emitted, true, memory_order_acq_rel)) return;
+    const uint64_t total_ns = startup_diff_ns(present_done_ns, g_startup.ctor_ns);
+    const uint64_t pre_open_ns = startup_diff_ns(g_startup.open_enter_ns, g_startup.ctor_ns);
+    const uint64_t app_init_ns = startup_diff_ns(g_startup.app_done_ns, g_startup.open_enter_ns);
+    const uint64_t window_ns = startup_diff_ns(g_startup.metal_enter_ns, g_startup.app_done_ns);
+    const uint64_t metal_span_ns = startup_diff_ns(g_startup.metal_done_ns, g_startup.metal_enter_ns);
+    const uint64_t device_ns = g_startup.metal.device_ns;
+    const uint64_t library_ns = g_startup.metal.library_ns;
+    const uint64_t pso_ns = g_startup.metal.pso_ns;
+    const uint64_t metal_sub_ns = device_ns + library_ns + pso_ns;
+    const uint64_t metal_layer_ns = startup_diff_ns(metal_span_ns, metal_sub_ns);
+    const uint64_t show_ns = startup_diff_ns(g_startup.open_done_ns, g_startup.metal_done_ns);
+    const uint64_t first_frame_wait_ns = startup_diff_ns(present_enter_ns, g_startup.open_done_ns);
+    const uint64_t first_present_ns = startup_diff_ns(present_done_ns, present_enter_ns);
+    char line[512];
+    int len = snprintf(
+        line, sizeof(line),
+        "ui startup trace: total_ns=%llu pre_open_ns=%llu app_init_ns=%llu window_ns=%llu "
+        "device_ns=%llu library_ns=%llu pso_ns=%llu metal_layer_ns=%llu show_ns=%llu "
+        "first_frame_wait_ns=%llu first_present_ns=%llu\n",
+        (unsigned long long)total_ns, (unsigned long long)pre_open_ns,
+        (unsigned long long)app_init_ns, (unsigned long long)window_ns,
+        (unsigned long long)device_ns, (unsigned long long)library_ns,
+        (unsigned long long)pso_ns, (unsigned long long)metal_layer_ns,
+        (unsigned long long)show_ns, (unsigned long long)first_frame_wait_ns,
+        (unsigned long long)first_present_ns
+    );
+    if (len > 0) {
+        size_t nwrite = (size_t)len < sizeof(line) ? (size_t)len : sizeof(line) - 1u;
+        (void)write(STDERR_FILENO, line, nwrite);
+    }
+}
+
+static void startup_trace_emit_pending(uint64_t host) {
+    if (!__builtin_expect(atomic_load_explicit(&g_startup.pending_emit, memory_order_acquire), false)) return;
+    if (g_startup.host != host) return;
+    if (!atomic_exchange_explicit(&g_startup.pending_emit, false, memory_order_acq_rel)) return;
+    startup_trace_emit(g_startup.present_enter_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+}
+
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    const bool st_open = __builtin_expect(atomic_load_explicit(&g_startup.enabled, memory_order_acquire), false) &&
+                         !atomic_exchange_explicit(&g_startup.claimed, true, memory_order_acq_rel);
+    if (st_open) g_startup.open_enter_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     bool headless_daemon = (kind & UI_WINDOW_HEADLESS_DAEMON) != 0;
     bool headless = headless_daemon;
     bool custom_headless = headless_daemon;
@@ -3447,16 +3541,17 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             // allocating a shell slot or initializing NSApp.
             if (bundle_info_bool([NSBundle mainBundle].infoDictionary, @"LSBackgroundOnly") &&
                 (!NSApp || [NSApp activationPolicy] == NSApplicationActivationPolicyProhibited)) {
+                startup_trace_release_claim(st_open);
                 return 0;
             }
         }
     }
 
     MacShell *s = calloc(1, sizeof(MacShell));
-    if (!s) return 0;
-    if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); return 0; }
-    if (pthread_mutex_init(&s->a11y_mu, NULL) != 0) { pthread_mutex_destroy(&s->mu); free(s); return 0; }
-    if (pthread_cond_init(&s->cv, NULL) != 0) { pthread_mutex_destroy(&s->a11y_mu); pthread_mutex_destroy(&s->mu); free(s); return 0; }
+    if (!s) { startup_trace_release_claim(st_open); return 0; }
+    if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); startup_trace_release_claim(st_open); return 0; }
+    if (pthread_mutex_init(&s->a11y_mu, NULL) != 0) { pthread_mutex_destroy(&s->mu); free(s); startup_trace_release_claim(st_open); return 0; }
+    if (pthread_cond_init(&s->cv, NULL) != 0) { pthread_mutex_destroy(&s->a11y_mu); pthread_mutex_destroy(&s->mu); free(s); startup_trace_release_claim(st_open); return 0; }
     ui_shell_core_init(&s->core, false);
     bool start_hidden = (kind & UI_WINDOW_START_HIDDEN) != 0;
     bool unified_toolbar = (kind & UI_WINDOW_UNIFIED_TOOLBAR) != 0;
@@ -3501,24 +3596,37 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         pthread_mutex_destroy(&s->a11y_mu);
         pthread_mutex_destroy(&s->mu);
         free(s);
+        startup_trace_release_claim(st_open);
         return 0;
     }
 
     if (s->headless) {
         @autoreleasepool {
             ui_shell_core_set_visible(&s->core, !start_hidden);
+            if (st_open) {
+                uint64_t tn = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                g_startup.app_done_ns = tn;
+                g_startup.metal_enter_ns = tn;
+                ui_metal_set_startup_trace(true);
+            }
             s->metal = ui_metal_create(NULL, s->w_pt, s->h_pt, s->scale, true);
+            if (st_open) {
+                ui_metal_set_startup_trace(false);
+                g_startup.metal_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            }
             if (!s->metal) {
                 (void)ui_host_table_release(&g_shells, handle, wake_shell_for_close);
                 pthread_cond_destroy(&s->cv);
                 pthread_mutex_destroy(&s->a11y_mu);
                 pthread_mutex_destroy(&s->mu);
                 free(s);
+                startup_trace_release_claim(st_open);
                 return 0;
             }
             s->metal_trace = ui_metal_trace_enabled(s->metal);
             s->a11y = ui_mac_a11y_create(NULL, on_a11y_action, s);
             ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
+            if (st_open) startup_trace_finish_open(handle, s->metal);
             return handle;
         }
     }
@@ -3530,6 +3638,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         // A title that is not UTF-8 still names the window: the process's own name stands in.
         if (!tstr || tstr.length == 0) tstr = [[NSProcessInfo processInfo] processName];
         ensure_app_initialized();
+        if (st_open) g_startup.app_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
         UiWinDelegate *del = [[UiWinDelegate alloc] init];
         del.shellHandle = handle;
@@ -3634,7 +3743,15 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         s->metal_view = mv;
         s->scale = (float)win.backingScaleFactor;
         if (s->scale < 1.0f) s->scale = 2.0f;
+        if (st_open) {
+            g_startup.metal_enter_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            ui_metal_set_startup_trace(true);
+        }
         s->metal = ui_metal_create((__bridge void *)mv.layer, s->w_pt, s->h_pt, s->scale, false);
+        if (st_open) {
+            ui_metal_set_startup_trace(false);
+            g_startup.metal_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        }
         if (!s->metal) {
             // No GPU pipeline means no frame can ever be drawn: put the window back and answer
             // failure, rather than hand the host a shell whose every present returns 0.
@@ -3644,6 +3761,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             pthread_mutex_destroy(&s->a11y_mu);
             pthread_mutex_destroy(&s->mu);
             free(s);
+            startup_trace_release_claim(st_open);
             return 0;
         }
 
@@ -3667,6 +3785,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         s->deferred_initial_show = true;
         if (wake && !tl_live_poll.in_appkit_send) post_wakeup_event();
     }
+    if (st_open) startup_trace_finish_open(handle, s->metal);
     return handle;
 }
 
@@ -3696,11 +3815,15 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
         } else if (s->pre_show_pending_flush && [NSThread isMainThread]) {
             [CATransaction setDisableActions:YES];
             bool want_activate = shell_order_front_no_activate(s);
-            if (!(s->in_live_resize || s->in_set_frame_size)) shell_flush_pre_show(s);
+            bool flushed = false;
+            if (!(s->in_live_resize || s->in_set_frame_size)) {
+                flushed = shell_flush_pre_show_raw(s);
+            }
             if (want_activate && ui_shell_core_is_visible(&s->core) &&
                 !ui_shell_core_is_closing(&s->core)) {
                 shell_activate_after_flush();
             }
+            if (flushed) startup_trace_emit_pending(host);
         } else {
             bool want_activate = shell_order_front_no_activate(s);
             if (want_activate && ui_shell_core_is_visible(&s->core) &&
@@ -4159,6 +4282,7 @@ static void poll_flush_pending_shells(uint64_t self_handle, bool include_sibling
             }
             for (uint32_t i = 0u; i < flushed_n; i++) {
                 MacShell *ps = flushed[i];
+                startup_trace_emit_pending(ps->handle);
                 if (traced[i] && reasons[i] != 0u && ps->metal) {
                     ui_metal_trace_sync_tx(ps->metal, reasons[i], true, flush_ns);
                 }
@@ -4855,6 +4979,13 @@ uint64_t blood_ui_present_frame(
     tl_test_last_present_sync_tx = sync_tx;
     tl_test_present_seq++;
 #endif
+    const bool st_present = __builtin_expect(atomic_load_explicit(&g_startup.enabled, memory_order_acquire), false) &&
+                            (!offscreen_only || s->headless) &&
+                            !atomic_load_explicit(&g_startup.emitted, memory_order_relaxed) &&
+                            !atomic_load_explicit(&g_startup.pending_emit, memory_order_acquire) &&
+                            atomic_load_explicit(&g_startup.ready, memory_order_acquire) &&
+                            g_startup.host == host;
+    const uint64_t st_p0 = st_present ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0uLL;
     uint64_t mus = ui_metal_render_frame(
         s->metal,
         quads, qn,
@@ -4910,6 +5041,16 @@ uint64_t blood_ui_present_frame(
                 s->shadow_dirty = false;
                 [s->window invalidateShadow];
             }
+        }
+    }
+    if (st_present && mus > 0uLL) {
+        if (defer_sync_trace) {
+            // Hidden pre-show present deferred [CATransaction flush]; emit once that flush runs
+            // (and after activation on reveal) so first_present_ns and total_ns include it.
+            g_startup.present_enter_ns = st_p0;
+            atomic_store_explicit(&g_startup.pending_emit, true, memory_order_release);
+        } else {
+            startup_trace_emit(st_p0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
         }
     }
     if (trace_on && sync_tx && !defer_sync_trace) {

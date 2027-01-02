@@ -35,7 +35,11 @@ export function normalizeRendererOptions(opts = {}) {
   if (device !== undefined && (typeof device !== 'object' || device === null)) {
     throw TypeError('opts.device must be a non-null object')
   }
-  return { backend, wgslUrl, device }
+  const gpuTrace = opts?.gpuTrace !== undefined ? opts.gpuTrace : false
+  if (typeof gpuTrace !== 'boolean') {
+    throw TypeError('opts.gpuTrace must be a boolean')
+  }
+  return { backend, wgslUrl, device, gpuTrace }
 }
 
 export const load = async path => {
@@ -967,7 +971,7 @@ function subscribeDeviceLost(device, listener) {
 }
 
 export async function renderer(back, fail, overlay = null, opts = {}) {
-  const { backend, wgslUrl, device: borrowedDevice } = normalizeRendererOptions(opts)
+  const { backend, wgslUrl, device: borrowedDevice, gpuTrace } = normalizeRendererOptions(opts)
   const onReplaceCanvas = opts?.onReplaceCanvas
   if (onReplaceCanvas !== undefined && typeof onReplaceCanvas !== 'function') {
     throw TypeError('opts.onReplaceCanvas must be a function')
@@ -1001,7 +1005,16 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
       if (ownsDevice) {
         const adapter = await navigator.gpu.requestAdapter()
         if (!adapter) throw Error('No WebGPU adapter')
-        device = await adapter.requestDevice()
+        const reqTs = gpuTrace && Boolean(adapter.features?.has?.('timestamp-query'))
+        if (reqTs) {
+          try {
+            device = await adapter.requestDevice({ requiredFeatures: ['timestamp-query'] })
+          } catch {
+            device = await adapter.requestDevice()
+          }
+        } else {
+          device = await adapter.requestDevice()
+        }
         if (!device) throw Error('No WebGPU device')
       } else {
         device = borrowedDevice
@@ -1009,7 +1022,7 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
       const format = navigator.gpu.getPreferredCanvasFormat()
       const shaderSrc = wgslUrl !== undefined ? wgslUrl : new URL('ui.wgsl', import.meta.url)
       const wgsl = await (await load(shaderSrc)).text()
-      passApi = await shapePass(device, wgsl, format)
+      passApi = await shapePass(device, wgsl, format, gpuTrace)
       gpu = back.getContext('webgpu')
       if (!gpu) throw Error('No WebGPU context')
       gpu.configure({ device, format, alphaMode: 'premultiplied' })
@@ -1068,7 +1081,7 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
           let pendingLo = -1
           let pendingHi = -1
           const submitRange = (lo, hi) => {
-            passApi.submitLayers(view, [{ ...layer, loBand: lo, hiBand: hi }])
+            passApi.submitLayers(view, [{ ...layer, loBand: lo, hiBand: hi }], false)
             if ((canvas.width ?? 1) > 0 && (canvas.height ?? 1) > 0) {
               inkCtx.save()
               try {
@@ -1108,7 +1121,7 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
           inkCtx.setTransform(scale, 0, 0, scale, 0, 0)
           inkCtx.clearRect(0, 0, w, h)
           compositeBands(canvas, view, inkCtx, layer, runsInfo, runBuckets)
-          passApi.submitLayers(view, [])
+          passApi.submitLayers(view, [], false)
         }
         const baseRuns = baseInk ? scanRuns(frame.runs, false) : null
         const baseInterleave = needsInterleave(baseShapes, baseBandMax, baseRuns)
@@ -1122,25 +1135,20 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
             const hasOv = ovShapes > 0
             const ovView = (hasOv || overlayDirty) ? acquireTarget(overlayGpu, overlay) : null
             if (baseView || ovView) {
-              try {
-                const command = device.createCommandEncoder()
-                if (baseView) passApi.encodeLayers(command, baseView, [baseLayer])
-                if (ovView) passApi.encodeLayers(command, ovView, [ovLayer])
-                device.queue.submit([command.finish()])
-              } finally {
-                passApi.flushRetired()
-              }
+              passApi.submitTargets([[baseView, [baseLayer]], [ovView, [ovLayer]]])
             }
             overlayDirty = hasOv && !!ovView
             if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'base', true)
             if (overlayInk) labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
           } else {
+            // Skip GPU timestamping on interleaved frames so a single band or sibling layer is
+            // never reported as a full-frame GPU time.
             const baseView = acquireTarget(gpu, back)
             if (doBase) {
               const baseRunBuckets = bucketRunsByBand(frame.runs, false, baseRuns)
               compositeLayer(back, baseView, baseInk, baseLayer, baseRuns, baseRunBuckets)
             } else {
-              passApi.submitLayers(baseView, [baseLayer])
+              passApi.submitLayers(baseView, [baseLayer], false)
               if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'base', true)
             }
             if (doOv) {
@@ -1152,7 +1160,7 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
               const hasOv = ovShapes > 0
               if (hasOv || overlayDirty) {
                 const ovView = acquireTarget(overlayGpu, overlay)
-                if (ovView) passApi.submitLayers(ovView, [ovLayer])
+                if (ovView) passApi.submitLayers(ovView, [ovLayer], false)
                 overlayDirty = hasOv && !!ovView
               }
               if (overlayInk) labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
@@ -1171,7 +1179,7 @@ export async function renderer(back, fail, overlay = null, opts = {}) {
           baseInk.clearRect(0, 0, w, h)
           compositeBands(back, baseView, baseInk, baseLayer, baseRuns, baseRunBuckets)
           compositeBands(back, baseView, baseInk, ovLayer, ovRuns, ovRunBuckets)
-          passApi.submitLayers(baseView, [])
+          passApi.submitLayers(baseView, [], false)
         } else {
           passApi.submitLayers(baseView, [baseLayer, ovLayer])
           if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'all', true)
@@ -1535,6 +1543,24 @@ function hasLayerDraws(layers) {
   return false
 }
 
+function createGpuTimestampTrace(device, enabled) {
+  if (!enabled || !device.features?.has?.('timestamp-query') ||
+      typeof device.createQuerySet !== 'function' ||
+      typeof GPUBufferUsage === 'undefined' || typeof GPUMapMode === 'undefined') return null
+  let querySet = null, resolveBuf = null, readBuf = null
+  try {
+    querySet = device.createQuerySet({ type: 'timestamp', count: 2 })
+    resolveBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC })
+    readBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
+    return { querySet, resolveBuf, readBuf, busy: false, destroyed: false, seq: 0 }
+  } catch {
+    for (const h of [readBuf, resolveBuf, querySet]) {
+      try { h?.destroy?.() } catch {}
+    }
+    return null
+  }
+}
+
 // Identical shader, uniforms, instance stride and blend to pkg/ui/linux/wgpu_linux.c,
 // rendered into a fixed-point *-srgb offscreen target (matching native [0, 1] blend clamping)
 // and encoded to sRGB-premultiplied on present.
@@ -1542,7 +1568,7 @@ function hasLayerDraws(layers) {
 // when quads and strokes are base-before-overlay in ascending draw bands and every indexed
 // clip fits in the frame's clips (staging interleaved or band-decreasing frames in stable
 // (overlay, band) order and dropping out-of-range indexed clips like inst_clip_ok/clip_ok).
-async function shapePass(device, code, presentFormat) {
+async function shapePass(device, code, presentFormat, wantGpuTrace = false) {
   if (presentFormat !== 'bgra8unorm' && presentFormat !== 'rgba8unorm') {
     throw Error(`Unsupported WebGPU canvas format: ${presentFormat}`)
   }
@@ -1759,7 +1785,8 @@ async function shapePass(device, code, presentFormat) {
     return { view: offView, group: offGroup }
   }
 
-  const encodeLayers = (command, dst, layers) => {
+  const ts = createGpuTimestampTrace(device, wantGpuTrace)
+  const encodeLayers = (command, dst, layers, stampBegin = false, stampEnd = false) => {
     if (!dst) return
     if (!hasLayerDraws(layers)) {
       const clear = command.beginRenderPass({ colorAttachments: [{
@@ -1769,9 +1796,10 @@ async function shapePass(device, code, presentFormat) {
       return
     }
     const off = ensureOffscreen(dst.width, dst.height)
-    const pass = command.beginRenderPass({ colorAttachments: [{
-      view: off.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
-    }] })
+    const pass = command.beginRenderPass({
+      colorAttachments: [{ view: off.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }],
+      ...(stampBegin && ts ? { timestampWrites: { querySet: ts.querySet, beginningOfPassWriteIndex: 0 } } : null),
+    })
     let activeKind = null
     let pending = null
     const flush = () => {
@@ -1807,28 +1835,77 @@ async function shapePass(device, code, presentFormat) {
     }
     flush()
     pass.end()
-    const present = command.beginRenderPass({ colorAttachments: [{
-      view: dst.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
-    }] })
+    const present = command.beginRenderPass({
+      colorAttachments: [{ view: dst.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }],
+      ...(stampEnd && ts ? { timestampWrites: { querySet: ts.querySet, endOfPassWriteIndex: 1 } } : null),
+    })
     present.setPipeline(presentPipeline)
     present.setBindGroup(0, off.group)
     present.draw(3)
     present.end()
   }
 
-  const submitLayers = (dst, layers) => {
-    if (!dst) return
+  const submitTargets = (entries, allowStamp = true) => {
+    const active = entries.filter(([dst]) => Boolean(dst))
+    if (!active.length) return
+    let firstDraw = -1
+    let lastDraw = -1
+    if (allowStamp && ts && !ts.busy && !ts.destroyed) {
+      for (let i = 0; i < active.length; i++) {
+        if (hasLayerDraws(active[i][1])) {
+          if (firstDraw < 0) firstDraw = i
+          lastDraw = i
+        }
+      }
+    }
+    const stamped = firstDraw >= 0
     try {
       const command = device.createCommandEncoder()
-      encodeLayers(command, dst, layers)
+      for (let i = 0; i < active.length; i++) {
+        encodeLayers(command, active[i][0], active[i][1], stamped && i === firstDraw, stamped && i === lastDraw)
+      }
+      if (stamped) {
+        command.resolveQuerySet(ts.querySet, 0, 2, ts.resolveBuf, 0)
+        command.copyBufferToBuffer(ts.resolveBuf, 0, ts.readBuf, 0, 16)
+      }
       device.queue.submit([command.finish()])
     } finally {
       flushRetired()
     }
+    if (stamped) {
+      ts.busy = true
+      ts.readBuf.mapAsync(GPUMapMode.READ).then(() => {
+        try {
+          if (!ts.destroyed) {
+            const pair = new BigUint64Array(ts.readBuf.getMappedRange())
+            const dt = pair[1] > pair[0] ? Number(pair[1] - pair[0]) : 0
+            if (Number.isFinite(dt) && dt > 0 && dt < 60e9) {
+              console.debug(
+                `ui gpu trace: seq=${++ts.seq} offscreen=0 gpu_n=1 ` +
+                `gpu_p50_ns=${dt} gpu_p95_ns=${dt} gpu_p99_ns=${dt} gpu_max_ns=${dt}`,
+              )
+            }
+          }
+          ts.readBuf.unmap()
+        } catch {}
+        ts.busy = false
+      }, () => { ts.busy = false })
+    }
+  }
+
+  const submitLayers = (dst, layers, allowStamp = true) => {
+    if (!dst) return
+    submitTargets([[dst, layers]], allowStamp)
   }
 
   const destroy = () => {
     flushRetired()
+    if (ts) {
+      ts.destroyed = true
+      try { ts.querySet.destroy?.() } catch {}
+      try { ts.resolveBuf.destroy?.() } catch {}
+      try { ts.readBuf.destroy?.() } catch {}
+    }
     try { offTex?.destroy?.() } catch {}
     offTex = null
     offView = null
@@ -1841,5 +1918,5 @@ async function shapePass(device, code, presentFormat) {
     try { targetPx.destroy?.() } catch {}
     try { strokeStorage?.destroy?.() } catch {}
   }
-  return { prepare, encodeLayers, submitLayers, flushRetired, destroy }
+  return { prepare, encodeLayers, submitLayers, submitTargets, flushRetired, destroy }
 }
