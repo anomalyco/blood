@@ -9,7 +9,7 @@
 | `fs/` | Host filesystem helpers (`os.blood`, `stat.blood`, `tree.blood`), exposed through the `fs.blood` facade |
 | `host/` | Host directory helpers, exposed through the `host.blood` facade |
 | `pal/watch/` | Recursive filesystem-watch backends: `darwin.blood`, `linux.blood`, `linux_guard.blood`, `windows.blood`, fronted by the `pal/watch.blood` facade |
-| `pal/win/` | Windows PAL modules: `fs/`, `host/`, `net/`, `kernel`, `paths`, `poll`, `signals`, `tls_roots`, with sibling facades `fs.blood`, `host.blood`, and `net.blood` beside `fs/`, `host/`, and `net/` |
+| `pal/win/` | Windows PAL modules: `fs/`, `host/`, `net/`, `kernel`, `ipc`, `paths`, `poll`, `signals`, `tls_roots`, with sibling facades `fs.blood`, `host.blood`, and `net.blood` beside `fs/`, `host/`, and `net/` |
 | `poll/` | Readiness-queue backend and in-memory test layer (`poll.blood` facade) |
 | `process/` | Cross-platform child-process spawn and stream-capture entry points (with `.Windows`/`.Wasm` guards and dispatch) alongside the POSIX spawn path (`capture/`, `process.blood` facade) |
 | `signals/` | POSIX signal, SIGPIPE, and Linux TID handling with a test layer (`signals.blood` facade) |
