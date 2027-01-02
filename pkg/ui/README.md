@@ -280,7 +280,10 @@ test "clicking Add counts up" {
   are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
 - The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
-- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.
+- On Linux there is no screen reader support and no horizontal scrolling. Wayland supports input
+  methods via `text-input-unstable-v3` on keyboard-enabled windows with a seat when the compositor
+  advertises `zwp_text_input_manager_v3`; X11, headless, and builds without Wayland headers have
+  none. Triangle edges are not antialiased.
 
 ## Further reading
 
