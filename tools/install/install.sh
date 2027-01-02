@@ -275,7 +275,7 @@ parse_release_tag_json() {
 }
 
 curl_fetch() {
-  curl -q --proto '=https' --tlsv1.2 --max-redirs 5 "$@"
+  curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 5 "$@"
 }
 
 resolve_latest_version() {
