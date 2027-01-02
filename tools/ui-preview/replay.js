@@ -12,6 +12,7 @@ await import('../../pkg/ui/web/js/window_trap_test.js')
 await import('../../pkg/ui/web/js/mobile_viewport_test.js')
 await import('../../pkg/ui/web/js/touch_scroll_test.js')
 await import('../../pkg/ui/web/js/embed_test.js')
+await import('../../pkg/ui/web/js/a11y_dirty_test.js')
 await import('../../pkg/ui/web/js/gpu_trace_test.js')
 
 const bytes = await readFile(`${process.argv[2] ?? 'target/ui-preview'}/surface.wasm`)

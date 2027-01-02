@@ -4991,110 +4991,26 @@ static UiA11yNode make_ax_box(uint64_t id, uint64_t parent, uint8_t role, uint8_
 }
 
 // Exercises pointer cursor mapping, idempotency, UiMetalView resetCursorRects/cursorUpdate:,
-// and a11y_mac cursor-rect churn filtering without touching WindowServer.
+// and that a11y_mac no longer drives cursor-rect invalidations (without touching WindowServer).
 static bool verify_pointer_cursor_and_a11y_rects(void) {
     @autoreleasepool {
         bool ok = true;
 
-        // 1. a11y_mac quantized visible cursor-rect churn filtering.
+        // 1. a11y_mac updates never invalidate cursor rects; cursors come solely from set_cursor.
         SmokeFakeCursorWindow *win = [[SmokeFakeCursorWindow alloc] init];
         SmokeFakeCursorView *view = [[SmokeFakeCursorView alloc] initWithFrame:NSMakeRect(0, 0, 200, 100)];
-        view.fakeWindow = nil;
+        view.fakeWindow = win;
         view.fakeVisibleRect = NSMakeRect(0, 0, 200, 100);
         UiMacA11y *ax = ui_mac_a11y_create((__bridge void *)view, NULL, NULL);
         if (!ax) return false;
 
-        // Detached (window == nil) never invalidates, and when a window attaches later it starts fresh.
         UiA11yNode field = make_ax_box(10, 0, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.0f, 20.0f, 80.0f, 24.0f);
         ok = ok && ui_mac_a11y_update(ax, &field, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 0u;
+        UiA11yNode moved = make_ax_box(10, 0, UI_A11Y_ROLE_TEXT_FIELD, 0u, 30.0f, 20.0f, 80.0f, 24.0f);
+        ok = ok && ui_mac_a11y_update(ax, &moved, 1, NULL, 0, NULL, 0, 0, false);
         uint64_t rem10 = 10;
         ok = ok && ui_mac_a11y_update(ax, NULL, 0, &rem10, 1, NULL, 0, 0, false);
         ok = ok && win.invalidations == 0u;
-
-        view.fakeWindow = win;
-        // Non-field, empty field, off-screen field, off-screen move, disabled field: 0 invalidations.
-        UiA11yNode noise[] = {
-            make_ax_box(1, 0, UI_A11Y_ROLE_GROUP, 0u, 0.0f, 0.0f, 200.0f, 100.0f),
-            make_ax_box(2, 1, UI_A11Y_ROLE_BUTTON, 0u, 5.0f, 5.0f, 40.0f, 20.0f),
-            make_ax_box(3, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.0f, 10.0f, 0.0f, 20.0f),
-            make_ax_box(4, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.0f, -100.0f, 80.0f, 20.0f),
-            make_ax_box(5, 1, UI_A11Y_ROLE_TEXT_FIELD, UI_A11Y_FLAG_DISABLED, 10.0f, 50.0f, 80.0f, 20.0f),
-        };
-        ok = ok && ui_mac_a11y_update(ax, noise, 5, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 0u;
-
-        UiA11yNode off_moved = make_ax_box(4, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.0f, -200.0f, 80.0f, 20.0f);
-        ok = ok && ui_mac_a11y_update(ax, &off_moved, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 0u;
-
-        // Visible enabled field added: 1 invalidation.
-        UiA11yNode vis = make_ax_box(6, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.0f, 20.0f, 80.0f, 24.0f);
-        ok = ok && ui_mac_a11y_update(ax, &vis, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 1u && win.lastView == view;
-
-        // Repeat identical rect with label/flag (non-disabled) changes: still 1 invalidation.
-        const uint8_t txt[] = "hello";
-        UiA11yNode vis_meta = make_ax_box(6, 1, UI_A11Y_ROLE_TEXT_FIELD, UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_CHECKED,
-                                          10.0f, 20.0f, 80.0f, 24.0f);
-        vis_meta.value_at = 0u;
-        vis_meta.value_len = 5u;
-        ok = ok && ui_mac_a11y_update(ax, &vis_meta, 1, NULL, 0, txt, 5, 0, false);
-        ok = ok && win.invalidations == 1u;
-
-        // Sub-pixel jitter snapping to the exact same integral rect (10, 20, 80, 24): still 1.
-        UiA11yNode vis_jitter = make_ax_box(6, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 10.1f, 20.2f, 80.0f, 23.9f);
-        ok = ok && ui_mac_a11y_update(ax, &vis_jitter, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 1u;
-
-        // Unrelated sibling button move: still 1.
-        UiA11yNode btn_moved = make_ax_box(2, 1, UI_A11Y_ROLE_BUTTON, 0u, 12.0f, 5.0f, 40.0f, 20.0f);
-        ok = ok && ui_mac_a11y_update(ax, &btn_moved, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 1u;
-
-        // Visible move by 4pt: 2 invalidations.
-        UiA11yNode vis_moved = make_ax_box(6, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 14.0f, 20.0f, 80.0f, 24.0f);
-        ok = ok && ui_mac_a11y_update(ax, &vis_moved, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 2u;
-
-        // Explicit cursor override suppresses invalidations while fields move/are added.
-        ui_mac_a11y_set_cursor_override(ax, true);
-        UiA11yNode ov_nodes[] = {
-            make_ax_box(6, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 30.0f, 20.0f, 80.0f, 24.0f),
-            make_ax_box(7, 1, UI_A11Y_ROLE_TEXT_FIELD, 0u, 30.0f, 60.0f, 60.0f, 20.0f),
-        };
-        ok = ok && ui_mac_a11y_update(ax, ov_nodes, 2, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 2u;
-
-        // Clearing override + syncing snapshots the new rects without bumping invalidations.
-        ui_mac_a11y_set_cursor_override(ax, false);
-        ui_mac_a11y_sync_cursor_rects(ax);
-        ok = ok && win.invalidations == 2u;
-        ok = ok && ui_mac_a11y_update(ax, ov_nodes, 2, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 2u;
-
-        [view clearRecordedRects];
-        ui_mac_a11y_reset_cursor_rects(ax);
-        ok = ok && view.rectCount == 2u && view.lastCursor == [NSCursor IBeamCursor]
-            && NSEqualRects(view.lastRect, NSMakeRect(30, 60, 60, 20));
-
-        // Parent group scroll shifts child fields visibly: 3 invalidations.
-        UiA11yNode grp_moved = make_ax_box(1, 0, UI_A11Y_ROLE_GROUP, 0u, 0.0f, 10.0f, 200.0f, 100.0f);
-        ok = ok && ui_mac_a11y_update(ax, &grp_moved, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 3u;
-
-        // Disabling a visible field invalidates (4); removing the disabled field does not (still 4).
-        UiA11yNode f7_dis = make_ax_box(7, 1, UI_A11Y_ROLE_TEXT_FIELD, UI_A11Y_FLAG_DISABLED, 30.0f, 60.0f, 60.0f, 20.0f);
-        ok = ok && ui_mac_a11y_update(ax, &f7_dis, 1, NULL, 0, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 4u;
-        uint64_t rem7 = 7;
-        ok = ok && ui_mac_a11y_update(ax, NULL, 0, &rem7, 1, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 4u;
-
-        // Removing the remaining visible field invalidates (5).
-        uint64_t rem6 = 6;
-        ok = ok && ui_mac_a11y_update(ax, NULL, 0, &rem6, 1, NULL, 0, 0, false);
-        ok = ok && win.invalidations == 5u;
 
         ui_mac_a11y_destroy(ax);
         view.fakeWindow = nil;
@@ -5126,8 +5042,7 @@ static bool verify_pointer_cursor_and_a11y_rects(void) {
 
             UiA11yNode mf = make_ax_box(1, 0, UI_A11Y_ROLE_TEXT_FIELD, 0u, 12.0f, 16.0f, 70.0f, 22.0f);
             ok = ok && blood_ui_a11y_update(h, &mf, 1, NULL, 0, NULL, 0, 0, 0uLL) == 1uLL;
-            ok = ok && mwin.invalidations == 1u;
-            mwin.invalidations = 0u;
+            ok = ok && mwin.invalidations == 0u;
 
             // Default -> Default: no-op (0 invalidations); invalid handle / kind rejected without state change.
             ok = ok && blood_ui_set_cursor(0uLL, UI_CURSOR_POINTER) == 0uLL;
@@ -5168,15 +5083,19 @@ static bool verify_pointer_cursor_and_a11y_rects(void) {
             ok = ok && blood_ui_set_cursor(h, UI_CURSOR_RESIZE_NS) == 1uLL && mwin.invalidations == 3u;
             ok = ok && blood_ui_set_cursor(h, UI_CURSOR_DEFAULT) == 1uLL && mwin.invalidations == 4u;
 
-            // Back at Default: a11y rect already synced to mf2 (no spurious invalidation on repeat)
-            // and resetCursorRects delegates to a11y IBeamCursor at mf2.
+            // Back at Default: a11y updates do not install cursor rects; UI_CURSOR_TEXT drives I-beam.
             ok = ok && blood_ui_a11y_update(h, &mf2, 1, NULL, 0, NULL, 0, 0, 0uLL) == 1uLL;
             ok = ok && mwin.invalidations == 4u;
             g_smoke_mv_probe.rect_count = 0u;
             [mv resetCursorRects];
+            ok = ok && g_smoke_mv_probe.rect_count == 0u;
+            ok = ok && blood_ui_set_cursor(h, UI_CURSOR_TEXT) == 1uLL && mwin.invalidations == 5u;
+            g_smoke_mv_probe.rect_count = 0u;
+            [mv resetCursorRects];
             ok = ok && g_smoke_mv_probe.rect_count == 1u
                 && g_smoke_mv_probe.last_cursor == [NSCursor IBeamCursor]
-                && NSEqualRects(g_smoke_mv_probe.last_rect, NSMakeRect(40, 30, 70, 22));
+                && NSEqualRects(g_smoke_mv_probe.last_rect, NSMakeRect(0, 0, 200, 100));
+            ok = ok && blood_ui_set_cursor(h, UI_CURSOR_DEFAULT) == 1uLL && mwin.invalidations == 6u;
 
             // 3. UiOverlayMetalView hitTest: and resetCursorRects respect explicit overlay hits,
             // unflipped superview coordinates, ui_scale, and cursor-rect invalidation dedupe.

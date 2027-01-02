@@ -78,6 +78,11 @@
 #define UI_EV_ALERT       21u
 #define UI_ALERT_CANCEL   0
 #define UI_ALERT_CONFIRM  1
+// Internal host-to-shell accessibility activation signal (22..25 are reserved for file
+// drag-and-drop). a is 1 when assistive technology is active,
+// 0 when inactive; b and mods are 0. Consumed internally by ui.Window, RouteDriver, and
+// ui.ios.route; never forwarded to app input handlers.
+#define UI_EV_A11Y_ACTIVE 26u
 // blood_ui_show_alert flags: bits 0..=1 select style (3 is rejected), bit 2 marks the primary
 // button destructive, and bit 3 replaces an active host-owned alert sheet on the same window.
 #define UI_ALERT_STYLE_MASK          3uLL
