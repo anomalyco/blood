@@ -1,0 +1,190 @@
+/// Condition variable (`Portable + Shareable`, 0 heap allocations, 0 FDs) paired with `Mutex<T>`.
+///
+/// Blood's `Mutex<T>` hands out `mut T` only inside scoped `Mutex.with`, so a `Condvar` wait
+/// takes the predicate and the body together: it re-checks `pred` under `m`, snapshots the
+/// sequence word before releasing `m`, parks on the futex word, and re-locks in a loop until
+/// `pred` holds, then runs `body` with the lock held. A notifier that updates the guarded state
+/// under `m` and then calls [[Condvar.notify_one]] or [[Condvar.notify_all]] (while holding `m`
+/// or after releasing it) can never cause a lost wakeup.
+///
+/// `seq` is updated only with `fetch_add`, so every notification advances it. Natively each park
+/// is bounded to [[CONDVAR_WRAP_SLICE_NS]] (50 ms) so a waiter suspended across an exact 2^32
+/// sequence wrap re-checks `pred`; under VM fibers unbounded waits park with `.None` and timed
+/// waits arm a single virtual-clock timer via [[std.rt.vm_wait_arm]]. Inside a trap-recoverable
+/// `@export` frame the lock acquisition links a [[MutexUnwindNode]] naming `seq` as its wake
+/// word, so a trap that poisons `m` also bumps and wakes every waiter parked on `c`; those
+/// waiters re-lock and trap on the poisoned mutex instead of sleeping forever.
+namespace std.sync
+
+/// Maximum duration of one native park call on the 32-bit `seq` word so a thread suspended across
+/// an exact 2^32 wrap re-checks the guarded predicate instead of sleeping forever.
+priv const CONDVAR_WRAP_SLICE_NS: u64 = 50_000_000u64
+
+/// Condition variable for waiting on a predicate over `Mutex<T>`-guarded state.
+pub struct Condvar {
+    priv seq: Atomic<u32>,
+    priv waiters: Atomic<u32>,
+}
+
+/// Creates a fresh condition variable with no waiters (zero heap allocations).
+@inline
+pub fn Condvar.new() -> Condvar {
+    Condvar { seq: Atomic.new<u32>(0u32), waiters: Atomic.new<u32>(0u32) }
+}
+
+/// Wakes one waiter currently parked in [[Condvar.wait_until]] or [[Condvar.wait_until_timeout]].
+/// Bumps `seq` unconditionally; skips the wake syscall when no waiter is registered.
+@inline
+pub fn Condvar.notify_one(c: Condvar) {
+    let seq_a: u64 = atomic_addr_of(c.seq)
+    let _ = c.seq.fetch_add(1u32, Ordering.AcqRel)
+    fence(Ordering.SeqCst)
+    if c.waiters.load(Ordering.Acquire) == 0u32 { return }
+    std.rt.wake_one_u32(seq_a)
+}
+
+/// Wakes every waiter currently parked in [[Condvar.wait_until]] or
+/// [[Condvar.wait_until_timeout]]. Bumps `seq` unconditionally; skips the wake syscall when no
+/// waiter is registered.
+@inline
+pub fn Condvar.notify_all(c: Condvar) {
+    let seq_a: u64 = atomic_addr_of(c.seq)
+    let _ = c.seq.fetch_add(1u32, Ordering.AcqRel)
+    fence(Ordering.SeqCst)
+    if c.waiters.load(Ordering.Acquire) == 0u32 { return }
+    std.rt.wake_all_u32(seq_a)
+}
+
+/// Acquires `(state_a, owner_a, id_a)` and links the caller-frame [[MutexUnwindNode]] at `node_a`
+/// with `wake_a = seq_a` when `depth != 0`, so a trap poisoning the mutex also wakes condvar
+/// waiters parked on `seq_a`.
+@inline
+priv fn condvar_lock_linked(
+    state_a: u64,
+    owner_a: u64,
+    id_a: u64,
+    node_a: u64,
+    depth: u64,
+    wake_a: u64,
+) -> u64 {
+    mutex_lock_impl(state_a, owner_a, id_a, true)
+    if depth != 0u64 {
+        sync_unwind_link_waking2(node_a, state_a, owner_a, wake_a, 0u64, depth)
+    } else {
+        MUTEX_UNWIND_SKIP
+    }
+}
+
+/// Remaining nanoseconds of a sliced native timed wait once the clock ran from `start` and
+/// `parked` nanoseconds of parks completed, whichever is longer so a stalled clock cannot extend
+/// the deadline.
+@inline
+priv fn condvar_left(start: u64, parked: u64, timeout_ns: u64) -> u64 {
+    let now: u64 = std.rt.monotonic_ns()
+    let ran: u64 = if start != 0u64 && now > start { now - start } else { 0u64 }
+    let used: u64 = if ran > parked { ran } else { parked }
+    if timeout_ns > used { timeout_ns - used } else { 0u64 }
+}
+
+/// Blocks until `pred` holds for the value guarded by `m`, then runs `body` with the lock held and
+/// returns its result. The lock is released before parking and re-acquired around every predicate
+/// check; a normal return or `fail` writes the value back and unlocks. A trap an enclosing
+/// `@export` frame catches poisons `m` and wakes parked waiters on `c`.
+@inline
+pub fn Condvar.wait_until<T: ?Discard + std.Portable, R: ?Discard>(
+    c: Condvar,
+    m: view Mutex<T>,
+    pred: |T| -> bool,
+    body: (mut T) -> R from { body } fails E,
+) -> R fails E {
+    let (sa, oa, va, ia) = mutex_addrs_id<T>(m)
+    let node = mutex_unwind_blank()
+    let depth: u64 = mutex_unwind_depth()
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 }
+    let seq_a: u64 = atomic_addr_of(c.seq)
+    let fibers: bool = std.rt.fibers_active()
+    loop {
+        let tok = condvar_lock_linked(sa, oa, ia, node_a, depth, seq_a)
+        let val: T = std.rt.cell_load_at<T>(va)
+        if pred(val) {
+            defer mutex_unlock_linked(sa, oa, ia, tok)
+            defer std.rt.cell_store_at<T>(va, move val)
+            let out: R = body(mut val)?
+            return out
+        }
+        std.rt.cell_store_at<T>(va, move val)
+        let _ = c.waiters.fetch_add(1u32, Ordering.AcqRel)
+        fence(Ordering.SeqCst)
+        let seen: u32 = c.seq.load(Ordering.Acquire)
+        mutex_unlock_linked(sa, oa, ia, tok)
+        sem_park_once(seq_a, seen, fibers)
+        let _ = c.waiters.fetch_sub(1u32, Ordering.AcqRel)
+    }
+}
+
+/// Blocks up to `timeout` until `pred` holds for the value guarded by `m`, then runs `body` with
+/// the lock held and returns `.Some(result)`; returns `.None` if `timeout` elapses first. A
+/// satisfied predicate wins over a zero or negative `timeout`. On every return or `fail` the
+/// value is written back and `m` is unlocked; a trap an enclosing `@export` frame catches poisons
+/// `m` and wakes parked waiters on `c`. On WASM, which cannot block, a waiting caller returns
+/// `.None` at once.
+@inline
+pub fn Condvar.wait_until_timeout<T: ?Discard + std.Portable, R: ?Discard>(
+    c: Condvar,
+    m: view Mutex<T>,
+    timeout: std.time.Duration,
+    pred: |T| -> bool,
+    body: (mut T) -> R from { body } fails E,
+) -> Option<R> fails E {
+    let (sa, oa, va, ia) = mutex_addrs_id<T>(m)
+    let node = mutex_unwind_blank()
+    let depth: u64 = mutex_unwind_depth()
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 }
+    let seq_a: u64 = atomic_addr_of(c.seq)
+    let total_ns: u64 = if timeout.ns > 0 { timeout.ns.to_u64() } else { 0u64 }
+    let fibers: bool = std.rt.fibers_active()
+    let timer: u64 = if fibers && total_ns > 0u64 { std.rt.vm_wait_arm(seq_a, total_ns) } else { 0u64 }
+    defer {
+        if fibers && total_ns > 0u64 { std.rt.vm_wait_disarm(timer) }
+    }
+    let start: u64 = if fibers { 0u64 } else { std.rt.monotonic_ns() }
+    loop (parked: u64 = 0u64, expired: bool = false) {
+        let tok = condvar_lock_linked(sa, oa, ia, node_a, depth, seq_a)
+        let val: T = std.rt.cell_load_at<T>(va)
+        if pred(val) {
+            defer mutex_unlock_linked(sa, oa, ia, tok)
+            defer std.rt.cell_store_at<T>(va, move val)
+            let out: R = body(mut val)?
+            return Option<R>.Some(out)
+        }
+        std.rt.cell_store_at<T>(va, move val)
+        if total_ns == 0u64 || expired || (!fibers && std.os.target_os() == 3u8) {
+            mutex_unlock_linked(sa, oa, ia, tok)
+            return Option<R>.None
+        }
+        if fibers {
+            let _ = c.waiters.fetch_add(1u32, Ordering.AcqRel)
+            fence(Ordering.SeqCst)
+            let seen: u32 = c.seq.load(Ordering.Acquire)
+            mutex_unlock_linked(sa, oa, ia, tok)
+            let still: bool = std.rt.vm_wait_park(timer, seq_a, seen)
+            let _ = c.waiters.fetch_sub(1u32, Ordering.AcqRel)
+            continue(parked, !still)
+        }
+        let left: u64 = condvar_left(start, parked, total_ns)
+        if left == 0u64 {
+            mutex_unlock_linked(sa, oa, ia, tok)
+            return Option<R>.None
+        }
+        let slice: u64 = if left < CONDVAR_WRAP_SLICE_NS { left } else { CONDVAR_WRAP_SLICE_NS }
+        let _ = c.waiters.fetch_add(1u32, Ordering.AcqRel)
+        fence(Ordering.SeqCst)
+        let seen: u32 = c.seq.load(Ordering.Acquire)
+        mutex_unlock_linked(sa, oa, ia, tok)
+        std.rt.park_point(seq_a, seen, .Some(slice))
+        let cur: u32 = c.seq.load(Ordering.Acquire)
+        let _ = c.waiters.fetch_sub(1u32, Ordering.AcqRel)
+        let spent: u64 = if cur == seen { slice } else { 0u64 }
+        continue(parked + spent, false)
+    }
+}

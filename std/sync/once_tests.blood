@@ -1,0 +1,649 @@
+/// Tests for `std.sync.Once` and `std.sync.OnceLock`: one-shot init, retry after failure,
+/// 8-thread contention, heap ownership, and trap-unwind poisoning.
+namespace std.sync
+
+@derive(Copy)
+priv struct OnceBoom { code: u64 }
+
+priv fn once_t_assert_ps<T: std.Portable + std.Shareable>(_x: T) {}
+priv fn once_t_assert_ps_lin<T: ?Discard + std.Portable + std.Shareable>(_x: T) {}
+
+priv fn once_t_sleep_ms(ms: u64) {
+    if std.rt.fibers_active() {
+        std.tasks.fiber_sleep(ms * 1_000_000u64)
+        return
+    }
+    let gate = WaitFlag.new()
+    let _ = gate.wait_timeout(ms * 1_000_000u64)
+}
+
+test "Once runs one init, exposes completion, and resets on a structured failure" {
+    let o = Once.new()
+    assert !o.is_completed()
+    once_t_assert_ps<Once>(o)
+    let runs = Atomic.new<u64>(0u64)
+    let value = Atomic.new<u64>(0u64)
+    o.call_once(|| -> () {
+        let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+        value.store(41u64, Ordering.Release)
+    })
+    assert o.is_completed() && runs.load(Ordering.Acquire) == 1u64 && value.load(Ordering.Acquire) == 41u64
+    o.call_once(|| -> () { let _ = runs.fetch_add(1u64, Ordering.AcqRel); })
+    assert runs.load(Ordering.Acquire) == 1u64
+
+    let o2 = Once.new()
+    let code: u64 = try {
+        o2.call_once(|| -> () {
+            let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+            fail OnceBoom { code: 7u64 }
+        })?
+        0u64
+    } catch { OnceBoom { code } => code }
+    assert code == 7u64 && !o2.is_completed() && runs.load(Ordering.Acquire) == 2u64
+    o2.call_once(|| -> () { value.store(99u64, Ordering.Release); })
+    assert o2.is_completed() && value.load(Ordering.Acquire) == 99u64 && runs.load(Ordering.Acquire) == 2u64
+}
+
+test "OnceLock set, with, take, and into_inner keep ownership exact" {
+    let allocs_before: u64 = std.perf.heap_allocs()
+    let lock = OnceLock.new<u64>()
+    assert std.perf.heap_allocs() == allocs_before
+    once_t_assert_ps<OnceLock<u64>>(lock)
+    assert !lock.is_initialized()
+    assert lock.with(|v: u64| -> u64 { v }) is .None
+    assert lock.set(7u64).is_ok()
+    assert lock.is_initialized()
+    match lock.set(9u64) {
+        .Ok(()) => assert false,
+        .Err(back) => assert back == 9u64,
+    }
+    assert lock.with(|v: u64| -> u64 { v + 1u64 }) == .Some(8u64)
+    match lock.take() {
+        .Some(old) => assert old == 7u64,
+        .None => assert false,
+    }
+    assert !lock.is_initialized()
+    assert lock.set(11u64).is_ok()
+    match lock.take() {
+        .Some(old) => assert old == 11u64,
+        .None => assert false,
+    }
+    let len: u64 = lock.with_or_init(
+        || -> u64 { 20u64 },
+        |v: u64| -> u64 { v + 1u64 },
+    )
+    assert len == 21u64 && lock.is_initialized()
+    match OnceLock.into_inner<u64>(move lock) {
+        .Some(out) => assert out == 20u64,
+        .None => assert false,
+    }
+    let empty = OnceLock.new<u64>()
+    match OnceLock.into_inner<u64>(move empty) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+}
+
+test "OnceLock moves and drops heap-owned Vec and str values without leaks or double drops" {
+    let lock = OnceLock.new<Vec<u8>>()
+    let v1: Vec<u8> = [1u8, 2u8, 3u8]
+    assert lock.set(move v1).is_ok()
+    let v2: Vec<u8> = [9u8]
+    match lock.set(move v2) {
+        .Ok(()) => assert false,
+        .Err(back) => assert back.len() == 1u64 && back[0] == 9u8,
+    }
+    let seen = lock.with(|v: Vec<u8>| -> u64 { v.len() + v[0].to_u64() })
+    assert seen == .Some(4u64)
+    match OnceLock.into_inner<Vec<u8>>(move lock) {
+        .Some(out) => assert out.len() == 3u64 && out[2] == 3u8,
+        .None => assert false,
+    }
+
+    let text_lock = OnceLock.new<str>()
+    let text: str = "heap-owned text payload"
+    assert text_lock.set(move text).is_ok()
+    let words = text_lock.with(|s: str| -> u64 { s.split(" ").len() })
+    assert words == .Some(3u64)
+    match OnceLock.into_inner<str>(move text_lock) {
+        .Some(out) => assert out == "heap-owned text payload",
+        .None => assert false,
+    }
+}
+
+priv struct OncePay {
+    data: Vec<u8>,
+    tag: u64,
+    consumed_a: u64,
+    seal: std.rt.AtomicCell,
+}
+
+priv fn once_t_pay_new(tag: u64, consumed_a: u64) -> OncePay {
+    OncePay { data: [1u8, 2u8, 3u8], tag, consumed_a, seal: std.rt.AtomicCell.new(0u64) }
+}
+
+priv fn once_t_pay_consume(move p: OncePay) -> (u64, u64) {
+    let OncePay { data, tag, consumed_a, seal } = move p
+    let _ = seal.into_addr()
+    let _ = std.rt.atomic_fetch_add_at<u64>(consumed_a, 1u64, Ordering.AcqRel)
+    (tag, data.len())
+}
+
+test "OnceLock supports non-Discard Shareable payloads with explicit extraction" {
+    let drops = Atomic.new<u64>(0u64)
+    let drops_a = atomic_addr_of(drops)
+    let lock = OnceLock.new<OncePay>()
+    once_t_assert_ps_lin<OnceLock<OncePay>>(lock)
+    match lock.set(move once_t_pay_new(5u64, drops_a)) {
+        .Ok(()) => (),
+        .Err(back) => { let _ = once_t_pay_consume(move back); assert false; },
+    }
+    let tag = lock.with(|p: OncePay| -> u64 { p.tag })
+    assert tag == .Some(5u64) && Atomic.load(drops, Ordering.Acquire) == 0u64
+    match lock.take() {
+        .Some(p) => {
+            let (t, n) = once_t_pay_consume(move p)
+            assert t == 5u64 && n == 3u64
+        },
+        .None => assert false,
+    }
+    assert Atomic.load(drops, Ordering.Acquire) == 1u64 && !lock.is_initialized()
+    match lock.set(move once_t_pay_new(8u64, drops_a)) {
+        .Ok(()) => (),
+        .Err(back) => { let _ = once_t_pay_consume(move back); assert false; },
+    }
+    match OnceLock.into_inner<OncePay>(move lock) {
+        .Some(p) => {
+            let (t, n) = once_t_pay_consume(move p)
+            assert t == 8u64 && n == 3u64
+        },
+        .None => assert false,
+    }
+    assert Atomic.into_inner<u64>(move drops) == 2u64
+}
+
+test "OnceLock with_or_init rolls back a failed init and lets a later call retry" {
+    let lock = OnceLock.new<Vec<u8>>()
+    let runs = Atomic.new<u64>(0u64)
+    let code: u64 = try {
+        let _ = lock.with_or_init(
+            || -> Vec<u8> {
+                let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+                fail OnceBoom { code: 11u64 }
+            },
+            |v: Vec<u8>| -> u64 { v.len() },
+        )?
+        0u64
+    } catch { OnceBoom { code } => code }
+    assert code == 11u64 && !lock.is_initialized() && runs.load(Ordering.Acquire) == 1u64
+    assert lock.with(|v: Vec<u8>| -> u64 { v.len() }) is .None
+    let len: u64 = lock.with_or_init(
+        || -> Vec<u8> {
+            let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+            let v: Vec<u8> = [7u8, 8u8, 9u8]
+            v
+        },
+        |v: Vec<u8>| -> u64 { v.len() },
+    )
+    assert len == 3u64 && lock.is_initialized() && runs.load(Ordering.Acquire) == 2u64
+    match OnceLock.into_inner<Vec<u8>>(move lock) {
+        .Some(out) => assert out.len() == 3u64 && out[1] == 8u8,
+        .None => assert false,
+    }
+}
+
+// ---- 8-thread contention ----
+
+priv fn once_t_call_worker(
+    o: Once,
+    b: Barrier,
+    runs: Atomic<u64>,
+    seen: Atomic<u64>,
+    observed: Vec<Atomic<u64>>,
+    bad: Atomic<u32>,
+    id: u64,
+) {
+    let _ = b.wait()
+    o.call_once(|| -> () {
+        let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+        once_t_sleep_ms(5u64)
+        seen.store(1000u64 + id, Ordering.Release)
+    })
+    if !o.is_completed() { bad.store(1u32, Ordering.Release); }
+    let got: u64 = seen.load(Ordering.Acquire)
+    if got < 1000u64 || got >= 1008u64 { bad.store(2u32, Ordering.Release); }
+    let obs: [Atomic<u64>] = observed.view_of()
+    obs[id].store(got, Ordering.Release)
+}
+
+test "Once: 8 threads racing behind a Barrier run init strictly once and all observe it" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    let o = Once.new()
+    let b = Barrier.new(8u64)
+    let runs = Atomic.new<u64>(0u64)
+    let seen = Atomic.new<u64>(0u64)
+    let bad = Atomic.new<u32>(0u32)
+    let observed: Vec<Atomic<u64>> = Vec.zeroed_atomic_u64(8u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { once_t_call_worker(o, b, runs, seen, observed, bad, 0u64); }
+            let t1 = fork { once_t_call_worker(o, b, runs, seen, observed, bad, 1u64); }
+            let t2 = fork { once_t_call_worker(o, b, runs, seen, observed, bad, 2u64); }
+            let t3 = fork { once_t_call_worker(o, b, runs, seen, observed, bad, 3u64); }
+            let t4 = fork { once_t_call_worker(o, b, runs, seen, observed, bad, 4u64); }
+            let t5 = fork { once_t_call_worker(o, b, runs, seen, observed, bad, 5u64); }
+            let t6 = fork { once_t_call_worker(o, b, runs, seen, observed, bad, 6u64); }
+            let t7 = fork { once_t_call_worker(o, b, runs, seen, observed, bad, 7u64); }
+            let _ = std.tasks.Task.join(move t0)
+            let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2)
+            let _ = std.tasks.Task.join(move t3)
+            let _ = std.tasks.Task.join(move t4)
+            let _ = std.tasks.Task.join(move t5)
+            let _ = std.tasks.Task.join(move t6)
+            let _ = std.tasks.Task.join(move t7)
+        }
+    }
+    let want: u64 = seen.load(Ordering.Acquire)
+    assert runs.load(Ordering.Acquire) == 1u64 && o.is_completed() && bad.load(Ordering.Acquire) == 0u32
+    let seen_view: [Atomic<u64>] = observed.view_of()
+    for i in 0u64..8u64 {
+        assert seen_view[i].load(Ordering.Acquire) == want
+    }
+    o.call_once(|| -> () { let _ = runs.fetch_add(1u64, Ordering.AcqRel); })
+    assert runs.load(Ordering.Acquire) == 1u64
+}
+
+priv fn once_t_set_worker(
+    lock: OnceLock<Vec<u64>>,
+    b: Barrier,
+    ok: Atomic<u64>,
+    errs: Atomic<u64>,
+    bad: Atomic<u32>,
+    id: u64,
+) {
+    let _ = b.wait()
+    let payload: Vec<u64> = [id + 1u64, id + 101u64, id + 201u64]
+    match lock.set(move payload) {
+        .Ok(()) => { let _ = ok.fetch_add(1u64, Ordering.AcqRel); },
+        .Err(back) => {
+            let _ = errs.fetch_add(1u64, Ordering.AcqRel)
+            if back.len() != 3u64 || back[0] != id + 1u64 || back[1] != id + 101u64 || back[2] != id + 201u64 {
+                bad.store(1u32, Ordering.Release)
+            }
+        },
+    }
+    let got = lock.with(|v: Vec<u64>| -> u64 { v.len() * 1_000_000u64 + v[0] * 1000u64 + v[2] })
+    if got.is_none() { bad.store(2u32, Ordering.Release); }
+}
+
+test "OnceLock: 8 threads racing on set publish one Vec and return Err(value) to 7 losers" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    let lock = OnceLock.new<Vec<u64>>()
+    let b = Barrier.new(8u64)
+    let ok = Atomic.new<u64>(0u64)
+    let errs = Atomic.new<u64>(0u64)
+    let bad = Atomic.new<u32>(0u32)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { once_t_set_worker(lock, b, ok, errs, bad, 0u64); }
+            let t1 = fork { once_t_set_worker(lock, b, ok, errs, bad, 1u64); }
+            let t2 = fork { once_t_set_worker(lock, b, ok, errs, bad, 2u64); }
+            let t3 = fork { once_t_set_worker(lock, b, ok, errs, bad, 3u64); }
+            let t4 = fork { once_t_set_worker(lock, b, ok, errs, bad, 4u64); }
+            let t5 = fork { once_t_set_worker(lock, b, ok, errs, bad, 5u64); }
+            let t6 = fork { once_t_set_worker(lock, b, ok, errs, bad, 6u64); }
+            let t7 = fork { once_t_set_worker(lock, b, ok, errs, bad, 7u64); }
+            let _ = std.tasks.Task.join(move t0)
+            let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2)
+            let _ = std.tasks.Task.join(move t3)
+            let _ = std.tasks.Task.join(move t4)
+            let _ = std.tasks.Task.join(move t5)
+            let _ = std.tasks.Task.join(move t6)
+            let _ = std.tasks.Task.join(move t7)
+        }
+    }
+    assert ok.load(Ordering.Acquire) == 1u64 && errs.load(Ordering.Acquire) == 7u64 && bad.load(Ordering.Acquire) == 0u32
+    let winner_id = lock.with(|v: Vec<u64>| -> u64 { v[0] - 1u64 })
+    assert winner_id == .Some(0u64) || winner_id == .Some(1u64) || winner_id == .Some(2u64) || winner_id == .Some(3u64)
+        || winner_id == .Some(4u64) || winner_id == .Some(5u64) || winner_id == .Some(6u64) || winner_id == .Some(7u64)
+    match OnceLock.into_inner<Vec<u64>>(move lock) {
+        .Some(out) => {
+            let id = out[0] - 1u64
+            assert out.len() == 3u64 && out[1] == id + 101u64 && out[2] == id + 201u64
+        },
+        .None => assert false,
+    }
+}
+
+priv fn once_t_init_worker(
+    lock: OnceLock<str>,
+    b: Barrier,
+    runs: Atomic<u64>,
+    winner: Atomic<u64>,
+    observed: Vec<Atomic<u64>>,
+    bad: Atomic<u32>,
+    id: u64,
+) {
+    let _ = b.wait()
+    let len: u64 = lock.with_or_init(
+        || -> str {
+            let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+            winner.store(id, Ordering.Release)
+            once_t_sleep_ms(5u64)
+            let s: str = "init-${id + 1u64}-payload"
+            s
+        },
+        |s: str| -> u64 { s.len() },
+    )
+    if len < 12u64 { bad.store(1u32, Ordering.Release); }
+    let obs: [Atomic<u64>] = observed.view_of()
+    obs[id].store(len, Ordering.Release)
+}
+
+test "OnceLock: 8 threads racing on with_or_init run init once and all observe the heap str" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    let lock = OnceLock.new<str>()
+    let b = Barrier.new(8u64)
+    let runs = Atomic.new<u64>(0u64)
+    let winner = Atomic.new<u64>(0u64)
+    let bad = Atomic.new<u32>(0u32)
+    let observed: Vec<Atomic<u64>> = Vec.zeroed_atomic_u64(8u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { once_t_init_worker(lock, b, runs, winner, observed, bad, 0u64); }
+            let t1 = fork { once_t_init_worker(lock, b, runs, winner, observed, bad, 1u64); }
+            let t2 = fork { once_t_init_worker(lock, b, runs, winner, observed, bad, 2u64); }
+            let t3 = fork { once_t_init_worker(lock, b, runs, winner, observed, bad, 3u64); }
+            let t4 = fork { once_t_init_worker(lock, b, runs, winner, observed, bad, 4u64); }
+            let t5 = fork { once_t_init_worker(lock, b, runs, winner, observed, bad, 5u64); }
+            let t6 = fork { once_t_init_worker(lock, b, runs, winner, observed, bad, 6u64); }
+            let t7 = fork { once_t_init_worker(lock, b, runs, winner, observed, bad, 7u64); }
+            let _ = std.tasks.Task.join(move t0)
+            let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2)
+            let _ = std.tasks.Task.join(move t3)
+            let _ = std.tasks.Task.join(move t4)
+            let _ = std.tasks.Task.join(move t5)
+            let _ = std.tasks.Task.join(move t6)
+            let _ = std.tasks.Task.join(move t7)
+        }
+    }
+    let win: u64 = winner.load(Ordering.Acquire)
+    let expected: str = "init-${win + 1u64}-payload"
+    let want_len: u64 = expected.len()
+    assert runs.load(Ordering.Acquire) == 1u64 && bad.load(Ordering.Acquire) == 0u32 && lock.is_initialized()
+    let seen_view: [Atomic<u64>] = observed.view_of()
+    for i in 0u64..8u64 {
+        assert seen_view[i].load(Ordering.Acquire) == want_len
+    }
+    match OnceLock.into_inner<str>(move lock) {
+        .Some(owned) => assert owned == expected,
+        .None => assert false,
+    }
+}
+
+priv fn once_t_fail_init_worker(
+    lock: OnceLock<u64>,
+    b: Barrier,
+    attempts: Atomic<u64>,
+    runs: Atomic<u64>,
+    sum: Atomic<u64>,
+    bad: Atomic<u32>,
+) {
+    let _ = b.wait()
+    let code: u64 = try {
+        let _ = lock.with_or_init(
+            || -> u64 {
+                let n = attempts.fetch_add(1u64, Ordering.AcqRel) + 1u64
+                let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+                once_t_sleep_ms(1u64)
+                fail OnceBoom { code: n }
+            },
+            |v: u64| -> u64 { v },
+        )?
+        0u64
+    } catch { OnceBoom { code } => code }
+    if code == 0u64 || code > 8u64 { bad.store(1u32, Ordering.Release); }
+    let _ = sum.fetch_add(code, Ordering.AcqRel)
+}
+
+test "OnceLock: 8 threads racing on a failing with_or_init all wake, roll back, and retry succeeds" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
+    let lock = OnceLock.new<u64>()
+    let b = Barrier.new(8u64)
+    let attempts = Atomic.new<u64>(0u64)
+    let runs = Atomic.new<u64>(0u64)
+    let sum = Atomic.new<u64>(0u64)
+    let bad = Atomic.new<u32>(0u32)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t0 = fork { once_t_fail_init_worker(lock, b, attempts, runs, sum, bad); }
+            let t1 = fork { once_t_fail_init_worker(lock, b, attempts, runs, sum, bad); }
+            let t2 = fork { once_t_fail_init_worker(lock, b, attempts, runs, sum, bad); }
+            let t3 = fork { once_t_fail_init_worker(lock, b, attempts, runs, sum, bad); }
+            let t4 = fork { once_t_fail_init_worker(lock, b, attempts, runs, sum, bad); }
+            let t5 = fork { once_t_fail_init_worker(lock, b, attempts, runs, sum, bad); }
+            let t6 = fork { once_t_fail_init_worker(lock, b, attempts, runs, sum, bad); }
+            let t7 = fork { once_t_fail_init_worker(lock, b, attempts, runs, sum, bad); }
+            let _ = std.tasks.Task.join(move t0)
+            let _ = std.tasks.Task.join(move t1)
+            let _ = std.tasks.Task.join(move t2)
+            let _ = std.tasks.Task.join(move t3)
+            let _ = std.tasks.Task.join(move t4)
+            let _ = std.tasks.Task.join(move t5)
+            let _ = std.tasks.Task.join(move t6)
+            let _ = std.tasks.Task.join(move t7)
+        }
+    }
+    assert attempts.load(Ordering.Acquire) == 8u64 && runs.load(Ordering.Acquire) == 8u64
+    assert sum.load(Ordering.Acquire) == 36u64 && bad.load(Ordering.Acquire) == 0u32
+    assert !lock.is_initialized() && lock.with(|v: u64| -> u64 { v }) is .None
+    let got: u64 = lock.with_or_init(
+        || -> u64 {
+            let _ = runs.fetch_add(1u64, Ordering.AcqRel)
+            55u64
+        },
+        |v: u64| -> u64 { v + 1u64 },
+    )
+    assert got == 56u64 && runs.load(Ordering.Acquire) == 9u64 && lock.is_initialized()
+    match OnceLock.into_inner<u64>(move lock) {
+        .Some(v) => assert v == 55u64,
+        .None => assert false,
+    }
+}
+
+// ---- trap-unwind protocol and poisoning ----
+
+priv fn once_t_assert_unwind_node(prev: u64, sa: u64, oa: u64, depth: u64) -> u64 {
+    let h: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+    assert h != 0u64 && h != prev
+    assert std.rt.atomic_load_at<u64>(h.wrapping_add(MUTEX_NODE_PREV), Ordering.Acquire) == prev
+    assert std.rt.atomic_load_at<u64>(h.wrapping_add(MUTEX_NODE_STATE), Ordering.Acquire) == sa
+    assert std.rt.atomic_load_at<u64>(h.wrapping_add(MUTEX_NODE_OWNER), Ordering.Acquire) == oa
+    assert std.rt.atomic_load_at<u64>(h.wrapping_add(MUTEX_NODE_DEPTH), Ordering.Acquire) == depth
+    assert std.rt.atomic_load_at<u64>(h.wrapping_add(MUTEX_NODE_WAKE_A), Ordering.Acquire) == 0u64
+    assert std.rt.atomic_load_at<u64>(h.wrapping_add(MUTEX_NODE_WAKE_B), Ordering.Acquire) == 0u64
+    h
+}
+
+priv fn once_t_replay_unwind_head(expected_head: u64) -> u64 {
+    let cur: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+    assert cur != 0u64 && cur == expected_head
+    let prev: u64 = std.rt.atomic_load_at<u64>(cur.wrapping_add(MUTEX_NODE_PREV), Ordering.Acquire)
+    let sa: u64 = std.rt.atomic_load_at<u64>(cur.wrapping_add(MUTEX_NODE_STATE), Ordering.Acquire)
+    let oa: u64 = std.rt.atomic_load_at<u64>(cur.wrapping_add(MUTEX_NODE_OWNER), Ordering.Acquire)
+    mutex_poison_at(sa, oa)
+    std.rt.tls_set(TLS_HELD_MUTEX, prev)
+    cur
+}
+
+test "Once and OnceLock link MutexUnwindNode at export depth and pop it on every normal exit" {
+    if std.rt.fibers_active() || std.perf.steps() != 0u64 { return }
+    let saved_depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH)
+    let saved_head: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+    defer {
+        std.rt.tls_set(TLS_HELD_MUTEX, saved_head)
+        std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth)
+    }
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64)
+
+    let o = Once.new()
+    let sa = atomic_addr_of(o.state)
+    let oa = atomic_addr_of(o.poison_owner)
+    let seen = false
+    o.call_once(|| -> () {
+        let _ = once_t_assert_unwind_node(saved_head, sa, oa, 1u64)
+        seen = true
+    })
+    assert seen && o.is_completed() && std.rt.tls_get(TLS_HELD_MUTEX) == saved_head
+
+    let o2 = Once.new()
+    let sa2 = atomic_addr_of(o2.state)
+    let poisoned = false
+    o2.call_once(|| -> () {
+        let h: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+        let _ = once_t_replay_unwind_head(h)
+        poisoned = std.rt.atomic_load_at<u32>(sa2, Ordering.Acquire) == ONCE_POISONED
+        std.rt.atomic_store_at<u32>(sa2, ONCE_RUNNING, Ordering.Release)
+    })
+    assert poisoned && o2.is_completed() && std.rt.tls_get(TLS_HELD_MUTEX) == saved_head
+
+    let o3 = Once.new()
+    let failed: bool = try {
+        o3.call_once(|| -> () { fail OnceBoom { code: 3u64 } })?
+        false
+    } catch { OnceBoom { code } => code == 3u64 }
+    assert failed && !o3.is_completed() && std.rt.tls_get(TLS_HELD_MUTEX) == saved_head
+
+    let lock = OnceLock.new<u64>()
+    let lsa = atomic_addr_of(lock.state)
+    let loa = atomic_addr_of(lock.poison_owner)
+    let lpoisoned = false
+    let got: u64 = lock.with_or_init(
+        || -> u64 {
+            let _ = once_t_assert_unwind_node(saved_head, lsa, loa, 1u64)
+            let h: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+            let _ = once_t_replay_unwind_head(h)
+            lpoisoned = std.rt.atomic_load_at<u32>(lsa, Ordering.Acquire) == ONCE_POISONED
+            std.rt.atomic_store_at<u32>(lsa, ONCE_RUNNING, Ordering.Release)
+            17u64
+        },
+        |v: u64| -> u64 { v + 1u64 },
+    )
+    assert got == 18u64 && lpoisoned && lock.is_initialized() && std.rt.tls_get(TLS_HELD_MUTEX) == saved_head
+
+    let lock2 = OnceLock.new<u64>()
+    assert lock2.set(3u64).is_ok() && lock2.with(|v: u64| -> u64 { v }) == .Some(3u64)
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == saved_head
+
+    let lock3 = OnceLock.new<u64>()
+    let lock_failed: bool = try {
+        let _ = lock3.with_or_init(
+            || -> u64 { fail OnceBoom { code: 5u64 } },
+            |v: u64| -> u64 { v },
+        )?
+        false
+    } catch { OnceBoom { code } => code == 5u64 }
+    assert lock_failed && !lock3.is_initialized() && std.rt.tls_get(TLS_HELD_MUTEX) == saved_head
+    assert lock3.set(6u64).is_ok() && std.rt.tls_get(TLS_HELD_MUTEX) == saved_head
+
+    let lock4 = OnceLock.new<u64>()
+    let body_failed: bool = try {
+        let _ = lock4.with_or_init(
+            || -> u64 { 9u64 },
+            |v: u64| -> u64 { fail OnceBoom { code: v } },
+        )?
+        false
+    } catch { OnceBoom { code } => code == 9u64 }
+    assert body_failed && lock4.is_initialized() && lock4.with(|v: u64| -> u64 { v }) == .Some(9u64)
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == saved_head
+
+    let _ = OnceLock.into_inner<u64>(move lock)
+    let _ = OnceLock.into_inner<u64>(move lock2)
+    let _ = OnceLock.into_inner<u64>(move lock3)
+    let _ = OnceLock.into_inner<u64>(move lock4)
+}
+
+priv fn once_t_poisoned_waiter_child(kind: u64) {
+    let o = Once.new()
+    let lock = OnceLock.new<u64>()
+    let state_a: u64 = if kind == 0u64 { atomic_addr_of(o.state) } else { atomic_addr_of(lock.state) }
+    let owner_a: u64 = if kind == 0u64 { atomic_addr_of(o.poison_owner) } else { atomic_addr_of(lock.poison_owner) }
+    std.rt.atomic_store_at<u32>(state_a, ONCE_RUNNING, Ordering.Release)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let w = fork {
+                if kind == 0u64 {
+                    o.call_once(|| -> () { () })
+                } else if kind == 1u64 {
+                    let _ = lock.set(9u64)
+                } else {
+                    let _ = lock.with_or_init(|| -> u64 { 9u64 }, |v: u64| -> u64 { v })
+                }
+            }
+            once_t_sleep_ms(20u64)
+            mutex_poison_at(state_a, owner_a)
+            let _ = std.tasks.Task.join(move w)
+            provide { std.sys.ProcSys } { std.sys.ProcSys._exit(0) }
+        }
+    }
+}
+
+priv fn once_t_poisoned_once_child(op: u64) {
+    let o = Once.new()
+    mutex_poison_at(atomic_addr_of(o.state), atomic_addr_of(o.poison_owner))
+    if op == 0u64 { let _ = o.is_completed(); return }
+    o.call_once(|| -> () { () })
+}
+
+priv fn once_t_poisoned_lock_child(op: u64) {
+    let lock = OnceLock.new<u64>()
+    mutex_poison_at(atomic_addr_of(lock.state), atomic_addr_of(lock.poison_owner))
+    if op == 0u64 { let _ = lock.is_initialized(); return }
+    if op == 1u64 { let _ = lock.with(|v: u64| -> u64 { v }); return }
+    if op == 2u64 { let _ = lock.set(1u64); return }
+    if op == 3u64 {
+        let _ = lock.with_or_init(|| -> u64 { 2u64 }, |v: u64| -> u64 { v })
+        return
+    }
+    if op == 4u64 { let _ = lock.take(); return }
+    let _ = OnceLock.into_inner<u64>(move lock)
+}
+
+test "Once and OnceLock poison waiters on trap unwind and reject every later op" {
+    if std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { once_t_poisoned_waiter_child(0u64) })
+        std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { once_t_poisoned_waiter_child(1u64) })
+        std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { once_t_poisoned_waiter_child(2u64) })
+        for op in 0u64..2u64 {
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { once_t_poisoned_once_child(op) })
+        }
+        for op in 0u64..6u64 {
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { once_t_poisoned_lock_child(op) })
+        }
+    }
+}
+
+test "Once and OnceLock work through Shared without copies or leaks" {
+    let sh = Shared.new<Once>(Once.new())
+    let ran = Atomic.new<u64>(0u64)
+    let ok: bool = sh.with(|o: Once| -> bool {
+        o.call_once(|| -> () { let _ = ran.fetch_add(1u64, Ordering.AcqRel); })
+        o.is_completed()
+    })
+    assert ok && ran.load(Ordering.Acquire) == 1u64
+    Shared.release<Once>(move sh)
+
+    let lsh = Shared.new<OnceLock<Vec<u8>>>(OnceLock.new<Vec<u8>>())
+    let set_ok: bool = lsh.with(|lock: OnceLock<Vec<u8>>| -> bool {
+        let v: Vec<u8> = [4u8, 5u8, 6u8]
+        let first = lock.set(move v).is_ok()
+        let seen = lock.with(|b: Vec<u8>| -> u64 { b.len() }) == .Some(3u64)
+        first && seen
+    })
+    assert set_ok
+    Shared.release<OnceLock<Vec<u8>>>(move lsh)
+}

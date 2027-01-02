@@ -1,0 +1,377 @@
+/// Inline, movable reader-writer lock (`RwLock<T>`) over `Atomic<u32>` state + a waiter wake sequence,
+/// with a writer-preferring ticket queue, `defer` unlock, and trap-unwind poisoning.
+namespace std.sync
+
+/// Low bits of [[RwLock]]'s state word count active readers; the top bit marks a live writer.
+priv const RWLOCK_WRITER_ACTIVE: u32 = 0x8000_0000u32
+priv const RWLOCK_READERS_MASK: u32 = 0x7FFF_FFFFu32
+priv const RWLOCK_MAX_READERS: u32 = RWLOCK_READERS_MASK
+/// Maximum single native park slice on the 32-bit wake sequence so a waiter suspended across an
+/// exact `2^32`-bump wrap re-checks state, tickets and poison instead of sleeping forever.
+priv const RWLOCK_WRAP_SLICE_NS: u64 = 50_000_000u64
+
+@inline priv fn rwlock_slot_addr<T: ?Discard>(slot: RwLockSlot<T>) -> u64 = @intrinsic("atomic_addr")
+@inline priv fn rwlock_unwrap<T: ?Discard>(move rw: RwLock<T>) -> RwLockSlot<T> = @intrinsic("atomic_into_inner")
+
+/// Traps deterministically when a poisoned cell (or a value still held by a live critical
+/// section) would be acquired, unwrapped, or reclaimed.
+priv fn rwlock_trap_unrecoverable(bad: bool) requires !bad {}
+
+/// Inline guarded-value slot inside [[RwLock]]. `@interior_mut` (never `@derive(Copy)`): mutated
+/// through its raw address via `atomic_addr`, so it must never be passed by value as a scalar
+/// newtype, marked `noalias readonly`, or expose enum niches.
+@interior_mut
+priv struct RwLockSlot<T> { value: T }
+
+/// Inline, movable reader-writer lock (`linear`, 0 heap allocs; the `std.sync.RwLock` crossing
+/// origin makes it `Portable + Shareable` iff `T: Portable`). Readers share a view of `T`
+/// while any number of them hold it; a writer waits for active readers to drain and excludes every
+/// reader and writer. Queued writers take 32-bit tickets so a waiting writer cannot be starved by a
+/// continuous stream of readers, and readers stay blocked while any writer is queued.
+@prelude
+pub linear struct RwLock<T> {
+    priv slot: RwLockSlot<T>,
+    priv state: Atomic<u32>,
+    priv wake: Atomic<u32>,
+    priv next_ticket: Atomic<u32>,
+    priv serving_ticket: Atomic<u32>,
+    priv poison: Atomic<u32>,
+    priv poison_owner: Atomic<u64>,
+}
+
+@inline priv fn rwlock_u32_addr(a: Atomic<u32>) -> u64 { atomic_addr_of(a) }
+@inline priv fn rwlock_u64_addr(a: Atomic<u64>) -> u64 { atomic_addr_of(a) }
+@inline priv fn rwlock_slot_field_addr<T: ?Discard>(slot: RwLockSlot<T>) -> u64 { rwlock_slot_addr<T>(slot) }
+@inline priv fn rwlock_state_addr<T: ?Discard + std.Portable>(rw: view RwLock<T>) -> u64 { rwlock_u32_addr(rw.state) }
+@inline priv fn rwlock_wake_addr<T: ?Discard + std.Portable>(rw: view RwLock<T>) -> u64 { rwlock_u32_addr(rw.wake) }
+@inline priv fn rwlock_next_addr<T: ?Discard + std.Portable>(rw: view RwLock<T>) -> u64 { rwlock_u32_addr(rw.next_ticket) }
+@inline priv fn rwlock_serving_addr<T: ?Discard + std.Portable>(rw: view RwLock<T>) -> u64 { rwlock_u32_addr(rw.serving_ticket) }
+@inline priv fn rwlock_poison_addr<T: ?Discard + std.Portable>(rw: view RwLock<T>) -> u64 { rwlock_u32_addr(rw.poison) }
+@inline priv fn rwlock_owner_addr<T: ?Discard + std.Portable>(rw: view RwLock<T>) -> u64 { rwlock_u64_addr(rw.poison_owner) }
+@inline priv fn rwlock_value_addr<T: ?Discard + std.Portable>(rw: view RwLock<T>) -> u64 { rwlock_slot_field_addr<T>(rw.slot) }
+
+@inline
+priv fn rwlock_check_unpoisoned<T: ?Discard + std.Portable>(rw: view RwLock<T>) {
+    rwlock_trap_unrecoverable(mutex_is_poisoned_state(std.rt.atomic_load_at<u32>(rwlock_poison_addr<T>(rw), Ordering.Acquire)))
+}
+
+@inline
+priv fn rwlock_wake_waiters<T: ?Discard + std.Portable>(rw: view RwLock<T>) {
+    fence(Ordering.SeqCst)
+    let wa: u64 = rwlock_wake_addr<T>(rw)
+    let _ = std.rt.atomic_fetch_add_at<u32>(wa, 1u32, Ordering.SeqCst)
+    std.rt.wake_all_u32(wa)
+}
+
+priv fn rwlock_park_once(wake_addr: u64, expected: u32, fibers: bool) {
+    if fibers {
+        std.rt.park_point(wake_addr, expected, .None)
+        return
+    }
+    std.rt.park_point(wake_addr, expected, .Some(RWLOCK_WRAP_SLICE_NS))
+}
+
+@derive(Copy)
+priv struct RwLockWrap<T> { inner: T }
+
+priv fn rwlock_view_at<T: ?Discard>(addr: u64) -> view T = @intrinsic("cell_load_at")
+
+/// Creates a writer-preferring reader-writer lock holding `value`.
+pub fn RwLock.new<T: ?Discard + std.Portable>(move value: T) -> RwLock<T> {
+    RwLock<T> {
+        slot: RwLockSlot<T> { value },
+        state: Atomic.new<u32>(0u32),
+        wake: Atomic.new<u32>(0u32),
+        next_ticket: Atomic.new<u32>(0u32),
+        serving_ticket: Atomic.new<u32>(0u32),
+        poison: Atomic.new<u32>(MUTEX_UNLOCKED),
+        poison_owner: Atomic.new<u64>(0u64),
+    }
+}
+
+/// Consumes the lock and returns its guarded value. Traps when poisoned or still held.
+pub fn RwLock.into_inner<T: ?Discard + std.Portable>(move rw: RwLock<T>) -> T {
+    let st: u32 = std.rt.atomic_load_at<u32>(rwlock_state_addr<T>(rw), Ordering.Acquire)
+    let poison: u32 = std.rt.atomic_load_at<u32>(rwlock_poison_addr<T>(rw), Ordering.Acquire)
+    let nx: u32 = std.rt.atomic_load_at<u32>(rwlock_next_addr<T>(rw), Ordering.Acquire)
+    let sv: u32 = std.rt.atomic_load_at<u32>(rwlock_serving_addr<T>(rw), Ordering.Acquire)
+    rwlock_trap_unrecoverable(mutex_is_poisoned_state(poison))
+    rwlock_trap_unrecoverable(st != 0u32 || nx != sv)
+    let s = rwlock_unwrap<T>(move rw)
+    s.value
+}
+
+/// True once a trap-unwind poison abandoned a critical section.
+pub fn RwLock.is_poisoned<T: ?Discard + std.Portable>(rw: view RwLock<T>) -> bool {
+    mutex_is_poisoned_state(std.rt.atomic_load_at<u32>(rwlock_poison_addr<T>(rw), Ordering.Acquire))
+}
+
+priv fn rwlock_acquire_read_blocking<T: ?Discard + std.Portable + std.Shareable>(rw: view RwLock<T>) {
+    let state_a: u64 = rwlock_state_addr<T>(rw)
+    let wake_a: u64 = rwlock_wake_addr<T>(rw)
+    let fibers: bool = std.rt.fibers_active()
+    loop {
+        let w: u32 = std.rt.atomic_load_at<u32>(wake_a, Ordering.Acquire)
+        fence(Ordering.SeqCst)
+        rwlock_check_unpoisoned(rw)
+        let st: u32 = std.rt.atomic_load_at<u32>(state_a, Ordering.Acquire)
+        let queued: bool = std.rt.atomic_load_at<u32>(rwlock_next_addr<T>(rw), Ordering.Acquire)
+            != std.rt.atomic_load_at<u32>(rwlock_serving_addr<T>(rw), Ordering.Acquire)
+        if (st & RWLOCK_WRITER_ACTIVE) == 0u32 && !queued {
+            let count: u32 = st & RWLOCK_READERS_MASK
+            rwlock_trap_unrecoverable(count >= RWLOCK_MAX_READERS)
+            let (_, won) = std.rt.atomic_cas_at<u32>(state_a, st, st + 1u32, Ordering.Acquire, Ordering.Relaxed)
+            if won {
+                rwlock_check_unpoisoned(rw)
+                return
+            }
+            continue
+        }
+        rwlock_park_once(wake_a, w, fibers)
+    }
+}
+
+priv fn rwlock_acquire_write_blocking<T: ?Discard + std.Portable>(rw: view RwLock<T>) {
+    rwlock_check_unpoisoned(rw)
+    let state_a: u64 = rwlock_state_addr<T>(rw)
+    let wake_a: u64 = rwlock_wake_addr<T>(rw)
+    let next_a: u64 = rwlock_next_addr<T>(rw)
+    let serving_a: u64 = rwlock_serving_addr<T>(rw)
+    let fibers: bool = std.rt.fibers_active()
+    let ticket: u32 = std.rt.atomic_fetch_add_at<u32>(next_a, 1u32, Ordering.AcqRel)
+    loop {
+        let w: u32 = std.rt.atomic_load_at<u32>(wake_a, Ordering.Acquire)
+        fence(Ordering.SeqCst)
+        rwlock_check_unpoisoned(rw)
+        if std.rt.atomic_load_at<u32>(serving_a, Ordering.Acquire) == ticket { break }
+        rwlock_park_once(wake_a, w, fibers)
+    }
+    loop {
+        let w: u32 = std.rt.atomic_load_at<u32>(wake_a, Ordering.Acquire)
+        fence(Ordering.SeqCst)
+        rwlock_check_unpoisoned(rw)
+        let st: u32 = std.rt.atomic_load_at<u32>(state_a, Ordering.Acquire)
+        rwlock_trap_unrecoverable((st & RWLOCK_WRITER_ACTIVE) != 0u32)
+        if st == 0u32 {
+            let (_, won) = std.rt.atomic_cas_at<u32>(state_a, 0u32, RWLOCK_WRITER_ACTIVE, Ordering.AcqRel, Ordering.Acquire)
+            if won {
+                rwlock_check_unpoisoned(rw)
+                return
+            }
+            continue
+        }
+        rwlock_park_once(wake_a, w, fibers)
+    }
+}
+
+@inline
+priv fn rwlock_lock_read_linked<T: ?Discard + std.Portable + std.Shareable>(
+    rw: view RwLock<T>, node_a: u64, depth: u64,
+) -> u64 {
+    rwlock_acquire_read_blocking<T>(rw)
+    if depth != 0u64 {
+        sync_unwind_link_waking(
+            node_a, rwlock_poison_addr<T>(rw), rwlock_owner_addr<T>(rw), rwlock_wake_addr<T>(rw), depth,
+        )
+    } else {
+        MUTEX_UNWIND_SKIP
+    }
+}
+
+@inline
+priv fn rwlock_lock_write_linked<T: ?Discard + std.Portable>(
+    rw: view RwLock<T>, node_a: u64, depth: u64,
+) -> u64 {
+    rwlock_acquire_write_blocking<T>(rw)
+    if depth != 0u64 {
+        sync_unwind_link_waking(
+            node_a, rwlock_poison_addr<T>(rw), rwlock_owner_addr<T>(rw), rwlock_wake_addr<T>(rw), depth,
+        )
+    } else {
+        MUTEX_UNWIND_SKIP
+    }
+}
+
+@inline
+priv fn rwlock_try_lock_read_linked<T: ?Discard + std.Portable + std.Shareable>(
+    rw: view RwLock<T>, node_a: u64, depth: u64,
+) -> (bool, u64) {
+    rwlock_check_unpoisoned(rw)
+    let state_a: u64 = rwlock_state_addr<T>(rw)
+    let st: u32 = std.rt.atomic_load_at<u32>(state_a, Ordering.Acquire)
+    let queued: bool = std.rt.atomic_load_at<u32>(rwlock_next_addr<T>(rw), Ordering.Acquire)
+        != std.rt.atomic_load_at<u32>(rwlock_serving_addr<T>(rw), Ordering.Acquire)
+    if (st & RWLOCK_WRITER_ACTIVE) != 0u32 || queued { return (false, MUTEX_UNWIND_SKIP) }
+    let count: u32 = st & RWLOCK_READERS_MASK
+    rwlock_trap_unrecoverable(count >= RWLOCK_MAX_READERS)
+    let (_, won) = std.rt.atomic_cas_at<u32>(state_a, st, st + 1u32, Ordering.Acquire, Ordering.Relaxed)
+    if !won {
+        rwlock_check_unpoisoned(rw)
+        return (false, MUTEX_UNWIND_SKIP)
+    }
+    rwlock_check_unpoisoned(rw)
+    let tok: u64 = if depth != 0u64 {
+        sync_unwind_link_waking(
+            node_a, rwlock_poison_addr<T>(rw), rwlock_owner_addr<T>(rw), rwlock_wake_addr<T>(rw), depth,
+        )
+    } else {
+        MUTEX_UNWIND_SKIP
+    }
+    (true, tok)
+}
+
+@inline
+priv fn rwlock_try_lock_write_linked<T: ?Discard + std.Portable>(
+    rw: view RwLock<T>, node_a: u64, depth: u64,
+) -> (bool, u64) {
+    rwlock_check_unpoisoned(rw)
+    let state_a: u64 = rwlock_state_addr<T>(rw)
+    let next_a: u64 = rwlock_next_addr<T>(rw)
+    let serving_a: u64 = rwlock_serving_addr<T>(rw)
+    let st: u32 = std.rt.atomic_load_at<u32>(state_a, Ordering.Acquire)
+    if st != 0u32 { return (false, MUTEX_UNWIND_SKIP) }
+    let sv: u32 = std.rt.atomic_load_at<u32>(serving_a, Ordering.Acquire)
+    let nx: u32 = std.rt.atomic_load_at<u32>(next_a, Ordering.Acquire)
+    if nx != sv { return (false, MUTEX_UNWIND_SKIP) }
+    let (_, claimed) = std.rt.atomic_cas_at<u32>(next_a, sv, sv.wrapping_add(1u32), Ordering.AcqRel, Ordering.Acquire)
+    if !claimed {
+        rwlock_check_unpoisoned(rw)
+        return (false, MUTEX_UNWIND_SKIP)
+    }
+    let (_, won) = std.rt.atomic_cas_at<u32>(state_a, 0u32, RWLOCK_WRITER_ACTIVE, Ordering.AcqRel, Ordering.Acquire)
+    if !won {
+        let _ = std.rt.atomic_fetch_add_at<u32>(serving_a, 1u32, Ordering.AcqRel)
+        rwlock_wake_waiters<T>(rw)
+        rwlock_check_unpoisoned(rw)
+        return (false, MUTEX_UNWIND_SKIP)
+    }
+    rwlock_check_unpoisoned(rw)
+    let tok: u64 = if depth != 0u64 {
+        sync_unwind_link_waking(
+            node_a, rwlock_poison_addr<T>(rw), rwlock_owner_addr<T>(rw), rwlock_wake_addr<T>(rw), depth,
+        )
+    } else {
+        MUTEX_UNWIND_SKIP
+    }
+    (true, tok)
+}
+
+@inline
+priv fn rwlock_unlock_read_raw<T: ?Discard + std.Portable>(rw: view RwLock<T>) {
+    if mutex_is_poisoned_state(std.rt.atomic_load_at<u32>(rwlock_poison_addr<T>(rw), Ordering.Acquire)) { return }
+    let state_a: u64 = rwlock_state_addr<T>(rw)
+    let prev: u32 = std.rt.atomic_fetch_sub_at<u32>(state_a, 1u32, Ordering.AcqRel)
+    if (prev & RWLOCK_READERS_MASK) == 1u32 {
+        rwlock_wake_waiters<T>(rw)
+    }
+}
+
+@inline
+priv fn rwlock_unlock_write_raw<T: ?Discard + std.Portable>(rw: view RwLock<T>) {
+    let wake_a: u64 = rwlock_wake_addr<T>(rw)
+    if mutex_is_poisoned_state(std.rt.atomic_load_at<u32>(rwlock_poison_addr<T>(rw), Ordering.Acquire)) {
+        std.rt.wake_all_u32(wake_a)
+        return
+    }
+    let state_a: u64 = rwlock_state_addr<T>(rw)
+    let _ = std.rt.atomic_swap_at<u32>(state_a, 0u32, Ordering.Release)
+    let _ = std.rt.atomic_fetch_add_at<u32>(rwlock_serving_addr<T>(rw), 1u32, Ordering.AcqRel)
+    rwlock_wake_waiters<T>(rw)
+}
+
+@inline
+priv fn rwlock_unlock_read_linked<T: ?Discard + std.Portable>(rw: view RwLock<T>, tok: u64) {
+    std.rt.mutex_unwind_leave(tok)
+    rwlock_unlock_read_raw<T>(rw)
+}
+
+@inline
+priv fn rwlock_unlock_write_linked<T: ?Discard + std.Portable>(rw: view RwLock<T>, tok: u64) {
+    std.rt.mutex_unwind_leave(tok)
+    rwlock_unlock_write_raw<T>(rw)
+}
+
+/// Lends the value to `body` under a shared read lock; concurrent readers run together and a
+/// queued writer waits for all of them to return. Writes back nothing and releases on return or
+/// ordinary failure; a trap caught by an enclosing `@export` frame poisons the lock.
+@inline
+pub fn RwLock.with_read<T: ?Discard + std.Portable + std.Shareable, R: ?Discard>(
+    rw: view RwLock<T>, body: (T) -> R from { body } fails E,
+) -> R fails E {
+    let node = mutex_unwind_blank()
+    let depth: u64 = mutex_unwind_depth()
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 }
+    let tok: u64 = rwlock_lock_read_linked<T>(rw, node_a, depth)
+    defer rwlock_unlock_read_linked<T>(rw, tok)
+    let va: u64 = rwlock_value_addr<T>(rw)
+    let v: view RwLockWrap<T> = rwlock_view_at<RwLockWrap<T>>(va)
+    body(v.inner)?
+}
+
+/// Like [[RwLock.with_read]] but lends an explicit `view T`; concurrent readers run together.
+@inline
+pub fn RwLock.read<T: ?Discard + std.Portable + std.Shareable, R: ?Discard>(
+    rw: view RwLock<T>, body: (view T) -> R from { body } fails E,
+) -> R fails E {
+    let node = mutex_unwind_blank()
+    let depth: u64 = mutex_unwind_depth()
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 }
+    let tok: u64 = rwlock_lock_read_linked<T>(rw, node_a, depth)
+    defer rwlock_unlock_read_linked<T>(rw, tok)
+    let va: u64 = rwlock_value_addr<T>(rw)
+    let v: view RwLockWrap<T> = rwlock_view_at<RwLockWrap<T>>(va)
+    body(v.inner)?
+}
+
+/// [[RwLock.with_read]] without the wait: `.None` when a writer is active or queued. Traps when
+/// the lock is poisoned.
+@inline
+pub fn RwLock.try_with_read<T: ?Discard + std.Portable + std.Shareable, R: ?Discard>(
+    rw: view RwLock<T>, body: (T) -> R from { body } fails E,
+) -> Option<R> fails E {
+    let node = mutex_unwind_blank()
+    let depth: u64 = mutex_unwind_depth()
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 }
+    let (won, tok) = rwlock_try_lock_read_linked<T>(rw, node_a, depth)
+    if !won { return .None }
+    defer rwlock_unlock_read_linked<T>(rw, tok)
+    let va: u64 = rwlock_value_addr<T>(rw)
+    let v: view RwLockWrap<T> = rwlock_view_at<RwLockWrap<T>>(va)
+    .Some(body(v.inner)?)
+}
+
+/// Lends the value to `body` under an exclusive write lock. When `body` returns or fails, the
+/// value is written back and the lock let go. A trap that an enclosing `@export` frame catches
+/// poisons the lock instead.
+@inline
+pub fn RwLock.with_write<T: ?Discard + std.Portable, R: ?Discard>(
+    rw: view RwLock<T>, body: (mut T) -> R from { body } fails E,
+) -> R fails E {
+    let node = mutex_unwind_blank()
+    let depth: u64 = mutex_unwind_depth()
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 }
+    let tok: u64 = rwlock_lock_write_linked<T>(rw, node_a, depth)
+    defer rwlock_unlock_write_linked<T>(rw, tok)
+    let va: u64 = rwlock_value_addr<T>(rw)
+    let val: T = std.rt.cell_load_at<T>(va)
+    defer std.rt.cell_store_at<T>(va, move val)
+    body(mut val)?
+}
+
+/// [[RwLock.with_write]] without the wait: `.None` when a reader or writer holds the lock or a
+/// writer is queued. Traps when the lock is poisoned.
+@inline
+pub fn RwLock.try_with_write<T: ?Discard + std.Portable, R: ?Discard>(
+    rw: view RwLock<T>, body: (mut T) -> R from { body } fails E,
+) -> Option<R> fails E {
+    let node = mutex_unwind_blank()
+    let depth: u64 = mutex_unwind_depth()
+    let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 }
+    let (won, tok) = rwlock_try_lock_write_linked<T>(rw, node_a, depth)
+    if !won { return .None }
+    defer rwlock_unlock_write_linked<T>(rw, tok)
+    let va: u64 = rwlock_value_addr<T>(rw)
+    let val: T = std.rt.cell_load_at<T>(va)
+    defer std.rt.cell_store_at<T>(va, move val)
+    .Some(body(mut val)?)
+}
