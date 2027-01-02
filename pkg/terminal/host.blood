@@ -1143,9 +1143,24 @@ pub fn Host.read_from(mut h: Host, fd: i32, deadline: u64, mut dest: [u8]) -> i6
     }
 }
 
-/// Frames keep the native Libc slice ABI on POSIX and `WriteConsoleW`/`WriteFile` on Windows. The C
-/// loop on POSIX is reserved for mode transactions and signal cleanup, where a pending signal must
-/// bound the wait.
+@derive(Copy, std.Eq, std.Show)
+priv enum WritePoll {
+    Ready,
+    Retry,
+    Failed { code: i32 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct WriteLoopOutcome {
+    priv err: i32,
+    priv resumed: bool,
+}
+
+/// Writes `frame` using `std.os.term_write_once` on POSIX and `WriteConsoleW`/`WriteFile` on
+/// Windows. On POSIX, if a `SIGTSTP`/`SIGCONT` resume completes on an owning host after part of
+/// `frame` was already written, the remaining pre-suspend tail is dropped so stale or split
+/// escape bytes are not emitted after mode replay; `WAIT_RESIZE | WAIT_RESUMED` stays pending on
+/// `h` for the next `read` or `WakeChannel.wait_host`, and `Host.write` returns `true`.
 pub fn Host.write(mut h: Host, frame: [u8]) -> bool needs { HostSys, std.os.Libc, std.os.ExitCleanup } {
     if !h.active { return false };
     if std.os.target_os() == 2u8 {
@@ -1157,55 +1172,112 @@ pub fn Host.write(mut h: Host, frame: [u8]) -> bool needs { HostSys, std.os.Libc
         host_stop(mut h, std.os.ENOSYS);
         return false
     };
-    let out_fd: i32 = h.out_fd;
-    let check_resume: bool = h.entered || h.owns_cleanup || std.os.term_exit_owns_out_fd(out_fd) != 0i32;
+    let out_fd: i32 = h.out_fd
+    let is_owner: bool = h.entered || h.owns_cleanup
+    let check_resume: bool = is_owner || std.os.term_exit_owns_out_fd(out_fd) != 0
     if check_resume {
-        let rerr: i32 = std.os.term_exit_resume_err_for(out_fd);
-        if rerr != 0i32 { host_stop_err(mut h, rerr); return false };
-    };
-    let err: i32 = host_write_loop(
+        let rerr: i32 = std.os.term_exit_resume_err_for(out_fd)
+        if rerr != 0 {
+            host_stop_err(mut h, rerr)
+            return false
+        }
+    }
+    let outcome: WriteLoopOutcome = host_write_loop(
         frame,
         { chunk => provide { TermExitBridgeLive } { std.os.term_write_once(out_fd, chunk) } },
         { =>
-            if !(check_resume || std.os.term_exit_owns_out_fd(out_fd) != 0i32) {
-                return std.os.term_poll(out_fd, std.os.POLLOUT, -1)
-            }
-            loop {
-                let rerr: i32 = std.os.term_exit_resume_err_for(out_fd);
-                if rerr != 0i32 { return -rerr }
-                let pr: i32 = std.os.term_poll(out_fd, std.os.POLLOUT, 25);
-                if pr != 0i32 { return pr }
+            if !(check_resume || std.os.term_exit_owns_out_fd(out_fd) != 0) {
+                let pr: i32 = std.os.term_poll(out_fd, std.os.POLLOUT, -1)
+                if pr > 0 {
+                    .Ready
+                } else if pr == -std.os.EINTR {
+                    .Retry
+                } else if pr < 0 {
+                    .Failed { code: pr }
+                } else {
+                    .Failed { code: std.os.EAGAIN }
+                }
+            } else {
+                let rerr: i32 = std.os.term_exit_resume_err_for(out_fd)
+                if rerr != 0 {
+                    .Failed { code: rerr }
+                } else {
+                    let pr: i32 = std.os.term_poll(out_fd, std.os.POLLOUT, 25)
+                    if pr > 0 {
+                        .Ready
+                    } else if pr == 0 || pr == -std.os.EINTR {
+                        .Retry
+                    } else {
+                        .Failed { code: pr }
+                    }
+                }
             }
         },
-    );
-    if err != 0i32 { host_stop_err(mut h, err); return false };
+        { =>
+            is_owner
+                && std.os.term_exit_owns_out_fd(out_fd) != 0
+                && std.os.term_exit_take_resumed() != 0
+        },
+    )
+    if outcome.resumed {
+        h.pending_resume = true
+        h.pending_resize = true
+    }
+    if outcome.err != 0 {
+        host_stop_err(mut h, outcome.err)
+        return false
+    }
+    if check_resume {
+        let rerr: i32 = std.os.term_exit_resume_err_for(out_fd)
+        if rerr != 0 {
+            host_stop_err(mut h, rerr)
+            return false
+        }
+    }
     true
 }
 
 /// Core POSIX write loop shared by `Host.write` and deterministic fault-injection tests.
-/// Returns `0` on full write, or a strictly positive errno on failure (falling back to `1`
-/// only when the failing write reports `0`). Retries short writes, `EINTR`, and `EAGAIN`
-/// (waiting via `poll_fn` on `EAGAIN`/`EINTR`); fails immediately on `0` or any other negative
-/// errno (including `EPIPE` and `EIO`).
+/// Returns `err == 0` on full write or mid-frame resume, or a strictly positive errno on failure
+/// (falling back to `1` only when the failing write reports `0`). Retries short writes, `EINTR`,
+/// and `EAGAIN` (waiting via `poll_fn` on `EAGAIN`/`EINTR`); fails immediately on `0` or any other
+/// negative errno (including `EPIPE` and `EIO`). Drains `resumed_fn` before each write and poll
+/// slice: a resume observed before byte 0 is latched without dropping the unstarted frame, while a
+/// resume observed after `at > 0` stops immediately and drops the stale remaining tail.
 @inline
-priv fn host_write_loop(frame: [u8], write_fn: [u8] -> i64, poll_fn: () -> i32) -> i32 {
-    loop (at: u64 = 0) {
-        if at == frame.len { break 0i32 }
-        let n: i64 = write_fn(frame[at..frame.len]);
+priv fn host_write_loop(
+    frame: [u8],
+    write_fn: [u8] -> i64,
+    poll_fn: () -> WritePoll,
+    resumed_fn: () -> bool,
+) -> WriteLoopOutcome {
+    if frame.len() == 0 { return WriteLoopOutcome { err: 0, resumed: false } }
+    let resumed: bool = false
+    loop (at: u64 = 0, waiting: bool = false) {
+        if resumed_fn() {
+            resumed = true
+            if at > 0 { break WriteLoopOutcome { err: 0, resumed: true } }
+        }
+        if at == frame.len() { break WriteLoopOutcome { err: 0, resumed } }
+        if waiting {
+            match poll_fn() {
+                .Ready => continue(at, false),
+                .Retry => continue(at, true),
+                .Failed { code } => {
+                    break WriteLoopOutcome { err: host_fail_errno(code), resumed }
+                },
+            }
+        }
+        let n: i64 = write_fn(frame[at..frame.len()])
         if n > 0 {
-            let step: u64 = n.to_u64();
-            if step > frame.len - at { break std.os.EIO }
-            continue(at + step)
+            let step: u64 = n.to_u64()
+            if step > frame.len() - at { break WriteLoopOutcome { err: std.os.EIO, resumed } }
+            continue(at + step, false)
         }
         if n == -std.os.EAGAIN.to_i64() || n == -std.os.EINTR.to_i64() {
-            let ready: i32 = loop {
-                let r: i32 = poll_fn();
-                if r == -std.os.EINTR { continue } else { break r }
-            };
-            if ready > 0 { continue(at) }
-            if ready < 0 { break host_fail_errno(ready) }
+            continue(at, true)
         }
-        break host_fail_errno_i64(n)
+        break WriteLoopOutcome { err: host_fail_errno_i64(n), resumed }
     }
 }
 
