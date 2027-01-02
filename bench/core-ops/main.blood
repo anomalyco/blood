@@ -1,0 +1,374 @@
+/// `bench.core_ops.main`: pure-Blood, checksum-gated Blood-vs-Blood core-operation parity suite.
+///
+/// Captures `instructions:u`, `cycles:u`, and `branch-misses:u` with `time_enabled`/`time_running`
+/// residency via `std.perf.HwCounters.open_profile_core()` (or `null` under `--no-pmu`), monotonic
+/// `wall_ns` (exploratory on shared VMs; wraps `snap_extended()` so `now_ns()` stays outside the
+/// PMU window), and per-sample `heap_allocs`, `heap_bytes`, and `buffer_copies` deltas strictly
+/// outside the PMU/wall window. Exits 0 when every row agrees on
+/// its group's checksum (and PMU counters were collected when enabled), 3 on parity/PMU-row
+/// failure, 2 on bad CLI flags, and 1 on runtime/PMU-unavailable error.
+///
+/// Usage:
+///   blood build --release bench.core_ops.main -o /tmp/core-ops-bench
+///   /tmp/core-ops-bench [--runs N] [--warmup N] [--format json|table] [--no-pmu]
+namespace bench.core_ops;
+
+priv const SUITE_ID: str = "core-ops"
+priv const ROW_SCHEMA: str = "blood.core-ops/1"
+priv const DEFAULT_RUNS: u64 = 5u64
+priv const MAX_RUNS: u64 = 50u64
+priv const DEFAULT_WARMUP: u64 = 2u64
+priv const MAX_WARMUP: u64 = 10u64
+
+@derive(Copy, Eq, std.Show)
+priv enum OutFmt {
+    Json,
+    Table,
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct Config {
+    priv runs: u64 = 5u64,
+    priv warmup: u64 = 2u64,
+    priv format: OutFmt = .Json,
+    priv use_pmu: bool = true,
+    priv help: bool = false,
+}
+
+@derive(Eq, std.Show, std.Json)
+priv struct CoreOpRow {
+    priv id: str,
+    priv group: str,
+    priv baseline_id: str,
+    priv runs: u64,
+    priv ok: bool,
+    priv checksum: u64,
+    priv full_mux: bool,
+    priv insns_med: Option<u64>,
+    priv insns_min: Option<u64>,
+    priv insns_max: Option<u64>,
+    priv insns_spread_pct: Option<f64>,
+    priv cycles_med: Option<u64>,
+    priv bm_med: Option<u64>,
+    priv ratio_vs_base: Option<f64>,
+    priv wall_ns_med: u64,
+    priv heap_allocs_med: u64,
+    priv heap_bytes_med: u64,
+    priv buf_copies_med: u64,
+}
+
+@derive(Eq, std.Show, std.Json)
+priv struct CoreOpReport {
+    priv schema: u64,
+    priv suite: str,
+    priv row_schema: str,
+    priv runs: u64,
+    priv warmup: u64,
+    priv pmu_collected: bool,
+    priv all_full_mux: bool,
+    priv all_ok: bool,
+    priv failures: Vec<str>,
+    priv rows: Vec<CoreOpRow>,
+}
+
+priv fn usage_text() -> str {
+    "usage: core-ops-bench [--runs N] [--warmup N] [--format json|table] [--no-pmu]\n  --runs N            timed runs per kernel (default: 5, range: 1..=50)\n  --warmup N          untimed warmup runs per kernel (default: 2, range: 0..=10)\n  --format FMT        output format: json (default) or table\n  --no-pmu            skip hardware PMU counters (still checks checksums and allocs)\n  -h, --help          show this help\n"
+}
+
+priv fn parse_bounded(flag: str, raw: str, lo: u64, hi: u64) -> Result<u64, str> {
+    if raw.is_empty() { return .Err("${flag}: expected integer in ${lo}..=${hi}") }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .Err("${flag}: invalid integer '${raw}'") }
+    }
+    let v: u64 = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err("${flag}: invalid integer '${raw}'"),
+    }
+    if v < lo || v > hi { return .Err("${flag}: expected ${lo}..=${hi}, got ${v}") }
+    .Ok(v)
+}
+
+priv fn parse_args(args: [str]) -> Result<Config, str> {
+    let cfg = Config {}
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.help = true
+            return .Ok(cfg)
+        } else if a == "--no-pmu" {
+            cfg.use_pmu = false
+        } else if a == "--runs" || a == "--warmup" || a == "--format" {
+            if i + 1u64 >= args.len() { return .Err("${a}: missing value") }
+            let val = args[i + 1u64]
+            i += 1u64
+            if a == "--runs" {
+                match parse_bounded(a, val, 1u64, MAX_RUNS) {
+                    .Ok(n) => cfg.runs = n,
+                    .Err(e) => return .Err(e),
+                }
+            } else if a == "--warmup" {
+                match parse_bounded(a, val, 0u64, MAX_WARMUP) {
+                    .Ok(n) => cfg.warmup = n,
+                    .Err(e) => return .Err(e),
+                }
+            } else if val == "json" {
+                cfg.format = .Json
+            } else if val == "table" {
+                cfg.format = .Table
+            } else {
+                return .Err("--format: expected json or table, got '${val}'")
+            }
+        } else {
+            return .Err("unknown argument '${a}'")
+        }
+        i += 1u64
+    }
+    .Ok(cfg)
+}
+
+@inline
+priv fn sat_diff(after: u64, before: u64) -> u64 {
+    if after >= before { after - before } else { 0u64 }
+}
+
+priv fn median_min_max(mut vals: Vec<u64>) -> (u64, u64, u64) {
+    let n = vals.len()
+    if n == 0u64 { return (0u64, 0u64, 0u64) }
+    vals.sort_u64()
+    let mid = n / 2u64
+    let med = if (n & 1u64) == 1u64 {
+        vals[mid]
+    } else {
+        let lo = vals[mid - 1u64]
+        lo + (vals[mid] - lo) / 2u64
+    }
+    (med, vals[0u64], vals[n - 1u64])
+}
+
+priv fn measure_one(
+    hw: std.perf.HwCounters,
+    use_pmu: bool,
+    runs: u64,
+    warmup: u64,
+    mut fx: Fixtures,
+    spec: KernelSpec,
+) -> CoreOpRow {
+    for _ in 0u64..warmup {
+        let _ = std.u64.black_box(run_kernel(mut fx, spec.kernel))
+    }
+    let ins: Vec<u64> = Vec.with_capacity(runs)
+    let cyc: Vec<u64> = Vec.with_capacity(runs)
+    let bms: Vec<u64> = Vec.with_capacity(runs)
+    let wns: Vec<u64> = Vec.with_capacity(runs)
+    let hal: Vec<u64> = Vec.with_capacity(runs)
+    let hby: Vec<u64> = Vec.with_capacity(runs)
+    let bcp: Vec<u64> = Vec.with_capacity(runs)
+    let all_mux = use_pmu && runs > 0u64
+    let ck_ok = true
+    let ck0 = 0u64
+
+    for r in 0u64..runs {
+        let a0 = std.perf.heap_allocs()
+        let b0 = std.perf.heap_bytes()
+        let c0 = std.perf.buffer_copies()
+        let t0 = std.perf.now_ns()
+        let (ck, d_opt): (u64, Option<std.perf.HwExtended>) = if use_pmu {
+            let s0 = hw.snap_extended()
+            let v = std.u64.black_box(run_kernel(mut fx, spec.kernel))
+            let s1 = hw.snap_extended()
+            (v, .Some(std.perf.HwExtended.diff(s1, s0)))
+        } else {
+            (std.u64.black_box(run_kernel(mut fx, spec.kernel)), .None)
+        }
+        let t1 = std.perf.now_ns()
+        let c1 = std.perf.buffer_copies()
+        let b1 = std.perf.heap_bytes()
+        let a1 = std.perf.heap_allocs()
+
+        if r == 0u64 { ck0 = ck } else if ck != ck0 { ck_ok = false }
+        wns.push(sat_diff(t1, t0))
+        hal.push(sat_diff(a1, a0))
+        hby.push(sat_diff(b1, b0))
+        bcp.push(sat_diff(c1, c0))
+        if d_opt is .Some(d) {
+            if d.instructions is .Some(v) { ins.push(v) }
+            if d.cycles is .Some(v) { cyc.push(v) }
+            if d.branch_misses is .Some(v) { bms.push(v) }
+            let mux = d.instructions is .Some(_)
+                && d.time_enabled is .Some(te)
+                && d.time_running is .Some(tr)
+                && te > 0u64 && te == tr
+            if !mux { all_mux = false }
+        }
+    }
+
+    let (ins_med, ins_min, ins_max, ins_spread): (Option<u64>, Option<u64>, Option<u64>, Option<f64>) = if ins.len() == runs && runs > 0u64 {
+        let (m, lo, hi) = median_min_max(mut ins)
+        let sp = if m > 0u64 { ((hi - lo).to_f64() * 100.0) / m.to_f64() } else { 0.0 }
+        (.Some(m), .Some(lo), .Some(hi), .Some(sp))
+    } else {
+        all_mux = false
+        (.None, .None, .None, .None)
+    }
+    let cyc_med: Option<u64> = if cyc.len() == runs && runs > 0u64 { .Some(median_min_max(mut cyc).0) } else { .None }
+    let bm_med: Option<u64> = if bms.len() == runs && runs > 0u64 { .Some(median_min_max(mut bms).0) } else { .None }
+
+    CoreOpRow {
+        id: spec.id.clone(),
+        group: spec.group.clone(),
+        baseline_id: spec.baseline_id.clone(),
+        runs,
+        ok: ck_ok,
+        checksum: ck0,
+        full_mux: all_mux,
+        insns_med: ins_med,
+        insns_min: ins_min,
+        insns_max: ins_max,
+        insns_spread_pct: ins_spread,
+        cycles_med: cyc_med,
+        bm_med,
+        ratio_vs_base: .None,
+        wall_ns_med: median_min_max(mut wns).0,
+        heap_allocs_med: median_min_max(mut hal).0,
+        heap_bytes_med: median_min_max(mut hby).0,
+        buf_copies_med: median_min_max(mut bcp).0,
+    }
+}
+
+priv fn find_row_idx(rows: [CoreOpRow], id: str) -> Option<u64> {
+    for i in 0u64..rows.len() {
+        if rows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Enforces intra-row determinism, group checksum parity against `baseline_id`, and PMU presence
+/// when `use_pmu` is true; computes `ratio_vs_base` only when both rows have `full_mux == true`.
+priv fn finalize_report(cfg: Config, move rows: Vec<CoreOpRow>) -> CoreOpReport {
+    let failures: Vec<str> = []
+    let pmu_collected = !rows.is_empty()
+    let all_full_mux = !rows.is_empty()
+    let n = rows.len()
+    for i in 0u64..n {
+        if !rows[i].ok {
+            failures.push("${rows[i].id}: checksum differed across timed runs")
+        }
+        if cfg.use_pmu && rows[i].insns_med is .None {
+            rows[i].ok = false
+            failures.push("${rows[i].id}: missing instructions:u PMU counter on at least one timed run")
+        }
+        if rows[i].insns_med is .None { pmu_collected = false }
+        if !rows[i].full_mux { all_full_mux = false }
+    }
+    for i in 0u64..n {
+        let bid = rows[i].baseline_id.clone()
+        let .Some(bi) = find_row_idx(rows.view_of(), bid) else {
+            rows[i].ok = false
+            failures.push("${rows[i].id}: missing baseline '${bid}'")
+            continue
+        }
+        if !rows[bi].ok && bi != i {
+            rows[i].ok = false
+            failures.push("${rows[i].id}: baseline '${bid}' failed")
+            continue
+        }
+        if rows[i].checksum != rows[bi].checksum {
+            rows[i].ok = false
+            failures.push("${rows[i].id}: checksum ${rows[i].checksum} != baseline ${bid} (${rows[bi].checksum})")
+        }
+        if rows[i].ok && rows[i].full_mux && rows[bi].full_mux {
+            if rows[i].insns_med is .Some(ins) && rows[bi].insns_med is .Some(bins) && bins > 0u64 {
+                rows[i].ratio_vs_base = .Some(ins.to_f64() / bins.to_f64())
+            }
+        }
+    }
+    let all_ok = failures.is_empty()
+    CoreOpReport {
+        schema: 1u64,
+        suite: SUITE_ID,
+        row_schema: ROW_SCHEMA,
+        runs: cfg.runs,
+        warmup: cfg.warmup,
+        pmu_collected,
+        all_full_mux,
+        all_ok,
+        failures: move failures,
+        rows: move rows,
+    }
+}
+
+priv fn run_suite(hw: std.perf.HwCounters, cfg: Config, scale: Scale) -> CoreOpReport {
+    let fx = build_fixtures(scale)
+    let rows: Vec<CoreOpRow> = Vec.with_capacity(KERNELS.len())
+    for spec in KERNELS {
+        rows.push(measure_one(hw, cfg.use_pmu, cfg.runs, cfg.warmup, mut fx, spec))
+    }
+    finalize_report(cfg, move rows)
+}
+
+priv fn format_table(rep: CoreOpReport) -> str {
+    let out = "suite=${rep.suite} runs=${rep.runs} warmup=${rep.warmup} pmu=${rep.pmu_collected} mux=${rep.all_full_mux} all_ok=${rep.all_ok}\n"
+    out.push("id\tok\tinsns_med\tspread%\tratio\twall_us\tallocs\theap_bytes\tbuf_copies\n")
+    for r in rep.rows.view_of() {
+        let ins = match r.insns_med { .Some(v) => "${v}", .None => "-" }
+        let sp = match r.insns_spread_pct { .Some(v) => std.text.fmt_f64_fixed(v, 2u64), .None => "-" }
+        let rat = match r.ratio_vs_base { .Some(v) => "${std.text.fmt_f64_fixed(v, 2u64)}x", .None => "-" }
+        let wus = std.text.fmt_f64_fixed(r.wall_ns_med.to_f64() / 1_000.0, 1u64)
+        out.push("${r.id}\t${r.ok}\t${ins}\t${sp}\t${rat}\t${wus}\t${r.heap_allocs_med}\t${r.heap_bytes_med}\t${r.buf_copies_med}\n")
+    }
+    for f in rep.failures.view_of() { out.push("FAIL: ${f}\n") }
+    out
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("core-ops-bench: failed writing stdout")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        let args: Vec<str> = []
+        let i = 0u64
+        while std.sys.Env.arg(i) is .Some(a) {
+            args.push(a)
+            i += 1u64
+        }
+        let cfg = match parse_args(args.view_of()) {
+            .Ok(c) => c,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("core-ops-bench: ${msg}")
+                return 2u8
+            }
+        }
+        if cfg.help { return write_stdout(usage_text()) }
+
+        let hw = if cfg.use_pmu { std.perf.HwCounters.open_profile_core() } else { std.perf.HwCounters.none() }
+        defer std.perf.HwCounters.close(move hw)
+        if cfg.use_pmu {
+            let s0 = hw.snap_extended()
+            let _ = std.u64.black_box(mix64(std.u64.black_box(1u64)))
+            let s1 = hw.snap_extended()
+            let d = std.perf.HwExtended.diff(s1, s0)
+            if !hw.available() || d.instructions is .None {
+                std.sys.Stdio.eprintln("core-ops-bench: hardware PMU instructions:u counter unavailable (pass --no-pmu to run without PMU)")
+                return 1u8
+            }
+        }
+
+        let rep = run_suite(hw, cfg, .Full)
+        let payload = match cfg.format {
+            .Json => "${std.json.encode(rep)}\n",
+            .Table => format_table(rep),
+        }
+        let wrc = write_stdout(payload)
+        if wrc != 0u8 { wrc } else if rep.all_ok { 0u8 } else { 3u8 }
+    }
+}
