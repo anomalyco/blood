@@ -283,12 +283,18 @@ priv const POOL_HOOK_OFF: u64 = 47104u64;
 priv const POOL_EXT_ACTIVE_OFF: u64 = 47232
 /// Spawn-policy control words on their own 128-byte cache line (`47360..47488`, never reset by
 /// [[pool_start_init_body]] so an earlier `std.rt.OffPoolTasks` refusal persists into `pool_start`).
-/// `0` = open, `1` = permanently refused by the OS (`EPERM`/`EACCES`/`ENOSYS`, e.g. `seccomp`).
+/// `0` = open, `1` = permanently refused by the OS (`EPERM`/`EACCES`/`ENOSYS`, e.g. `seccomp`),
+/// `2` = explicitly frozen by [[pool_freeze]] (no-`clone`-after-startup mode).
 priv const POOL_SPAWN_SEALED_OFF: u64 = 47360
 priv const POOL_SPAWN_OPEN: u32 = 0
 priv const POOL_SPAWN_DENIED: u32 = 1
+priv const POOL_SPAWN_FROZEN: u32 = 2
 /// Test-only errno returned when [[POOL_FAULT_SPAWN_OFF]] injects a failure (`0` = `EAGAIN`).
 priv const POOL_FAULT_SPAWN_ERRNO_OFF: u64 = 47364
+/// Count of in-flight `pthread_create`/`CreateThread` calls inside [[pool_posix_create_and_commit]]
+/// and [[pool_win_create_and_commit]], paired with [[POOL_SPAWN_SEALED_OFF]] via `SeqCst` so
+/// [[pool_freeze]] returns only after every concurrent OS thread-creation syscall has exited.
+priv const POOL_SPAWN_INFLIGHT_OFF: u64 = 47368
 /// Size of the host-allocated POSIX worker start record `[arg, rt_added_sigmask_lo]` passed to
 /// [[pool_thread_entry]] tagged with [[POOL_POSIX_START_TAG]] (mirrors `WIN_START_RECORD_BYTES`).
 priv const POSIX_START_RECORD_BYTES: u64 = 16
@@ -5753,6 +5759,19 @@ pub fn pool_win_create_and_commit(
     if start_a == 0u64 { return std.os.ENOMEM }
     rt_store_u64(start_a, 0u64, arg);
     std.rt.atomic_store_at<u64>(start_a + 8u64, 0u64, std.sync.Ordering.Relaxed);
+    let guard_pg = if pub_page != 0 {
+        pub_page
+    } else {
+        std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+    }
+    if guard_pg != 0 {
+        let _ = std.rt.atomic_fetch_add_at<u32>(guard_pg + POOL_SPAWN_INFLIGHT_OFF, 1, .SeqCst)
+        if std.rt.atomic_load_at<u32>(guard_pg + POOL_SPAWN_SEALED_OFF, .SeqCst) != POOL_SPAWN_OPEN {
+            let _ = std.rt.atomic_fetch_sub_at<u32>(guard_pg + POOL_SPAWN_INFLIGHT_OFF, 1, .SeqCst)
+            rt_free_host(start_a)
+            return std.os.EPERM
+        }
+    }
     let h: u64 = provide { std.rt.WinRtSys } {
         std.rt.WinRtSys.create_thread(
             std.Option.None,
@@ -5763,6 +5782,9 @@ pub fn pool_win_create_and_commit(
             std.Option.None,
         )
     };
+    if guard_pg != 0 {
+        let _ = std.rt.atomic_fetch_sub_at<u32>(guard_pg + POOL_SPAWN_INFLIGHT_OFF, 1, .SeqCst)
+    }
     if h == 0u64 {
         let win_err = provide { WinKernelSys } { WinKernelSys.get_last_error() }
         rt_free_host(start_a);
@@ -5822,11 +5844,29 @@ pub fn pool_posix_create_and_commit(
     }
     rt_store_u64(start_a, 0, arg_a)
     rt_store_u64(start_a, 8, child_added)
+    let guard_pg = if pub_page != 0 {
+        pub_page
+    } else {
+        std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
+    }
+    let blocked_by_seal = if guard_pg != 0 {
+        let _ = std.rt.atomic_fetch_add_at<u32>(guard_pg + POOL_SPAWN_INFLIGHT_OFF, 1, .SeqCst)
+        std.rt.atomic_load_at<u32>(guard_pg + POOL_SPAWN_SEALED_OFF, .SeqCst) != POOL_SPAWN_OPEN
+    } else {
+        false
+    }
     let tid: u64 = 0u64;
     let attrs = std.Option<ThreadPtr>.Some { value: ThreadPtr.Raw { addr: attr_a } };
-    let rc: i32 = provide { ThreadSys } {
-        ThreadSys.create(mut tid, attrs, ThreadPtr.Raw { addr: entry_a }, ThreadPtr.Raw { addr: start_a | POOL_POSIX_START_TAG })
+    let rc: i32 = if blocked_by_seal {
+        std.os.EPERM
+    } else {
+        provide { ThreadSys } {
+            ThreadSys.create(mut tid, attrs, ThreadPtr.Raw { addr: entry_a }, ThreadPtr.Raw { addr: start_a | POOL_POSIX_START_TAG })
+        }
     };
+    if guard_pg != 0 {
+        let _ = std.rt.atomic_fetch_sub_at<u32>(guard_pg + POOL_SPAWN_INFLIGHT_OFF, 1, .SeqCst)
+    }
     if masked {
         let _ = provide { ThreadSys } { ThreadSys.sigmask(how_set, saved, mut dummy) }
     }
@@ -5908,17 +5948,263 @@ priv fn spawn_worker_raw_on(owner_page: u64, arg: u64, created_a: u64) -> i32 {
 /// `POOL_SPAWNED_OFF` before attribute storage is freed, storing `1` at `created_a` (when non-zero)
 /// once the thread exists ([[spawn_worker_raw_on]]).
 @overflow(trap)
-priv fn pool_spawn_thread_on(page: u64, slot: u64, created_a: u64) -> bool {
-    if pool_spawn_sealed(page) { return false }
+priv fn pool_spawn_thread_errno_on(page: u64, slot: u64, created_a: u64) -> i32 {
+    if pool_spawn_sealed(page) { return std.os.EPERM }
     let fault: u64 = std.rt.atomic_load_at<u64>(page + POOL_FAULT_SPAWN_OFF, std.sync.Ordering.SeqCst);
     if fault != 0 && std.rt.atomic_cas_at<u64>(page + POOL_FAULT_SPAWN_OFF, fault, fault - 1, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed).1 {
         let fe = std.rt.atomic_load_at<u32>(page + POOL_FAULT_SPAWN_ERRNO_OFF, .Acquire).to_i32()
         if fe != 0 && pool_spawn_errno_permanent(fe) {
             pool_spawn_latch_denied(page)
         }
-        return false
+        return if fe != 0 { fe } else { std.os.EAGAIN }
     }
-    spawn_worker_raw_publish(page, slot, page, slot, created_a) == 0
+    spawn_worker_raw_publish(page, slot, page, slot, created_a)
+}
+
+@overflow(trap)
+priv fn pool_spawn_thread_on(page: u64, slot: u64, created_a: u64) -> bool {
+    pool_spawn_thread_errno_on(page, slot, created_a) == 0
+}
+
+@overflow(wrap)
+priv fn pool_drain_spawn_inflight(page: u64) {
+    let spins: u64 = 0
+    loop {
+        let cur = std.rt.atomic_load_at<u32>(page + POOL_SPAWN_INFLIGHT_OFF, .SeqCst)
+        if cur == 0 { break }
+        if spins < 64 {
+            std.rt.spin_loop_hint()
+            spins += 1
+        } else {
+            park_u32_timeout(page + POOL_SPAWN_INFLIGHT_OFF, cur, 1_000_000)
+        }
+    }
+}
+
+/// Clears any deferred blocking-pool spawn demand after [[POOL_SPAWN_SEALED_OFF]] is set and wakes
+/// parked `blocking_wait` waiters so they run their own queued jobs. Must not be called while
+/// holding `POOL_SPAWN_LOCK_OFF`.
+@overflow(wrap)
+priv fn pool_freeze_clear_blocking(page: u64) {
+    pool_lock_no_hint(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    std.rt.atomic_store_at<u64>(page + BLK_SPAWN_DEFERRED_OFF, 0, .SeqCst)
+    std.rt.atomic_store_at<u64>(page + BLK_SPAWN_BACKOFF_OFF, 0, .Release)
+    std.rt.atomic_store_at<u64>(page + BLK_SPAWN_RETRY_NS_OFF, 0, .SeqCst)
+    let starved = blocking_starved_at_locked(page)
+    std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    if starved { blocking_wake_waiters_at(page) }
+}
+
+/// Spawns one replacement carrier into a reusable dead slot `hole` (`POOL_SPAWN_LOCK_OFF` held),
+/// recording creation acknowledgement and rollback metadata in `rb` (matching
+/// [[pool_try_spawn_replacement_with]]) so a caught trap before thread creation is rolled back by
+/// [[pool_rollback_hole_body]]. Returns `0` on success or a positive errno.
+@overflow(trap)
+priv fn pool_freeze_fill_hole_locked(page: u64, hole: u64, rb: u64) -> i32 {
+    if rb != 0 {
+        rt_store_u64(rb, 0, 0)
+        rt_store_u64(rb, 8, 0)
+        rt_store_u64(rb, 16, 0)
+    }
+    if pool_retired_count_on(page) != 0 { let _ = pool_reap_retired(page) }
+    if !pool_claim_hole_slot(page, hole, rb) { return std.os.EAGAIN }
+    if !pool_init_slot_with(page, hole, true) {
+        let _ = pool_slot_mark_bit(page, POOL_BOOTING_OFF, CH_BOOTING_OFF, hole, false)
+        let _ = pool_slot_mark_bit(page, POOL_DEAD_OFF, CH_DEAD_OFF, hole, true)
+        let _ = pool_budget_release_slot(page, hole)
+        if rb != 0 { rt_store_u64(rb, 16, 0) }
+        return std.os.ENOMEM
+    }
+    let _ = pool_slot_mark_bit(page, POOL_DEEP_PARKED_OFF, CH_DEEP_PARKED_OFF, hole, false)
+    let _ = pool_slot_mark_bit(page, POOL_PARKED_OFF, CH_PARKED_OFF, hole, false)
+    pool_unwind_note_wake(page)
+    let _ = pool_slot_mark_bit(page, POOL_BOOTING_OFF, CH_BOOTING_OFF, hole, true)
+    let rc = pool_spawn_thread_errno_on(page, hole, rb)
+    if rc != 0 {
+        let _ = pool_slot_mark_bit(page, POOL_BOOTING_OFF, CH_BOOTING_OFF, hole, false)
+        let _ = pool_slot_mark_bit(page, POOL_DEAD_OFF, CH_DEAD_OFF, hole, true)
+        let _ = pool_budget_release_slot(page, hole)
+    }
+    if rb != 0 {
+        rt_store_u64(rb, 16, 0)
+        rt_store_u64(rb, 0, 0)
+    }
+    rc
+}
+
+/// Pre-spawns `Tasks.Live` carriers up to `carriers` live slots (including slot 0, filling reusable
+/// dead-slot holes before growing `POOL_SPAWNED_OFF`; `.None` uses the current runnable-token
+/// target) plus the rescue thread when `>= 2` carriers are requested and [[pool_rescue_budget_ok]]
+/// holds, then permanently seals `Tasks.Live`, the rescue thread, and `std.rt.OffPoolTasks` against
+/// spawning further OS threads and waits for any in-flight `pthread_create`/`CreateThread` to
+/// return. Returns `(live_carriers, 0)` on success or `(live_carriers, errno)` on failure.
+@cold
+@overflow(trap)
+pub fn pool_freeze(carriers: std.Option<u64>) -> (u64, i32) {
+    if std.os.target() is .Wasm || std.perf.steps() != 0 {
+        return (0, std.os.ENOTSUP)
+    }
+    if carriers is .Some(n) && (n == 0 || n > POOL_MAX_SLOTS) {
+        return (0, std.os.EINVAL)
+    }
+    if !pool_running() { let _ = pool_start() }
+    let page = pool_page()
+    if page == 0 { return (0, std.os.ENOMEM) }
+    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) != POOL_RUNNING {
+        if carriers is .Some(n) && n > 1 {
+            return (1, if pool_spawn_sealed(page) { std.os.EPERM } else { std.os.EAGAIN })
+        }
+        let _ = std.rt.atomic_cas_at<u32>(
+            page + POOL_SPAWN_SEALED_OFF, POOL_SPAWN_OPEN, POOL_SPAWN_FROZEN, .SeqCst, .SeqCst,
+        )
+        pool_freeze_clear_blocking(page)
+        pool_drain_spawn_inflight(page)
+        return (1, 0)
+    }
+
+    let rb = JobEnv { cell: 0, w1: 0, w2: 0, w3: 0, w4: 0 }
+    let rb_a = job_env_addr(rb)
+    let trap = rt_try_run(rt_job_parts_fn(|| -> () {
+        let (live, err) = pool_freeze_locked_body(page, carriers, rb_a)
+        rt_store_u64(rb_a, 24, live)
+        rt_store_u64(rb_a, 32, err.to_u64())
+    }))
+    if trap != 0 {
+        let tid = pool_tid()
+        unwind_recover_self_locks(page, tid)
+        if rt_load_u64(rb_a, 16) != 0 {
+            if rt_try_run(rt_job_parts_fn(|| -> () { pool_rollback_hole_body(page, rb_a) })) != 0 {
+                unwind_recover_self_locks(page, tid)
+            }
+        }
+        let _ = std.u64.black_box(rb_a)
+        rt_trap(trap, 0)
+        return (0, std.os.EAGAIN)
+    }
+    let live = rt_load_u64(rb_a, 24)
+    let err = rt_load_u64(rb_a, 32).to_i32()
+    let _ = std.u64.black_box(rb_a)
+    (live, err)
+}
+
+@cold
+@overflow(trap)
+priv fn pool_freeze_locked_body(page: u64, carriers: std.Option<u64>, rb_a: u64) -> (u64, i32) {
+    std.rt.mutex_lock_no_hint_at(page + POOL_SPAWN_LOCK_OFF, page + POOL_SPAWN_OWNER_OFF)
+    let cur0 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .Acquire)
+    let cur = if cur0 >= 1 { cur0 } else { 1 }
+    if pool_spawn_sealed(page) {
+        // Clamp `POOL_WIDTH_OFF` in case `POOL_SPAWN_DENIED` was latched outside the spawn lock.
+        pool_cap_seal_locked(page, cur)
+        let live = pool_carrier_limit_on(page)
+        pool_spawn_unlock_and_recheck_wake_only(page, false)
+        if carriers is .Some(n) && n > live {
+            return (live, std.os.EPERM)
+        }
+        pool_freeze_clear_blocking(page)
+        pool_drain_spawn_inflight(page)
+        return (live, 0)
+    }
+    let width = std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, .Acquire)
+    let want = match carriers {
+        .Some(n) => n,
+        .None => {
+            let t = pool_target_on(page)
+            if t < 1 { 1 } else if t > width { width } else { t }
+        }
+    }
+    if want > width {
+        let live_cur = 1 + pool_live_detached_count_on(page, cur)
+        pool_spawn_unlock_and_recheck_wake_only(page, false)
+        return (live_cur, std.os.EAGAIN)
+    }
+    let fail_err: i32 = 0
+    if want >= 2 {
+        if !pool_rescue_start(page) {
+            fail_err = if pool_spawn_sealed(page) { std.os.EPERM } else { std.os.EAGAIN }
+            if pool_spawn_sealed(page) { pool_cap_seal_locked(page, cur) }
+        } else {
+            // If another thread was concurrently starting the rescue thread (state 1), wait for it
+            // to finish booting (2) or fail (0) before sealing so we do not cancel its start.
+            // `pool_rescue_main` transitions `1 -> 2` without acquiring `POOL_SPAWN_LOCK_OFF`.
+            let rspins: u64 = 0
+            while std.rt.atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, .SeqCst) == 1 {
+                if rspins < 64 {
+                    std.rt.spin_loop_hint()
+                    rspins += 1
+                } else {
+                    park_u32_timeout(page + POOL_RESCUE_STATE_OFF, 1, 1_000_000)
+                }
+            }
+            if pool_rescue_budget_ok(page)
+                && std.rt.atomic_load_at<u64>(page + POOL_RESCUE_STATE_OFF, .SeqCst) == 0
+            {
+                fail_err = if pool_spawn_sealed(page) { std.os.EPERM } else { std.os.EAGAIN }
+                if pool_spawn_sealed(page) { pool_cap_seal_locked(page, cur) }
+            }
+        }
+        let slot = cur
+        let live_now = 1 + pool_live_detached_count_on(page, slot)
+        while fail_err == 0 && live_now < want {
+            let hole = pool_reusable_dead_slot_locked(page, min_u64(slot, width))
+            if hole != 0 {
+                let rc = pool_freeze_fill_hole_locked(page, hole, rb_a)
+                if rc != 0 {
+                    if pool_spawn_sealed(page) { pool_cap_seal_locked(page, slot) }
+                    fail_err = rc
+                    break
+                }
+                live_now += 1
+                continue
+            }
+            if slot >= width {
+                // Remaining dead slots are still mid-abort or width is exhausted.
+                fail_err = std.os.EAGAIN
+                break
+            }
+            if !pool_chunk_ensure_locked(page, slot) {
+                fail_err = std.os.ENOMEM
+                break
+            }
+            if !pool_budget_try_reserve_slot(page, slot) {
+                fail_err = std.os.EAGAIN
+                break
+            }
+            if !pool_init_slot_on(page, slot) {
+                let _ = pool_budget_release_slot(page, slot)
+                fail_err = std.os.ENOMEM
+                break
+            }
+            let rc = pool_spawn_thread_errno_on(page, slot, 0)
+            if rc != 0 {
+                let _ = pool_budget_release_slot(page, slot)
+                if pool_spawn_sealed(page) { pool_cap_seal_locked(page, slot) }
+                fail_err = rc
+                break
+            }
+            slot += 1
+            live_now += 1
+        }
+    }
+    let final_sp0 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .Acquire)
+    let final_sp = if final_sp0 >= 1 { final_sp0 } else { 1 }
+    if fail_err == 0 && 1 + pool_live_detached_count_on(page, final_sp) < want {
+        fail_err = std.os.EAGAIN
+    }
+    if fail_err != 0 {
+        let live_now = 1 + pool_live_detached_count_on(page, final_sp)
+        pool_spawn_unlock_and_recheck_wake_only(page, false)
+        return (live_now, fail_err)
+    }
+    let _ = std.rt.atomic_cas_at<u32>(
+        page + POOL_SPAWN_SEALED_OFF, POOL_SPAWN_OPEN, POOL_SPAWN_FROZEN, .SeqCst, .SeqCst,
+    )
+    pool_cap_seal_locked(page, final_sp)
+    let live = pool_carrier_limit_on(page)
+    pool_spawn_unlock_and_recheck_wake_only(page, false)
+    pool_freeze_clear_blocking(page)
+    pool_drain_spawn_inflight(page)
+    (live, 0)
 }
 
 /// Whether detached worker `slot` is genuinely free to steal a new job: idle in the worker loop,
