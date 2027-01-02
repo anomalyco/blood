@@ -5,6 +5,7 @@ Declarative benchmark registry and unified `blood-dev bench-run` runner for Bloo
 ## Files
 
 - `bench/manifest.json` — schema 1 registry of every benchmark suite (`active` and `planned`), its target path, thread policy, rivals, corpus ID, fairness environment, parity mode, regression gates, and metrics.
+- `bench/verb-matrix.json` - `blood.verb-matrix/1` coverage manifest mapping every CLI verb, subcommand, and terminal flag to a performance case or justified exemption, checked by `compiler/drive/verb_perf_drift_tests.blood`. Each case's `args` is a flag/arg prefix (the runner supplies fixture-specific positionals), `null` tier caps mean unbounded, and all cases remain `status: "planned"` until an automated runner is wired in-repo.
 - `blood-dev bench-run` (`apps/bdev/bench/run/`) — runner that lists, validates, executes active suites, writes a single schema 1 JSON report, and compares reports against a baseline.
 - `blood-dev bench-validate` (`apps/bdev/bench/validate.blood`) — schema and invariant checker for `bench/manifest.json`.
 - `apps/bdev/bench/**/*_tests.blood` - unit and end-to-end tests for the `blood-dev bench-*` commands (`bench-validate`, `bench-run`, `bench-blood-test`, `bench-bsqlite`, `bench-bsqlite-native`, `bench-cli-suite`, `bench-io-uring`, `bench-rebuild`, `bench-scheduler-eval`, and `bench-tui-stack`).
