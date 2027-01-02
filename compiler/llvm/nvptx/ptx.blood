@@ -1,0 +1,554 @@
+/// NVPTX inline-assembly and GPU builtin emission.
+namespace compiler;
+
+priv fn ptx_scalar_ty(m: BirModule, ty: u32) -> Option<str> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Scalar { scalar, range: .None } => .Some(llvm_scalar(scalar)),
+        _ => .None,
+    }
+}
+
+priv fn ptx_constraint_scalar_ty(reg: PtxReg, m: BirModule, ty: u32) -> Option<str> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let BirTypeNode.Scalar { scalar, range: .None } = m.types[ty.to_u64()] else { return .None }
+    if !ptx_reg_matches_scalar(reg, scalar) { return .None }
+    match reg {
+        .B => .Some("i8"),
+        _ => .Some(llvm_scalar(scalar)),
+    }
+}
+
+priv fn ptx_signed_imm(scalar: BirScalar, imm: u64) -> i64 {
+    match scalar {
+        .I8 => {
+            let v = imm & 255u64
+            if (v & 128u64) != 0u64 { v.to_i64() - 256 } else { v.to_i64() }
+        }
+        .I16 => {
+            let v = imm & 65535u64
+            if (v & 32768u64) != 0u64 { v.to_i64() - 65536 } else { v.to_i64() }
+        }
+        .I32 => {
+            let v = imm & 4294967295u64
+            if (v & 2147483648u64) != 0u64 { v.to_i64() - 4294967296 } else { v.to_i64() }
+        }
+        _ => imm.to_i64(),
+    }
+}
+
+priv fn ptx_unsigned_imm(scalar: BirScalar, imm: u64) -> u64 {
+    match scalar {
+        .U8 => imm & 255u64,
+        .U16 => imm & 65535u64,
+        .U32 => imm & 4294967295u64,
+        _ => imm,
+    }
+}
+
+priv fn push_ptx_asm_call(
+    mut e: Emit,
+    fe: FnEmitter,
+    sp: PtxSpec,
+    ops: str,
+    prefix: str,
+    ret_ty: str,
+) {
+    e.out.push(prefix)
+    if ret_ty.len() != 0u64 { e.out.push(ret_ty); e.out.push(" ") }
+    // LLVM -O3 can DCE an unused-return convergent inline asm without sideeffect; keep
+    // sideeffect and memory(none)/memory(read) mutually exclusive.
+    let sideeffect = sp.sideeffect || sp.convergent
+    e.out.push("asm ")
+    if sideeffect { e.out.push("sideeffect ") }
+    e.out.push("\"")
+    push_llvm_str_bytes(mut e.out, sp.asm_text)
+    e.out.push("\", \"")
+    push_llvm_str_bytes(mut e.out, sp.constraints)
+    e.out.push("\"(")
+    e.out.push(ops)
+    e.out.push(")")
+    if sp.convergent { e.out.push(" convergent") }
+    if sp.pure && !sideeffect {
+        e.out.push(" memory(none)")
+    } else if sp.readonly && !sideeffect {
+        e.out.push(" memory(read)")
+    }
+    push_inst_end(mut e.out, fe)
+}
+
+priv fn ptx_builtin_dst(dst: Option<u32>) -> u32 fails { BodyGap } {
+    dst ?? fail BodyGap { reason: "GPU builtin requires a destination" }
+}
+
+priv fn ptx_builtin_arity(
+    pc: PtxConstraints,
+    args: Vec<u32>,
+    outputs: u64,
+    inputs: u64,
+) fails { BodyGap } {
+    if pc.outputs.len() != outputs || pc.inputs.len() != inputs || args.len() != inputs {
+        fail BodyGap { reason: "GPU builtin constraint or input count mismatch" }
+    }
+}
+
+priv fn ptx_sreg_intrinsic(name: str) -> str {
+    if name == "lane_id" { return "llvm.nvvm.read.ptx.sreg.laneid" }
+    let split = name.len() - 2u64
+    let family = name[..split]
+    let axis = name[name.len() - 1u64..]
+    "llvm.nvvm.read.ptx.sreg.$family.$axis"
+}
+
+priv fn ptx_sreg_range(name: str, max_threads: u32) -> (u32, u32) {
+    if name == "lane_id" { return (0u32, 32u32) }
+    if name == "tid_x" {
+        return (0u32, if max_threads > 0u32 { max_threads } else { 1024u32 })
+    }
+    if name == "ntid_x" {
+        return (1u32, if max_threads > 0u32 { max_threads + 1u32 } else { 1025u32 })
+    }
+    if name == "tid_y" { return (0u32, 1024u32) }
+    if name == "tid_z" { return (0u32, 64u32) }
+    if name == "ntid_y" { return (1u32, 1025u32) }
+    if name == "ntid_z" { return (1u32, 65u32) }
+    if name == "ctaid_x" { return (0u32, 2147483647u32) }
+    if name == "ctaid_y" || name == "ctaid_z" { return (0u32, 65535u32) }
+    if name == "nctaid_x" { return (1u32, 2147483648u32) }
+    (1u32, 65536u32)
+}
+
+priv fn ptx_declare_intrinsic(mut fe: FnEmitter, name: str, decl: str) {
+    let key = "@$name"
+    if !trap_has_site_key(mut fe.traps, key) {
+        trap_push_site(mut fe.traps, c_decl(name, decl))
+    }
+}
+
+priv fn ptx_push_sreg(
+    mut e: Emit,
+    mut fe: FnEmitter,
+    name: str,
+    ssa: str,
+) {
+    let (lo, hi) = ptx_sreg_range(name, fe.nvptx_max_threads)
+    let range = md_range_i32(mut e.md, lo, hi)
+    let intrinsic = ptx_sreg_intrinsic(name)
+    ptx_declare_intrinsic(mut fe, intrinsic, "declare i32 @$intrinsic() nounwind memory(none)")
+    inst_push(mut e.out, fe, "  $ssa = call i32 @$intrinsic(), !range !$range")
+}
+
+priv fn ptx_emit_global_id(
+    mut e: Emit,
+    mut fe: FnEmitter,
+    dst: u32,
+    axis: str,
+) {
+    let n = fresh_tmp(mut fe)
+    let ctaid = "%gpu_ctaid_${axis}_$n"
+    let ntid = "%gpu_ntid_${axis}_$n"
+    let tid = "%gpu_tid_${axis}_$n"
+    ptx_push_sreg(mut e, mut fe, "ctaid_$axis", ctaid)
+    ptx_push_sreg(mut e, mut fe, "ntid_$axis", ntid)
+    ptx_push_sreg(mut e, mut fe, "tid_$axis", tid)
+    let product = "%gpu_gid_mul_$n"
+    inst_push(mut e.out, fe, "  $product = mul i32 $ctaid, $ntid")
+    inst_push(mut e.out, fe, "  ${reg_ssa(fe, dst)} = add i32 $product, $tid")
+}
+
+priv fn ptx_memory_scalar(name: str) -> Option<(str, u64)> {
+    if name.ends_with("_u8") || name.ends_with("_i8") { return .Some(("i8", 1u64)) }
+    if name.ends_with("_u16") || name.ends_with("_i16") { return .Some(("i16", 2u64)) }
+    if name.ends_with("_f16") { return .Some(("half", 2u64)) }
+    if name.ends_with("_u32") || name.ends_with("_i32") { return .Some(("i32", 4u64)) }
+    if name.ends_with("_f32") { return .Some(("float", 4u64)) }
+    if name.ends_with("_u64") || name.ends_with("_i64") { return .Some(("i64", 8u64)) }
+    if name.ends_with("_f64") { return .Some(("double", 8u64)) }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum PtxAddressSpace { Global, Shared }
+
+priv fn ptx_check_value_ty(m: BirModule, c: FnCtx, reg: u32, expected: str) fails { BodyGap } {
+    let actual = ptx_scalar_ty(m, body_reg_ty(c, reg)) ?? fail BodyGap {
+        reason: "GPU memory builtin value is not scalar",
+    }
+    if actual != expected {
+        fail BodyGap { reason: "GPU memory builtin scalar type mismatch" }
+    }
+}
+
+priv fn ptx_check_address_ty(m: BirModule, c: FnCtx, reg: u32, space: PtxAddressSpace) fails { BodyGap } {
+    let actual = ptx_scalar_ty(m, body_reg_ty(c, reg)) ?? fail BodyGap {
+        reason: "GPU memory builtin address is not scalar",
+    }
+    let expected = if space is .Shared { "i32" } else { "i64" }
+    if actual != expected {
+        fail BodyGap { reason: "GPU memory builtin address width mismatch" }
+    }
+}
+
+priv fn ptx_emit_scalar_load(
+    mut e: Emit,
+    mut fe: FnEmitter,
+    m: BirModule,
+    c: FnCtx,
+    dst: u32,
+    args: Vec<u32>,
+    name: str,
+    space: PtxAddressSpace,
+) fails { BodyGap } {
+    let (ty, align) = ptx_memory_scalar(name) ?? fail BodyGap { reason: "unknown GPU load type" }
+    ptx_check_address_ty(m, c, args[0], space)?
+    ptx_check_value_ty(m, c, dst, ty)?
+    let n = fresh_tmp(mut fe)
+    let ptr = "%gpu_p_$n"
+    let addr = reg_ssa(fe, args[0])
+    let space_id = if space is .Shared { 3u64 } else { 1u64 }
+    let addr_ty = if space is .Shared { "i32" } else { "i64" }
+    inst_push(mut e.out, fe, "  $ptr = inttoptr $addr_ty $addr to ptr addrspace($space_id)")
+    inst_push(mut e.out, fe, "  ${reg_ssa(fe, dst)} = load $ty, ptr addrspace($space_id) $ptr, align $align")
+}
+
+priv fn ptx_emit_scalar_store(
+    mut e: Emit,
+    mut fe: FnEmitter,
+    m: BirModule,
+    c: FnCtx,
+    args: Vec<u32>,
+    name: str,
+    space: PtxAddressSpace,
+) fails { BodyGap } {
+    let (ty, align) = ptx_memory_scalar(name) ?? fail BodyGap { reason: "unknown GPU store type" }
+    ptx_check_address_ty(m, c, args[0], space)?
+    ptx_check_value_ty(m, c, args[1], ty)?
+    let n = fresh_tmp(mut fe)
+    let ptr = "%gpu_p_$n"
+    let addr = reg_ssa(fe, args[0])
+    let value = reg_ssa(fe, args[1])
+    let space_id = if space is .Shared { 3u64 } else { 1u64 }
+    let addr_ty = if space is .Shared { "i32" } else { "i64" }
+    inst_push(mut e.out, fe, "  $ptr = inttoptr $addr_ty $addr to ptr addrspace($space_id)")
+    inst_push(mut e.out, fe, "  store $ty $value, ptr addrspace($space_id) $ptr, align $align")
+}
+
+priv fn ptx_vector_parts(name: str) -> (str, str) {
+    let lane = if name.ends_with("_f32") { "float" } else { "i32" }
+    (lane, "<4 x $lane>")
+}
+
+priv fn ptx_tuple_items(m: BirModule, c: FnCtx, dst: u32, lane: str) -> Vec<u32> fails { BodyGap } {
+    let dty = body_reg_ty(c, dst)
+    if dty.to_u64() >= m.types.len() { fail BodyGap { reason: "GPU vector result has no type" } }
+    let items = match m.types[dty.to_u64()] {
+        .Tuple { items } => items,
+        _ => fail BodyGap { reason: "GPU vector result is not a tuple" },
+    }
+    if items.len() != 4u64 { fail BodyGap { reason: "GPU vector result tuple must have four items" } }
+    for item in items {
+        if (ptx_scalar_ty(m, item) ?? "") != lane {
+            fail BodyGap { reason: "GPU vector result lane type mismatch" }
+        }
+    }
+    items.clone()
+}
+
+priv fn ptx_emit_vector_load(
+    mut e: Emit,
+    mut fe: FnEmitter,
+    m: BirModule,
+    c: FnCtx,
+    dst: u32,
+    args: Vec<u32>,
+    name: str,
+) fails { BodyGap } {
+    ptx_check_address_ty(m, c, args[0], .Global)?
+    let (lane, vector) = ptx_vector_parts(name)
+    let items = ptx_tuple_items(m, c, dst, lane)?
+    let n = fresh_tmp(mut fe)
+    let ptr = "%gpu_p_$n"
+    let vec = "%gpu_v_$n"
+    let addr = reg_ssa(fe, args[0])
+    inst_push(mut e.out, fe, "  $ptr = inttoptr i64 $addr to ptr addrspace(1)")
+    inst_push(mut e.out, fe, "  $vec = load $vector, ptr addrspace(1) $ptr, align 16")
+    let dead = reg_dead(fe, dst)
+    let dty = body_reg_ty(c, dst)
+    for k in 0..4u64 {
+        let value = "%gpu_v_${n}_$k"
+        inst_push(mut e.out, fe, "  $value = extractelement $vector $vec, i32 $k")
+        if !dead {
+            let ptr = field_gep(mut e.out, fe, m, mut e.memo, dty, k, "%gpu_f_${n}_$k", reg_cell(fe, dst))
+            let align = type_size_align(m, mut e.memo.abi, items[k]).align
+            push_ir_store(mut e.out, fe, lane, value, ptr, align)
+        }
+    }
+}
+
+priv fn ptx_emit_vector_store(
+    mut e: Emit,
+    mut fe: FnEmitter,
+    m: BirModule,
+    c: FnCtx,
+    args: Vec<u32>,
+    name: str,
+) fails { BodyGap } {
+    ptx_check_address_ty(m, c, args[0], .Global)?
+    let (lane, vector) = ptx_vector_parts(name)
+    for i in 1u64..5u64 { ptx_check_value_ty(m, c, args[i], lane)? }
+    let n = fresh_tmp(mut fe)
+    let ptr = "%gpu_p_$n"
+    let addr = reg_ssa(fe, args[0])
+    inst_push(mut e.out, fe, "  $ptr = inttoptr i64 $addr to ptr addrspace(1)")
+    let current = "undef"
+    for k in 0..4u64 {
+        let next = "%gpu_v_${n}_$k"
+        let value = reg_ssa(fe, args[k + 1u64])
+        inst_push(mut e.out, fe, "  $next = insertelement $vector $current, $lane $value, i32 $k")
+        current = next
+    }
+    inst_push(mut e.out, fe, "  store $vector $current, ptr addrspace(1) $ptr, align 16")
+}
+
+priv fn ptx_emit_gpu_direct(
+    mut e: Emit,
+    mut fe: FnEmitter,
+    m: BirModule,
+    c: FnCtx,
+    dst: Option<u32>,
+    args: Vec<u32>,
+    pc: PtxConstraints,
+    name: str,
+) -> bool fails { BodyGap } {
+    let sreg = name == "tid_x" || name == "tid_y" || name == "tid_z"
+        || name == "ntid_x" || name == "ntid_y" || name == "ntid_z"
+        || name == "ctaid_x" || name == "ctaid_y" || name == "ctaid_z"
+        || name == "nctaid_x" || name == "nctaid_y" || name == "nctaid_z" || name == "lane_id"
+    if sreg {
+        ptx_builtin_arity(pc, args, 1u64, 0u64)?
+        let d = ptx_builtin_dst(dst)?
+        ptx_check_value_ty(m, c, d, "i32")?
+        ptx_push_sreg(mut e, mut fe, name, reg_ssa(fe, d))
+        return true
+    }
+    if name == "global_id_x" || name == "global_id_y" || name == "global_id_z" {
+        ptx_builtin_arity(pc, args, 1u64, 0u64)?
+        let d = ptx_builtin_dst(dst)?
+        ptx_check_value_ty(m, c, d, "i32")?
+        ptx_emit_global_id(mut e, mut fe, d, name[name.len() - 1u64..])
+        return true
+    }
+    if name == "sync_threads" {
+        ptx_builtin_arity(pc, args, 0u64, 0u64)?
+        ptx_declare_intrinsic(mut fe, "llvm.nvvm.barrier0", "declare void @llvm.nvvm.barrier0() convergent nounwind")
+        inst_push(mut e.out, fe, "  call void @llvm.nvvm.barrier0() convergent nounwind")
+        return true
+    }
+    if name == "sync_warp" {
+        ptx_builtin_arity(pc, args, 0u64, 1u64)?
+        ptx_check_value_ty(m, c, args[0], "i32")?
+        ptx_declare_intrinsic(mut fe, "llvm.nvvm.bar.warp.sync", "declare void @llvm.nvvm.bar.warp.sync(i32) convergent nounwind")
+        inst_push(mut e.out, fe, "  call void @llvm.nvvm.bar.warp.sync(i32 ${reg_ssa(fe, args[0])}) convergent nounwind")
+        return true
+    }
+    if name == "fma_f32" {
+        ptx_builtin_arity(pc, args, 1u64, 3u64)?
+        let d = ptx_builtin_dst(dst)?
+        ptx_check_value_ty(m, c, d, "float")?
+        for arg in args { ptx_check_value_ty(m, c, arg, "float")? }
+        ptx_declare_intrinsic(mut fe, "llvm.fma.f32", "declare float @llvm.fma.f32(float, float, float) nounwind readnone")
+        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = call float @llvm.fma.f32(float ${reg_ssa(fe, args[0])}, float ${reg_ssa(fe, args[1])}, float ${reg_ssa(fe, args[2])}) nounwind")
+        return true
+    }
+    if name.starts_with("ld_g_v4_") {
+        if name != "ld_g_v4_u32" && name != "ld_g_v4_f32" { fail BodyGap { reason: "unknown GPU vector load: $name" } }
+        ptx_builtin_arity(pc, args, 4u64, 1u64)?
+        let d = ptx_builtin_dst(dst)?
+        ptx_emit_vector_load(mut e, mut fe, m, c, d, args, name)?
+        return true
+    }
+    if name.starts_with("st_g_v4_") {
+        if name != "st_g_v4_u32" && name != "st_g_v4_f32" { fail BodyGap { reason: "unknown GPU vector store: $name" } }
+        ptx_builtin_arity(pc, args, 0u64, 5u64)?
+        ptx_emit_vector_store(mut e, mut fe, m, c, args, name)?
+        return true
+    }
+    if name.starts_with("ld_g_") && !name.starts_with("ld_g_nc_") && !name.starts_with("ld_g_v4_") {
+        ptx_builtin_arity(pc, args, 1u64, 1u64)?
+        let d = ptx_builtin_dst(dst)?
+        ptx_emit_scalar_load(mut e, mut fe, m, c, d, args, name, .Global)?
+        return true
+    }
+    if name.starts_with("st_g_") {
+        ptx_builtin_arity(pc, args, 0u64, 2u64)?
+        ptx_emit_scalar_store(mut e, mut fe, m, c, args, name, .Global)?
+        return true
+    }
+    if name.starts_with("ld_s_") {
+        ptx_builtin_arity(pc, args, 1u64, 1u64)?
+        let d = ptx_builtin_dst(dst)?
+        ptx_emit_scalar_load(mut e, mut fe, m, c, d, args, name, .Shared)?
+        return true
+    }
+    if name.starts_with("st_s_") {
+        ptx_builtin_arity(pc, args, 0u64, 2u64)?
+        ptx_emit_scalar_store(mut e, mut fe, m, c, args, name, .Shared)?
+        return true
+    }
+    false
+}
+
+pub fn emit_ptx_op(
+    mut e: Emit,
+    mut fe: FnEmitter,
+    m: BirModule,
+    c: FnCtx,
+    dst: Option<u32>,
+    args: Vec<u32>,
+    spec: str,
+    imm_mask: u64,
+    imms: Vec<u64>,
+) fails { BodyGap } {
+    let sp = ptx_or_gpu_spec_decode(spec) ?? fail BodyGap { reason: "invalid PTX specification" }
+    if sp.infer { fail BodyGap { reason: "inferred PTX specifications are not supported by LLVM emission" } }
+    let is_builtin = is_gpu_builtin_intrinsic(spec)
+    if !is_builtin && sp.asm_text.starts_with("__blood_gpu_") {
+        fail BodyGap { reason: "PTX assembly names a reserved GPU builtin sentinel" }
+    }
+    let pc = match parse_ptx_constraints(sp.constraints, if is_builtin { .Allow } else { .Forbid }) {
+        .Ok(value) => value,
+        .Err(_) => fail BodyGap { reason: "invalid PTX constraints" },
+    }
+    if !ptx_spec_constraints_ok(sp, pc) {
+        fail BodyGap { reason: "PTX effect flags conflict with constraints" }
+    }
+
+    if is_builtin && sp.asm_text == "__blood_gpu_smem_base" {
+        let d = ptx_builtin_dst(dst)?
+        ptx_builtin_arity(pc, args, 1u64, 0u64)?
+        if !(pc.outputs[0] is PtxReg.R) {
+            fail BodyGap { reason: "PTX shared-memory base requires one =r output" }
+        }
+        if pc.clobber_memory || imm_mask != 0u64 {
+            fail BodyGap { reason: "PTX shared-memory base does not accept immediates or a memory clobber" }
+        }
+        ptx_check_value_ty(m, c, d, "i32")?
+        fe.uses_dyn_smem = true
+        inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = ptrtoint ptr addrspace(3) @__blood_dyn_smem to i32")
+        return
+    }
+
+    if args.len() != pc.inputs.len() || (imm_mask != 0u64 && imms.len() != args.len()) {
+        fail BodyGap { reason: "PTX input count mismatch" }
+    }
+
+    if is_builtin {
+        if imm_mask != 0u64 { fail BodyGap { reason: "GPU builtins do not accept immediate operands" } }
+        let name = sp.asm_text["__blood_gpu_".len()..].clone()
+        if gpu_builtin_ptx_spec("gpu_$name") is .None {
+            fail BodyGap { reason: "unknown GPU builtin: $name" }
+        }
+        if ptx_emit_gpu_direct(mut e, mut fe, m, c, dst, args, pc, name)? { return }
+        match name {
+            "warp_id" => sp.asm_text = "mov.u32 $0, %warpid;",
+            "sm_id" => sp.asm_text = "mov.u32 $0, %smid;",
+            "clock64" => sp.asm_text = "mov.u64 $0, %clock64;",
+            "globaltimer" => sp.asm_text = "mov.u64 $0, %globaltimer;",
+            "ex2_f32" => {
+                sp.asm_text = "ex2.approx.ftz.f32 $0, $1;"
+                sp.pure = true
+                sp.sideeffect = false
+            }
+            "rsqrt_f32" => {
+                sp.asm_text = "rsqrt.approx.f32 $0, $1;"
+                sp.pure = true
+                sp.sideeffect = false
+            }
+            "rcp_f32" => {
+                sp.asm_text = "rcp.approx.ftz.f32 $0, $1;"
+                sp.pure = true
+                sp.sideeffect = false
+            }
+            "shfl_down_f32" | "shfl_down_u32" => {
+                sp.asm_text = "shfl.sync.down.b32 $0, $1, $2, 31, 0xffffffff;"
+                sp.convergent = true
+                sp.sideeffect = false
+            }
+            "shfl_xor_f32" | "shfl_xor_u32" => {
+                sp.asm_text = "shfl.sync.bfly.b32 $0, $1, $2, 31, 0xffffffff;"
+                sp.convergent = true
+                sp.sideeffect = false
+            }
+            "ld_g_nc_u32" => sp.asm_text = "ld.global.nc.b32 $0, [$1];",
+            "ld_g_nc_f32" => sp.asm_text = "ld.global.nc.f32 $0, [$1];",
+            _ => fail BodyGap { reason: "unknown GPU builtin: $name" },
+        }
+    }
+
+    let ops: str = ""
+    for i in 0..args.len() {
+        let ty = body_reg_ty(c, args[i])
+        let llvm_ty = ptx_constraint_scalar_ty(pc.inputs[i], m, ty) ?? fail BodyGap { reason: "PTX operand does not match its scalar constraint" }
+        let scalar = body_scalar(m, ty)
+        if i != 0u64 { ops.push(", ") }
+        ops.push(llvm_ty)
+        ops.push(" ")
+        if (imm_mask & (1u64 << i)) != 0u64 {
+            if is_signed_int(scalar) {
+                ops.push("${ptx_signed_imm(scalar, imms[i])}")
+            } else {
+                ops.push_u64(ptx_unsigned_imm(scalar, imms[i]))
+            }
+        } else {
+            ops.push(reg_ssa(fe, args[i]))
+        }
+    }
+
+    if pc.outputs.len() == 0u64 {
+        if dst is .Some(_) { fail BodyGap { reason: "zero-output PTX must not have a destination" } }
+        push_ptx_asm_call(mut e, fe, sp, ops, "  call void ", "")
+        return
+    }
+
+    let d = ptx_builtin_dst(dst)?
+    let dty = body_reg_ty(c, d)
+    if pc.outputs.len() == 1u64 {
+        let ret_ty = ptx_constraint_scalar_ty(pc.outputs[0], m, dty) ?? fail BodyGap { reason: "PTX output does not match its scalar constraint" }
+        let prefix: str = "  "
+        prefix.push(reg_ssa(fe, d))
+        prefix.push(" = call ")
+        push_ptx_asm_call(mut e, fe, sp, ops, prefix, ret_ty)
+        return
+    }
+
+    if dty.to_u64() >= m.types.len() {
+        fail BodyGap { reason: "PTX output type index out of range" }
+    }
+    let items = match m.types[dty.to_u64()] {
+        BirTypeNode.Tuple { items } => items,
+        _ => fail BodyGap { reason: "multi-output PTX destination is not a tuple" },
+    }
+    if items.len() != pc.outputs.len() { fail BodyGap { reason: "PTX output tuple size mismatch" } }
+
+    let ret_ty: str = "{ "
+    for k in 0..items.len() {
+        if k != 0u64 { ret_ty.push(", ") }
+        let item_ty = ptx_constraint_scalar_ty(pc.outputs[k], m, items[k]) ?? fail BodyGap { reason: "PTX tuple output does not match its scalar constraint" }
+        ret_ty.push(item_ty)
+    }
+    ret_ty.push(" }")
+
+    let n = fresh_tmp(mut fe)
+    push_ptx_asm_call(mut e, fe, sp, ops, "  %ptx_${n} = call ", ret_ty)
+    let dead = reg_dead(fe, d)
+    for k in 0..items.len() {
+        let value: str = "%ptx_${n}_${k}"
+        inst_push(mut e.out, fe, "  $value = extractvalue $ret_ty %ptx_$n, $k")
+        if !dead {
+            let item_ty = ptx_constraint_scalar_ty(pc.outputs[k], m, items[k]) ?? fail BodyGap { reason: "PTX tuple output does not match its scalar constraint" }
+            let ptr = field_gep(mut e.out, fe, m, mut e.memo, dty, k, "%ptx_f_${n}_${k}", reg_cell(fe, d))
+            let align = type_size_align(m, mut e.memo.abi, items[k]).align
+            push_ir_store(mut e.out, fe, item_ty, value, ptr, align)
+        }
+    }
+}

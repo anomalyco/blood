@@ -174,12 +174,206 @@ priv fn sn_zeroable_slice_elem(deps: blood.Sigs, types: blood.Types, generics: V
     sn_plain_elem_ok(deps, types, generics, ty, depth, ElemPolicy.Zeroable)
 }
 
+priv fn sn_ptx_reg_holds(reg: compiler.PtxReg, types: blood.Types, ty: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() { return false }
+    let node = types.nodes[i]
+    match reg {
+        .R => node is blood.TyNode.Int { bits: 32, .. },
+        .L => node is blood.TyNode.Int { bits: 64, .. },
+        .F => node is blood.TyNode.Float { bits: 32 },
+        .D => node is blood.TyNode.Float { bits: 64 },
+        .H => node is blood.TyNode.Int { bits: 16, .. } || node is blood.TyNode.Float { bits: 16 },
+        .B => node is blood.TyNode.Int { bits: 8, .. },
+        .Imm => node is blood.TyNode.Int { bits: 8 | 16 | 32 | 64, .. },
+    }
+}
+
+priv fn sn_ptx_gpu_wrapper(deps: blood.Sigs, types: blood.Types, ty: blood.TyId, origin: blood.NominalOrigin) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() { return false }
+    let blood.TyNode.Named { slot, args } = types.nodes[i] else { return false }
+    if args.len() != 1 { return false }
+    let .Some(row) = blood.row_at(deps, slot) else { return false }
+    let r = row.to_u64()
+    let want_name = if origin == blood.STD_NVPTX_PTR_ORIGIN { "std.nvptx.Ptr" } else { "std.nvptx.Smem" }
+    // Contract-stage intrinsic checks populate `deps.names` only for platform-trusted bindings.
+    if r >= deps.names.len() || deps.names[r] != want_name { return false }
+    let sig = deps.sig_view(r)
+    let blood.SigNode.Struct { origin: found, fields, ownership, repr, .. } = sig.node else { return false }
+    if found != origin || ownership.is_linear() || !(repr is blood.StructRepr.Transparent) || fields.len() != 1 { return false }
+    let fi = blood.Ordinal.index(fields[0].ty)
+    if fi >= sig.types.nodes.len() { return false }
+    let bits: u8 = if origin == blood.STD_NVPTX_PTR_ORIGIN { 64 } else { 32 }
+    sig.types.nodes[fi] is blood.TyNode.Int { signed: false, bits: found_bits } && found_bits == bits
+}
+
+priv fn sn_ptx_input_reg_holds(reg: compiler.PtxReg, types: blood.Types, deps: blood.Sigs, ty: blood.TyId) -> bool {
+    if sn_ptx_reg_holds(reg, types, ty) { return true }
+    if reg is compiler.PtxReg.L && sn_ptx_gpu_wrapper(deps, types, ty, blood.STD_NVPTX_PTR_ORIGIN) { return true }
+    reg is compiler.PtxReg.R && sn_ptx_gpu_wrapper(deps, types, ty, blood.STD_NVPTX_SMEM_ORIGIN)
+}
+
+priv fn sn_ptx_intrinsic_types(op: str, params: Vec<blood.SigParam>, ret: blood.TyId, body: std.meta.Expr, types: blood.Types, deps: blood.Sigs, generics: Vec<blood.SigGeneric>) fails { blood.Rejected } {
+    if generics.len() != 0 {
+        fail sn_intrinsic_refusal(body, "@ptx declarations cannot have type parameters")
+    }
+    let .Some(spec) = compiler.ptx_or_gpu_spec_decode(op) else {
+        fail sn_intrinsic_refusal(body, "invalid encoded @ptx intrinsic name")
+    }
+    if compiler.is_ptx_intrinsic_name(op) && spec.asm_text.starts_with("__blood_gpu_") {
+        fail sn_intrinsic_refusal(body, "@ptx assembly names a reserved GPU builtin sentinel")
+    }
+    if spec.infer {
+        fail sn_intrinsic_refusal(body, "internal error: unresolved inferred @ptx constraints")
+    }
+    let bytes: compiler.PtxByteConstraint = if compiler.is_gpu_builtin_intrinsic(op) { .Allow } else { .Forbid }
+    let pc = match compiler.parse_ptx_constraints(spec.constraints, bytes) {
+        .Ok(value) => value,
+        .Err(err) => fail sn_intrinsic_refusal(body, "invalid @ptx constraints: ${err.message}"),
+    }
+    if !compiler.ptx_spec_constraints_ok(spec, pc) {
+        fail sn_intrinsic_refusal(body, "@ptx effect flags conflict with its constraints")
+    }
+    if params.len() != pc.inputs.len() {
+        fail sn_intrinsic_refusal(body, "@ptx takes ${pc.inputs.len()} parameters, not ${params.len()}")
+    }
+    for i in 0..params.len() {
+        if !(params[i].binder is blood.Binder.View) || !sn_ptx_input_reg_holds(pc.inputs[i], types, deps, params[i].ty) {
+            fail sn_intrinsic_refusal(body, "@ptx parameter ${i + 1} must be a borrowed scalar matching its PTX constraint")
+        }
+    }
+    let ri = blood.Ordinal.index(ret)
+    if ri >= types.nodes.len() { fail sn_intrinsic_refusal(body, "@ptx has an invalid return type") }
+    let ret_ok = if pc.outputs.len() == 0 {
+        types.nodes[ri] is blood.TyNode.Unit
+    } else if pc.outputs.len() == 1 {
+        sn_ptx_reg_holds(pc.outputs[0], types, ret)
+    } else {
+        match types.nodes[ri] {
+            blood.TyNode.Tuple { items } => items.len() == pc.outputs.len() && for i in 0..items.len() {
+                if !sn_ptx_reg_holds(pc.outputs[i], types, items[i]) { break false }
+            } else { true },
+            _ => false,
+        }
+    }
+    if !ret_ok {
+        fail sn_intrinsic_refusal(body, "@ptx return type must be `()`, one output scalar, or a tuple exactly matching its output constraints")
+    }
+}
+
+priv fn sn_ptx_infer_reg(body: std.meta.Expr, types: blood.Types, ty: blood.TyId) -> compiler.PtxReg fails { blood.Rejected } {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() { fail sn_intrinsic_refusal(body, "@ptx has an invalid operand type") }
+    match types.nodes[i] {
+        blood.TyNode.Int { bits: 8, .. } => fail sn_intrinsic_refusal(body, "@ptx does not accept u8/i8 operands; use u32 for byte PTX operands"),
+        blood.TyNode.Int { bits: 16, .. } | blood.TyNode.Float { bits: 16 } => .H,
+        blood.TyNode.Int { bits: 32, .. } => .R,
+        blood.TyNode.Int { bits: 64, .. } => .L,
+        blood.TyNode.Float { bits: 32 } => .F,
+        blood.TyNode.Float { bits: 64 } => .D,
+        _ => fail sn_intrinsic_refusal(body, "@ptx operands must be u16/i16/f16, u32/i32/f32, or u64/i64/f64; use u32 for byte PTX operands"),
+    }
+}
+
+priv fn sn_ptx_infer_input_reg(body: std.meta.Expr, types: blood.Types, deps: blood.Sigs, ty: blood.TyId) -> compiler.PtxReg fails { blood.Rejected } {
+    if sn_ptx_gpu_wrapper(deps, types, ty, blood.STD_NVPTX_PTR_ORIGIN) { return .L }
+    if sn_ptx_gpu_wrapper(deps, types, ty, blood.STD_NVPTX_SMEM_ORIGIN) { return .R }
+    sn_ptx_infer_reg(body, types, ty)?
+}
+
+priv fn sn_ptx_constraints(outputs: Vec<compiler.PtxReg>, inputs: Vec<compiler.PtxReg>, memory: bool) -> str {
+    let text = ""
+    for reg in outputs {
+        if text.len() != 0 { text.push(",") }
+        text.push("=")
+        text.push(compiler.ptx_reg_char(reg))
+    }
+    for reg in inputs {
+        if text.len() != 0 { text.push(",") }
+        text.push(compiler.ptx_reg_char(reg))
+    }
+    if memory {
+        if text.len() != 0 { text.push(",") }
+        text.push("~{memory}")
+    }
+    text
+}
+
+priv fn sn_ptx_finalize_intrinsic(intrinsic: Option<str>, params: Vec<blood.SigParam>, ret: blood.TyId, body: std.meta.Expr, types: blood.Types, deps: blood.Sigs, generics: Vec<blood.SigGeneric>) -> Option<str> fails { blood.Rejected } {
+    let .Some(op) = intrinsic else { return .None }
+    if !compiler.is_ptx_intrinsic_name(op) { return .Some(op.clone()) }
+    let .Some(spec) = compiler.ptx_spec_decode(op) else {
+        fail sn_intrinsic_refusal(body, "invalid encoded @ptx intrinsic name")
+    }
+    if spec.asm_text.starts_with("__blood_gpu_") {
+        fail sn_intrinsic_refusal(body, "@ptx assembly names a reserved GPU builtin sentinel")
+    }
+    if !spec.infer { return .Some(op.clone()) }
+    if generics.len() != 0 {
+        fail sn_intrinsic_refusal(body, "@ptx declarations cannot have type parameters")
+    }
+    let .Some((imm_mask, param_names)) = compiler.ptx_infer_meta_decode(spec.constraints) else {
+        fail sn_intrinsic_refusal(body, "invalid inferred @ptx operand metadata")
+    }
+    if params.len() > compiler.PTX_MAX_INPUTS || param_names.len() != params.len() {
+        fail sn_intrinsic_refusal(body, "inferred @ptx operand names do not match its parameter count")
+    }
+    if params.len() < 32u64 && (imm_mask >> params.len().to_u32()) != 0u32 {
+        fail sn_intrinsic_refusal(body, "inferred @ptx immediate mask names a nonexistent parameter")
+    }
+    let ri = blood.Ordinal.index(ret)
+    if ri >= types.nodes.len() { fail sn_intrinsic_refusal(body, "@ptx has an invalid return type") }
+    let outputs: Vec<compiler.PtxReg> = match types.nodes[ri] {
+        blood.TyNode.Unit => [],
+        blood.TyNode.Tuple { items } => {
+            if items.len() == 0 || items.len() > compiler.PTX_MAX_OUTPUTS {
+                fail sn_intrinsic_refusal(body, "@ptx tuples must contain 1..=${compiler.PTX_MAX_OUTPUTS} output scalars")
+            }
+            let regs: Vec<compiler.PtxReg> = []
+            for item in items { regs.push(sn_ptx_infer_reg(body, types, item)?) }
+            regs
+        }
+        _ => [sn_ptx_infer_reg(body, types, ret)?],
+    }
+    let inputs: Vec<compiler.PtxReg> = []
+    for i in 0..params.len() {
+        if !(params[i].binder is blood.Binder.View) {
+            fail sn_intrinsic_refusal(body, "@ptx parameter ${i + 1} must be a read borrow")
+        }
+        if (imm_mask & (1u32 << i.to_u32())) != 0u32 {
+            let pi = blood.Ordinal.index(params[i].ty)
+            if pi >= types.nodes.len() || !(types.nodes[pi] is blood.TyNode.Int { bits: 8 | 16 | 32 | 64, .. }) {
+                fail sn_intrinsic_refusal(body, "@ptx immediate parameter ${i + 1} must be an integer")
+            }
+            inputs.push(.Imm)
+        } else {
+            inputs.push(sn_ptx_infer_input_reg(body, types, deps, params[i].ty)?)
+        }
+    }
+    spec.asm_text = match compiler.ptx_rewrite_named_operands(spec.asm_text, outputs.len(), param_names.view_of()) {
+        .Ok(text) => text,
+        .Err(err) => fail sn_intrinsic_refusal(body, err.message),
+    }
+    spec.asm_text = compiler.ptx_wrap_multiline(spec.asm_text)
+    if spec.asm_text.len() > 16384u64 {
+        fail sn_intrinsic_refusal(body, "@ptx assembly exceeds 16384 bytes after operand rewriting")
+    }
+    spec.constraints = sn_ptx_constraints(outputs, inputs, spec.memory)
+    spec.infer = false
+    .Some(compiler.ptx_spec_encode(spec))
+}
+
 /// An intrinsic binding's types answer to its row: the operand count the row accepts, and each
 /// operand and the result the type its lowering reads (the row's `types` and `ret`), so `buf_set` on a
 /// `str` or `buf_get` returning a `str` from a `buf<u8>` is refused here, not miscompiled.
 /// An unknown id stays access's IntrinsicBody refusal.
 pub fn sn_intrinsic_types(intrinsic: Option<str>, params: Vec<blood.SigParam>, ret: blood.TyId, body: std.meta.Expr, types: blood.Types, deps: blood.Sigs, generics: Vec<blood.SigGeneric>) fails { blood.Rejected } {
     if intrinsic is Option.Some(op) && blood.intrinsics.id_of(op) is Option.Some(id) {
+        if id is blood.intrinsics.IntrinsicId.PtxAsm || compiler.is_gpu_builtin_intrinsic(op) {
+            sn_ptx_intrinsic_types(op, params, ret, body, types, deps, generics)?
+            return
+        }
         if id is .ForkOpen | .ForkSeal
             | .ForkReadToken | .ForkPublish | .ForkDropBox {
             let msg = "@intrinsic(\"${op}\") is compiler-synthesized for fork outcome cleanup"
@@ -679,6 +873,7 @@ priv fn sn_fn_header_ix(d: blood.Def, deps: blood.Sigs, func: blood.DefFn, move 
     }
     let defaults = sn_param_defaults_ix(d, deps, func.params, params, allow_defaults && intrinsic is Option.None, true, false, mut types, mut ix, mut values, mut wants)?
     let ret = blood.check.resolve_type_with(d, deps, func.ret, mut types, mut ix)?
+    intrinsic = sn_ptx_finalize_intrinsic(intrinsic, params, ret, func.body, types, deps, generics)?
     blood.check.sn_intrinsic_types(intrinsic, params, ret, func.body, types, deps, generics)?
     let needs = blood.check.sn_needs(d, deps, func.services)?
     let fails = blood.check.sn_fails(d, deps, func.errors)?
@@ -695,7 +890,14 @@ priv fn sn_fn_header_ix(d: blood.Def, deps: blood.Sigs, func: blood.DefFn, move 
     let forwards_fails = blood.fn_params_forward(types, params)
     let from = blood.check.sn_from(func.from_clause)
     sn_ceilings(d, func.params, mut from)?
-    blood.SigNode.Fn { params, ret, needs, fails, has_requires: func.pre.len() != 0, intrinsic, inline, budget: blood.check.sn_budget(func.budget), from, export_name: func.export_name.clone(), inline_uses, forwards_fails, defaults }
+    let gpu_role: blood.GpuRole = if func.kernel is .Some(_) {
+        blood.GpuRole.Kernel
+    } else if func.device {
+        blood.GpuRole.Device
+    } else {
+        blood.GpuRole.Host
+    }
+    blood.SigNode.Fn { params, ret, needs, fails, has_requires: func.pre.len() != 0, intrinsic, inline, budget: blood.check.sn_budget(func.budget), from, export_name: func.export_name.clone(), inline_uses, forwards_fails, defaults, gpu_role }
 }
 
 /// Whether a service is a foreign (`extern`) one: its ops are C symbols. The signature gives a
