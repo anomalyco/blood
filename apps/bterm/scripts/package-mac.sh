@@ -226,6 +226,8 @@ resolve_blood() {
   die "could not locate blood compiler (pass --blood, put blood on PATH, or install the pinned toolchain)"
 }
 
+ENTITLEMENTS_PLIST="$APP_SRC_DIR/assets/BloodTerminal.entitlements"
+
 resolve_signing() {
   if [[ "$UNSIGNED" == "1" ]]; then
     SIGN_MODE="unsigned"
@@ -247,6 +249,8 @@ resolve_signing() {
   elif [[ "$SIGN_ID" == "-" ]]; then
     SIGN_MODE="adhoc"
   else
+    [[ -f "$ENTITLEMENTS_PLIST" ]] || die "missing entitlements plist: $ENTITLEMENTS_PLIST"
+    plutil -lint -s "$ENTITLEMENTS_PLIST"
     SIGN_MODE="identity"
   fi
 }
@@ -260,7 +264,7 @@ codesign_target() {
   else
     local ts_flag="--timestamp=none"
     [[ "$RELEASE_MODE" == "1" ]] && ts_flag="--timestamp"
-    codesign --force --options runtime "$ts_flag" --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$target"
+    codesign --force --options runtime --entitlements "$ENTITLEMENTS_PLIST" "$ts_flag" --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$target"
   fi
 }
 
@@ -438,8 +442,25 @@ cat > "$PLIST" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>MDItemKeywords</key><string>Terminal</string>
+  <key>NSAppleEventsUsageDescription</key><string>A program running in Blood Terminal wants to control other apps with AppleScript.</string>
+  <key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key><true/>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>A program running in Blood Terminal wants to use Bluetooth.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>A program running in Blood Terminal wants full access to your Calendar.</string>
+  <key>NSCalendarsUsageDescription</key><string>A program running in Blood Terminal wants to access your Calendar.</string>
+  <key>NSCameraUsageDescription</key><string>A program running in Blood Terminal wants to use the camera.</string>
+  <key>NSContactsUsageDescription</key><string>A program running in Blood Terminal wants to access your Contacts.</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>A program running in Blood Terminal wants to access devices on the local network.</string>
+  <key>NSLocationUsageDescription</key><string>A program running in Blood Terminal wants to access your location.</string>
+  <key>NSMicrophoneUsageDescription</key><string>A program running in Blood Terminal wants to use the microphone.</string>
+  <key>NSMotionUsageDescription</key><string>A program running in Blood Terminal wants to access motion data.</string>
+  <key>NSPhotoLibraryUsageDescription</key><string>A program running in Blood Terminal wants to access your Photo Library.</string>
+  <key>NSRemindersFullAccessUsageDescription</key><string>A program running in Blood Terminal wants full access to your Reminders.</string>
+  <key>NSRemindersUsageDescription</key><string>A program running in Blood Terminal wants to access your Reminders.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>A program running in Blood Terminal wants to use speech recognition.</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>NSSystemAdministrationUsageDescription</key><string>A program running in Blood Terminal needs administrator privileges.</string>
 </dict>
 </plist>
 PLIST
