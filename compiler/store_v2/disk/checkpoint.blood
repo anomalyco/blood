@@ -4,7 +4,18 @@ namespace blood.store_v2
 priv struct PinnedBacking {
     priv bytes: Vec<u8>
     priv ranges: Map<blood_core.ContentDigest, (u64, u64)>
+}
+
+/// Committed publication returned by [[install]] and [[install_with]].
+/// `excluded` lists staged prefix digests omitted from local `objects` (either
+/// pinned into `$dir/backing` or pruned as unreachable on an unbacked genesis
+/// commit) so the caller can evict them from `Forest.objects` after `HEAD` moves.
+priv struct InstallOutcome {
+    priv anchor: Anchor
+    priv frame: Frame
+    priv pinned: Option<PinnedBacking>
     priv excluded: Vec<blood_core.ContentDigest>
+    priv pin_kind: GenesisPin
 }
 
 /// Commit-target metadata borrowed by [[install]] and [[install_with]].
@@ -39,13 +50,10 @@ priv fn install(
     store: Store,
     target: InstallTarget,
     mut cuts: Cuts,
-) -> (Anchor, Frame, Option<PinnedBacking>)
+) -> InstallOutcome
 needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     let detached = false
-    let (anchor, frame, pinned, _) = install_with(
-        dir, store, target, .None, .None, "", mut cuts, mut detached,
-    )?
-    (anchor, frame, pinned)
+    install_with(dir, store, target, .None, .None, "", mut cuts, mut detached)?
 }
 
 /// Drop any leftover `$dir/backing` (with best-effort removal of its index
@@ -93,6 +101,125 @@ priv fn prepare_genesis_backing(
     .Empty
 }
 
+/// Walk every non-zero radix tree in `roots` from `TREE_DEPTH` down to its
+/// leaves, removing every visited directory and leaf digest from `unreached`
+/// and returning the deduplicated leaf digests.
+priv fn mark_radix_trees(
+    f: Forest,
+    roots: [blood_core.ContentDigest],
+    mut unreached: Set<blood_core.ContentDigest>,
+) -> Vec<blood_core.ContentDigest> fails { DiskFault } {
+    let seen: std.BTreeSet<blood_core.ContentDigest> = std.BTreeSet.new()
+    let level: Vec<blood_core.ContentDigest> = []
+    for root in roots {
+        if !root.is_zero() && seen.insert(root) {
+            let _ = unreached.remove(root)
+            level.push(root)
+        }
+    }
+    for _ in 0..TREE_DEPTH {
+        if level.len() == 0 { return [] }
+        level = canonical_level_children(f, level.view_of()) ?? fail DiskFault.Corrupt
+        for h in level.view_of() {
+            let _ = unreached.remove(h)
+        }
+    }
+    level
+}
+
+/// Remove every object digest reachable from `snaps` from `unreached`.
+/// Walks `definitions`, `assets`, and the remaining seven radix trees in
+/// separate passes because `bind.Pack` is untagged: a digest shared across
+/// roles must still be decoded under each role that references it. Keep the
+/// set of traversed trees and leaf blobs aligned with [[scrub_snapshot]] in
+/// `history.blood`. Returns early once `unreached` is empty.
+priv fn mark_reachable_snapshots(
+    f: Forest,
+    snaps: [blood_core.Snapshot],
+    mut unreached: Set<blood_core.ContentDigest>,
+) fails { DiskFault } {
+    if unreached.len() == 0 { return }
+    let def_roots: Vec<blood_core.ContentDigest> = []
+    let asset_roots: Vec<blood_core.ContentDigest> = []
+    let plain_roots: Vec<blood_core.ContentDigest> = []
+    for snap in snaps {
+        def_roots.push(snap.image.definitions)
+        asset_roots.push(snap.image.assets)
+        plain_roots.push(snap.image.bindings)
+        if !snap.indexes.is_zero() {
+            let _ = unreached.remove(snap.indexes)
+            let ix = f.indexes(snap) ?? fail DiskFault.Corrupt
+            for kind in INDEX_KINDS {
+                plain_roots.push(index_root(ix, kind))
+            }
+        }
+    }
+    if unreached.len() == 0 { return }
+    let _ = mark_radix_trees(f, plain_roots.view_of(), mut unreached)?
+    if unreached.len() == 0 { return }
+    let def_leaves = mark_radix_trees(f, def_roots.view_of(), mut unreached)?
+    for leaf in def_leaves.view_of() {
+        if unreached.len() == 0 { return }
+        let .Ok(blobs) = leaf_definition_blobs(f, leaf) else { fail DiskFault.Corrupt }
+        for blob in blobs.view_of() {
+            let _ = unreached.remove(blob)
+        }
+    }
+    if unreached.len() == 0 { return }
+    let asset_leaves = mark_radix_trees(f, asset_roots.view_of(), mut unreached)?
+    for leaf in asset_leaves.view_of() {
+        if unreached.len() == 0 { return }
+        let cells = patch_leaf_page(f, leaf) ?? fail DiskFault.Corrupt
+        for cell in cells.view_of() {
+            let (blob, spec_id) = scrub_asset_leaf_blobs(cell) ?? fail DiskFault.Corrupt
+            let _ = unreached.remove(blob)
+            let _ = unreached.remove(spec_id)
+        }
+    }
+}
+
+/// Select the staged addresses to stream on an unbacked `log_gen == 0` publish.
+/// Keeps `keys[prefix..]` intact and drops only `keys[0..prefix]` objects (such
+/// as intermediate radix pages superseded by `prepare_layers`'s overlay pass)
+/// unreachable from every snapshot in `history[history_len..]` and `store.head()`.
+/// Leaves `store.pages.staged()` untouched so a failed install can retry, and
+/// records omitted digests in `excluded` for post-`HEAD` eviction.
+priv fn unbacked_addresses(
+    store: Store,
+    prefix: u64,
+    history_len: u64,
+    mut excluded: Vec<blood_core.ContentDigest>,
+) -> Vec<blood_core.ContentDigest> fails { DiskFault } {
+    let keys = store.pages.staged()
+    if prefix == 0 { return ordered_addresses(keys) }
+    if prefix > keys.len { fail DiskFault.Corrupt }
+    let history = store.history()
+    if history_len > history.len { fail DiskFault.Corrupt }
+    let suffix = history[history_len..history.len]
+    let snaps: Vec<blood_core.Snapshot> = Vec.with_capacity(suffix.len() + 1)
+    let head = store.head()
+    let has_head = false
+    for snap in suffix {
+        if snap == head { has_head = true }
+        snaps.push(snap)
+    }
+    if !has_head { snaps.push(head) }
+    let unreached = Set.with_capacity<blood_core.ContentDigest>(prefix)
+    for h in keys[0..prefix] {
+        let _ = unreached.insert(h)
+    }
+    mark_reachable_snapshots(store.pages, snaps.view_of(), mut unreached)?
+    if unreached.len() == 0 { return ordered_addresses(keys) }
+    let local = Vec.with_capacity<blood_core.ContentDigest>(keys.len - unreached.len())
+    for h in keys[0..prefix] {
+        if unreached.contains(h) { excluded.push(h) } else { local.push(h) }
+    }
+    for h in keys[prefix..keys.len] {
+        local.push(h)
+    }
+    ordered_addresses(local.view_of())
+}
+
 priv fn install_with(
     dir: str,
     store: Store,
@@ -102,7 +229,7 @@ priv fn install_with(
     label: str,
     mut cuts: Cuts,
     mut detached: bool,
-) -> (Anchor, Frame, Option<PinnedBacking>, GenesisPin)
+) -> InstallOutcome
 needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     detached = false
     let prior = target.prior
@@ -137,7 +264,8 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     )?
     let excluded: Vec<blood_core.ContentDigest> = []
     let addresses = match backing {
-        .Unchanged | .Empty => ordered_addresses(store.pages.staged())
+        .Unchanged => ordered_addresses(store.pages.staged())
+        .Empty => unbacked_addresses(store, target.prefix, target.history_len, mut excluded)?
         .Mounted(kind) => overlay_addresses(store, 0u64, kind, mut excluded)?
         .Pinned { skip, .. } => overlay_addresses(store, skip, .Private, mut excluded)?
     }
@@ -158,12 +286,12 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
         .Mounted(kind) => (Option<PinnedBacking>.None, kind)
         .Pinned { bytes, ranges, .. } => (
             Option<PinnedBacking>.Some(
-                PinnedBacking { bytes: move bytes, ranges: move ranges, excluded: move excluded },
+                PinnedBacking { bytes: move bytes, ranges: move ranges },
             ),
             GenesisPin.Private,
         )
     }
-    (anchor, frame, pinned, pin_kind)
+    InstallOutcome { anchor, frame, pinned, excluded: move excluded, pin_kind }
 }
 
 /// Enforce the single-link workspace isolation invariant on `$dir/backing`

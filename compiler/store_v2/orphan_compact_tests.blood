@@ -1,0 +1,449 @@
+// Regression tests for unbacked genesis prefix pruning, compaction triggers,
+// and Directory cache-hit parent bounds checks.
+namespace blood.store_v2
+
+priv fn collect_unreachable_objects(
+    pages: Forest,
+    candidates: [blood_core.ContentDigest],
+    snaps: [blood_core.Snapshot],
+) -> Vec<blood_core.ContentDigest> fails { DiskFault } {
+    let unreached = Set.with_capacity<blood_core.ContentDigest>(candidates.len)
+    for h in candidates {
+        let _ = unreached.insert(h)
+    }
+    mark_reachable_snapshots(pages, snaps, mut unreached)?
+    let out: Vec<blood_core.ContentDigest> = []
+    for h in candidates {
+        if unreached.contains(h) { out.push(h) }
+    }
+    out
+}
+
+priv fn make_binary_asset_spec(raw: str) -> blood_core.AssetSpec fails { Demand } {
+    let path = blood_core.WorkspacePath.parse(raw) ?? fail damaged()
+    blood_core.AssetSpec { path, kind: .Binary, mode: .Regular, stability: .Sealed }
+}
+
+@derive(Copy)
+priv enum AppLink { Linked, Disjoint }
+
+priv fn seed_layered_session(
+    dir: str,
+    link: AppLink,
+    mut cuts: Cuts,
+) -> (Session, blood_core.Snapshot)
+needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError, Demand } {
+    initialize(dir, 7, "main", mut cuts)?
+    let s = recover_tip(dir)?
+    let lib_draft = blood_core.DraftId { index: 1 }
+    let shared: Set<blood_core.DraftId> = []
+    let _ = shared.insert(lib_draft)
+    let slots: Vec<blood_core.DraftTarget> =
+        if link is .Linked { [.Local(lib_draft)] } else { [] }
+    let batch: Vec<blood_core.EditOp> = [
+        k2_create(0, "main", b"app-body", move slots)
+        k2_create(1, "library", b"lib-body", [])
+    ]
+    let .Ok(tip) = s.prepare_layers(batch, shared, 29)? else { fail damaged() }
+    (s, tip)
+}
+
+priv fn install_fails_corrupt(
+    dir: str,
+    store: Store,
+    target: InstallTarget,
+) -> bool needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    let cuts = Cuts {}
+    try {
+        let _ = install(dir, store, target, mut cuts)?
+        false
+    } catch {
+        DiskFault.Corrupt => true
+        _ => ?
+    }
+}
+
+priv fn make_index_page(first: u64, last: u64, start: u64, at: u64, len: u64) -> IndexPage {
+    IndexPage {
+        first: ct_digest(first),
+        last: ct_digest(last),
+        start,
+        index: Locator { address: ct_digest(first + 1000), at, len },
+    }
+}
+
+test "unbacked prepare_layers prunes orphan prefix pages and re-stages on revert" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        let (s, tip) = seed_layered_session("/prune", .Linked, mut cuts)?
+        let staged_before = s.store.pages.staged().to_vec()
+        let prefix = s.prefix
+        assert prefix > 0 && prefix < staged_before.len()
+        let orphans = collect_unreachable_objects(
+            s.store.pages, staged_before.view_of()[0..prefix], [tip],
+        )?
+        assert orphans.len() > 0
+
+        let gen_before = s.store.pages.resident_gen
+        assert gen_before > 0
+        s.store.pages.route.admit_gen = gen_before
+        s.seal_backing_in(blood_core.digest("test.seal", b"unbacked"), .None)
+        s.publish(mut cuts)?
+
+        assert !(std.sys.Fs.exists("/prune/backing")?)
+        assert s.prefix == 0 && s.store.pages.staged().len() == 0
+        assert s.store.pages.resident_gen > gen_before
+        assert s.store.pages.route.admit_gen == 0
+        for h in orphans.view_of() {
+            assert !s.store.pages.objects.contains(h)
+        }
+
+        let back = recover_tip("/prune")?
+        back.audit()?
+        assert back.store.pages.objects.len() == staged_before.len() - orphans.len()
+        let disk_orphans = collect_unreachable_objects(
+            back.store.pages, back.store.pages.objects.keys_view(), back.store.history(),
+        )?
+        assert disk_orphans.len() == 0
+
+        // Deleting the app def in the same session recreates the pruned intermediate
+        // library-only radix roots; eviction forces Forest.stage_at to re-stage them.
+        let main_id = blood_core.DefId { hi: 7, lo: 1 }
+        let .Ok(reverted) = s.prepare(tip, [.DeleteDef(main_id)])? else { fail damaged() }
+        assert orphans.contains(reverted.image.definitions)
+        assert orphans.contains(reverted.image.bindings)
+        assert s.store.pages.pending.contains(reverted.image.definitions)
+        assert s.store.pages.pending.contains(reverted.image.bindings)
+        s.publish(mut cuts)?
+
+        let after = recover_tip("/prune")?
+        assert after.current() == reverted
+        after.audit()?
+        assert after.admit_catalog()?.len() == 1
+    }
+}
+
+test "unbacked prepare_layers keeps prior staged snapshots, asset blobs, and asset specs" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        // 1. A prefix def deleted in a second uncommitted snapshot stays reachable
+        //    through the first snapshot in history[history_len..].
+        let (ms, tip1) = seed_layered_session("/multi", .Disjoint, mut cuts)?
+        let main_id = blood_core.DefId { hi: 7, lo: 1 }
+        let lib_id = blood_core.DefId { hi: 29, lo: 1 }
+        let lib_blob = (ms.store.pages.definition(tip1, lib_id)? ?? fail damaged()).content.blob
+        let m_staged = ms.store.pages.staged().to_vec()
+        let m_prefix = ms.prefix
+        assert m_staged.view_of()[0..m_prefix].to_vec().contains(lib_blob)
+        let m_orphans = collect_unreachable_objects(
+            ms.store.pages, m_staged.view_of()[0..m_prefix], [tip1],
+        )?
+        assert m_orphans.len() > 0
+
+        let .Ok(tip2) = ms.prepare(tip1, [.DeleteDef(main_id), .DeleteDef(lib_id)])?
+            else { fail damaged() }
+        assert tip2.image.definitions.is_zero()
+        ms.publish(mut cuts)?
+
+        let m_back = recover("/multi")?
+        m_back.audit()?
+        assert m_back.store.pages.objects.contains(lib_blob)
+        for h in m_orphans.view_of() {
+            assert !m_back.store.pages.objects.contains(h)
+        }
+
+        // 2. An asset payload matching a superseded prefix page and an asset spec
+        //    already present in keys[0..prefix] are both retained via asset leaves.
+        let (as_s, atip) = seed_layered_session("/asset", .Linked, mut cuts)?
+        let a_staged = as_s.store.pages.staged().to_vec()
+        let a_orphans = collect_unreachable_objects(
+            as_s.store.pages, a_staged.view_of()[0..as_s.prefix], [atip],
+        )?
+        assert a_orphans.len() >= 2
+        let reused = a_orphans[0]
+        let dropped = a_orphans[1]
+        let reused_bytes = as_s.store.pages.bytes(reused)?.to_vec()
+        let spec = make_binary_asset_spec("shared.bin")?
+        let spec_id = as_s.store.pages.stage(blood_core.packed(spec))
+        let unused = as_s.store.pages.stage(b"unreferenced-prefix-blob".to_vec())
+        as_s.prefix = as_s.store.pages.mark()
+
+        let .Ok(atip2) = as_s.prepare(atip, [.PutAsset { spec, bytes: move reused_bytes }])?
+            else { fail damaged() }
+        let after_prefix = as_s.store.pages.staged()
+        let suffix = after_prefix[as_s.prefix..after_prefix.len].to_vec()
+        assert suffix.len() > 0 && !suffix.contains(reused) && !suffix.contains(spec_id)
+        as_s.publish(mut cuts)?
+
+        assert as_s.store.pages.objects.contains(reused)
+        assert as_s.store.pages.objects.contains(spec_id)
+        assert !as_s.store.pages.objects.contains(dropped)
+        assert !as_s.store.pages.objects.contains(unused)
+
+        let a_back = recover_tip("/asset")?
+        assert a_back.current() == atip2
+        a_back.audit()?
+        assert a_back.store.pages.objects.contains(reused)
+        assert a_back.store.pages.objects.contains(spec_id)
+        assert !a_back.store.pages.objects.contains(dropped)
+        assert !a_back.store.pages.objects.contains(unused)
+    }
+}
+
+test "unbacked prepare_layers stays retryable on crash cut and rejects bad bounds" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        let (s, tip) = seed_layered_session("/retry", .Linked, mut cuts)?
+        let staged_before = s.store.pages.staged().to_vec()
+        let prefix_before = s.prefix
+        let orphans = collect_unreachable_objects(
+            s.store.pages, staged_before.view_of()[0..prefix_before], [tip],
+        )?
+        assert orphans.len() > 0
+
+        // Step 1 is discard_backing_synced; step 2 cuts right after streaming
+        // objects (past unbacked_addresses) and before HEAD advances.
+        let cut = Cuts { stop: 2 }
+        assert publish_fault(mut s, mut cut, .Interrupted)?
+        assert std.sys.Fs.stat("/retry/objects")?.len > 0
+        assert disk_anchor("/retry")?.log_gen == 0
+        assert s.prefix == prefix_before
+        assert s.store.pages.staged().to_vec() == staged_before
+        for h in orphans.view_of() {
+            assert s.store.pages.objects.contains(h)
+        }
+
+        // Out-of-range prefix or history_len fails closed without advancing HEAD.
+        let bad_prefix = InstallTarget {
+            prior: .Some(s.anchor),
+            history_len: s.history_len,
+            prefix: staged_before.len() + 1,
+        }
+        assert install_fails_corrupt("/retry", s.store, bad_prefix)?
+        let bad_history = InstallTarget {
+            prior: .Some(s.anchor),
+            history_len: s.store.history().len() + 1,
+            prefix: prefix_before,
+        }
+        assert install_fails_corrupt("/retry", s.store, bad_history)?
+        assert disk_anchor("/retry")?.log_gen == 0
+
+        s.publish(mut cuts)?
+        assert disk_anchor("/retry")?.log_gen == 1
+        for h in orphans.view_of() {
+            assert !s.store.pages.objects.contains(h)
+        }
+        let back = recover_tip("/retry")?
+        assert back.current() == tip
+        back.audit()?
+
+        // Shared-only prepare_layers (prefix == staged.len()) keeps every object.
+        initialize("/shared-only", 7, "main", mut cuts)?
+        let only = recover_tip("/shared-only")?
+        let shared: Set<blood_core.DraftId> = []
+        let _ = shared.insert(blood_core.DraftId { index: 0 })
+        let .Ok(only_tip) = only.prepare_layers(
+            [k2_create(0, "library", b"only-lib", [])], shared, 29,
+        )? else { fail damaged() }
+        let only_len = only.store.pages.staged().len()
+        assert only.prefix == only_len && only_len > 0
+        let only_gen = only.store.pages.resident_gen
+        only.publish(mut cuts)?
+        assert only.store.pages.resident_gen == only_gen
+        let only_back = recover_tip("/shared-only")?
+        assert only_back.current() == only_tip
+        only_back.audit()?
+        assert only_back.store.pages.objects.len() == only_len
+    }
+}
+
+test "compaction fires on frame-9 spike, adding > 1, and defers after reset_stale_backing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        // 1. Frame-9 spike (non-multiple of L0=8) and adding > 1 crossing L0.
+        initialize("/spike", 7, "main", mut cuts)?
+        let s = recover_tip("/spike")?
+        let init_spec = make_binary_asset_spec("init.bin")?
+        let .Ok(_) = s.prepare(s.current(), [
+            k2_create(0, "target", b"v1", [])
+            .PutAsset { spec: init_spec, bytes: Vec.filled(131_072, 0x11u8) }
+        ])? else { fail damaged() }
+        s.publish(mut cuts)?
+        let target_id = s.admit_catalog()?[0].id
+        let init_extent = s.anchor.extent
+        for i in 2..9u64 {
+            let .Ok(_) = s.prepare(
+                s.current(), [k2_update(target_id, std.bytes.of_str("v$i"))],
+            )? else { fail damaged() }
+            assert !session_should_compact(s, 1)
+            if i == 8 { assert !session_should_compact(s, 2) }
+            s.publish(mut cuts)?
+            assert ct_incarnation(s) == 0 && ct_tail_frames(s) == i
+        }
+        let grow_spec = make_binary_asset_spec("grow.bin")?
+        let .Ok(_) = s.prepare(s.current(), [
+            .PutAsset { spec: grow_spec, bytes: Vec.filled(init_extent / 4 + 1024, 0x22u8) }
+        ])? else { fail damaged() }
+        assert session_should_compact(s, 1)
+        s.publish(mut cuts)?
+        assert ct_incarnation(s) == 1 && ct_tail_frames(s) == 0
+        let spike_back = recover_tip("/spike")?
+        spike_back.audit()?
+
+        // adding = 2 jumping from 7 to 9 (skipping 8) still triggers when tail is large.
+        initialize("/jump", 7, "main", mut cuts)?
+        let js = recover_tip("/jump")?
+        let .Ok(_) = js.prepare(js.current(), [k2_create(0, "j", b"v1", [])])?
+            else { fail damaged() }
+        js.publish(mut cuts)?
+        let j_id = js.admit_catalog()?[0].id
+        for i in 2..8u64 {
+            let .Ok(_) = js.prepare(
+                js.current(), [k2_update(j_id, Vec.filled(256, i.to_u8()))],
+            )? else { fail damaged() }
+            js.publish(mut cuts)?
+        }
+        assert ct_tail_frames(js) == 7
+        assert !session_should_compact(js, 0) && session_should_compact(js, 2)
+
+        // 2. After reset_stale_backing, base.log_gen == 0 uses frames[0]'s end
+        //    (anchor.extent when len == 1, frames[1].start when len > 1).
+        let (key1, _) = genesis_fixture_at("/rst-s1", "/rst-c1", b"lib-v1", b"v1")?
+        let (key2, _) = genesis_fixture_at("/rst-s2", "/rst-c2", b"lib-v2", b"v2")?
+        let rs = open_app_session("/rst", mut cuts)?
+        let _ = mount_genesis_app(mut rs, "/rst-c1", key1, "app", [1u8])?
+        rs.publish(mut cuts)?
+        assert rs.reset_stale_backing(key2, 7, "main", mut cuts)? is .Reset
+        assert rs.anchor.log_gen == 0 && ct_incarnation(rs) == 1
+        assert lookup_base_of(rs.durable.base) == .Genesis
+        let .Some(rst_base) = rs.durable.base else { fail damaged() }
+        assert rst_base.log_gen == 0 && rs.durable.frames.len() == 0
+        let empty_base_len = base_extent(rst_base)
+        assert provisional_base_bytes(rs, 0, empty_base_len) == empty_base_len
+
+        let r_init = make_binary_asset_spec("r-init.bin")?
+        let r_ops: Vec<blood_core.EditOp> = [
+            k2_create(0, "rt", b"r1", [])
+            .PutAsset { spec: r_init, bytes: Vec.filled(262_144, 0x33u8) }
+        ]
+        for k in 0..20u32 {
+            r_ops.push(k2_create(k + 1u32, "keep_$k", std.bytes.of_str("keep-body-$k"), []))
+        }
+        let .Ok(r_tip1) = rs.prepare(rs.current(), move r_ops)? else { fail damaged() }
+        rs.publish(mut cuts)?
+        let r_id = blood_core.DefId { hi: 7, lo: 1 }
+        let keep_blobs: Vec<blood_core.ContentDigest> = []
+        for k in 0..20u64 {
+            let kid = blood_core.DefId { hi: 7, lo: k + 2u64 }
+            let entry = rs.store.pages.definition(r_tip1, kid)? ?? fail damaged()
+            keep_blobs.push(entry.content.blob)
+        }
+        let r_extent = rs.anchor.extent
+        assert rs.durable.frames.len() == 1 && r_extent > empty_base_len + 262_144
+        assert provisional_base_bytes(rs, 0, empty_base_len) == r_extent
+        assert !session_should_compact(rs, 7)
+        assert session_should_compact(rs, std.u64.MAX)
+
+        // Defer past L0=8 and 16 while keeping cold-open index reads O(1) via
+        // LookupBase.Genesis probing frames[0] right after the empty Base.
+        for i in 2..17u64 {
+            let .Ok(_) = rs.prepare(
+                rs.current(), [k2_update(r_id, std.bytes.of_str("r$i"))],
+            )? else { fail damaged() }
+            assert !session_should_compact(rs, 1)
+            rs.publish(mut cuts)?
+            assert ct_incarnation(rs) == 1 && ct_tail_frames(rs) == i
+            if i == 2 || i == 9 || i == 16 {
+                rs = recover_tip("/rst")?
+                assert rs.durable.frames[1].start == r_extent
+                assert lookup_base_of(rs.durable.base) == .Genesis
+                assert rs.reads.index <= 4
+            }
+        }
+        // Batched lookup (>= ADMIT_BATCH_MIN) of unchanged frames[0] blobs also
+        // skips scanning the 14 intermediate tail frames.
+        assert keep_blobs.len() >= ADMIT_BATCH_MIN
+        let batch_s = recover_tip("/rst")?
+        let batch_fd = read_part("/rst", batch_s.anchor.format, "objects")?
+        {
+            defer std.sys.close_quiet(move batch_fd)
+            let batch_bfd: Option<std.os.Fd> = .None
+            defer close_backing_fd(move batch_bfd)
+            assert admit_batch_soft(mut batch_s, batch_fd, mut batch_bfd, keep_blobs.view_of())?
+        }
+        for h in keep_blobs.view_of() {
+            assert batch_s.store.pages.has(h)
+        }
+        assert batch_s.reads.index <= 4
+
+        assert !session_should_compact(rs, COMPACT_TAIL_CAP - 17)
+        assert session_should_compact(rs, COMPACT_TAIL_CAP - 16)
+        let r_grow = make_binary_asset_spec("r-grow.bin")?
+        let .Ok(_) = rs.prepare(rs.current(), [
+            .PutAsset { spec: r_grow, bytes: Vec.filled(r_extent / 4 + 1024, 0x44u8) }
+        ])? else { fail damaged() }
+        assert session_should_compact(rs, 1)
+        rs.publish(mut cuts)?
+        assert ct_incarnation(rs) == 2 && ct_tail_frames(rs) == 0
+        assert lookup_base_of(rs.durable.base) == .Compacted
+        let rst_back = recover_tip("/rst")?
+        rst_back.audit()?
+    }
+}
+
+test "check_children_bounds enforces fanout, exact tail end, and avoids u64 overflow" {
+    let entries: Vec<IndexPage> = []
+    for i in 0..FANOUT {
+        entries.push(make_index_page(i * 2, i * 2 + 1, i * 16, i * 16, 16))
+    }
+    let last_key = (FANOUT - 1) * 2 + 1
+    let end = FANOUT * 16
+    let ok_parent = make_index_page(0, last_key, 0, end, 32)
+    assert (try check_children_bounds(entries.view_of(), ok_parent)) is .Ok(())
+    let short_parent = make_index_page(0, last_key, 0, end - 1, 32)
+    assert (try check_children_bounds(entries.view_of(), short_parent)) is .Err(.Corrupt)
+    let eq_at_parent = make_index_page(0, last_key, 0, end - 16, 32)
+    assert (try check_children_bounds(entries.view_of(), eq_at_parent)) is .Err(.Corrupt)
+    let before_at_parent = make_index_page(0, last_key, 0, end - 17, 32)
+    assert (try check_children_bounds(entries.view_of(), before_at_parent)) is .Err(.Corrupt)
+
+    entries.push(make_index_page(FANOUT * 2, FANOUT * 2 + 1, end, end, 16))
+    let over_parent = make_index_page(0, FANOUT * 2 + 1, 0, end + 16, 32)
+    assert (try check_children_bounds(entries.view_of(), over_parent)) is .Err(.Corrupt)
+
+    let max_parent = make_index_page(1, 2, 0, std.u64.MAX, 1)
+    let fit_last: Vec<IndexPage> = [make_index_page(1, 2, 0, std.u64.MAX - 5, 5)]
+    assert (try check_children_bounds(fit_last.view_of(), max_parent)) is .Ok(())
+    let wrap_last: Vec<IndexPage> = [make_index_page(1, 2, 0, std.u64.MAX - 5, 10)]
+    assert (try check_children_bounds(wrap_last.view_of(), max_parent)) is .Err(.Corrupt)
+}
+
+test "object_lookup_tier probes frames[0] right after Base for LookupBase.Genesis" {
+    assert lookup_base_of(.None) == .Absent
+    let cases: Vec<(u64, Vec<ObjectLookupTier>)> = [
+        (0u64, [.Base]),
+        (1u64, [.Frame { index: 0 }, .Base]),
+        (2u64, [.Frame { index: 1 }, .Base, .Frame { index: 0 }]),
+        (3u64, [.Frame { index: 2 }, .Base, .Frame { index: 0 }, .Frame { index: 1 }]),
+        (5u64, [
+            .Frame { index: 4 }, .Base, .Frame { index: 0 },
+            .Frame { index: 3 }, .Frame { index: 2 }, .Frame { index: 1 },
+        ]),
+    ]
+    for (fc, want) in cases {
+        let got: Vec<ObjectLookupTier> = []
+        let step = 0u64
+        while object_lookup_tier(fc, .Genesis, step) is .Some(tier) {
+            got.push(tier)
+            step += 1
+        }
+        assert got == want
+        assert object_lookup_tier(fc, .Genesis, std.u64.MAX) is .None
+    }
+    assert object_lookup_tier(0, .Compacted, 0) == .Some(.Base)
+    assert object_lookup_tier(0, .Compacted, 1) is .None
+    assert object_lookup_tier(1, .Compacted, 0) == .Some(.Frame { index: 0 })
+    assert object_lookup_tier(1, .Compacted, 1) == .Some(.Base)
+    assert object_lookup_tier(1, .Compacted, 2) is .None
+    assert object_lookup_tier(5, .Compacted, std.u64.MAX) is .None
+}
