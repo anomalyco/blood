@@ -47,10 +47,22 @@ priv fn combine_origin_match(a: OriginMatch, b: OriginMatch) -> OriginMatch {
     }
 }
 
+/// Whether an all-skipped `old_sig` `.Replace` segment may bypass `prepare_rewrite_read_raw` when
+/// its projection probe reports only unbound-name faults under `--to`.
+@derive(Copy, Eq)
+priv enum SkippedUnboundPolicy {
+    /// Bypass only when `rp.retired_remaining` already marks the unbound names as retired.
+    RetiredOnly
+    /// Also bypass when the next resolving segment starts with `.Rename`/`.Note`, which stages
+    /// against the retired overlay and rejects unrelated unbound names.
+    BeforeRename
+}
+
 priv struct ReplaceRunMode {
     priv had_prior: bool
     priv fmt: blood.diag.RenderFormat
     priv later_stubs: Vec<ParsedStub> = []
+    priv skipped_unbound: SkippedUnboundPolicy = .RetiredOnly
 }
 
 @derive(Copy, Eq)
@@ -305,6 +317,32 @@ priv fn enrich_replace_scope_refs(
     }
 }
 
+/// Record `eo` against `ns` and every dot-separated prefix of `ns` in `idx`.
+priv fn record_ns_prefix_origin(
+    mut idx: Map<str, Vec<blood.rewrite.Migration.Origin>>,
+    ns: str,
+    eo: blood.rewrite.Migration.Origin,
+) {
+    let already = match idx.get_view(ns) {
+        .Some(list) => list.contains(eo)
+        .None => false
+    }
+    if already { return }
+    let pos: u64 = 0
+    loop {
+        let end = match (try std.text.find(ns[pos..ns.len()], ".")) {
+            .Ok(d) => pos + d
+            .Err => ns.len()
+        }
+        let slot = idx.ensure_str(ns[0..end], [])
+        idx.with_value_mut(slot, |mut list| {
+            if !list.contains(eo) { list.push(eo) }
+        })
+        if end == ns.len() { break }
+        pos = end + 1
+    }
+}
+
 /// Whether an unbound `.Replace` symbol belongs to a matching-origin `std` root, an unqualified
 /// name, or a matching-origin package or namespace present in this workspace (so `--to` holds
 /// `toolchain:` past a possibly removed symbol while advancing past absent optional packages and
@@ -337,26 +375,8 @@ priv fn unbound_may_be_removed(
         let idx: Map<str, Vec<blood.rewrite.Migration.Origin>> = Map.new()
         for e in entries {
             if sibling_stub_ids.contains(e.id) { continue }
-            let ns = e.name.ns
             let eo = origin_by_id.get_cloned(e.id) ?? origin_ctx.frozen_origin
-            let already = match idx.get_view(ns) {
-                .Some(list) => list.contains(eo)
-                .None => false
-            }
-            if already { continue }
-            let pos: u64 = 0
-            loop {
-                let end = match (try std.text.find(ns[pos..ns.len()], ".")) {
-                    .Ok(d) => pos + d
-                    .Err => ns.len()
-                }
-                let slot = idx.ensure_str(ns[0..end], [])
-                idx.with_value_mut(slot, |mut list| {
-                    if !list.contains(eo) { list.push(eo) }
-                })
-                if end == ns.len() { break }
-                pos = end + 1
-            }
+            record_ns_prefix_origin(mut idx, e.name.ns, eo)
         }
         head_origins = .Some(move idx)
     }
@@ -2480,16 +2500,35 @@ priv fn apply_replace_plan_with_env(
             .Err(err) => return .Err(err)
         }
     } else { (Vec.new<Qv2Override>(), Map.new<str, str>()) }
+    let is_release_to = opts.target is .To
+    let skip_policy: ReplaceSkipPolicy = if !is_release_to {
+        .CleanNoteOnly
+    } else if rp.retired_remaining || mode.skipped_unbound is .BeforeRename {
+        .AllowUnboundHoldPin
+    } else {
+        .CleanHoldPin
+    }
     let (raw_rules, stub_plan) = match plan_replace_stubs(
         mut disk, root, env, program, lock, loaded,
-        init_overrides.view_of(), mode, mut rp, mut prof,
+        init_overrides.view_of(), mode, skip_policy, mut rp, mut prof,
     ) {
         .Ok(pair) => pair
         .Err(err) => return .Err(err)
     }
+    if stub_plan.short_circuit_unbound is .Some(reported) {
+        record_stub_skips(
+            migration_path, raw_rules.view_of(), stub_plan.skips.view_of(), is_release_to, mut rp,
+        )
+        let hold: UnboundHold = if is_release_to { .HoldPin } else { .NoteOnly }
+        for (ri, sym) in reported {
+            emit_unbound_replace_rule(
+                migration_path, raw_rules[ri].pattern, sym, 0u64, hold, mut rp,
+            )
+        }
+        return .Ok(.Completed { cleared_retired: stub_plan.probe_faults is .Clean })
+    }
     let have_digests = had_rename_plan || stub_plan.seeded_digests
     let frozen_origin: blood.rewrite.Migration.Origin = if env.lib.paths.len() != 0 { .Std } else { .Workspace }
-    let is_release_to = opts.target is .To
     let pass0_pair: Option<(Vec<Qv2Override>, Map<str, str>)> = .Some((move init_overrides, move init_post_texts))
 
     // Run up to `MAX_FIX_PASSES` in-memory passes (matching `blood lint --fix`), revisiting
@@ -2643,7 +2682,10 @@ priv fn apply_replace_plan_with_env(
         if rp.blocked.len() > 0 || pending.len() == 0 { break }
     }
     let used_stubs = stub_plan.stubs.len() > 0
-    let need_final = unstaged || (used_stubs && (summary.applied_files > 0 || stub_plan.probe_had_faults || summary.stub_touched_paths.len() > 0))
+    let probe_had_faults = !(stub_plan.probe_faults is .Clean)
+    let need_final = unstaged || (used_stubs && (
+        summary.applied_files > 0 || probe_had_faults || summary.stub_touched_paths.len() > 0
+    ))
     let cleared_retired = !rp.retired_remaining && !summary.stage_rejected
     let final_checked: Option<Set<str>> = .None
     if rp.blocked.len() == 0 && !summary.stage_rejected && need_final {
@@ -2756,7 +2798,9 @@ priv fn apply_replace_plan_with_env(
             }
         }
         cleared_retired = zero_stub_ok && !summary.stage_rejected
-    } else if rp.blocked.len() == 0 && !summary.stage_rejected && (!used_stubs || !stub_plan.probe_had_faults) {
+    } else if rp.blocked.len() == 0 && !summary.stage_rejected
+        && (!used_stubs || !probe_had_faults)
+    {
         cleared_retired = true
     }
     if rp.blocked.len() == 0 && summary.stage_rejected && summary.reshape_edits.files.len() > 0 {

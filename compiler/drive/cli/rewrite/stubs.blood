@@ -117,6 +117,22 @@ priv struct PlannedStub {
     priv role: StubRole = .Absent
 }
 
+@derive(Copy, Eq)
+priv enum StubProbeFaults {
+    Clean
+    UnboundOnly
+    Other
+}
+
+/// Controls when `plan_replace_stubs` may bypass `prepare_rewrite_read_raw` after every `.Replace`
+/// rule is skipped with no active (non-sibling) stub left to scan.
+@derive(Copy, Eq)
+priv enum ReplaceSkipPolicy {
+    CleanNoteOnly
+    CleanHoldPin
+    AllowUnboundHoldPin
+}
+
 priv struct StubPlan {
     priv stubs: Vec<PlannedStub> = []
     priv shadow_pkgs: Vec<ShadowPkg> = []
@@ -129,7 +145,10 @@ priv struct StubPlan {
     priv stub_origins: std.BTreeMap<str, blood.rewrite.Migration.Origin> = std.BTreeMap.new()
     priv stub_paths: Set<str> = Set.new()
     priv ws_claimed: std.BTreeSet<str> = std.BTreeSet.new()
-    priv probe_had_faults: bool = false
+    priv probe_faults: StubProbeFaults = .Clean
+    /// When `.Some`, every `.Replace` rule was skipped with no active stub and the caller may skip
+    /// `prepare_rewrite_read_raw` after recording `skips` and these reportable `absent_rules`.
+    priv short_circuit_unbound: Option<Vec<(u64, str)>> = .None
     priv seeded_digests: bool = false
 }
 
@@ -1161,6 +1180,92 @@ priv fn plan_replace_stubs_on_stage(
     )
 }
 
+/// Build the namespace-prefix origin map used by `unbound_may_be_removed` from a
+/// `StageMeta.Projection` candidate and mounted `lib` rows, matching `DefEntry.name.ns` (including
+/// folded companions, private items, and `impl`-only files) without calling
+/// `prepare_rewrite_read_raw`.
+priv fn build_stage_head_origins(
+    pkgs: Vec<blood.PkgMeta>,
+    cand: blood.ingest.Candidate,
+    lib: QueryStd,
+    pkg_origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
+    frozen_origin: blood.rewrite.Migration.Origin,
+) -> Map<str, Vec<blood.rewrite.Migration.Origin>> {
+    let idx: Map<str, Vec<blood.rewrite.Migration.Origin>> = Map.new()
+    let keys = cand.index.entries.keys_view()
+    let vals = cand.index.entries.values_view()
+    for i in 0..keys.len() {
+        let entry = vals[i]
+        let store_name: Option<str> = match keys[i] {
+            .Item { scope: .Public, ns, name } => .Some(blood.declared_join(ns, name))
+            .Item { scope: .Private { unit_path }, ns, name } =>
+                .Some(blood.ingest.vis_private_key(unit_path, blood.declared_join(ns, name)))
+            .Impl { .. } => cand.index.impl_names.get_cloned(entry.lineage)
+        }
+        let .Some(sname) = store_name else { continue }
+        // Mounted `std` rows are omitted from `cand.projections` under `StageMeta.Projection` and
+        // recorded from `lib.files` below.
+        let .Some(proj) = cand.projections.get_view(sname) else { continue }
+        let path = blood.ingest.UnitOrigin.path(entry.owner)
+        let def_path: Option<str> = if path == "" { .None } else { .Some(path) }
+        let eo = classify_symbol_origin(pkgs, pkg_origins, frozen_origin, def_path)
+        record_ns_prefix_origin(mut idx, proj.ns, eo)
+    }
+    if lib.files is .Some(files) {
+        for f in files {
+            let def_path: Option<str> = if f.path == "" { .None } else { .Some(f.path.clone()) }
+            let eo = classify_symbol_origin(pkgs, pkg_origins, frozen_origin, def_path)
+            for row in f.rows {
+                record_ns_prefix_origin(mut idx, row.projection.ns, eo)
+            }
+        }
+    }
+    idx
+}
+
+priv fn collect_skipped_absent_rules(
+    stage_prog: blood.drive_core.PkgProgram,
+    cand: blood.ingest.Candidate,
+    lib: QueryStd,
+    move pkg_origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
+    frozen_origin: blood.rewrite.Migration.Origin,
+    raw_rules: [ReplaceRuleSpec],
+    plan: StubPlan,
+    skip_policy: ReplaceSkipPolicy,
+) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    if plan.absent_rules.len() == 0 { return out }
+    if skip_policy is .CleanNoteOnly {
+        for (ri, sym) in plan.absent_rules {
+            if ri < raw_rules.len() { out.push((ri, sym.clone())) }
+        }
+        return out
+    }
+    let origins = ReplaceOrigins {
+        pkg_origins: move pkg_origins,
+        frozen_origin,
+        ws_claimed: plan.ws_claimed.clone(),
+    }
+    let head_origins: Option<Map<str, Vec<blood.rewrite.Migration.Origin>>> = .Some(
+        build_stage_head_origins(
+            stage_prog.pkgs, cand, lib, origins.pkg_origins, frozen_origin,
+        ),
+    )
+    let no_entries: [blood_core.DefEntry] = []
+    let no_origins: Map<blood_core.DefId, blood.rewrite.Migration.Origin> = Map.new()
+    let no_siblings: Set<blood_core.DefId> = Set.new()
+    for (ri, sym) in plan.absent_rules {
+        if ri >= raw_rules.len() { continue }
+        if unbound_may_be_removed(
+            stage_prog, no_entries, sym, raw_rules[ri].origin, origins,
+            no_origins, no_siblings, mut head_origins,
+        ) {
+            out.push((ri, sym.clone()))
+        }
+    }
+    out
+}
+
 /// Probe the post-`.Rename`/post-`bytes-to-vec` workspace and synthesize in-memory `SourceUnit`
 /// stubs for every `.Note` and `.Replace` rule carrying `old_sig`. Returns an empty plan
 /// immediately without staging when no rule carries `old_sig`.
@@ -1173,6 +1278,7 @@ priv fn plan_replace_stubs(
     loaded: LoadedMigration,
     overrides: [Qv2Override],
     mode: ReplaceRunMode,
+    skip_policy: ReplaceSkipPolicy,
     mut rp: RewritePlan,
     mut prof: blood.drive_core.RunProfile,
 ) -> Result<(Vec<ReplaceRuleSpec>, StubPlan), blood.diag.Rendered> needs { std.os.Libc } {
@@ -1199,7 +1305,13 @@ priv fn plan_replace_stubs(
         .Err(err) => return .Err(err)
     }
     if digest_mode is .Seed { plan.seeded_digests = true }
-    plan.probe_had_faults = cand.faults.len() > 0
+    plan.probe_faults = if cand.faults.len() == 0 {
+        .Clean
+    } else if stage_reject_kind(cand.faults.view_of(), .Complete) is .UnboundOnly {
+        .UnboundOnly
+    } else {
+        .Other
+    }
 
     let frozen_origin: blood.rewrite.Migration.Origin = if env.lib.paths.len() != 0 { .Std } else { .Workspace }
     let pkg_origins = build_package_origins_from_lock(stage_prog.pkgs.view_of(), stage_prog.names, lock)
@@ -1208,6 +1320,20 @@ priv fn plan_replace_stubs(
         move parsed, want_names, fmt, mut plan,
     ) is .Err(err) {
         return .Err(err)
+    }
+    let probe_ok = match (plan.probe_faults, skip_policy) {
+        (.Clean, _) | (.UnboundOnly, .AllowUnboundHoldPin) => true
+        _ => false
+    }
+    if probe_ok
+        && raw_rules.len() > 0
+        && plan.skip_rules.len() == raw_rules.len()
+        && !plan.stubs.any(|s| !stub_is_sibling_only(s))
+    {
+        plan.short_circuit_unbound = .Some(collect_skipped_absent_rules(
+            stage_prog, cand, env.lib, move pkg_origins, frozen_origin,
+            raw_rules.view_of(), plan, skip_policy,
+        ))
     }
     .Ok((move raw_rules, move plan))
 }
