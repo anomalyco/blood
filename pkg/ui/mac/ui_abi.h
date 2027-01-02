@@ -1,15 +1,18 @@
 // macOS-specific C interface on top of the shared WindowHost ABI (../ui_host_abi.h):
 // MacUnsafeHost native texture binding, optional Metal post-pass hook, a11y_mac.m, and metal_mac.m.
 #pragma once
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "../ui_host_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Capability mask returned by macOS blood_ui_capabilities() (all 16 active UI_CAP_* bits:
-// 0..=14 and 18; bits 15..=17 remain reserved in pkg/ui/window/caps.blood).
-#define UI_CAP_MAC_ALL           0x47FFFuLL
+// Capability mask returned by macOS blood_ui_capabilities() (all 17 active UI_CAP_* bits:
+// 0..=14, 18, and 19; bits 15..=17 remain reserved in pkg/ui/window/caps.blood).
+#define UI_CAP_MAC_ALL           0xC7FFFuLL
 
 // blood_mac_set_external_texture's flags: the texels are premultiplied already; an IOSurface or
 // CVPixelBuffer holds linear values rather than sRGB-encoded ones.
@@ -74,10 +77,29 @@ uint64_t   ui_mac_a11y_node_count(UiMacA11y *a);
 void       ui_mac_a11y_detach(UiMacA11y *a);
 void       ui_mac_a11y_destroy(UiMacA11y *a);
 
-// Metal renderer internal C interface (metal_mac.m -> shell_mac.m).
 typedef struct UiMetal UiMetal;
+#if defined(__APPLE__) && TARGET_OS_OSX
+// Canvas drift lifting for windowed macOS rendering (metal_mac.m <- shell_mac.m): validated
+// DriftLift entries come from the canonical WindowHost ABI; the Metal renderer stages them,
+// drives child CALayers, and skips lifted strokes in the onscreen pass.
+bool     ui_metal_set_drift_lifts(UiMetal *m, const DriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags);
+bool     ui_metal_drift_all_lifted(UiMetal *m);
+bool     ui_metal_drift_effective_active(UiMetal *m, bool any_active);
+void     ui_metal_reset_drift_state(UiMetal *m);
+#ifdef UI_METAL_TEST
+void     ui_metal_test_drift_state(UiMetal *m, uint32_t *out_lifted, uint32_t *out_skips, uint32_t *out_drawn, uint32_t *out_skipped, bool *out_all_lifted, bool *out_applied);
+uint64_t ui_metal_test_drift_rasters(UiMetal *m);
+uint64_t ui_metal_test_drift_transactions(UiMetal *m);
+uint32_t ui_metal_test_drift_layers(UiMetal *m);
+void     ui_metal_test_force_drop(UiMetal *m, bool force);
+void     ui_metal_test_force_drop_after_raster(UiMetal *m, bool force);
+#endif
+#endif
+
+// Metal renderer internal C interface (metal_mac.m -> shell_mac.m).
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless);
 void     ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float scale);
+void     ui_metal_resize_scaled(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float backing_scale, float ui_scale);
 uint64_t ui_metal_render(
     UiMetal *m,
     const QuadInst *quads, uint32_t quad_count,
