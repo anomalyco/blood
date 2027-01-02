@@ -371,3 +371,493 @@ pub fn cached_reach_dirty_from_workspace(
 ) -> Option<CachedDirtyReachResult> needs { std.sys.Fs } {
     try { reach_dirty(mut base, mut owner, rq, base_entries, now_entries, seeds, runtime_ids, move input)? }
 }
+
+/// One `@c_fn` or `@export` function's C symbol and `blood.TARGET_OS_WORDS` `@target(os = ..)`
+/// bitmask (`255` = all OSes).
+@derive(Eq, bind.Pack)
+pub struct ReachCExport { priv name: str, priv target_mask: u8 }
+
+/// One foreign (`extern`) service's C symbol references and callable-op OS mask.
+/// `c_symbols` is sorted by name and deduplicated across `@c_symbol` and plain extern ops
+/// (excluding `blood.check.FOREIGN_RUNTIME_ARG`), OR-ing each op's `blood.TARGET_OS_WORDS`
+/// `target_mask`. `call_mask` is the bitwise OR of `target_mask` across callable (non-`@c_symbol`,
+/// non-`FOREIGN_RUNTIME_ARG`) ops (`255` = all OSes, `0` when the service only takes addresses).
+@derive(Eq, bind.Pack)
+pub struct ReachCService { priv c_symbols: Vec<(str, u8)>, priv call_mask: u8 }
+
+/// FFI callback role of one decoded member for `blood test` reachability.
+@derive(Eq, bind.Pack)
+pub enum ReachFfiRole {
+    Export(ReachCExport)
+    Service(ReachCService)
+}
+
+priv fn reach_merge_c_symbols(move raw: Vec<(str, u8)>) -> Vec<(str, u8)> {
+    if raw.len() <= 1u64 { return raw }
+    raw.sort_by(|a: (str, u8), b: (str, u8)| -> Ordering { a.0.cmp(b.0) })
+    let out: Vec<(str, u8)> = Vec.with_capacity(raw.len())
+    for (name, mask) in move raw {
+        let n = out.len()
+        if n > 0u64 && out[n - 1u64].0 == name {
+            out[n - 1u64].1 = out[n - 1u64].1 | mask
+        } else {
+            out.push((move name, mask))
+        }
+    }
+    out
+}
+
+/// Extract the [[ReachFfiRole]] of a decoded member form, or `.None` for non-FFI members.
+/// Skips hydrating plain functions via `blood.codec.fn_may_have_trailer` and hydrates only
+/// trailer-bearing `DefTag.Fn` and `DefTag.Service` forms. Fails closed with `QueryFault.Invalid`
+/// on an empty or malformed canonical form.
+pub fn reach_ffi_role(
+    form: blood.ingest.SlotForm, targets: Vec<blood.ingest.Target>,
+) -> Option<ReachFfiRole> fails { QueryFault } {
+    let first = form.canon.get(0) ?? fail QueryFault.Invalid
+    let tag = blood.codec.def_tag_of(first) ?? fail QueryFault.Invalid
+    match tag {
+        .Fn => {
+            if !blood.codec.fn_may_have_trailer(form.canon.view_of()) { return .None }
+            let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
+            let .Fn { func } = d.kind else { fail QueryFault.Invalid }
+            let .Some(name) = func.export_name else { return .None }
+            .Some(.Export(ReachCExport { name, target_mask: func.target_mask }))
+        }
+        .Service => {
+            let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
+            let .Service { ops, .. } = d.kind else { fail QueryFault.Invalid }
+            if !blood.check.def_service_foreign(ops.view_of()) { return .None }
+            let syms: Vec<(str, u8)> = []
+            let call_mask: u8 = 0u8
+            for op in ops {
+                let .Some(sym) = op.symbol else { continue }
+                let binding = blood.ffi_binding(sym)
+                if binding is .Address {
+                    syms.push((blood.ffi_binding_name(sym, .Address), op.target_mask))
+                } else if binding is .Plain {
+                    if sym == blood.check.FOREIGN_RUNTIME_ARG { continue }
+                    syms.push((blood.ffi_binding_name(sym, .Plain), op.target_mask))
+                    call_mask = call_mask | op.target_mask
+                } else {
+                    call_mask = call_mask | op.target_mask
+                }
+            }
+            if syms.is_empty() && call_mask == 0u8 { return .None }
+            .Some(.Service(ReachCService {
+                c_symbols: reach_merge_c_symbols(move syms),
+                call_mask,
+            }))
+        }
+        _ => .None
+    }
+}
+
+/// Pinned target OS mask and memoized `PkgMeta` shared-home scope for matching foreign services to
+/// `@c_fn`/`@export` callbacks.
+///
+/// Selection operates strictly on `QueryRequest.parameters` (the only workspace authority also
+/// persisted in `accepted-catalog` for prior-head replay, with no `PkgFound`/`Grant`/`PackageLock`
+/// and no per-test-home tag on `K2Dependency`). This scope is therefore a deliberate, sound
+/// over-approximation of `pkg_ffi_reachable_order` and `close_c_symbol_resolve`: every granted FFI
+/// edge (including `Grant.via` chains and local `test_deps`) and every non-`std` `held_pkgs` entry
+/// lies inside the test home's transitive [[pkg_direct_deps]] (`.Test`) closure, so two packages
+/// can share a test image only when their reverse-dependency ancestor sets intersect (or either is
+/// implicit `.Std` for named symbols). It intentionally omits `has_native` filtering and per-edge
+/// `allow_ffi` narrowing on `deps`, which may over-select but never drops a linked callback edge.
+pub struct ReachFfiScope {
+    priv os_mask: u8
+    priv rows: Vec<blood.PkgMeta> = []
+    priv by_key: Map<blood_core.InputKey, u64> = Map.new()
+    priv parents: Vec<Vec<u64>> = []
+    priv ancestors: Vec<Option<std.BitSet>> = []
+    priv shared_home: Map<(u64, u64), bool> = Map.new()
+    priv by_name: Map<str, Option<blood.PkgMeta>> = Map.new()
+    priv pkg_idx: Map<str, Option<u64>> = Map.new()
+}
+
+priv fn reach_target_os_mask(params: Map<blood_core.InputKey, Vec<u8>>) -> u8 {
+    let .Some(raw) = params.get_view(close_target_key()) else { return 255u8 }
+    let .Some(target) = (try decode_answer<CloseTarget>(raw.view_of())).ok() else { return 255u8 }
+    close_target_mask(target)
+}
+
+/// Guard `mask != 0` before [[call_live_on]], because `call_live_on(0, 255)` returns `true` while
+/// `0` on [[ReachCService]] means no active/callable foreign op is present.
+@inline
+priv fn reach_mask_active(mask: u8, os_mask: u8) -> bool {
+    mask != 0u8 && call_live_on(mask, os_mask)
+}
+
+/// Build a [[ReachFfiScope]] from pinned request parameters (`close_target_key` and every
+/// `pkg_meta_key` entry, keyed by `InputKey` so synthetic `PkgMeta` with empty `name` resolves).
+/// Builds reverse dependency adjacency in `O(P + E)` using [[pkg_direct_deps]] (`.Test`) plus
+/// `allow_ffi_deps` (for synthetic fixtures omitting `deps`); ancestor sets are computed lazily
+/// once per queried package. Fails closed to `255` (all `blood.TARGET_OS_WORDS` OSes) when
+/// `CloseTarget` is absent, malformed, or carries an empty/unrecognized triple.
+pub fn ReachFfiScope.from_params(params: Map<blood_core.InputKey, Vec<u8>>) -> ReachFfiScope {
+    let rows: Vec<blood.PkgMeta> = []
+    let by_key = Map.new<blood_core.InputKey, u64>()
+    let by_id = Map.new<blood.PackageId, u64>()
+    for key in params.keys_view() {
+        if !is_pkg_meta_key(key) { continue }
+        let .Some(raw) = params.get_view(key) else { continue }
+        if (try blood_core.unpacked<blood.PkgMeta>(raw.view_of())).ok() is .Some(meta) {
+            let idx = rows.len()
+            by_key.insert(key, idx)
+            by_id.insert(meta.id, idx)
+            rows.push(move meta)
+        }
+    }
+    let n = rows.len()
+    let parents: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let ancestors: Vec<Option<std.BitSet>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        parents.push([])
+        ancestors.push(.None)
+    }
+    for i in 0..n {
+        let direct = pkg_direct_deps(rows[i], .Test)
+        for dep in direct.items_view() {
+            if by_key.get_cloned(pkg_meta_key(dep)) is .Some(j) { parents[j].push(i) }
+        }
+        for dep_id in rows[i].allow_ffi_deps {
+            if by_id.get_cloned(dep_id) is .Some(j) { parents[j].push(i) }
+        }
+    }
+    ReachFfiScope { os_mask: reach_target_os_mask(params), rows, by_key, parents, ancestors }
+}
+
+priv fn reach_pkg_slot(mut scope: ReachFfiScope, pkg: str) -> Option<u64> {
+    if scope.pkg_idx.get_cloned(pkg) is .Some(cached) { return cached }
+    let slot = scope.by_key.get_cloned(pkg_meta_key(pkg))
+    let meta: Option<blood.PkgMeta> = if slot is .Some(i) {
+        .Some(scope.rows[i].clone())
+    } else { .None }
+    scope.pkg_idx.insert(pkg.clone(), slot)
+    scope.by_name.insert(pkg.clone(), move meta)
+    slot
+}
+
+priv fn reach_ensure_ancestors(mut scope: ReachFfiScope, start: u64) {
+    if scope.ancestors[start] is .Some { return }
+    let seen = std.BitSet.with_capacity(scope.rows.len())
+    let _ = seen.set(start)
+    let queue: Vec<u64> = [start]
+    let at: u64 = 0u64
+    while at < queue.len() {
+        let cur = queue[at]
+        at += 1u64
+        for p in scope.parents[cur] {
+            if seen.set(p) { queue.push(p) }
+        }
+    }
+    scope.ancestors[start] = .Some(move seen)
+}
+
+/// True when some package in `scope` (including `a` or `b` itself) reaches both `a` and `b`.
+priv fn reach_shares_home(mut scope: ReachFfiScope, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    let pair = if a < b { (a, b) } else { (b, a) }
+    if scope.shared_home.get_cloned(pair) is .Some(hit) { return hit }
+    reach_ensure_ancestors(mut scope, a)
+    reach_ensure_ancestors(mut scope, b)
+    let hit = match (scope.ancestors[a], scope.ancestors[b]) {
+        (.Some(aa), .Some(bb)) => !std.BitSet.is_disjoint(aa, bb)
+        _ => false
+    }
+    scope.shared_home.insert(pair, hit)
+    hit
+}
+
+/// Named C-symbol admission aligned with `close_c_symbol_resolve` (`held_pkgs.contains(cb_pkg) ||
+/// close_c_symbol_pkg_shared(cb_pkg, ..)`): delegates shared/unscoped checks directly to
+/// [[close_c_symbol_pkg_shared]], treats trusted `.Std` as implicitly held by every caller (so a
+/// `std` `@c_symbol` can resolve to a root package's `@c_fn` without an explicit `deps` edge), and
+/// otherwise requires some package home to reach both `svc_pkg` and `cb_pkg` (covering parent/child
+/// and siblings joined by `deps` or local `test_deps`).
+priv fn reach_admits_c_symbol(mut scope: ReachFfiScope, svc_pkg: str, cb_pkg: str) -> bool {
+    if svc_pkg == cb_pkg { return true }
+    let ss = reach_pkg_slot(mut scope, svc_pkg)
+    let cs = reach_pkg_slot(mut scope, cb_pkg)
+    if close_c_symbol_pkg_shared(cb_pkg, scope.by_name, ss is .Some || cs is .Some) {
+        return true
+    }
+    let .Some(si) = ss else { return false }
+    let .Some(ci) = cs else { return false }
+    if scope.rows[si].trust is .Std || scope.rows[ci].trust is .Std { return true }
+    reach_shares_home(mut scope, si, ci)
+}
+
+@inline
+priv fn reach_is_native_cb_caller(meta: blood.PkgMeta) -> bool {
+    !(meta.trust is .Std) && (meta.allow_ffi || meta.trust is .Compiler)
+}
+
+/// Native-callback admission (sound over-approximation of `resolve_native_callbacks` +
+/// `PkgNativeResolver.resolve_scoped`): a callable non-`std` foreign service in an `allow_ffi` (or
+/// `.Compiler`) package may reach any non-`std` `@c_fn`/`@export` sharing a test home (including
+/// sibling dependencies and non-root local homes whose own `manifest.ffi` is present even when a
+/// parent omitted `allow_ffi`). `std` is excluded because `std` has no manifest `ffi` block and
+/// `std`-only libc interposition is outside this rule.
+priv fn reach_admits_native_cb_slots(mut scope: ReachFfiScope, si: u64, ci: u64) -> bool {
+    if !reach_is_native_cb_caller(scope.rows[si]) || scope.rows[ci].trust is .Std { return false }
+    reach_shares_home(mut scope, si, ci)
+}
+
+priv struct ReachFfiIndex {
+    priv by_sym: Map<str, Vec<(blood_core.DefId, str)>> = Map.new()
+    priv callable_pkgs: Vec<u64> = []
+    priv callable_by_pkg: Map<u64, Vec<blood_core.DefId>> = Map.new()
+    priv native_peers: Map<u64, Vec<u64>> = Map.new()
+}
+
+priv fn reach_ffi_index_add(
+    mut ix: ReachFfiIndex, mut scope: ReachFfiScope,
+    id: blood_core.DefId, pkg: str, svc: ReachCService,
+) {
+    for (sym, mask) in svc.c_symbols {
+        if reach_mask_active(mask, scope.os_mask) {
+            ix.by_sym.push_entry<str, (blood_core.DefId, str)>(sym.clone(), (id, pkg.clone()))
+        }
+    }
+    if !reach_mask_active(svc.call_mask, scope.os_mask) { return }
+    let .Some(si) = reach_pkg_slot(mut scope, pkg) else { return }
+    if !reach_is_native_cb_caller(scope.rows[si]) { return }
+    if !ix.callable_by_pkg.contains(si) { ix.callable_pkgs.push(si) }
+    ix.callable_by_pkg.push_entry<u64, blood_core.DefId>(si, id)
+}
+
+priv fn reach_ffi_index_match(
+    mut ix: ReachFfiIndex, mut scope: ReachFfiScope,
+    cb_pkg: str, cb: ReachCExport, mut out: Vec<blood_core.DefId>,
+) {
+    if !reach_mask_active(cb.target_mask, scope.os_mask) { return }
+    let seen = Set.new<blood_core.DefId>()
+    if ix.by_sym.get_view(cb.name) is .Some(rows) {
+        for (svc_id, svc_pkg) in rows.view_of() {
+            if reach_admits_c_symbol(mut scope, svc_pkg, cb_pkg) && seen.insert(svc_id) {
+                out.push(svc_id)
+            }
+        }
+    }
+    let .Some(ci) = reach_pkg_slot(mut scope, cb_pkg) else { return }
+    if scope.rows[ci].trust is .Std { return }
+    if !ix.native_peers.contains(ci) {
+        let peers: Vec<u64> = []
+        for si in ix.callable_pkgs {
+            if reach_admits_native_cb_slots(mut scope, si, ci) { peers.push(si) }
+        }
+        ix.native_peers.insert(ci, move peers)
+    }
+    let .Some(peers) = ix.native_peers.get_view(ci) else { return }
+    for si in peers {
+        let .Some(svcs) = ix.callable_by_pkg.get_view(si) else { continue }
+        for svc_id in svcs {
+            if seen.insert(svc_id) { out.push(svc_id) }
+        }
+    }
+}
+
+priv fn reach_def_id_cmp(a: blood_core.DefId, b: blood_core.DefId) -> Ordering {
+    if a.hi != b.hi { a.hi.cmp(b.hi) } else { a.lo.cmp(b.lo) }
+}
+
+/// Collect sorted, deduplicated `(service_id, callback_id)` edges (ordered by `(service_id,
+/// callback_id)` `(hi, lo)`) for every active callback in `exports` reachable from `services` on
+/// `scope`'s pinned target OS. Entries whose `DefId` is absent from `names` are skipped (callers
+/// insert every decoded member into `names` before recording its FFI role). Indexes exact symbol
+/// names and groups callable services by package so unrelated packages pay one check per distinct
+/// package pair rather than per `(service, callback)` pair.
+pub fn ReachFfiScope.edges(
+    mut scope: ReachFfiScope,
+    names: Map<blood_core.DefId, blood_core.DefName>,
+    services: [(blood_core.DefId, ReachCService)],
+    exports: [(blood_core.DefId, ReachCExport)],
+) -> Vec<(blood_core.DefId, blood_core.DefId)> {
+    if services.is_empty() || exports.is_empty() { return [] }
+    let ix = ReachFfiIndex {}
+    for (svc_id, svc) in services {
+        let .Some(svc_name) = names.get_view(svc_id) else { continue }
+        reach_ffi_index_add(mut ix, mut scope, svc_id, svc_name.pkg, svc)
+    }
+    let out: Vec<(blood_core.DefId, blood_core.DefId)> = []
+    let hits: Vec<blood_core.DefId> = []
+    for (cb_id, cb) in exports {
+        let .Some(cb_name) = names.get_view(cb_id) else { continue }
+        hits.clear()
+        reach_ffi_index_match(mut ix, mut scope, cb_name.pkg, cb, mut hits)
+        for svc_id in hits { out.push((svc_id, cb_id)) }
+    }
+    out.sort_unstable_by(|
+        a: (blood_core.DefId, blood_core.DefId),
+        b: (blood_core.DefId, blood_core.DefId),
+    | -> Ordering {
+        let ord = reach_def_id_cmp(a.0, b.0)
+        if ord is .Equal { reach_def_id_cmp(a.1, b.1) } else { ord }
+    })
+    let dedup: Vec<(blood_core.DefId, blood_core.DefId)> = Vec.with_capacity(out.len())
+    for pair in out {
+        if dedup.is_empty() || dedup[dedup.len() - 1u64] != pair { dedup.push(pair) }
+    }
+    dedup
+}
+
+priv fn reach_form_resident(
+    mut owner: blood.store_v2.Session, fence: blood_core.PublishFence, id: blood_core.DefId,
+) -> blood_core.DefContent needs { std.sys.Fs } fails { ReachMiss } {
+    let key = blood.store_v2.member(id, .Form)
+    let got: Option<blood_core.DefContent> = try {
+        let input = blood_core.SnapshotSource.fetch(owner.view(), fence.head, key)?
+        let .Some(bytes) = input.bytes else { fail .Miss }
+        let decoded = blood_core.unpacked<blood_core.DefContent>(bytes) ?? fail .Miss
+        .Some(move decoded)
+    } catch {
+        blood_core.SourceFault.Unavailable => .None
+        _ => fail .Miss
+    }
+    if move got is .Some(body) { return body }
+    reach_form(mut owner, fence, id)?
+}
+
+/// Whether any `LIBRARY_WRITER` foreign service in `entries` links to any active callback in
+/// `exports` (`(pkg, export)`). Returns `false` without reading any library form when `exports` has
+/// no active callback admitted to any library package in `entries`; returns `true` (fail-closed)
+/// on any store read or decode fault so project-only selection falls back to a full graph.
+pub fn reach_library_links_export(
+    mut owner: blood.store_v2.Session, mut scope: ReachFfiScope,
+    entries: [blood_core.DefEntry], exports: [(str, ReachCExport)],
+) -> bool needs { std.sys.Fs } {
+    if exports.is_empty() { return false }
+    let exp_by_sym = Map.new<str, Vec<str>>()
+    let cb_pkgs = Set.new<str>()
+    for (cb_pkg, cb) in exports {
+        if !reach_mask_active(cb.target_mask, scope.os_mask) { continue }
+        let _ = cb_pkgs.insert(cb_pkg.clone())
+        let seen_pkg = match exp_by_sym.get_view(cb.name) {
+            .Some(ps) => ps.contains(cb_pkg)
+            .None => false
+        }
+        if !seen_pkg { exp_by_sym.push_entry<str, str>(cb.name.clone(), cb_pkg.clone()) }
+    }
+    if cb_pkgs.is_empty() { return false }
+    let lib_pkgs = Set.new<str>()
+    let admitted_pkgs = Set.new<str>()
+    let native_lib_pkgs = Set.new<str>()
+    for e in entries {
+        if e.id.hi != LIBRARY_WRITER { continue }
+        if !lib_pkgs.insert(e.name.pkg.clone()) { continue }
+        let ls = reach_pkg_slot(mut scope, e.name.pkg)
+        for cb_pkg in cb_pkgs.items_view() {
+            let nat = match (ls, reach_pkg_slot(mut scope, cb_pkg)) {
+                (.Some(si), .Some(ci)) => reach_admits_native_cb_slots(mut scope, si, ci)
+                _ => false
+            }
+            if nat {
+                let _ = native_lib_pkgs.insert(e.name.pkg.clone())
+                let _ = admitted_pkgs.insert(e.name.pkg.clone())
+                break
+            }
+            if reach_admits_c_symbol(mut scope, e.name.pkg, cb_pkg) {
+                let _ = admitted_pkgs.insert(e.name.pkg.clone())
+            }
+        }
+    }
+    if admitted_pkgs.is_empty() { return false }
+    let fence = owner.view().fence()
+    let keys: Vec<blood_core.InputKey> = []
+    let lib_rows: Vec<u64> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.id.hi == LIBRARY_WRITER && admitted_pkgs.contains(e.name.pkg) {
+            lib_rows.push(i)
+            keys.push(blood.store_v2.member(e.id, .Form))
+        }
+    }
+    let res: Option<bool> = (try {
+        reach_admit_form_keys(mut owner, fence, move keys)?
+        let hit = false
+        for i in lib_rows {
+            let e = entries[i]
+            let .Some(svc) = reach_scan_service(mut owner, fence, e)? else { continue }
+            if reach_mask_active(svc.call_mask, scope.os_mask)
+                && native_lib_pkgs.contains(e.name.pkg)
+            {
+                hit = true; break
+            }
+            for (sym, mask) in svc.c_symbols {
+                if !reach_mask_active(mask, scope.os_mask) { continue }
+                let .Some(pkgs) = exp_by_sym.get_view(sym) else { continue }
+                for cb_pkg in pkgs.view_of() {
+                    if reach_admits_c_symbol(mut scope, e.name.pkg, cb_pkg) { hit = true; break }
+                }
+                if hit { break }
+            }
+            if hit { break }
+        }
+        hit
+    }).ok()
+    res ?? true
+}
+
+priv fn reach_scan_service(
+    mut owner: blood.store_v2.Session, fence: blood_core.PublishFence, e: blood_core.DefEntry,
+) -> Option<ReachCService> needs { std.sys.Fs } fails { ReachMiss } {
+    let body = reach_form_resident(mut owner, fence, e.id)?
+    let (m, tag) = reach_tagged_member(e.name, body)?
+    if !(tag is .Service) { return .None }
+    let role = reach_ffi_role(m.form, m.targets) ?? fail ReachMiss.Miss
+    if move role is .Some(.Service(svc)) { .Some(move svc) } else { .None }
+}
+
+priv struct ReachFfiWalkIndex {
+    priv scope: ReachFfiScope
+    priv index: ReachFfiIndex
+}
+
+priv fn reach_build_ffi_index(
+    mut owner: blood.store_v2.Session,
+    members: ReachMembers,
+    params: Map<blood_core.InputKey, Vec<u8>>,
+) -> ReachFfiWalkIndex needs { std.sys.Fs } fails { ReachMiss } {
+    let fence = members.pin.fence
+    let keys: Vec<blood_core.InputKey> = Vec.with_capacity(members.rows.len())
+    for e in members.rows { keys.push(blood.store_v2.member(e.id, .Form)) }
+    reach_admit_form_keys(mut owner, fence, move keys)?
+    let scope = ReachFfiScope.from_params(params)
+    let index = ReachFfiIndex {}
+    for e in members.rows {
+        if reach_scan_service(mut owner, fence, e)? is .Some(svc) {
+            reach_ffi_index_add(mut index, mut scope, e.id, e.name.pkg, svc)
+        }
+    }
+    ReachFfiWalkIndex { scope, index }
+}
+
+/// When `dep` is an `@c_fn`/`@export` function, lazily index foreign services in `members` once
+/// for this pin and follow every matching `svc -> dep` callback edge as `.Transitive`.
+priv fn reach_follow_c_callbacks<E: ReachEdge>(
+    mut owner: blood.store_v2.Session,
+    members: ReachMembers,
+    params: Map<blood_core.InputKey, Vec<u8>>,
+    dep: blood_core.DefId,
+    mut state: Option<ReachFfiWalkIndex>,
+    mut walk: ReachWalk<E>,
+) needs { std.sys.Fs } fails { ReachMiss } {
+    let .Some(row) = members.by_id.get_cloned(dep) else { return }
+    let entry = members.rows[row]
+    let body = reach_form_resident(mut owner, members.pin.fence, dep)?
+    let (m, tag) = reach_tagged_member(entry.name, body)?
+    if !(tag is .Fn) { return }
+    let role = reach_ffi_role(m.form, m.targets) ?? fail .Miss
+    let .Some(.Export(cb)) = role else { return }
+    if !reach_mask_active(cb.target_mask, reach_target_os_mask(params)) { return }
+    let built = match std.mem.replace<Option<ReachFfiWalkIndex>>(mut state, .None) {
+        .Some(existing) => existing
+        .None => reach_build_ffi_index(mut owner, members, params)?
+    }
+    let hits: Vec<blood_core.DefId> = []
+    reach_ffi_index_match(mut built.index, mut built.scope, entry.name.pkg, cb, mut hits)
+    state = .Some(move built)
+    for svc_id in hits { walk.follow(svc_id, dep, .Transitive) }
+}
