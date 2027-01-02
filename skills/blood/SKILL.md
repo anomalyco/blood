@@ -7,7 +7,7 @@ description: Write, test and ship Blood code or work on the Blood compiler. Use 
 
 Store-backed `.blood` language (`--db DIR`/`$BLOOD_DB`). Auto-syncs disk edits on default branch unless `--read-only-store`.
 
-- **Before coding:** `blood pkg search <kw>` (offline), `blood map --sig 'std.*<kw>*'`, [Already Exists](#already-exists) before writing any helper (even small). `pkg info <name>` shows locked/workspace/1P catalog + sigs; preview: `blood pkg add <name> --dry-run`.
+- **Before coding:** `blood pkg search <kw>` (offline), `blood map --sig 'std.*<kw>*'`, [Already Exists](#already-exists) before writing any reusable helper (even small). `pkg info <name>` shows locked/workspace/1P catalog + sigs; preview: `blood pkg add <name> --dry-run`.
 - **No upfront dump:** don't `cat`/read whole `references/*.md` or `blood guide <topic>`; grep one section when stuck.
 - **Inner loop:** edit, `blood test` (reached code; may skip untested `main()`).
 - **Finish:** `blood check` + `blood lint`; `blood build` for binaries.
@@ -153,7 +153,7 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Options`/`Config`, `as_`/`
 
 ## The CLI
 
-`blood --help`/`--help-all`/`VERB -h`. `check`/`test` (no `--update`)/`build` never edit files. Non-test files run sibling `*_tests.blood` + 1-hop callers (widens if none match/refused). Bare name or widening `>500` tests needs `--all-reaching` (`BLOOD_TEST_ALL_REACHING=1`); outside `--list`, cache hits can lift it.
+`blood --help`/`--help-all`/`VERB -h`. `check`/`test` (no `--update`)/`build` never edit files. Non-test files run sibling `*_tests.blood` + 1-hop callers (widens if 0 match, 0 refused). Bare name or widening by `>500` tests needs `--all-reaching` (`BLOOD_TEST_ALL_REACHING=1`); outside `--list`, cache hits can lift it.
 
 | Question | Command (`blood [--db DIR] [--store-branch NAME] ...`) |
 |---|---|
@@ -166,6 +166,7 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Options`/`Config`, `as_`/`
 | Packages, cache, toolchains | `pkg add\|remove\|update\|lock\|fetch\|why\|info\|search` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `lsp` |
 
 Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-color`, `--format=tty|compact|json`, `--frozen` (locked/offline), `--read-only-store`, `--self-profile[-json]`, `--self-profile-trace`, `--all-errors`.
+Perf: `blood guide perf` (`--opt`, `--lto`, `--pgo`, `--trap`, `BLOOD_CPU=native`, `profile --prove|--asm`, `std.simd`, `fma`).
 
 ## Install
 
