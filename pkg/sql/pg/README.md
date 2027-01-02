@@ -12,7 +12,7 @@
 > TLS 1.3 `SSLRequest` upgrades run via `pkg/tls/io` over a caller-provided `tls.Tls` backend (see
 > below). See the [security policy](../../../.github/SECURITY.md).
 
-PostgreSQL adapter implementing `sql.Db` and a bounded connection pool over `pkg/pg` and `pkg/pool` (`namespace sql.pg`); keeps `pkg/sql` free of network and driver dependencies. Every `sql.pg` layer requires `crypto.Crypto` and `tls.Tls`, and the eight `Pool` methods that touch connections (`acquire`, `acquire_with_roots`, `release`, `discard`, `warmup`, `warmup_with_roots`, `evict_expired`, and `close`) require `tls.Tls` (`acquire*` and `warmup*` also require `crypto.Crypto`). Neither service has a default layer: provide `crypto.awslc.Sys, crypto.awslc.Live` (`allow_ffi: true`, `caps: [.Random]`) and `tls.awslc.Sys, tls.awslc.Live` (`allow_ffi: true`, `caps: [.Fs, .Random]`) for real apps, `crypto.Unaudited` / `tls.Unaudited` ([pure-Blood TLS 1.3](../../tls/README.md), unaudited) for tests, or `tls.Disabled` to reject TLS upgrades (set `sslmode=disable`; the default `SslMode.Prefer` fails if the server replies `'S'`).
+PostgreSQL adapter implementing `sql.Db` and a bounded connection pool over `pkg/pg` and `pkg/pool` (`namespace sql.pg`); keeps `pkg/sql` free of network and driver dependencies. Every `sql.pg` layer requires `crypto.Crypto` and `tls.Tls`, and the eight `Pool` methods that touch connections (`acquire`, `acquire_with_roots`, `release`, `discard`, `warmup`, `warmup_with_roots`, `evict_expired`, and `close`) require `tls.Tls` (`acquire*` and `warmup*` also require `crypto.Crypto`). Neither service has a default layer: provide `crypto.awslc.Sys, crypto.awslc.Live` (`allow_ffi: true`, `caps: [.Random]`) and `tls.awslc.Sys, tls.awslc.Live` (`allow_ffi: true`, `caps: [.Fs, .Random]`) for real apps, `crypto.Unaudited` / `tls.Unaudited` ([pure-Blood TLS 1.3](../../tls/README.md), unaudited) for tests, or `tls.Disabled` to reject TLS upgrades (set `sslmode=disable`; the default `SslMode.Require` requires a TLS upgrade and a non-empty `tls.TrustStore`, so it fails on `'N'` or under `tls.Disabled`).
 
 ## Layers
 
@@ -32,7 +32,7 @@ Dep { name: "crypto.awslc", allow_ffi: true, caps: [.Random] },
 Dep { name: "tls.awslc", allow_ffi: true, caps: [.Fs, .Random] },
 ```
 
-Keep `let pool`, `defer pool.close()`, and every `sql.pg.Pooled(pool)` scope inside one enclosing `tls.Tls` `provide` block (in tests, substitute `crypto.Unaudited, tls.Unaudited`, or use `tls.Disabled` with `sslmode=disable`):
+Keep `let pool`, `defer pool.close()`, and every `sql.pg.Pooled(pool)` scope inside one enclosing `tls.Tls` `provide` block (`pg.Config` defaults to `SslMode.Require` and needs a non-empty `tls.TrustStore`; in tests, substitute `crypto.Unaudited, tls.Unaudited`, or append `?sslmode=disable` for local plain-TCP servers and `tls.Disabled`):
 
 ```blood
 @derive(sql.Row)
