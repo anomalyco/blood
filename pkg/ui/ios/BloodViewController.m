@@ -547,14 +547,15 @@ uint64_t blood_ui_image_release(uint64_t host, uint64_t image) {
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h; return 0; }
 
-// iOS uses a single UIKit-owned surface with no desktop overlay-hit window or
-// caller-polled GPU fence; return 0 so staticlibs link without -Wl,-dead_strip.
+// Forward GPU fence polls to the active surface's Metal renderer; return 0 when
+// inactive or before a renderer exists.
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) {
-    (void)host;
-    (void)token;
-    return 0;
+    BloodSurface *s = surface(host);
+    return (s && s.renderer) ? ui_metal_gpu_fence(s.renderer, token) : 0;
 }
 
+// iOS uses a single UIKit-owned surface with no desktop overlay-hit window;
+// return 0 so staticlibs link without -Wl,-dead_strip.
 uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects_ptr,
                                    uint64_t rects_len, uint64_t blocking_len) {
     (void)host;
