@@ -326,6 +326,8 @@ uint32_t blood_win_set_window_opacity(void *hwnd, float alpha);
 // hwnd (opaque HWND): drag-region height in logical points (0 disables HTCAPTION, max 16384),
 // BLOOD_WIN_TITLEBAR_* flags, and optional caller-owned HTCLIENT exclusion rects packed as
 // rect_count * [x, y, w, h] in logical points (up to BLOOD_WIN_TITLEBAR_MAX_RECTS).
+// Caption-button hit-testing and host drawing use height_pt in [32, 64], and otherwise use 32 pt;
+// this also applies when BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS skips host drawing.
 // Must be called on the window's owner thread. Returns 1 on success, 0 on failure.
 uint32_t blood_win_set_titlebar(
     void *hwnd, float height_pt, uint32_t flags,

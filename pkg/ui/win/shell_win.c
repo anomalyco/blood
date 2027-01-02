@@ -120,6 +120,7 @@ _Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MO
 #endif
 #define WIN_CAPTION_BTN_W               46.0f
 #define WIN_CAPTION_BTN_H               32.0f
+#define WIN_CAPTION_BTN_MAX_H           64.0f
 #define WIN_CAPTION_GLYPH_PT            10.0f
 #define WIN_RESIZE_BORDER_PT            6.0f
 #define WIN_SYSMENU_SIZE_PT             36.0f
@@ -680,6 +681,11 @@ typedef struct WinShell {
     // Reusable scratch / replay buffers for host-injected unified titlebar caption buttons.
     WinCaptionFrame   cap_frame;
 } WinShell;
+
+static float win_caption_btn_h(const WinShell *s) {
+    float h = s ? s->titlebar_h_pt : 0.0f;
+    return h >= WIN_CAPTION_BTN_H && h <= WIN_CAPTION_BTN_MAX_H ? h : WIN_CAPTION_BTN_H;
+}
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
@@ -1359,7 +1365,7 @@ static LRESULT win_unified_nchittest(const WinShell *s, HWND hwnd, LPARAM lp) {
     float ly = (float)pt.y / es;
     float ww = (float)cw / es;
 
-    if (ly < WIN_CAPTION_BTN_H) {
+    if (ly < win_caption_btn_h(s)) {
         if (lx >= ww - WIN_CAPTION_BTN_W) return HTCLOSE;
         if (lx >= ww - 2.0f * WIN_CAPTION_BTN_W) return HTMAXBUTTON;
         if (lx >= ww - 3.0f * WIN_CAPTION_BTN_W) return HTMINBUTTON;
@@ -3589,12 +3595,13 @@ uint32_t blood_win_set_titlebar(
     }
 
     bool custom_changed = ((s->titlebar_flags ^ flags) & BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS) != 0u;
+    float prev_cap_h = win_caption_btn_h(s);
     free(s->titlebar_rects);
     s->titlebar_rects = copy;
     s->titlebar_rect_count = keep;
     s->titlebar_h_pt = height_pt;
     s->titlebar_flags = flags;
-    if (custom_changed) {
+    if (custom_changed || prev_cap_h != win_caption_btn_h(s)) {
         win_notify_caption_change(s);
         if ((flags & BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS) != 0u) {
             s->cap_frame.valid = false;
@@ -5155,6 +5162,7 @@ static void win_stamp_caption_buttons(
     bool active = s->win_active || s->pending_activate;
     bool light = s->wants_glass ? !s->glass_dark : s->theme_light;
     float ww = (float)s->w_pt;
+    float cap_h = win_caption_btn_h(s);
 
     static const int k_hts[3] = { HTMINBUTTON, HTMAXBUTTON, HTCLOSE };
     const uint32_t cps[3] = { 0xE921u, zoomed ? 0xE923u : 0xE922u, 0xE8BBu };
@@ -5188,7 +5196,7 @@ static void win_stamp_caption_buttons(
         if (hovered) {
             QuadInst q;
             memset(&q, 0, sizeof(q));
-            q.rect = (blood_f32x4){ bx, 0.0f, WIN_CAPTION_BTN_W, WIN_CAPTION_BTN_H };
+            q.rect = (blood_f32x4){ bx, 0.0f, WIN_CAPTION_BTN_W, cap_h };
             q.flags = UI_FLAG_OVERLAY | (band << UI_FLAG_DRAW_BAND_SHIFT);
             if (is_close) {
                 // Windows 11 close hover #C42B1C (90% alpha when pressed), linear premultiplied.
@@ -5220,9 +5228,9 @@ static void win_stamp_caption_buttons(
 
         TextRun tr;
         memset(&tr, 0, sizeof(tr));
-        // 16 pt tall box centered in the 32 pt button stays <= 2.2 * 10 pt so text_win.c uses
+        // The 16 pt tall box stays <= 2.2 * 10 pt so text_win.c uses
         // single-line emit_line centered on font ascent/descent rather than wrapping.
-        tr.rect = (blood_f32x4){ bx, (WIN_CAPTION_BTN_H - 16.0f) * 0.5f, WIN_CAPTION_BTN_W, 16.0f };
+        tr.rect = (blood_f32x4){ bx, (cap_h - 16.0f) * 0.5f, WIN_CAPTION_BTN_W, 16.0f };
         tr.byte_off = (uint32_t)(cf->tlen + et);
         tr.byte_len = (uint32_t)gl;
         tr.size_milli = win_pack_size_milli(WIN_CAPTION_GLYPH_PT);

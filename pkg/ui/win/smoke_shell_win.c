@@ -2537,6 +2537,12 @@ static LRESULT send_nchittest_px(HWND hw, LONG x_px, LONG y_px) {
     return SendMessageW(hw, WM_NCHITTEST, 0u, MAKELPARAM(pt.x, pt.y));
 }
 
+static bool caption_row_hits(HWND hw, float width_pt, float y_pt, float scale) {
+    return send_nchittest_pt(hw, width_pt - 23.0f, y_pt, scale) == HTCLOSE
+        && send_nchittest_pt(hw, width_pt - 69.0f, y_pt, scale) == HTMAXBUTTON
+        && send_nchittest_pt(hw, width_pt - 115.0f, y_pt, scale) == HTMINBUTTON;
+}
+
 static bool check_icon_dims(HICON ic, int want_w, int want_h) {
     if (!ic) return false;
     ICONINFO ii;
@@ -2693,13 +2699,13 @@ static bool test_unified_titlebar_and_chrome(void) {
                      && (send_nchittest_px(hw, cw / 2, ch - 2) == HTBOTTOM)
                      && (send_nchittest_px(hw, cw - 2, ch - 2) == HTBOTTOMRIGHT);
 
-        bool ht_btns = (send_nchittest_pt(hw, (float)W - 23.0f, 16.0f, sc) == HTCLOSE)
-                    && (send_nchittest_pt(hw, (float)W - 69.0f, 16.0f, sc) == HTMAXBUTTON)
-                    && (send_nchittest_pt(hw, (float)W - 115.0f, 16.0f, sc) == HTMINBUTTON);
+        bool ht_btns = caption_row_hits(hw, (float)W, 18.0f, sc)
+                    && caption_row_hits(hw, (float)W, 34.0f, sc);
 
         bool ht_def = (send_nchittest_pt(hw, 20.0f, 18.0f, sc) == HTCAPTION)
                    && (send_nchittest_pt(hw, 200.0f, 20.0f, sc) == HTCAPTION)
-                   && (send_nchittest_pt(hw, 200.0f, 42.0f, sc) == HTCLIENT);
+                   && (send_nchittest_pt(hw, 200.0f, 42.0f, sc) == HTCLIENT)
+                   && (send_nchittest_pt(hw, (float)W - 23.0f, 42.0f, sc) == HTCLIENT);
 
         // Validation + off-thread rejection for blood_win_set_titlebar & blood_win_set_window_icon.
         ChromeThreadArgs cta = { .hwnd = (void *)hw, .tb_ret = 99u, .ic_ret = 99u };
@@ -2723,7 +2729,27 @@ static bool test_unified_titlebar_and_chrome(void) {
                    && (send_nchittest_pt(hw, 80.0f, 20.0f, sc) == HTCAPTION)
                    && (send_nchittest_pt(hw, 80.0f, 42.0f, sc) == HTCAPTION)
                    && (send_nchittest_pt(hw, 80.0f, 54.0f, sc) == HTCLIENT)
-                   && (send_nchittest_pt(hw, 18.0f, 18.0f, sc) == HTSYSMENU);
+                   && (send_nchittest_pt(hw, 18.0f, 18.0f, sc) == HTSYSMENU)
+                   && caption_row_hits(hw, (float)W, 44.0f, sc)
+                   && (send_nchittest_pt(hw, (float)W - 23.0f, 54.0f, sc) == HTCLIENT);
+
+        bool ht_40 = (blood_win_set_titlebar((void *)hw, 40.0f, BLOOD_WIN_TITLEBAR_SYSMENU, cutout, 1u) == 1u)
+                  && caption_row_hits(hw, (float)W, 38.0f, sc)
+                  && (send_nchittest_pt(hw, (float)W - 23.0f, 46.0f, sc) == HTCLIENT);
+
+        // Caption buttons remain 32 pt for disabled, short, and whole-window drag titlebars.
+        bool ht_bounds = (blood_win_set_titlebar((void *)hw, 0.0f, 0u, NULL, 0u) == 1u)
+                      && caption_row_hits(hw, (float)W, 18.0f, sc)
+                      && (send_nchittest_pt(hw, (float)W - 23.0f, 40.0f, sc) == HTCLIENT)
+                      && (blood_win_set_titlebar((void *)hw, 24.0f, 0u, NULL, 0u) == 1u)
+                      && caption_row_hits(hw, (float)W, 18.0f, sc)
+                      && (send_nchittest_pt(hw, (float)W - 23.0f, 40.0f, sc) == HTCLIENT)
+                      && (blood_win_set_titlebar((void *)hw, 200.0f, 0u, NULL, 0u) == 1u)
+                      && caption_row_hits(hw, (float)W, 18.0f, sc)
+                      && (send_nchittest_pt(hw, (float)W - 23.0f, 40.0f, sc) == HTCAPTION)
+                      && (send_nchittest_pt(hw, 200.0f, 40.0f, sc) == HTCAPTION)
+                      && (blood_win_set_titlebar((void *)hw, 48.0f, BLOOD_WIN_TITLEBAR_SYSMENU, cutout, 1u) == 1u);
+        ht_cfg &= ht_40 && ht_bounds;
 
         // Empty-frame stays cloaked (even with unified_toolbar!), then non-empty frame uncloaks.
         uint64_t vis = blood_ui_set_visible(h, 1uLL);
@@ -2771,9 +2797,14 @@ static bool test_unified_titlebar_and_chrome(void) {
         if (buf) {
             uint32_t cap_x0 = (uint32_t)lroundf(((float)W - 138.0f) * sc);
             uint32_t cls_x0 = (uint32_t)lroundf(((float)W - 46.0f) * sc);
-            uint32_t cap_y1 = (uint32_t)lroundf(32.0f * sc);
+            uint32_t cap_y1 = (uint32_t)lroundf(48.0f * sc);
+            uint32_t cap_y32 = (uint32_t)lroundf(32.0f * sc);
+            uint32_t cap_y40 = (uint32_t)lroundf(40.0f * sc);
+            uint32_t glyph_y24 = (uint32_t)lroundf(24.0f * sc);
+            uint32_t glyph_y32 = (uint32_t)lroundf(32.0f * sc);
             bool rb0 = (blood_ui_read_pixels(h, buf, nbytes) == (uint64_t)nbytes);
             size_t glyphs_idle = rb0 ? count_bright_pixels(buf, pw, ph, cap_x0, pw, 0u, cap_y1) : 0u;
+            size_t glyphs_lower = rb0 ? count_bright_pixels(buf, pw, ph, cap_x0, pw, glyph_y24, glyph_y32) : 0u;
             size_t red_idle = rb0 ? count_close_red_pixels(buf, pw, ph, cls_x0, pw, 0u, cap_y1) : 1u;
 
             drain_smoke_events(h);
@@ -2784,6 +2815,14 @@ static bool test_unified_titlebar_and_chrome(void) {
             // immediately when the physical cursor is outside the test window.
             bool rb1 = (blood_ui_read_pixels(h, buf, nbytes) == (uint64_t)nbytes);
             size_t red_hover = rb1 ? count_close_red_pixels(buf, pw, ph, cls_x0, pw, 0u, cap_y1) : 0u;
+            size_t red_hover_lower = rb1 ? count_close_red_pixels(buf, pw, ph, cls_x0, pw, cap_y32, cap_y1) : 0u;
+            // A height-only update redraws the cached frame immediately: 40 pt hover paint reaches
+            // below 32 pt, and no stale 48 pt hover paint remains below the new button.
+            uint32_t resize_r = blood_win_set_titlebar((void *)hw, 40.0f, BLOOD_WIN_TITLEBAR_SYSMENU, cutout, 1u);
+            bool rb_resize = (blood_ui_read_pixels(h, buf, nbytes) == (uint64_t)nbytes);
+            size_t red_resize_lower = rb_resize ? count_close_red_pixels(buf, pw, ph, cls_x0, pw, cap_y32, cap_y40) : 0u;
+            size_t red_resize_stale = rb_resize ? count_close_red_pixels(buf, pw, ph, cls_x0, pw, cap_y40, cap_y1) : 1u;
+
             HostEvent evs[16];
             uint64_t en = blood_ui_poll(h, 0uLL, evs, 16uLL);
             bool saw_hover_tick = false;
@@ -2799,14 +2838,18 @@ static bool test_unified_titlebar_and_chrome(void) {
                 BLOOD_WIN_TITLEBAR_SYSMENU | BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS, cutout, 1u);
             bool rb3 = (blood_ui_read_pixels(h, buf, nbytes) == (uint64_t)nbytes);
             size_t glyphs_custom = rb3 ? count_bright_pixels(buf, pw, ph, cap_x0, pw, 0u, cap_y1) : 1u;
+            bool custom_hits = caption_row_hits(hw, (float)W, 44.0f, sc);
             (void)blood_win_set_titlebar((void *)hw, 48.0f, BLOOD_WIN_TITLEBAR_SYSMENU, cutout, 1u);
 
-            render_cap_ok = (glyphs_idle > 20u) && (red_idle == 0u) && saw_hover_tick
-                         && (red_hover > 200u) && (red_leave == 0u)
-                         && (cb_r == 1u) && (glyphs_custom == 0u);
+            render_cap_ok = (glyphs_idle > 20u) && (glyphs_lower > 0u) && (red_idle == 0u) && saw_hover_tick
+                         && (red_hover > 200u) && (red_hover_lower > 200u)
+                         && (resize_r == 1u) && rb_resize && (red_resize_lower > 200u) && (red_resize_stale == 0u)
+                         && (red_leave == 0u) && (cb_r == 1u) && (glyphs_custom == 0u) && custom_hits;
             if (!render_cap_ok) {
-                fprintf(stderr, "smoke_shell_win[unified] render_cap: rb=%d%d%d%d gi=%zu ri=%zu tick=%d rh=%zu rl=%zu cb=%u gc=%zu\n",
-                        rb0, rb1, rb2, rb3, glyphs_idle, red_idle, saw_hover_tick, red_hover, red_leave, cb_r, glyphs_custom);
+                fprintf(stderr, "smoke_shell_win[unified] render_cap: rb=%d%d%d%d%d gi=%zu gl=%zu ri=%zu tick=%d rh=%zu rhl=%zu rr=%u rrl=%zu rrs=%zu rl=%zu cb=%u gc=%zu ch=%d\n",
+                        rb0, rb1, rb_resize, rb2, rb3, glyphs_idle, glyphs_lower, red_idle, saw_hover_tick,
+                        red_hover, red_hover_lower, resize_r, red_resize_lower, red_resize_stale,
+                        red_leave, cb_r, glyphs_custom, custom_hits);
             }
             free(buf);
         }
