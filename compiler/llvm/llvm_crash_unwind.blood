@@ -247,32 +247,62 @@ priv fn push_crash_globals(mut out: str, target: LlvmTarget, globals: CrashGloba
     out.push("\n")
 }
 
+/// Queries the calling thread's current `sigaltstack` into `%ss` (24 B, align 8), leaving
+/// `%cur_sp` (`ptr`) and `%cur_on` (`i1`, `SS_DISABLE` clear) defined in `chk_cur:`, or
+/// branching to `done:` when the query fails.
+priv fn push_altstack_probe(mut out: str, layout: CrashTargetLayout) {
+    push_ir_lines(mut out, [
+        "probe:\n  call void @llvm.memset.p0.i64(ptr align 8 %ss, i8 0, i64 24, i1 false)",
+        "  %cur_rc = call i32 @sigaltstack(ptr null, ptr %ss)",
+        "  %cur_ok = icmp eq i32 %cur_rc, 0\n  br i1 %cur_ok, label %chk_cur, label %done",
+        "chk_cur:\n  %cur_sp = load ptr, ptr %ss, align 8",
+        "  %cur_fl_p = getelementptr inbounds i8, ptr %ss, i64 ${layout.st_flags_off}",
+        "  %cur_fl = load i32, ptr %cur_fl_p, align 4",
+        "  %cur_dis = and i32 %cur_fl, ${layout.ss_disable}",
+        "  %cur_on = icmp eq i32 %cur_dis, 0",
+    ])
+}
+
 /// `pthread_key_create` destructor for transient worker pthreads: disables the exiting thread's
-/// `sigaltstack` (`SS_DISABLE`) before `munmap`ping its 64 KiB anonymous mapping.
+/// `sigaltstack` (`SS_DISABLE`) before `munmap`ping its 64 KiB anonymous mapping, only while
+/// `%asp` is still the active stack (skipping if another runtime already disabled or replaced it).
 priv fn push_crash_altstack_dtor(mut out: str, layout: CrashTargetLayout, library: bool) {
     if library { return }
     push_ir_lines(mut out, [
-        "define private void @__blood_altstack_dtor(ptr %asp) cold noinline #0 {\nentry:\n  %ss = alloca [24 x i8], align 8",
-        "  %has = icmp ne ptr %asp, null\n  br i1 %has, label %disable, label %done",
+        "define private void @__blood_altstack_dtor(ptr %asp) cold noinline #0 {",
+        "entry:\n  %ss = alloca [24 x i8], align 8",
+        "  %has = icmp ne ptr %asp, null\n  br i1 %has, label %probe, label %done",
+    ])
+    push_altstack_probe(mut out, layout)
+    push_ir_lines(mut out, [
+        "  %is_ours = icmp eq ptr %cur_sp, %asp\n  %owns = and i1 %cur_on, %is_ours",
+        "  br i1 %owns, label %disable, label %clear_ready",
         "disable:\n  call void @llvm.memset.p0.i64(ptr align 8 %ss, i8 0, i64 24, i1 false)",
         // Darwin validates ss_size even with SS_DISABLE. Passing a zero
         // size returns ENOMEM and leaks one mapping per worker exit.
         "  %ss_sz = getelementptr inbounds i8, ptr %ss, i64 ${layout.st_size_off}",
         "  store i64 $CRASH_ALTSTACK_BYTES, ptr %ss_sz, align 8",
         "  %ss_fl = getelementptr inbounds i8, ptr %ss, i64 ${layout.st_flags_off}",
-        "  store i32 ${layout.ss_disable}, ptr %ss_fl, align 4\n  %dis_rc = call i32 @sigaltstack(ptr %ss, ptr null)",
+        "  store i32 ${layout.ss_disable}, ptr %ss_fl, align 4",
+        "  %dis_rc = call i32 @sigaltstack(ptr %ss, ptr null)",
         "  %dis_ok = icmp eq i32 %dis_rc, 0\n  br i1 %dis_ok, label %unmap, label %done",
-        "unmap:\n  %rp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_altstack_ready)\n  store i8 0, ptr %rp, align 1",
-        "  %asp_i = ptrtoint ptr %asp to i64\n  %unm_rc = call i32 @munmap(i64 %asp_i, i64 $CRASH_ALTSTACK_BYTES)",
-        "  br label %done\ndone:\n  ret void\n}\n",
+        "unmap:\n  %rp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_altstack_ready)",
+        "  store i8 0, ptr %rp, align 1",
+        "  %asp_i = ptrtoint ptr %asp to i64",
+        "  %unm_rc = call i32 @munmap(i64 %asp_i, i64 $CRASH_ALTSTACK_BYTES)",
+        "  br label %done",
+        "clear_ready:\n  %rp2 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_altstack_ready)",
+        "  store i8 0, ptr %rp2, align 1\n  br label %done\ndone:\n  ret void\n}\n",
     ])
 }
 
 /// Demand-maps and installs the calling thread's private 64 KiB `sigaltstack` once after
-/// `@__blood_rt_init` has enabled crash handling. Anonymous pages stay untouched until a crash.
-/// Idempotent and safe for worker pthreads; a failed mapping or `sigaltstack` leaves installation
-/// retryable without leaking VMAs, and pthread exit `SS_DISABLE`s + `munmap`s worker altstacks.
-/// Library builds add 0 B to host TLS and `BLOOD_BACKTRACE=0` skips the mapping.
+/// `@__blood_rt_init` has enabled crash handling, leaving any already-active stack (such as
+/// ASan's or a host runtime's) in place without registering `@__blood_altstack_dtor` so its
+/// owner keeps sole responsibility for unmapping it. Anonymous pages stay untouched until a crash.
+/// Idempotent and safe for worker pthreads; a failed query, mapping, or `sigaltstack` leaves
+/// installation retryable without leaking VMAs, and pthread exit `SS_DISABLE`s + `munmap`s
+/// Blood-owned worker altstacks. Library builds add 0 B to host TLS and `BLOOD_BACKTRACE=0` skips.
 priv fn push_crash_thread_init(mut out: str, link: str, target: LlvmTarget, layout: CrashTargetLayout, library: bool) {
     out.push("define ${link}void @__blood_rt_thread_init() cold noinline #0 {\nentry:\n")
     if library { out.push("  ret void\n}\n\n"); return }
@@ -285,7 +315,13 @@ priv fn push_crash_thread_init(mut out: str, link: str, target: LlvmTarget, layo
         "  %is_en = icmp ne i8 %en, 0\n  br i1 %is_en, label %chk_ready, label %done",
         "chk_ready:\n  %rp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_altstack_ready)",
         "  %rdy = load i8, ptr %rp, align 1\n  %is_rdy = icmp ne i8 %rdy, 0",
-        "  br i1 %is_rdy, label %done, label %install",
+        "  br i1 %is_rdy, label %done, label %probe",
+    ])
+    push_altstack_probe(mut out, layout)
+    push_ir_lines(mut out, [
+        "  %cur_nz = icmp ne ptr %cur_sp, null\n  %keep = and i1 %cur_on, %cur_nz",
+        "  br i1 %keep, label %keep_cur, label %install",
+        "keep_cur:\n  store i8 1, ptr %rp, align 1\n  br label %done",
         "install:\n  %asp_i = call i64 @mmap(i64 0, i64 $CRASH_ALTSTACK_BYTES, i32 3, i32 ${layout.map_anon | 2}, i32 -1, i64 0)",
         "  %asp_bad = icmp eq i64 %asp_i, -1\n  br i1 %asp_bad, label %done, label %map_ok",
         "map_ok:\n  %asp = inttoptr i64 %asp_i to ptr\n  call void @llvm.memset.p0.i64(ptr align 8 %ss, i8 0, i64 24, i1 false)",
