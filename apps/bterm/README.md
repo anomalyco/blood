@@ -122,9 +122,13 @@ blood build --dev bterm.main -o /tmp/bterm
   `Authorization` header value from `<var>` on both the WebSocket upgrade handshake and HTTP
   resize requests; `bterm` rejects invalid names, unset/empty values, leading/trailing whitespace,
   and control bytes without printing the name or value, and best-effort zeroizes its own copy on
-  close/error. For `wss://` sessions and `https://` resize requests, `bterm.main` currently provides
-  `tls.Unaudited`, the unaudited pure-Blood TLS 1.3 backend (not for production), rather than an
-  audited TLS backend.
+  close/error. For `wss://` sessions and `https://` resize requests, `bterm.main` provides
+  `tls.awslc.Sys` and `tls.awslc.Live` from [`pkg/tls/awslc`](../../pkg/tls/awslc/README.md)
+  (`allow_ffi: true`, trusted native code statically linked from pinned AWS-LC `Ffi.archives`
+  fetched on demand; offline builds require a cached archive). Upstream AWS-LC is maintained
+  separately, while Blood's thin wrapper has not been audited separately. It supports TLS 1.3 only,
+  does not support `RsaPssPss*` signature schemes, and does not automatically rotate AEAD traffic
+  keys at `2^23` records (see its README for supported targets and full limits).
 - **Password prompts, emoji icons & profiling:** local PTY sessions sample `line_mode()` every
   50 ms and enable `PaneState.set_password_input(true)` only for `LineMode.CanonicalNoEcho`.
   Color emoji `IconKind.Emoji` runs are gated on `Window.has_cap(ui.CAP_ICONS)`. In single-pane
