@@ -62,7 +62,9 @@ final class BloodEditor extends EditText {
     private static final int ACTION_HIDE_PAINT = 0x00400000;
     private static final int ACTION_IME_FOLLOW = 0x00200000;
     private static final int ACTION_BG_RGB = 0x00100000;
-    private static final int ACTION_MASK = 0x000fffff;
+    private static final int ACTION_DEFERRED = 0x00080000;
+    private static final int ACTION_MASK = 0x0007ffff;
+    private static final int ACTION_WORD_OFFSET = 76;
     private static final int IME_FOLLOW_NONE = 0;
     private static final int IME_FOLLOW_DRIVE = 1;
     private static final int IME_FOLLOW_FINISH_HIDDEN = 2;
@@ -1405,11 +1407,13 @@ final class BloodEditor extends EditText {
         while (!pending.isEmpty()) pending.removeFirst().run();
     }
 
-    void sync(byte[] bytes, float scale, Typeface font, Typeface mediumFont) {
+    // Returns true only for a valid deferred record; false when applied,
+    // cleared, or rejected.
+    boolean sync(byte[] bytes, float scale, Typeface font, Typeface mediumFont) {
         if (bytes == null) {
             hideImeWhileHeld = false;
             owner.releaseImeFollow(false);
-            if (field == 0) return;
+            if (field == 0) return false;
             field = 0;
             clearDrawn();
             setHoldIme(false);
@@ -1419,15 +1423,21 @@ final class BloodEditor extends EditText {
             setVisibility(GONE);
             setText("");
             owner.requestFocus();
-            return;
+            return false;
         }
         if (bytes.length < HEADER_BYTES) {
             hideImeWhileHeld = false;
             owner.cancelImeFollow();
-            return;
+            return false;
+        }
+        ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        if ((data.getInt(ACTION_WORD_OFFSET) & ACTION_DEFERRED) != 0) {
+            if (isDeferredRecord(bytes, data)) return true;
+            hideImeWhileHeld = false;
+            owner.cancelImeFollow();
+            return false;
         }
         density = scale;
-        ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         long id = data.getLong(), version = data.getLong();
         int anchor = data.getInt(), caret = data.getInt();
         int x = px(data), y = px(data), w = px(data), h = px(data);
@@ -1443,7 +1453,7 @@ final class BloodEditor extends EditText {
         if (bytes.length < HEADER_BYTES + tailBytes) {
             hideImeWhileHeld = false;
             owner.cancelImeFollow();
-            return;
+            return false;
         }
         int tailAt = bytes.length - tailBytes;
         int nextTopInset = 0;
@@ -1538,7 +1548,7 @@ final class BloodEditor extends EditText {
         if (length < 0 || length > bodyLen || spanCount < 0 || spanCount > (bodyLen - length) / SPAN_BYTES) {
             hideImeWhileHeld = false;
             owner.cancelImeFollow();
-            return;
+            return false;
         }
         if (bgColor != nextBgColor) {
             bgColor = nextBgColor;
@@ -1586,17 +1596,17 @@ final class BloodEditor extends EditText {
                     }
                 });
             }
-            if (spanCount == 0 && ownedSpans.isEmpty()) return;
+            if (spanCount == 0 && ownedSpans.isEmpty()) return false;
             Editable live = getText();
-            if (live == null) return;
+            if (live == null) return false;
             String value = new String(bytes, valueStart, valueLen, StandardCharsets.UTF_8);
-            if (!value.equals(live.toString())) return;
+            if (!value.equals(live.toString())) return false;
             if (!fontChanged && mediumFont == lastMediumFont && value.equals(lastSpanText)
                     && sameSpanBytes(bytes, spansStart, spanBytes)) {
-                return;
+                return false;
             }
             applySpans(data, bytes, valueStart, valueLen, spansStart, spanCount, value, face, mediumFont);
-            return;
+            return false;
         }
         updating = true;
         field = id;
@@ -1638,6 +1648,17 @@ final class BloodEditor extends EditText {
                 }
             });
         }
+        return false;
+    }
+
+    private static boolean isDeferredRecord(byte[] bytes, ByteBuffer data) {
+        if (bytes.length != HEADER_BYTES || data.getInt(ACTION_WORD_OFFSET) != ACTION_DEFERRED) {
+            return false;
+        }
+        for (int i = 0; i < HEADER_BYTES; i += 4) {
+            if (i != ACTION_WORD_OFFSET && data.getInt(i) != 0) return false;
+        }
+        return true;
     }
 
     private boolean sameSpanBytes(byte[] bytes, int start, int len) {

@@ -1,0 +1,174 @@
+/// Regression tests for slicing oversized [[Exchange.pull]] steps across reactor turns.
+namespace http.server
+
+@derive(Copy, std.Eq)
+priv enum PullCase {
+    InlineMore, InlineWait, InlineDone, Pipe(u64), ResumedDone, ResumedMore, ResumedWait, Abort,
+}
+@derive(Copy, std.Eq)
+priv enum PullPeer {
+    Disconnect, Reset, Stall, Abort, CloseSession,
+}
+
+priv layer OversizedPull(kind: PullCase, size: u64): Exchange needs { R2Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/pad", 2)?
+    }
+    fn handle(_meta: RequestMeta, mut r: http.Request, _body: CompletedBody) -> Outcome {
+        let pad: u64 = if r.route_id == 2 && kind is .Pipe(n) { n } else { 0 }
+        if pad > 0 { return .Reply(http.Response.text(200, std.text.repeat("p", pad))) }
+        .Pull { head: http.ResponseHead.ok() }
+    }
+    fn pull(_meta: RequestMeta, _flight: FlightId, mut out: std.bytes.Bytes) -> PullStep {
+        let n = R2Log.inc_pull()
+        let resumed = kind is .ResumedDone | .ResumedMore | .ResumedWait
+        if resumed && n == 1 { return .Wait }
+        if n == 1 || (resumed && n == 2) {
+            out.reserve(size)
+            for i in 0..size { out.push_byte((i % 251).to_u8()) }
+            if kind is .InlineDone | .ResumedDone { return .Done }
+            return if kind is .InlineWait | .ResumedWait { .Wait } else { .More }
+        }
+        if kind is .Abort { return .Abort }
+        if kind is .InlineMore | .InlineWait | .Pipe(_) | .ResumedWait { out.push_str("end") }
+        .Done
+    }
+    fn on_close(_meta: RequestMeta, reason: http.StreamCloseReason) { R2Log.record_close(reason) }
+}
+
+test "Exchange.pull slices oversized inline and resumed chunks without overflow" {
+    let cap = EXCHANGE_PULL_MAX_QUEUE_BYTES
+    let cases: Vec<(PullCase, u64, u8, u64, str)> = [
+        (.InlineMore, PIPE_MAX_READ_CHUNK_BYTES + 1, 1, 0, "end"), (.InlineMore, cap, 1, 0, "end"),
+        (.InlineMore, cap, 0, 0, "end"), (.InlineMore, 600_000, 1, 0, "end"),
+        (.InlineWait, cap, 1, 0, "end"), (.InlineWait, 600_000, 1, 1_048_576, "end"),
+        (.Pipe(220_000), 100_000, 1, 0, "end"), (.Pipe(220_000), 50_000, 1, 0, "end"),
+        (.Pipe(261_960), 8, 1, 0, "end"), (.InlineDone, 600_000, 1, 0, ""),
+        (.ResumedDone, cap, 1, 0, ""), (.ResumedDone, 600_000, 1, 0, ""),
+        (.ResumedMore, cap, 1, 0, ""), (.ResumedWait, cap, 1, 0, "end"),
+    ]
+    for (kind, size, minor, init_room, suffix) in move cases {
+        provide { R2LogMem, std.sys.Poll.Test, SseHub.None, WorkerLane.None, PipeLane.None,
+            OversizedPull(kind, size) } {
+            let (router, session, t, r) = open_exchange_reactor(1, init_room, http.Config {}, 1)?
+            defer close_exchange_reactor(mut r, mut t, move session)
+            let pad: u64 = if kind is .Pipe(n) { n } else { 0 }
+            let inline = kind is .InlineDone || (pad > 0 && size < EXCHANGE_PULL_HIGH_WATER)
+            let p = if pad > 0 { "GET /pad HTTP/1.1\r\nHost: x\r\n\r\n" } else { "" }
+            wt_submit(mut r, mut t, router, session, "${p}GET / HTTP/1.$minor\r\nHost: x\r\n\r\n")?
+            let base_closes: u64 = if pad > 0 { 1 } else { 0 }
+            let want_pulls: u64 = if inline && pad > 0 { 2 } else { 1 }
+            assert R2Log.snapshot().closes == base_closes + if inline { 1 } else { 0 }
+            assert R2Log.snapshot().pull_calls == want_pulls
+            if inline && pad < 261_960 {
+                t.peers[0].gone = true
+                wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Readable), 2)?
+            }
+            assert (r.slots[0].conn.tx.len() > cap) == inline
+            if init_room > 0 { assert t.peers[0].got.len() > size }
+            if init_room > 0 { assert !r.pending_work }
+            for ms in 3..40 {
+                if t.peers[0].closed || t.peers[0].shut { break }
+                let queued = r.slots[0].conn.tx.len() - r.slots[0].conn.sent
+                if !inline { assert queued <= cap }
+                if t.peers[0].room == 0 {
+                    t.peers[0].room = if ms == 3 { 131_072 } else { 1_048_576 }
+                    wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), ms)?
+                } else { wt_idle_turn(mut r, mut t, router, session, ms)? }
+            }
+            assert R2Log.snapshot().closes == base_closes + 1
+            assert R2Log.snapshot().last_close == .Closed
+            let wire = t.peers[0].got.view_of()
+            let h0 = http.parse_reply_head(wire, false)?
+            let rest = if pad > 0 { wire[h0.body_start + pad..] } else { wire }
+            let payload = rest[http.parse_reply_head(rest, false)?.body_start..]
+            let body = std.bytes.Bytes.new()
+            if minor == 1 {
+                let dec = http.ChunkedDecoder.new()
+                assert dec.feed(payload, mut body)? == payload.len()
+                dec.finish()?
+            } else { body.push_bytes(payload) }
+            assert body.len() == size + suffix.len()
+            for i in 0..size { assert body.view_of()[i] == (i % 251).to_u8() }
+            assert body.view_of()[size..].eq(suffix)
+            assert wt_session_idle(session)
+        }
+    }
+}
+
+test "Exchange.pull preserves mid-chunk close reasons and session teardown" {
+    for peer in [PullPeer.Disconnect, .Reset, .Stall, .Abort, .CloseSession] {
+        let kind: PullCase = if peer is .Abort { .Abort } else { .InlineMore }
+        provide { R2LogMem, std.sys.Poll.Test, SseHub.None, WorkerLane.None, PipeLane.None,
+            OversizedPull(kind, 600_000) } {
+            let (router, session, t, r) = open_exchange_reactor(1, 0, http.Config {}, 1)?
+            defer close_exchange_reactor(mut r, mut t, move session)
+            wt_submit(mut r, mut t, router, session, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")?
+            assert R2Log.snapshot().closes == 0
+            if peer is .CloseSession { continue }
+            let want: http.StreamCloseReason = if peer is .Disconnect {
+                t.peers[0].gone = true
+                wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Readable), 2)?
+                .PeerClosed
+            } else if peer is .Stall {
+                wt_idle_turn(mut r, mut t, router, session, 1_000_000)?
+                .WriteTimeout
+            } else {
+                t.peers[0].room = 1_048_576
+                if peer is .Reset { t.peers[0].reset = true }
+                wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), 2)?
+                .IoError
+            }
+            assert R2Log.snapshot().last_close == want
+            assert wt_session_idle(session)
+        }
+    }
+}
+
+test "pump_exchange_pulls_with slices oversized steps across PushAsync and high water" {
+    let id = http.ConnId { slot: 1, gen: 1 }
+    provide { R2LogMem, OversizedPull(.InlineMore, 600_000) } {
+        let s = ExchangeSession.new()
+        defer s.close()
+        std.sync.Mutex.with(s.state) { mut st =>
+            let _ = st.pulls.put(id.raw(), ActivePull { id, meta: RequestMeta { conn_id: id },
+                flight: FlightId.new(1), chunked: true, empty_pulls: 3 })
+        }
+        let (queued, frames, closed) = (EXCHANGE_PULL_HIGH_WATER - 1, 0u64, false)
+        let wire = std.bytes.Bytes.new()
+        for turn in 0u64..8u64 {
+            if closed { break }
+            if turn >= 2 { queued = 0 }
+            let more = pump_exchange_pulls_with(s) { op, bytes => match op {
+                .Queued(_) => .Queued(.Some(queued))
+                .IsAlive(_) => .Flag(!closed)
+                .PushPull { id: _, finish } => {
+                    assert queued + bytes.len() <= EXCHANGE_PULL_MAX_QUEUE_BYTES
+                    assert bytes.len() <= PIPE_MAX_READ_CHUNK_BYTES + 14
+                    wire.push_bytes(bytes)
+                    queued += bytes.len()
+                    frames += 1
+                    if finish is .Close { closed = true }
+                    if finish is .Close { .Push(.Queued) } else { .PushAsync { queued } }
+                }
+                .IsPaused(_) | .UpdateConfig | .PushHead | .FinishWorkerKeepalive(_)
+                | .Finish | .Close => .Flag(false)
+            } }
+            assert !more
+            if turn != 1 { continue }
+            assert frames == 1
+            std.sync.Mutex.with(s.state) { m => assert m.pulls.values_view()[0].empty_pulls == 0 }
+        }
+        assert closed
+        assert frames == 5
+        assert R2Log.snapshot().pull_calls == 2
+        let body = std.bytes.Bytes.new()
+        let dec = http.ChunkedDecoder.new()
+        assert dec.feed(wire.view_of(), mut body)? == wire.len()
+        dec.finish()?
+        assert body.len() == 600_003
+        assert body.view_of()[600_000..].eq("end")
+        assert wt_session_idle(s)
+    }
+}

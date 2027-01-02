@@ -246,7 +246,7 @@ provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
 | [`pkg/`](pkg/) | First-party packages |
 | [`editors/`](editors/README.md) | Editor setup for VS Code, Zed, Neovim and Sublime Text |
 | [`compiler/`](compiler/) | Self-hosting compiler |
-| [`bench/wasm/`](bench/wasm/README.md) | WebAssembly benchmarks |
+| [`bench/`](bench/README.md) | Benchmarks |
 | [`skills/blood/`](skills/blood/SKILL.md) | Instructions for coding agents |
 
 ## Issues and license
