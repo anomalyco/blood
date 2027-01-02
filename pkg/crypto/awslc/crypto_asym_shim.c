@@ -49,6 +49,7 @@
 
 #define BC_CURVE_P256 256u
 #define BC_CURVE_P384 384u
+#define BC_MAX_EC_COORD_LEN 48u
 
 #define BC_RSA_MIN_BITS 2048u
 #define BC_RSA_MAX_BITS 8192u
@@ -491,6 +492,7 @@ int32_t blood_crypto_ecdsa_verify(
     int nid = 0;
     size_t coord_len = 0;
     if (!select_curve(curve, &nid, &coord_len) ||
+        coord_len > BC_MAX_EC_COORD_LEN ||
         pub_xy == NULL || pub_xy_len != 2u * coord_len ||
         !valid_buf(msg, msg_len) ||
         sig_rs == NULL || sig_rs_len != 2u * coord_len) {
@@ -498,8 +500,8 @@ int32_t blood_crypto_ecdsa_verify(
     }
 
     int32_t ret = BC_ERR_BACKEND;
-    uint8_t sec1[97];
-    uint8_t digest[48];
+    uint8_t sec1[1u + 2u * BC_MAX_EC_COORD_LEN];
+    uint8_t digest[BC_MAX_EC_COORD_LEN];
     memset(digest, 0, sizeof(digest));
     sec1[0] = 0x04u;
     memcpy(sec1 + 1, pub_xy, 2u * coord_len);
@@ -582,11 +584,12 @@ int32_t blood_crypto_ecdh(
     const uint8_t *peer_xy, size_t peer_xy_len,
     uint8_t *out, size_t out_len
 ) {
-    static const uint8_t ZERO48[48] = {0};
+    static const uint8_t ZERO_COORD[BC_MAX_EC_COORD_LEN] = {0};
     ERR_clear_error();
     int nid = 0;
     size_t coord_len = 0;
     if (!select_curve(curve, &nid, &coord_len) ||
+        coord_len > BC_MAX_EC_COORD_LEN ||
         scalar == NULL || scalar_len != coord_len ||
         peer_xy == NULL || peer_xy_len != 2u * coord_len ||
         out == NULL || out_len != coord_len) {
@@ -594,7 +597,7 @@ int32_t blood_crypto_ecdh(
     }
 
     int32_t ret = BC_ERR_BACKEND;
-    uint8_t sec1[97];
+    uint8_t sec1[1u + 2u * BC_MAX_EC_COORD_LEN];
     sec1[0] = 0x04u;
     memcpy(sec1 + 1, peer_xy, 2u * coord_len);
 
@@ -641,7 +644,7 @@ int32_t blood_crypto_ecdh(
     if (written < 0 || (size_t)written != coord_len) {
         goto done;
     }
-    if (CRYPTO_memcmp(out, ZERO48, coord_len) == 0) {
+    if (CRYPTO_memcmp(out, ZERO_COORD, coord_len) == 0) {
         ret = BC_ERR_INVALID_KEY;
         goto done;
     }

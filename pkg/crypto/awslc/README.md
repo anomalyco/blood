@@ -89,9 +89,12 @@ provide { crypto.awslc.Sys, crypto.awslc.Live } {
 
 ## Ed25519 strictness vs `crypto.Unaudited`
 
-`ed25519_verify` first validates the public key `A` with `std.crypto.ed25519_public_key_valid`
-(an unaudited pure-Blood check rejecting identity, small-order, mixed-order, and non-canonical
-encodings identically to `crypto.Unaudited`), then delegates to AWS-LC's `ED25519_verify`
-(cofactorless `S * B - k * A == R`
-check, returning `true` strictly when AWS-LC returns `1`), which also rejects `S >= L`,
-non-canonical `R`, and cofactored-only signatures.
+`ed25519_verify` first runs a byte-level pre-check on the public key `A` (no pure-Blood ECC math)
+that rejects non-canonical `y >= p` (`2^255 - 19`), `x = 0` with sign bit `1` (`y = 1` or
+`y = p - 1`), and all 8 canonical small-order points (orders 1, 2, 4, and 8), then delegates to
+AWS-LC's `ED25519_verify` (cofactorless `S * B - k * A == R` check, returning `true` strictly when
+AWS-LC returns `1`), which enforces curve membership and rejects `S >= L`, non-canonical `R`, and
+cofactored-only signatures. The single remaining delta vs `crypto.Unaudited` is mixed-order `A`
+(e.g. `B + T` for a non-identity torsion point `T`): `crypto.awslc.Live` accepts it when paired
+with a matching cofactorless signature (matching RFC 8032 and AWS-LC `v5.19.0`), whereas
+`crypto.Unaudited` rejects all mixed-order public keys.
