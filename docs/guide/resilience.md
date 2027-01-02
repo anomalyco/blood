@@ -7,21 +7,21 @@ or request-hedging package yet; compose `RetryBudget`, `Limiter`, `Semaphore`, a
 
 ## Schedules and retries (`pkg/schedule`, namespace `schedule`)
 
-- Constructors (`-> Schedule`): `never()`, `once()`, `forever()`, `recurs(n)`, `spaced(delay_ns)`,
-  `fixed(interval_ns)`, `windowed(interval_ns)`, `linear(base_ns)`, `exponential(base_ns)`,
-  `exponential_ratio(base_ns, num, den)` (`fails { Error }`), `fibonacci(one_ns)`.
-- Combinators (`fails { Error }`): `.jittered(kind)`, `.capped(max_ns)`, `.min_delay(min_ns)`,
-  `.max_elapsed(limit_ns)`, `.reset_after(idle_ns)`, `.with_recurs(n)`, `.intersect(b)`,
-  `.union(b)`, `.and_then(b)`.
-- `Jitter`: `.Full`, `.Equal`, `.Decorrelated`, `.Range { min_bps, max_bps }`. Place
-  `.capped(max_ns)` directly around `.jittered(.Decorrelated)` (before `.max_elapsed` or another
+- Constructors (`std.time.Duration` spans, `-> Schedule`): `never()`, `once()`, `forever()`,
+  `recurs(n)`, `spaced(d)`, `fixed(d)`, `windowed(d)`, `linear(d)`, `exponential(d)`,
+  `exponential_ratio(d, num, den)` (`fails { Error }`), `fibonacci(d)`.
+- Combinators (infallible, `move` receiver): `.jittered(kind)`, `.capped(d)`, `.min_delay(d)`,
+  `.max_elapsed(d)`, `.reset_after(d)`, `.with_recurs(n)`, `.intersect(b)`, `.union(b)`,
+  `.and_then(b)`.
+- `Jitter`: `.Full`, `.Equal`, `.Decorrelated`, `Jitter.range(min_bps, max_bps)?`. Place
+  `.capped(d)` directly around `.jittered(.Decorrelated)` (before `.max_elapsed` or another
   `.jittered`) so decorrelated draws stay bounded.
 - Runners (need `std.sys.Clock`): `retry(sched, seed, op)`, `retry_if`, `retry_with`,
   `retry_with_hint`, `retry_with_budget`, `repeat`, `repeat_while`.
 - `RetryBudget`: `RetryBudget.new(capacity, reward)`, `with_initial(capacity, initial, reward)`,
   and `close(move b)` cap aggregate retry amplification across callers.
-- Pure stepping and cron: `Driver.step(mut d, now_ns, entropy, delay_hint_ns) -> Step`
-  (`.Continue { delay_ns, next_at_ns, step }` or `.Done`) and
+- Pure stepping and cron: `Driver.step(mut d, now_ns, entropy, delay_hint) -> Step`
+  (`.Continue { delay, next_at_ns, step }` or `.Done`) and
   `CronSchedule.parse(expr) -> CronSchedule fails { CronError }`.
 
 ## Rate limiting (`pkg/ratelimit`, namespace `ratelimit`)
