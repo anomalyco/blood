@@ -547,6 +547,23 @@ uint64_t blood_ui_image_release(uint64_t host, uint64_t image) {
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h; return 0; }
 
+// iOS uses a single UIKit-owned surface with no desktop overlay-hit window or
+// caller-polled GPU fence; return 0 so staticlibs link without -Wl,-dead_strip.
+uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) {
+    (void)host;
+    (void)token;
+    return 0;
+}
+
+uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects_ptr,
+                                   uint64_t rects_len, uint64_t blocking_len) {
+    (void)host;
+    (void)rects_ptr;
+    (void)rects_len;
+    (void)blocking_len;
+    return 0;
+}
+
 uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, const TriInst *tri, uint64_t nt,
     const IconRun *icons, uint64_t ni, const TextRun *runs, uint64_t nr, const uint8_t *bytes, uint64_t nb,
     const StrokeInst *lines, uint64_t nl, const ImageInst *images, uint64_t nm, const ClipRect *clips, uint64_t nc,
