@@ -72,7 +72,7 @@ Implements **RFC 7519** (JWT), **RFC 7515** (JWS Compact Serialization), **RFC 7
    allocating.
 6. **Overflow-safe time checks & constant-time MACs:** `exp`/`nbf`/`iat` checks handle arbitrary
    `i64` timestamps and `u64` leeway without overflow; HMAC tags are compared with
-   `std.crypto.ct_eq_fixed` and temporary tag/MAC buffers are wiped via `std.mem.volatile_zero`.
+   `crypto.ct_eq` and temporary tag/MAC buffers are wiped via `std.mem.volatile_zero`.
 
 ## API Overview
 

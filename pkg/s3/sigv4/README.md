@@ -6,10 +6,9 @@
 Pure-Blood AWS Signature Version 4 (`AWS4-HMAC-SHA256`) request header and presigned URL signing.
 Zero FFI, `caps: []`, and a single dependency on `crypto`.
 
-`sign` and `presign_url` declare `needs { crypto.Crypto }` for HMAC-SHA-256 key derivation and
-signing. Provide a backend layer at the entry point (such as `crypto.awslc.Sys` and
-`crypto.awslc.Live` at an authorized root, or `crypto.Unaudited` in tests). Unkeyed payload and
-canonical-request hashing use `std.crypto.sha256`, which is unaudited.
+`hash_payload`, `sign`, and `presign_url` declare `needs { crypto.Crypto }` for SHA-256 hashing
+and HMAC-SHA-256 key derivation and signing. Provide a backend layer at the entry point (such as
+`crypto.awslc.Sys` and `crypto.awslc.Live` at an authorized root, or `crypto.Unaudited` in tests).
 
 ## Usage
 
@@ -19,14 +18,14 @@ let credentials = s3.sigv4.Credentials {
     secret_access_key: std.Redacted.new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
 }
 let scope = s3.sigv4.Scope { region_name: "us-east-1" }
-let input = s3.sigv4.SignInput {
-    method: "GET",
-    path: "/test.txt",
-    headers: [("host", "examplebucket.s3.amazonaws.com")],
-    payload: s3.sigv4.hash_payload(b""),
-    timestamp: std.time.parse_rfc3339("2013-05-24T00:00:00Z")?,
-}
 let signed = provide { crypto.Unaudited } {
+    let input = s3.sigv4.SignInput {
+        method: "GET",
+        path: "/test.txt",
+        headers: [("host", "examplebucket.s3.amazonaws.com")],
+        payload: s3.sigv4.hash_payload(b"")?,
+        timestamp: std.time.parse_rfc3339("2013-05-24T00:00:00Z")?,
+    }
     s3.sigv4.sign(credentials, scope, input)?
 }
 ```
