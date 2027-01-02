@@ -502,15 +502,17 @@ function fail(msg) { printf "FAIL: curl_fetch call %d %s\n", calls + 1, msg > "/
 function check(   i, proto, redirs, tls) {
   if (n == 0) return
   if (a[1] != "-q") fail("first arg is not -q: " a[1])
-  proto = 0; proto_redir = 0; redirs = 0; tls = 0
+  proto = 0; proto_redir = 0; redirs = 0; tls = 0; noglob = 0
   for (i = 1; i <= n; i++) {
     if (a[i] == "--proto" && a[i + 1] == "=https") proto = 1
     if (a[i] == "--proto-redir" && a[i + 1] == "=https") proto_redir = 1
     if (a[i] == "--tlsv1.2") tls = 1
     if (a[i] == "--max-redirs" && a[i + 1] == "5") redirs = 1
+    if (a[i] == "-g") noglob = 1
   }
   if (!proto) fail("missing --proto =https")
   if (!proto_redir) fail("missing --proto-redir =https")
+  if (!noglob) fail("missing -g")
   if (!tls) fail("missing --tlsv1.2")
   if (!redirs) fail("missing --max-redirs 5")
   if (a[n - 1] != "--") fail("second-to-last arg is not --: " a[n - 1])
