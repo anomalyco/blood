@@ -4509,6 +4509,24 @@ static void test_named_params_and_expanded_sql(void) {
     CHECK_EQ_INT(sqlite3_column_int(st, 0), 9);
     CHECK_EQ_INT(sqlite3_finalize(st), SQLITE_OK);
 
+    /* SQLite 3.55.0 named-parameter forms and expanded_sql parity. */
+    {
+        const char *tail = NULL;
+        CHECK_EQ_INT(sqlite3_prepare_v2(db,
+            "SELECT $::a, :a, $a::1, :1a, :$b, $c(d'e;f), ($g((h)), :i(1), @j(2), ?; SELECT 1",
+            -1, &st, &tail), SQLITE_OK);
+        CHECK(tail != NULL && strcmp(tail, " SELECT 1") == 0);
+        CHECK_EQ_INT(sqlite3_bind_parameter_count(st), 10);
+        for (int i = 1; i <= 10; i++) CHECK_EQ_INT(sqlite3_bind_int(st, i, i * 10), SQLITE_OK);
+        exp = sqlite3_expanded_sql(st);
+        CHECK(exp != NULL && strcmp(exp, "SELECT 10, 20, 30, 40, 50, 60, (70), 80, 90, 100") == 0);
+        sqlite3_free(exp);
+        CHECK_EQ_INT(sqlite3_finalize(st), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_prepare_v2(db, "SELECT $a((b))", -1, &st, NULL), SQLITE_ERROR);
+        CHECK_EQ_INT(sqlite3_prepare_v2(db, "SELECT $a(b\vc)", -1, &st, NULL), SQLITE_ERROR);
+        CHECK_EQ_INT(sqlite3_prepare_v2(db, "SELECT :", -1, &st, NULL), SQLITE_ERROR);
+    }
+
     /* Statement with 0 params copies verbatim. */
     CHECK_EQ_INT(sqlite3_prepare_v2(db, "SELECT ':not_a_param', 1", -1, &st, NULL), SQLITE_OK);
     exp = sqlite3_expanded_sql(st);

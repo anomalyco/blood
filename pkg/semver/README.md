@@ -19,7 +19,8 @@ assert pre.cmp_precedence(rel) == .Less
 - `Prerelease` (no leading `-`) and `BuildMetadata` (no leading `+`): `Eq`, `Ord`, `Hash`, `Default`, `Show`.
 - `Op`: `Exact`, `Greater`, `GreaterEq`, `Less`, `LessEq`, `Tilde`, `Caret`, `Wildcard`; `Copy`, `Eq`, `Hash`, `Show`.
 - `Comparator`: single partial comparator; `Eq`, `Hash`, `Show`.
-- `VersionReq`: AND of `0..=32` comparators; `Eq`, `Hash`, `Default`, `Show`.
+- `VersionReq`: AND of comparators (`0..=32` via `parse`/`parse_bytes`; `from_comparators` accepts
+  any length, so `> 32` will not round-trip through `parse`); `Eq`, `Hash`, `Default`, `Show`.
 - `Error` (`kind: ErrorKind`, `position: Position`, `at: u64`): `Copy`, `Eq`, `Hash`, `Show`.
 
 - **Parse:** `.parse`/`.parse_bytes` on `Version`, `Prerelease`, `BuildMetadata`, `Comparator`, `VersionReq`.
@@ -34,8 +35,12 @@ assert pre.cmp_precedence(rel) == .Less
 ## Requirement Dialect
 
 - `*`/`x`/`X` → `VersionReq.STAR`: matches any non-prerelease version; must be the sole comparator.
-- `=`/`>`/`>=`/`<`/`<=` + `M[.m[.p[-pre]]]` → `Op.Exact`/`Greater`/`GreaterEq`/`Less`/`LessEq`: exact on listed components (and pre if `p` present); `>`/`<` strict to partial (`>1` means `major > 1`, `<2` means `major < 2`); `>=`/`<=` include equality.
-- `~M`, `~M.m`, `~M.m.p[-pre]` → `Op.Tilde`: `~1.2.3` = `>=1.2.3, <1.3.0`; `~1.2` = `>=1.2.0, <1.3.0`; `~1` = `>=1.0.0, <2.0.0`.
+- `=`/`>`/`>=`/`<`/`<=` + `M[.m[.p[-pre]]]` → `Op.Exact`/`Greater`/`GreaterEq`/`Less`/`LessEq`:
+  exact on listed components, and `=`/`>=`/`<=` compare `pre` (empty when `p` is omitted) on
+  equality; `>`/`<` strict to partial (`>1` means `major > 1`, `<2` means `major < 2`).
+- `~M`, `~M.m`, `~M.m.p[-pre]` → `Op.Tilde`: `~1.2.3` = `>=1.2.3, <1.3.0`; `~1.2` =
+  `>=1.2.0, <1.3.0`; `~1` = `>=1.0.0, <2.0.0` (like `=`/`>=`/`<=`, partial `~M`/`~M.m` still
+  compares `pre` against empty, so `~1` and `>=1` reject `1.2.3-alpha.1` even in compound reqs).
 - `^M`, `^M.m`, `^M.m.p[-pre]`, bare `M.m.p` → `Op.Caret` (default): left-most non-zero SemVer-compatible updates (`^1.2.3` → `<2.0.0`; `^0.2.3` → `<0.3.0`; `^0.0.3` → `=0.0.3`; `^0.2` → `0.2.x`; `^0` → `0.x.y`).
 - `M.*`, `M.m.*`, `M.*.*` (`*`/`x`/`X`) → `Op.Wildcard`: wildcard on omitted minor/patch when no explicit operator (`=1.*` keeps `Op.Exact` with `minor = None`).
 

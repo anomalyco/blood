@@ -20,6 +20,18 @@ provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
 
 Strings, numbers and other values written as `$name` or `${expr}` inside `sql"..."` are sent to the database as bound parameters. They are never pasted into the SQL text.
 
+Putting a bound value or `sql.ident` inside SQL quotes, a quoted identifier, a SQLite
+named-parameter `(...)` suffix, a dollar-quote, or a comment (such as `interval '$days days'`), or
+putting a bound value right after an open `$`/`$tag` dollar-quote prefix, fails with
+`sql.Error.Usage` when built or run (or `sql.Error.Syntax { at }` when an open `$`/`$tag` prefix
+leaves an enclosing clause-joiner guard unclosed). So do holes that would merge with an adjacent
+token: `sql.ident` next to the dialect's identifier quote byte or right after a token-start
+`U&`/`u&` prefix on PostgreSQL/DuckDB (which would lex as a Unicode identifier instead of bitwise
+AND), a bound value right after a PostgreSQL identifier byte on PostgreSQL/DuckDB (excluding a
+standalone `$N`), or a bound value right before an ASCII digit on PostgreSQL/DuckDB (`$12`) or
+SQLite (`?1`). Write `$days * interval '1 day'`, `make_interval(days => $days)`, or `concat(...)`
+instead.
+
 ## Add it
 
 `sql` holds the interface. The adapters are separate packages: `sql.sqlite` for SQLite and `sql.pg` for PostgreSQL.

@@ -83,11 +83,16 @@ pub struct DirectEmitInput {
     /// `blood profile`: clang also writes each object's optimization record (`EmitConfig.remarks`).
     remarks: bool = false
     /// DWARF location mode: `Profile` for `blood profile`, `Full` for `--symbols[=full]`,
-    /// `Lines` for `--symbols=lines`, `Strip` for `--trap brief` (or `--trap abort` alone),
+    /// `Lines` for `--symbols=lines`, `Strip` for `--trap brief`/`abort` without `--symbols`,
     /// `Off` for every other Release/Dev/Test emit.
     locate: compiler.LocateMode = compiler.LocateMode.Off
     /// Active sanitizer threaded into each `UnitInput` and folded into shard/receipt/cc keys.
     sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
+    /// Pre-hash `CcBackend.Clang` `RangeAttr` captured from [[CcDigestInfo]] before
+    /// [[cc_identity_from_digest]] replaced `cc.version` with a hex digest. Kept separate from
+    /// `table.range_attr` so a lazy `LibLlvm` `.On` never leaks if a fallback switches `cc`
+    /// to `CcBackend.Clang`.
+    priv clang_range_attr: compiler.RangeAttr = compiler.RangeAttr.Off
     /// Pre-built `ShardDepIndex` from `emit_finish_prepare` (avoids rebuilding it for release leaves).
     dep_index: Option<ShardDepIndex> = Option.None
     /// Pre-scanned eligible release leaf summaries from `emit_scan_flags` (avoids re-decoding 13k units).
@@ -113,6 +118,9 @@ pub struct DirectEmitInput {
     /// closed-world `GlobalBufFacts` skips their dead `plan.nodes` edges and treats calls to them
     /// (which only sit in blocks `prune_target_blocks` removes) as clean.
     priv target_dead_units: Set<blood.link.UnitId> = Set.new()
+    /// Units scanned as `ScanInlineClass.Always` in Release builds (including bodies ineligible for
+    /// cross-shard mirroring), so chain-expansion budgeting counts owned forced-inline wrappers.
+    priv always_inline_ids: Set<blood.link.UnitId> = Set.new()
     /// Read-only archived `std` units removed from `plan.shards` and `fn_units` by
     /// `apply_std_archive_filter`. Kept out of emitted shards so canonical definitions link from
     /// `libblood_std.a`, while release leaf planning treats them as a distinct foreign bucket
@@ -130,6 +138,10 @@ pub struct DirectEmitInput {
     priv body_store: Option<blood.query.CloseBodyStore> = .None
     /// Lookup tables resolving deferred `LinkUnit.refs` when `body_store` materializes a unit.
     priv lazy_ref_env: Option<LazyRefEnv> = .None
+    /// Whether mid-stage emit checkpoints sample process RSS.
+    priv rss_probe: blood.drive_core.RssProbe = .Off
+    /// Highest process RSS observed across emit checkpoints before releasing large buffers.
+    priv rss_peak_bytes: u64 = 0
 }
 
 /// Minimum fresh shard count at which `emit_closed_shards` trims freed wave/table heap pages
@@ -167,6 +179,8 @@ pub struct DirectEmitResult {
     leaves: Option<LeafRecipe> = Option.None
     /// Where this emit's wall time went outside the native compile, and why its shards missed.
     breakdown: blood.drive_core.EmitProfile = blood.drive_core.EmitProfile {}
+    /// Highest process RSS observed at mid-stage emit checkpoints, in bytes (0 when probing is off or unavailable).
+    pub rss_peak_bytes: u64 = 0
     /// Verified precompiled `std` static archive to append last to `LinkPlan.objects`, when at
     /// least one archived `std` unit was skipped from this emit.
     std_archive: Option<str> = Option.None
@@ -246,6 +260,13 @@ priv fn emit_shard_spec_with_sanitizer(spec: ShardSpec, sanitizer: compiler.Sani
     emit_shard_spec_with_digest(spec, emit_shard_digest_with_sanitizer(spec.spec_digest, sanitizer))
 }
 
+/// Samples current process RSS (zero heap allocations) when `probe` is `Live` and raises `peak`
+/// if higher.
+priv fn emit_note_rss_peak(mut peak: u64, probe: blood.drive_core.RssProbe) {
+    if !(probe is .Live) { return }
+    if std.perf.rss_bytes() is .Some(cur) && cur > peak { peak = cur }
+}
+
 /// Charges one object batch's compiles and its reuse by source to an emit breakdown.
 priv fn emit_charge_obj_counts(mut bd: blood.drive_core.EmitProfile, run: CompileObjectsResult) {
     bd.compiled += run.compiled
@@ -275,8 +296,8 @@ pub fn emit_direct_cold_plan(plan: ShardPlan, mut inp: DirectEmitInput, skip_emp
     if inp.sanitizer.is_enabled() {
         inp.table.emitter = compiler.unit_emitter_id_sanitizer(inp.table.emitter, inp.sanitizer)
     }
-    // Re-apply after `unit_emitter_id_sanitizer` so `sanitizer=...;trap=abort;fp=...` order stays fixed.
-    if inp.table.trap is compiler.TrapMode.Abort {
+    // Re-apply after `unit_emitter_id_sanitizer` so `sanitizer=...;trap=...;fp=...` order stays fixed.
+    if !(inp.table.trap is compiler.TrapMode.Blame) {
         inp.table.emitter = compiler.unit_emitter_id_trap(inp.table.emitter, inp.table.trap)
     }
     if !(inp.table.frame_pointer is compiler.FramePointer.NonLeaf) {
@@ -289,6 +310,10 @@ pub fn emit_direct_cold_plan(plan: ShardPlan, mut inp: DirectEmitInput, skip_emp
             Option.None => emit_direct_plan_release_leaves(plan, mut inp)?
         } }
     } else { Option.None }
+    if leaves is Option.Some(rlp) && rlp.rss_peak_bytes > inp.rss_peak_bytes {
+        inp.rss_peak_bytes = rlp.rss_peak_bytes
+    }
+    emit_note_rss_peak(mut inp.rss_peak_bytes, inp.rss_probe)
     emit_release_prep_inputs(mut inp)
     let fn_idxs: Vec<u64> = []
     for i: u64 in 0..plan.shards.len() {
@@ -305,6 +330,7 @@ pub fn emit_direct_cold_plan(plan: ShardPlan, mut inp: DirectEmitInput, skip_emp
             inp.locate, inp.sanitizer, direct_emit_opt_mode(inp.cc), inp.workers,
         )?
     }
+    emit_note_rss_peak(mut inp.rss_peak_bytes, inp.rss_probe)
     let pool = GluePool {}
     let glue_keys = Map.new<str, blood.Hash>()
     let n_built = built.len()
@@ -727,7 +753,7 @@ priv fn emit_receipt_shards(plan: ShardPlan, mut inp: DirectEmitInput, receipts:
 
 /// K2's receipt emitter: every shard's evidence comes from `receipts` (framed files under the
 /// object directory), never a `ReceiptBank`. `blood.emit.emit_closed_shards` is the name the
-/// release seed binds as an emit stage root (`compiler/conduct/stage_cone.blood`), so this is the
+/// release seed binds as an emit stage root (`compiler/emit/stage_cone.blood`), so this is the
 /// function that name must denote. Each shard is asked on its own: a hit links the receipt's
 /// object and renders nothing, a miss recompiles only that shard (plus any glue bucket whose
 /// bodies changed) in private scratch, and the objects are published before their receipts. The
@@ -768,8 +794,8 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
     } else {
         inp.cc.clone()
     }
-    // Re-apply after `unit_emitter_id_sanitizer` so `sanitizer=...;trap=abort;fp=...` order stays fixed.
-    if inp.table.trap is compiler.TrapMode.Abort {
+    // Re-apply after `unit_emitter_id_sanitizer` so `sanitizer=...;trap=...;fp=...` order stays fixed.
+    if !(inp.table.trap is compiler.TrapMode.Blame) {
         inp.table.emitter = compiler.unit_emitter_id_trap(inp.table.emitter, inp.table.trap)
     }
     if !(inp.table.frame_pointer is compiler.FramePointer.NonLeaf) {
@@ -782,9 +808,9 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
     // `BLOOD_VERIFY=1`/`full` activates it and `BLOOD_VERIFY=0`/`dirty` does not.
     let cold_oracle = emit_receipt_oracle(inp.cold_oracle)
     let bypass = inp.remarks || inp.locate is compiler.LocateMode.Profile || cold_oracle || inp.cc.trust is .Unverified
-    let trap_abort = inp.table.trap is compiler.TrapMode.Abort
+    let custom_trap = !(inp.table.trap is compiler.TrapMode.Blame)
     let custom_fp = !(inp.table.frame_pointer is compiler.FramePointer.NonLeaf)
-    if bypass || sanitized || trap_abort || custom_fp || !emit_cc_backing_eligible(inp.cc, inp.remarks) {
+    if bypass || sanitized || custom_trap || custom_fp || !emit_cc_backing_eligible(inp.cc, inp.remarks) {
         inp.backing_objs = Option<str>.None
     }
     // A fresh database's object directory does not exist yet, and the private scratch lives
@@ -818,11 +844,13 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
     let leaves: Option<LeafRecipe> = Option.None
     release_leaves = match move release_leaves {
         Option.Some { value: rlp } => {
+            if rlp.rss_peak_bytes > inp.rss_peak_bytes { inp.rss_peak_bytes = rlp.rss_peak_bytes }
             leaves = Option.Some { value: std.mem.replace<LeafRecipe>(mut rlp.recipe, LeafRecipe {}) }
             Option.Some { value: move rlp }
         }
         Option.None => Option.None
     }
+    emit_note_rss_peak(mut inp.rss_peak_bytes, inp.rss_probe)
     // `plan.nodes` is only consumed by `emit_direct_plan_release_leaves` above; drop it before
     // folding `plan.shards` in place.
     plan.nodes = []
@@ -839,8 +867,10 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
     if !bypass {
         match emit_receipt_prepare_partial_with(folded, mut inp, receipts, scope, mut release_leaves, history, mut hist_save, mut bd, mut host_corrupt, sources)? {
             Option.Some { value: ReceiptPartialPlan.Done { result } } => {
-                emit_release_leaves_free_predecoded(mut release_leaves, inp.workers)
                 let res = result
+                emit_note_rss_peak(mut inp.rss_peak_bytes, inp.rss_probe)
+                if inp.rss_peak_bytes > res.rss_peak_bytes { res.rss_peak_bytes = inp.rss_peak_bytes }
+                emit_release_leaves_free_predecoded(mut release_leaves, inp.workers)
                 res.leaves = leaves
                 emit_history_prepare_save(mut hist_save, history, folded.shards, inp.fn_units, inp.workers)
                 // Release the lowering corpus across `Tasks.Live` like the `Compile` and cold paths
@@ -853,6 +883,8 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
                 return res
             }
             Option.Some { value: ReceiptPartialPlan.Compile { work } } => {
+                emit_note_rss_peak(mut inp.rss_peak_bytes, inp.rss_probe)
+                let pre_rss_peak = inp.rss_peak_bytes
                 emit_history_prepare_save(mut hist_save, history, folded.shards, inp.fn_units, inp.workers)
                 // Every cold-fallback check has passed; drop the lowering corpus before compiling.
                 emit_release_leaves_free_predecoded(mut release_leaves, inp.workers)
@@ -861,6 +893,7 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
                 folded.target = ""
                 emit_release_direct_input(mut inp)
                 let res = emit_receipt_finish_partial(move work, receipts, scope, plain_cc, sanitized, mut bd)?
+                if pre_rss_peak > res.rss_peak_bytes { res.rss_peak_bytes = pre_rss_peak }
                 res.leaves = leaves
                 emit_history_commit(move hist_save, history, mut res.breakdown)
                 return res
@@ -870,13 +903,16 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
         emit_history_prepare_save(mut hist_save, history, folded.shards, inp.fn_units, inp.workers)
     }
     emit_materialize_all_fn_units(mut inp)?
+    let t_src0 = std.rt.monotonic_ns()
     emit_attach_all_sources(mut inp, mut release_leaves, sources)?
+    bd.sources_ns += blood.drive_core.profile_since_ns(t_src0, std.rt.monotonic_ns())
     inp.leaf_plan = release_leaves
     let cold = emit_receipt_cold(folded, mut inp, receipts, scope, !bypass, plain_cc, sanitized, host_corrupt)?
     cold.leaves = leaves
     // A cold rebuild still charges its leaf planning plus any partial-path work and miss counts already recorded.
     cold.breakdown.leaves_ns += bd.leaves_ns
     cold.breakdown.ask_ns += bd.ask_ns
+    cold.breakdown.sources_ns += bd.sources_ns
     cold.breakdown.glue_ns += bd.glue_ns
     cold.breakdown.ir_ns += bd.ir_ns
     cold.breakdown.render_ns += bd.render_ns
@@ -886,6 +922,7 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
     cold.breakdown.miss_new += bd.miss_new
     cold.breakdown.miss_evicted += bd.miss_evicted
     cold.breakdown.miss_unknown += bd.miss_unknown
+    cold.breakdown.source_page_misses += bd.source_page_misses
     if !bypass { emit_history_commit(move hist_save, history, mut cold.breakdown) }
     cold
 }

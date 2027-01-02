@@ -1,0 +1,231 @@
+/// Bounded `IN (...)` and same-column `OR` index probing for `UPDATE`/`DELETE`.
+namespace bsqlite
+
+/// Extract and affinity-gate leading-column `IN`/`OR` literals for `spec`,
+/// matching `mu_pk_term` on every item (including `len == 1`).
+priv fn mu_disj_tree_vals(
+    q: Query, tref: TableRef, spec: TreeSpec, filter: ExprId, cap: u64,
+) -> Option<Vec<OwnedVal>> {
+    if spec.partial is .Some || spec.slots.len() == 0 || spec.order.len() == 0 { return .None }
+    let term = spec.order[0]
+    if term.field != 0 || term.coll is .Unknown { return .None }
+    let .Column(col) = spec.slots[0] else { return .None }
+    let ci = col.raw.to_u64()
+    if ci >= tref.cols.len() || tref.cols[ci].generated_virtual { return .None }
+    if !tref.without_rowid && is_rowid_col(tref, col.raw) { return .None }
+    let aff = column_affinity(tref, col.raw)
+    if !(aff is .Integer | .Numeric | .Text) { return .None }
+    let key = IndexKey { column: col.raw, coll: term.coll, desc: term.direction is .Desc }
+    let lim = DisjunctiveLimit { max_keys: cap, dedup: .UniqueLiteralClass }
+    let .Some(raw) = extract_col_in_or(q, tref, key, aff, filter, lim) else { return .None }
+    if raw.len() > 1 && raw.len() >= cap { return .None }
+    let buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
+    let out: Vec<OwnedVal> = []
+    out.reserve(raw.len())
+    for v in raw {
+        if v is .Int(n) && aff is .Integer | .Numeric {
+            if !(term.direction is .Asc) || !(term.coll is .Binary) { return .None }
+            out.push(.Int(n))
+        } else if v is .LitText { off, len } && aff is .Text {
+            let o = off.to_u64()
+            let slice = buf.lits[o..(o + len.to_u64())]
+            if !(term.direction is .Asc) && mu_text_could_be_num(slice, term.coll) { return .None }
+            out.push(owned_of(v, buf))
+        } else {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+/// Single-seek mixed-affinity proof for a uniform-class list from `mu_disj_tree_vals`.
+priv fn mu_disj_has_mixed_affinity(
+    mut p: Pager, spec: TreeSpec, vals: [OwnedVal], mut d: Decode,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if vals.len() == 0 { return false }
+    if spec.order.len() == 0 { return true }
+    let coll = spec.order[0].coll
+    let pick: u64 = 0
+    for i in 0..vals.len() {
+        if vals[i] is .Text(b) && mu_text_could_be_num(b.view_of(), coll) {
+            pick = i
+            break
+        }
+    }
+    mu_tree_prefix_has_mixed_affinity(mut p, spec, vals[pick..(pick + 1)], mut d)?
+}
+
+priv fn mu_rowid_disj_scan(
+    mut p: Pager, cat: Catalog, table: TableId, q: Query, filter: ExprId,
+    range: RowRange, mut e: ExecScratch, mut work: StatementWork,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !has_disjunctive_conjunct(q, filter, 0) { return false }
+    let t = cat.schema.tables[table.raw]
+    let cap = probe_budget(p)
+    let .Some(rids) = extract_rowid_in_or(q, writable_ref(t), filter, range, cap)
+        else { return false }
+    if rids.len() > 1 && rids.len() >= cap { return false }
+    if rids.len() == 0 { return true }
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let defaults = ss_defaults_at(t, p.sql.now_ns)?
+    let sql = live_sql(p)
+    let c = open_cursor(p, primary, .Current, .Asc)
+    for rid in rids {
+        if !mu_seek_payload(mut p, primary, mut c, .Rowid(rid), mut e.decode)? { continue }
+        let row = mu_decode(primary, t, defaults.view_of(), rid, mut e.decode)?
+        if !mu_matches(q, t, row, mut e.result, sql)? { continue }
+        mu_locator(primary, row, mut e.row)?
+        spool_row(mut p.work, mut work.targets, e.row.view_of())?
+    }
+    true
+}
+
+priv fn mu_scan_disj_tree(
+    mut p: Pager, cat: Catalog, q: Query, table: TableId, spec: TreeSpec,
+    vals: [OwnedVal], mut e: ExecScratch, mut work: StatementWork,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if vals.len() == 0 { return true }
+    if mu_disj_has_mixed_affinity(mut p, spec, vals, mut e.decode)? { return false }
+    let t = cat.schema.tables[table.raw]
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let is_sec = spec.kind is .Secondary
+    let defaults: Vec<OwnedVal> = if is_sec { [] } else { ss_defaults_at(t, p.sql.now_ns)? }
+    let floor = p.work.spool_top
+    let cap = probe_budget(p)
+    let sql = live_sql(p)
+    let key_buf = std.bytes.Bytes.new()
+    let prior = std.bytes.Bytes.new()
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let total_probed: u64 = 0
+    let count: u64 = 0
+    for i in 0..vals.len() {
+        let rem = cap - total_probed
+        if rem == 0 {
+            reset_work_to(mut p.work, mut work, floor)
+            return false
+        }
+        put_record(vals[i..(i + 1)], 0, [], mut key_buf)?
+        let at = seek(mut p, spec, mut c, .Record(key_buf.view_of(), 1), .Lower, mut e.decode)?
+        let has_prior = false
+        let hits: u64 = 0
+        while at is .Some(pos) {
+            let data = payload_at(mut p, spec, c, pos)?
+            load_payload(mut p, .Current, data, mut e.row)?
+            let ord = compare_record(spec, e.row.view_of(), key_buf.view_of(), 1, mut e.decode)?
+            if ord is .Greater { break }
+            if ord is .Less { fail Error.Corrupt }
+            hits += 1
+            if hits >= rem {
+                reset_work_to(mut p.work, mut work, floor)
+                return false
+            }
+            let row = if is_sec {
+                let entry = e.row.view_of()
+                let n = spec.order.len().to_u32()
+                if has_prior &&
+                    !(compare_record(spec, prior.view_of(), entry, n, mut e.decode)? is .Less) {
+                    fail Error.Corrupt
+                }
+                let r = mu_resolve(mut p, primary, t, spec, entry, mut e.decode)?
+                prior.clear()
+                prior.push_bytes(entry)
+                has_prior = true
+                r
+            } else {
+                e.decode.bytes.clear()
+                e.decode.bytes.push_bytes(e.row.view_of())
+                mu_decode(primary, t, defaults.view_of(), 0, mut e.decode)?
+            }
+            if mu_matches(q, t, row, mut e.result, sql)? {
+                mu_locator(primary, row, mut work.key_buf.bytes)?
+                let loc = work.key_buf.bytes.view_of()
+                sort_add(mut p.work, mut work.changes, cat, primary.id, .Add, count, loc)?
+                count += 1
+            }
+            at = advance(mut p, spec, mut c, mut e.decode)?
+        }
+        total_probed += std.num.max<u64>(hits, 1)
+    }
+    mu_drain_sorted(mut p, cat, mut e, mut work, count)?
+    true
+}
+
+priv fn mu_pk_disj_scan(
+    mut p: Pager, cat: Catalog, table: TableId, q: Query, filter: ExprId,
+    mut e: ExecScratch, mut work: StatementWork,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !has_disjunctive_conjunct(q, filter, 0) { return false }
+    let tref = writable_ref(cat.schema.tables[table.raw])
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let .Some(vals) = mu_disj_tree_vals(q, tref, primary, filter, probe_budget(p))
+        else { return false }
+    mu_scan_disj_tree(mut p, cat, q, table, primary, vals.view_of(), mut e, mut work)?
+}
+
+priv fn mu_pick_disj_index(
+    cat: Catalog, p: Pager, table: TableId, q: Query, facts: Evidence,
+) -> Option<(TreeId, Vec<OwnedVal>)> {
+    if q.sources.len() > 0 && q.sources[0].hint is .Table { return .None }
+    let .Some(filter) = q.filter else { return .None }
+    if !has_disjunctive_conjunct(q, filter, 0) { return .None }
+    let tref = writable_ref(cat.schema.tables[table.raw])
+    let primary = cat.trees[cat.tables[table.raw].primary.raw]
+    let cap = probe_budget(p)
+    if tref.without_rowid {
+        if mu_disj_tree_vals(q, tref, primary, filter, cap) is .Some { return .None }
+    } else if extract_rowid_in_or(q, tref, filter, RowRange {}, cap) is .Some(rids) &&
+        (rids.len() <= 1 || rids.len() < cap) {
+        return .None
+    }
+    let best_tree = TreeId { raw: 0 }
+    let best_vals: Vec<OwnedVal> = []
+    let best_rank: u64 = 0
+    let best_len: u64 = std.u64.MAX
+    for tree in cat.tables[table.raw].secondaries {
+        let ix = cat.trees[tree.raw]
+        let .Some(vals) = mu_disj_tree_vals(q, tref, ix, filter, cap) else { continue }
+        let rank: u64 = 1u64 + (if vals.len() == 0 { 16u64 } else { 0u64 }) +
+            (if ix.unique is .Terms(n) && n == 1 { 8u64 } else { 0u64 }) +
+            (if secondary_coverage_usable(cat, p, facts, ix) { 4u64 } else { 0u64 }) +
+            (if ix.unique is .None { 0u64 } else { 2u64 })
+        let n = vals.len()
+        if rank > best_rank || (rank == best_rank && n < best_len) {
+            best_rank = rank
+            best_len = n
+            best_tree = tree
+            best_vals = move vals
+        }
+    }
+    if best_rank == 0 { return .None }
+    .Some((best_tree, move best_vals))
+}
+
+priv fn mu_ensure_disj_coverage(
+    mut p: Pager, cat: Catalog, table: TableId, q: Query,
+    mut facts: Evidence, mut d: Decode, mut tmp: TreeWork,
+) needs { std.sys.Fs } fails { Error } {
+    if facts.trusted { return }
+    let .Some(picked) = mu_pick_disj_index(cat, p, table, q, facts) else { return }
+    let (tree, vals) = move picked
+    let ix = cat.trees[tree.raw]
+    if vals.len() == 0 || mu_coverage_exact(cat, p, facts, ix) { return }
+    if !mu_disj_has_mixed_affinity(mut p, ix, vals.view_of(), mut d)? {
+        mu_certify_index(mut p, cat, table, ix, mut facts, mut tmp)?
+    }
+}
+
+priv fn mu_try_disj_secondary(
+    mut p: Pager, cat: Catalog, table: TableId, q: Query, facts: Evidence,
+    mut e: ExecScratch, mut work: StatementWork,
+) -> Option<SearchProof> needs { std.sys.Fs } fails { Error } {
+    let .Some(picked) = mu_pick_disj_index(cat, p, table, q, facts) else { return .None }
+    let (tree, vals) = move picked
+    let ix = cat.trees[tree.raw]
+    if !secondary_coverage_usable(cat, p, facts, ix) {
+        return if vals.len() == 0 { .Some(.Primary) } else { .None }
+    }
+    if mu_scan_disj_tree(mut p, cat, q, table, ix, vals.view_of(), mut e, mut work)? {
+        return .Some(.Complete(tree))
+    }
+    .None
+}

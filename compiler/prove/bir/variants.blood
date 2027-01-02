@@ -506,16 +506,108 @@ priv fn variant_ccall_scalar_only(
     true
 }
 
-/// Whether borrowing or reading `dst` from slot `root` strips an outer `interior_mut` type down to
-/// a non-interior-mutable register type (failing closed on out-of-range slot or register indices).
-priv fn variant_strips_interior_mut(
+/// Whether a projected place stays inline in a frame-local slot or may sit inside an unknown
+/// enclosing aggregate (caller-backed parameter, `LendingTemp`, or past a `.Deref` or non-`Array`
+/// `.Index` hop).
+@derive(Copy, Eq)
+priv enum VariantEnclosing { FrameLocal, Unknown }
+
+/// Ending type and enclosing-storage provenance returned by [[variant_projs_clean_end]].
+@derive(Copy)
+priv struct VariantPlaceEnd { ty: u32, enclosing: VariantEnclosing }
+
+@inline
+priv fn variant_end_ty(end: Option<VariantPlaceEnd>) -> Option<u32> {
+    match end { .Some(e) => .Some(e.ty), .None => .None }
+}
+
+/// Walk `projs` from `start`, returning the ending type and provenance only when no strict ancestor
+/// is a directly interior-mutable cell ([[ty_is_interior_mut_cell]]), a union, or an unresolved
+/// nominal row, no hop is a `UnionField`, and no hop with `.Unknown` enclosing provenance drops
+/// transitive `compiler.interior_mut`. Hop validity and target-type agreement (via `same_bir_ty`)
+/// are owned by [[projs_ranges_bir]]; this fold steps with `compiler.proj_ty` and returns `None`
+/// (fail closed) on any rejected hop or out-of-range type index.
+priv fn variant_projs_clean_end(
+    m: compiler.BirModule, mut abi: compiler.AbiMemo,
+    start: VariantPlaceEnd, projs: [compiler.BirProj],
+) -> Option<VariantPlaceEnd> {
+    let nt = m.types.len()
+    let cur = start.ty
+    let enc = start.enclosing
+    if cur.to_u64() >= nt { return .None }
+    for p in projs {
+        if p is .UnionField { .. } || ty_is_interior_mut_cell(m, abi, cur) { return .None }
+        match m.types[cur.to_u64()] {
+            .Struct { def } => {
+                let row = compiler.memo_struct_row(abi, def)?
+                if m.structs[row.to_u64()].repr is .Union { return .None }
+            }
+            .Enum { def } => { let _ = compiler.memo_enum_row(abi, def)? }
+            _ => ()
+        }
+        if p is .Deref { .. }
+            || (p is .Index { .. } && !(m.types[cur.to_u64()] is .Array { .. }))
+        {
+            enc = .Unknown
+        }
+        let next = compiler.proj_ty(p)
+        if next.to_u64() >= nt { return .None }
+        if enc is .Unknown
+            && compiler.interior_mut(m, mut abi, cur)
+            && !compiler.interior_mut(m, mut abi, next)
+        {
+            return .None
+        }
+        cur = next
+    }
+    .Some(VariantPlaceEnd { ty: cur, enclosing: enc })
+}
+
+/// Ending type and provenance of `place` via [[variant_projs_clean_end]], starting at `.Unknown`
+/// for caller-backed roots ([[vb_slot_is_param_ref]]) and `LendingTemp` slots, or `None` (fail
+/// closed) on an out-of-range slot index or rejected hop.
+priv fn variant_place_clean_end(
     m: compiler.BirModule, f: compiler.BirFunction, mut abi: compiler.AbiMemo,
-    root: u32, dst: u32,
+    place: compiler.BirPlace,
+) -> Option<VariantPlaceEnd> {
+    let ru = place.root.to_u64()
+    if ru >= f.slots.len() { return .None }
+    let enclosing: VariantEnclosing =
+        if vb_slot_is_param_ref(m.types, f, place.root)
+            || f.slots[ru].ownership is .LendingTemp { .. }
+        {
+            .Unknown
+        } else {
+            .FrameLocal
+        }
+    let start = VariantPlaceEnd { ty: f.slots[ru].ty, enclosing }
+    variant_projs_clean_end(m, mut abi, start, place.projections.view_of())
+}
+
+/// Whether borrowing or reading `dst` from a place with [[variant_place_clean_end]] result `end_ty`
+/// loses an enclosing interior-mutability marker, failing closed on any absent or out-of-range
+/// source, register, or type index (even for a plain root).
+priv fn variant_end_strips_to_reg(
+    m: compiler.BirModule, f: compiler.BirFunction, mut abi: compiler.AbiMemo,
+    end_ty: Option<u32>, dst: u32,
 ) -> bool {
-    let ru = root.to_u64()
+    let nt = m.types.len()
     let du = dst.to_u64()
-    ru >= f.slots.len() || (compiler.interior_mut(m, mut abi, f.slots[ru].ty)
-        && (du >= f.reg_types.len() || !compiler.interior_mut(m, mut abi, f.reg_types[du])))
+    if du >= f.reg_types.len() { return true }
+    let dst_ty = f.reg_types[du]
+    if dst_ty.to_u64() >= nt { return true }
+    let .Some(src_ty) = end_ty else { return true }
+    if src_ty.to_u64() >= nt { return true }
+    let unresolved_struct = m.types[src_ty.to_u64()] is .Struct { def }
+        && compiler.memo_struct_row(abi, def) is .None
+    if ty_is_interior_mut_cell(m, abi, src_ty) || unresolved_struct {
+        let dst_inner = match m.types[dst_ty.to_u64()] {
+            .View { elem } | .Mut { elem } => elem
+            _ => dst_ty
+        }
+        return !compiler.same_bir_ty(m, dst_inner, src_ty)
+    }
+    compiler.interior_mut(m, mut abi, src_ty) && !compiler.interior_mut(m, mut abi, dst_ty)
 }
 
 /// Whether a `LendingTemp` slot (which H4 `BorrowPtr` may alias directly to its borrowed source
@@ -578,25 +670,60 @@ priv fn variant_init_call_info(
             if check_im && !im_lend {
                 match inst.op {
                     .LendPlace { dst, place }
-                    | .BufSlice { dst, place, .. }
-                    | .RtBindBorrow { dst, place, .. } => {
-                        if variant_strips_interior_mut(m, f, mut abi, place.root, dst) {
+                    | .BufSlice { dst, place, .. } => {
+                        let end = variant_place_clean_end(m, f, mut abi, place)
+                        if variant_end_strips_to_reg(m, f, mut abi, variant_end_ty(end), dst) {
+                            im_lend = true
+                        }
+                    }
+                    // `RtBindBorrow` takes `dst`'s type from `src`, not `place`, so retain the
+                    // root-slot check in addition to rejecting crossed marked ancestors.
+                    .RtBindBorrow { dst, place, .. } => {
+                        let ru = place.root.to_u64()
+                        let root_ty: Option<u32> = if ru < ns {
+                            .Some(f.slots[ru].ty)
+                        } else {
+                            .None
+                        }
+                        if variant_end_strips_to_reg(m, f, mut abi, root_ty, dst)
+                            || variant_place_clean_end(m, f, mut abi, place) is .None
+                        {
                             im_lend = true
                         }
                     }
                     // A borrowed `LoadPlace` (`OwnershipOp.Read`) can feed an H4 `BorrowPtr`
                     // `LendingTemp` aliasing its source place directly.
                     .LoadPlace { dst, place } => {
-                        if inst.ownership is .Some(.Read { access, .. })
-                            && (variant_strips_interior_mut(m, f, mut abi, place.root, dst)
-                                || variant_strips_interior_mut(
-                                    m, f, mut abi, vb_mem_root(access), dst,
-                                ))
-                        {
+                        if inst.ownership is .Some(.Read { access, .. }) {
+                            let p_end = variant_place_clean_end(m, f, mut abi, place)
+                            let a_end: Option<VariantPlaceEnd> = match access {
+                                .Root { at } => variant_place_clean_end(m, f, mut abi, at)
+                                .Through { at, path, .. } =>
+                                    match variant_place_clean_end(m, f, mut abi, at) {
+                                        .Some(mid) =>
+                                            variant_projs_clean_end(m, mut abi, mid, path.view_of())
+                                        .None => .None
+                                    }
+                            }
+                            if variant_end_strips_to_reg(m, f, mut abi, variant_end_ty(p_end), dst)
+                                || variant_end_strips_to_reg(
+                                    m, f, mut abi, variant_end_ty(a_end), dst,
+                                )
+                            {
+                                im_lend = true
+                            }
+                        }
+                    }
+                    // Reuse the exhaustive place visitor for all `ByPlace` call arguments and
+                    // stack-closure captures so crossing a marked ancestor is never missed.
+                    _ => {
+                        if compiler.any_op_place(inst.op, |place, acc| {
+                            (acc is .Call { .. } | .StackCapture { .. })
+                                && variant_place_clean_end(m, f, mut abi, place) is .None
+                        }) {
                             im_lend = true
                         }
                     }
-                    _ => ()
                 }
             }
         }

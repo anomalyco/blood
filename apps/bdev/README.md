@@ -25,9 +25,9 @@ blood build bdev.main -o target/bdev
 | `stage-compiler-share` | Stamp compiler release `README.md` and `SKILL.md` documents (`--stamp-doc`), fetch prior-release signatures or sources (`--fetch-prev`), and stage release share artifacts (`--stage`; see `blood-dev stage-compiler-share --help`) |
 | `pkg-snapshot` | Opt-in deterministic first-party package snapshot builder, verifier, and `nightly`/`stable` channel promoter (`build`, `verify`, `promote`) |
 | `receipt` | Capture and inspect build/test receipts |
-| `bench-validate`, `bench-run`, `bench-cli-suite`, `bench-rebuild` | Benchmark manifest validation, execution, and standalone `--dev` rebuild timing |
+| `bench-validate`, `bench-run`, `bench-cli-suite`, `bench-rebuild`, `bench-verb-sweep` | Benchmark manifest validation, execution, standalone `--dev` rebuild timing, and CLI verb x circumstance sweeps |
 | `bench-blood-test` | `blood test` latency, RSS, phase-breakdown, `self-edit-build`, and optional 51-test `rivals` runner (all 21 cases) |
-| `bench-bsqlite`, `bench-bsqlite-native`, `bench-io-uring`, `bench-scheduler-eval`, `bench-tui-stack` | Dedicated benchmark suite runners for `bsqlite` (vs SQLite and native), `io-uring`, `scheduler-eval`, and `tui-stack` |
+| `bench-bsqlite`, `bench-bsqlite-native`, `bench-io-uring`, `bench-tui-stack` | Dedicated benchmark suite runners for `bsqlite` (vs SQLite and native), `io-uring`, and `tui-stack` |
 | `ab` | Run isolated, interleaved AB/BA benchmarks for two `blood` binaries |
 | `strobe` | Interleaved ABBA statistical regression benchmarking over `std.perf.stats` |
 | `gen-std-sig`, `gen-errors`, `gen-guide`, `gen-packages`, `check-examples` | Generate stdlib signature, error, and package-catalog tables, stage/check guide cards, and run `skills/blood/examples/` |
