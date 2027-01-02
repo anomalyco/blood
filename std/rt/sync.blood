@@ -295,6 +295,174 @@ priv fn pool_unwind_note_wake(page: u64) {
         let _ = std.rt.atomic_fetch_add_at<u64>(page + POOL_WAKE_EPOCH_OFF, 1u64, std.sync.Ordering.SeqCst)
     }
 }
+/// Scoped `std.sys.HostTelemetry` hook list on its own 128-byte cache line (`47616..47744`, inside
+/// `POOL_PAGE_BYTES = 49152`, never reset by [[pool_start_init_body]] so a hook installed before
+/// `pool_start` feeds initial startup limits). `POOL_TELEM_LOCK_OFF` is held only to push, unlink,
+/// or bump a node's `TELEM_NODE_ACTIVE` pin count — never across the user `sample()` callback.
+/// `POOL_TELEM_DRAIN_OFF` is a process-lifetime futex word woken when a pin drops to `0`, avoiding
+/// any wake-after-free on a stack-pinned [[PoolTelemNode]].
+priv const POOL_TELEM_LOCK_OFF: u64 = 47616
+priv const POOL_TELEM_OWNER_OFF: u64 = 47624
+priv const POOL_TELEM_HEAD_OFF: u64 = 47632
+priv const POOL_TELEM_DRAIN_OFF: u64 = 47640
+
+priv const TELEM_NODE_PREV: u64 = 0
+priv const TELEM_NODE_NEXT: u64 = 8
+priv const TELEM_NODE_CODE: u64 = 16
+priv const TELEM_NODE_ENV: u64 = 24
+priv const TELEM_NODE_LINKED: u64 = 32
+priv const TELEM_NODE_ACTIVE: u64 = 40
+
+/// Stack-pinned intrusive doubly-linked node registering one active `std.sys.with_pool_telemetry`
+/// scope. Doubly-linked so both same-thread LIFO nesting and out-of-order cross-thread exits unlink
+/// strictly their own node without ever restoring a stale frame.
+@repr(C)
+@interior_mut
+pub struct PoolTelemNode {
+    priv prev: u64 = 0,
+    priv next: u64 = 0,
+    priv code: u64 = 0,
+    priv env: u64 = 0,
+    priv linked: u64 = 0,
+    priv active: u32 = 0,
+    priv _pad: u32 = 0,
+}
+
+@inline
+pub fn pool_telem_node_new() -> PoolTelemNode { PoolTelemNode {} }
+
+pub fn pool_telem_node_addr(node: PoolTelemNode) -> u64 = @intrinsic("atomic_addr");
+
+/// Maps (if needed) and returns the root pool page for `std.sys.with_pool_telemetry`, or `0` on
+/// Wasm, under the BIR VM, or when allocation fails.
+@overflow(trap)
+pub fn pool_telemetry_page() -> u64 {
+    if std.os.target() is .Wasm || std.perf.steps() != 0 { return 0 }
+    pool_page()
+}
+
+/// Destination `TelemetrySnapshot` address for the calling thread's active custom telemetry
+/// callback (stored in [[TLS_TELEM_OUT]] so concurrent samplers never share a slot).
+@inline
+@overflow(wrap)
+pub fn pool_telemetry_out_addr() -> u64 {
+    if std.os.target() is .Wasm || std.perf.steps() != 0 { return 0 }
+    tls_get(TLS_TELEM_OUT)
+}
+
+/// Pushes `node_a` (holding `(code, env)`) as the active `HostTelemetry` sampler on `page`.
+@overflow(wrap)
+pub fn pool_telemetry_install(page: u64, node_a: u64, code: u64, env: u64) -> bool {
+    if page == 0 || node_a == 0 || code == 0 { return false }
+    std.rt.mutex_lock_no_hint_at(page + POOL_TELEM_LOCK_OFF, page + POOL_TELEM_OWNER_OFF)
+    let head = std.rt.atomic_load_at<u64>(page + POOL_TELEM_HEAD_OFF, .Relaxed)
+    rt_store_u64(node_a, TELEM_NODE_PREV, 0)
+    rt_store_u64(node_a, TELEM_NODE_NEXT, head)
+    rt_store_u64(node_a, TELEM_NODE_CODE, code)
+    rt_store_u64(node_a, TELEM_NODE_ENV, env)
+    std.rt.atomic_store_at<u32>(node_a + TELEM_NODE_ACTIVE, 0, .Relaxed)
+    rt_store_u64(node_a, TELEM_NODE_LINKED, 1)
+    if head != 0 { rt_store_u64(head, TELEM_NODE_PREV, node_a) }
+    std.rt.atomic_store_at<u64>(page + POOL_TELEM_HEAD_OFF, node_a, .Release)
+    std.rt.mutex_unlock_at(page + POOL_TELEM_LOCK_OFF, page + POOL_TELEM_OWNER_OFF)
+    if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) == POOL_RUNNING {
+        std.rt.atomic_store_at<u32>(page + POOL_WIDTH_PROBE_OFF, 1, .SeqCst)
+        pool_rescue_wake_from_peer(page)
+    }
+    true
+}
+
+/// Unlinks `node_a` from `page`'s active `HostTelemetry` list and waits (outside the lock) for any
+/// pinned in-flight `sample()` call on `node_a` to finish before returning. Idempotent.
+@overflow(wrap)
+pub fn pool_telemetry_uninstall(page: u64, node_a: u64) {
+    if page == 0 || node_a == 0 { return }
+    std.rt.mutex_lock_no_hint_at(page + POOL_TELEM_LOCK_OFF, page + POOL_TELEM_OWNER_OFF)
+    if rt_load_u64(node_a, TELEM_NODE_LINKED) != 0 {
+        let prev = rt_load_u64(node_a, TELEM_NODE_PREV)
+        let next = rt_load_u64(node_a, TELEM_NODE_NEXT)
+        if prev != 0 {
+            rt_store_u64(prev, TELEM_NODE_NEXT, next)
+        } else {
+            std.rt.atomic_store_at<u64>(page + POOL_TELEM_HEAD_OFF, next, .Release)
+        }
+        if next != 0 { rt_store_u64(next, TELEM_NODE_PREV, prev) }
+        rt_store_u64(node_a, TELEM_NODE_PREV, 0)
+        rt_store_u64(node_a, TELEM_NODE_NEXT, 0)
+        rt_store_u64(node_a, TELEM_NODE_LINKED, 0)
+    }
+    std.rt.mutex_unlock_at(page + POOL_TELEM_LOCK_OFF, page + POOL_TELEM_OWNER_OFF)
+    loop {
+        let seq = std.rt.atomic_load_at<u32>(page + POOL_TELEM_DRAIN_OFF, .SeqCst)
+        if std.rt.atomic_load_at<u32>(node_a + TELEM_NODE_ACTIVE, .SeqCst) == 0 { break }
+        park_u32_timeout(page + POOL_TELEM_DRAIN_OFF, seq, 1_000_000)
+    }
+}
+
+/// Pins the newest installed `HostTelemetry` node, releases `POOL_TELEM_LOCK_OFF`, invokes
+/// `sample()` into `out_a` inside [[rt_try_run]], and releases the pin (waking any waiting
+/// uninstaller via the process-lifetime `POOL_TELEM_DRAIN_OFF` word). Returns `(used_custom, trap)`.
+/// Returns `(false, 0)` on same-thread re-entry (e.g. `sample()` triggering `pool_start`).
+@overflow(wrap)
+pub fn pool_try_sample_custom_telemetry(page: u64, out_a: u64) -> (bool, u8) {
+    if page == 0 || out_a == 0 { return (false, 0) }
+    if std.rt.atomic_load_at<u64>(page + POOL_TELEM_HEAD_OFF, .Acquire) == 0 { return (false, 0) }
+    if tls_get(TLS_TELEM_OUT) != 0 { return (false, 0) }
+    std.rt.mutex_lock_no_hint_at(page + POOL_TELEM_LOCK_OFF, page + POOL_TELEM_OWNER_OFF)
+    let head = std.rt.atomic_load_at<u64>(page + POOL_TELEM_HEAD_OFF, .Acquire)
+    if head == 0 {
+        std.rt.mutex_unlock_at(page + POOL_TELEM_LOCK_OFF, page + POOL_TELEM_OWNER_OFF)
+        return (false, 0)
+    }
+    let _ = std.rt.atomic_fetch_add_at<u32>(head + TELEM_NODE_ACTIVE, 1, .AcqRel)
+    let code = rt_load_u64(head, TELEM_NODE_CODE)
+    let env = rt_load_u64(head, TELEM_NODE_ENV)
+    std.rt.mutex_unlock_at(page + POOL_TELEM_LOCK_OFF, page + POOL_TELEM_OWNER_OFF)
+
+    // `std.rt.*` bodies are step-uncounted (`symbol_is_rt_step_uncounted`), and `rt_job_run_uncounted`
+    // catches any recoverable trap in `sample()`, so `TLS_TELEM_OUT` reset and the pin decrement
+    // always execute before returning (with no counted call or allocation between pin and unpin).
+    let tls = rt_tls_addr<RtTls>()
+    let prev_pb = rt_load_u64(tls, TLS_PENDING_BOX)
+    let prev_pd = rt_load_u64(tls, TLS_PENDING_DROP)
+    rt_store_u64(tls, TLS_PENDING_BOX, 0)
+    rt_store_u64(tls, TLS_PENDING_DROP, 0)
+    rt_store_u64(tls, TLS_TELEM_OUT, out_a)
+    let trap_raw = rt_job_run_uncounted(code, env)
+    rt_store_u64(tls, TLS_TELEM_OUT, 0)
+    rt_store_u64(tls, TLS_PENDING_BOX, prev_pb)
+    rt_store_u64(tls, TLS_PENDING_DROP, prev_pd)
+
+    let prev_act = std.rt.atomic_fetch_sub_at<u32>(head + TELEM_NODE_ACTIVE, 1, .SeqCst)
+    // Never touch `head` after dropping the last pin; wake on the pool page's drain word.
+    if prev_act == 1 {
+        let _ = std.rt.atomic_fetch_add_at<u32>(page + POOL_TELEM_DRAIN_OFF, 1, .SeqCst)
+        std.rt.wake_all_u32(page + POOL_TELEM_DRAIN_OFF)
+    }
+    (true, (trap_raw & 0xFF).to_u8())
+}
+
+/// Derives `(pids_max, quota_cpus)` from a `TelemetrySnapshot` for [[pool_probe_host_limits_on]],
+/// matching [[cgroup_cpu_quota_from]] (`ceil(quota_us / period_us)`) and honoring
+/// `jobserver_ceiling` when non-zero.
+@overflow(wrap)
+priv fn pool_limits_from_snapshot(snap: std.sys.TelemetrySnapshot, limit: u64) -> (u64, u64) {
+    let pids = snap.pids_max
+    if limit != 0 { return (pids, 0) }
+    let quota_cpus: u64 = if snap.quota_us > 0 {
+        let period = if snap.period_us == 0 { 100_000u64 } else { snap.period_us }
+        let whole = snap.quota_us / period + (if snap.quota_us % period != 0 { 1 } else { 0 })
+        if whole == 0 { 1 } else { whole }
+    } else {
+        0
+    }
+    let js = snap.jobserver_ceiling.to_u64()
+    if js > 0 && (quota_cpus == 0 || js < quota_cpus) {
+        quota_cpus = js
+    }
+    (pids, quota_cpus)
+}
+
 /// Per-overflow-chunk byte offsets (64 slots each; hot bitmasks on separate 128-byte lines).
 priv const CH_DEAD_OFF: u64 = 0u64;
 priv const CH_BOOTING_OFF: u64 = 8u64;
@@ -4559,10 +4727,15 @@ priv fn pool_rescue_loop(page: u64) {
             }
             let tick: ClotmonTick = if sampled_ctl {
                 let ok_a: u64 = snap_box;
-                let trap: u8 = rt_try_run(rt_job_parts_fn(|| -> () {
-                    let s = provide { std.os.Libc, std.sys.HostTelemetry.Live } { std.sys.HostTelemetry.sample() };
-                    std.rt.cell_store_at<std.sys.TelemetrySnapshot>(ok_a, move s)
-                }));
+                let (used_custom, custom_trap) = pool_try_sample_custom_telemetry(page, ok_a)
+                let trap: u8 = if used_custom {
+                    custom_trap
+                } else {
+                    rt_try_run(rt_job_parts_fn(|| -> () {
+                        let s = provide { std.os.Libc, std.sys.HostTelemetry.Live } { std.sys.HostTelemetry.sample() };
+                        std.rt.cell_store_at<std.sys.TelemetrySnapshot>(ok_a, move s)
+                    }))
+                };
                 if trap == 0 {
                     let cur = std.rt.cell_load_at<std.sys.TelemetrySnapshot>(snap_box);
                     if has_prev { cur.set_steal_since(prev_snap) }
@@ -6080,14 +6253,34 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
 /// Probes host limits before claiming `POOL_STARTING`, returning `(cpus, quota_cpus, budget, cap)`
 /// and skipping the Linux `cpu.max` walk when `ROOT_POOL_LIMIT` is already latched.
 @overflow(trap)
-priv fn pool_probe_host_limits() -> (u64, u64, u64, u64) needs { CgroupRead } {
+priv fn pool_probe_host_limits_on(page: u64) -> (u64, u64, u64, u64) needs { CgroupRead } {
     let cpus = cpu_count()
     let limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), .Acquire)
+    if page != 0 && std.rt.atomic_load_at<u64>(page + POOL_TELEM_HEAD_OFF, .Acquire) != 0 {
+        let box_a = rt_alloc(std.mem.size_of<std.sys.TelemetrySnapshot>())
+        if box_a != 0 {
+            let (used, trap) = pool_try_sample_custom_telemetry(page, box_a)
+            if used && trap == 0 {
+                let snap = std.rt.cell_load_at<std.sys.TelemetrySnapshot>(box_a)
+                rt_free(box_a)
+                let (pids, quota_cpus) = pool_limits_from_snapshot(snap, limit)
+                let budget = total_os_threads_max_for_pids(cpus, pids)
+                let cap = pool_cap_for_budget(budget)
+                return (cpus, quota_cpus, budget, cap)
+            }
+            rt_free(box_a)
+        }
+    }
     let probe: CgroupProbe = if limit == 0 { .PidsAndCpu } else { .PidsOnly }
     let (pids, quota_cpus) = cgroup_limits_with(probe)
     let budget = total_os_threads_max_for_pids(cpus, pids)
     let cap = pool_cap_for_budget(budget)
     (cpus, quota_cpus, budget, cap)
+}
+
+@overflow(trap)
+priv fn pool_probe_host_limits() -> (u64, u64, u64, u64) needs { CgroupRead } {
+    pool_probe_host_limits_on(0)
 }
 
 /// Starts the pool header once per process with zero detached OS threads spawned upfront:
@@ -6110,7 +6303,7 @@ priv fn pool_start_with_cgroup() -> u64 needs { CgroupRead } {
     // Host limits are read before claiming `POOL_STARTING`, so a trap while probing them never
     // leaves the page wedged for other threads.
     if std.rt.atomic_load_at<u32>(page + POOL_STATE_OFF, .Acquire) == POOL_IDLE {
-        let (cpus, quota_cpus, budget, cap) = pool_probe_host_limits()
+        let (cpus, quota_cpus, budget, cap) = pool_probe_host_limits_on(page)
         let none: (u64, u64, u64) = (0, 0, 0)
         let started = pool_start_commit_with(page, cpus, quota_cpus, budget, cap, pool_tid(), none, 0)
         if started != 0 { return started }
@@ -10899,6 +11092,11 @@ priv fn unwind_recover_self_locks(page: u64, my_tid: u64) {
         pool_st(page + BLK_TAIL_OFF, last);
         pool_st(page + BLK_QUEUED_OFF, count);
         std.rt.mutex_unlock_at(page + BLK_LOCK_OFF, page + BLK_OWNER_OFF)
+    }
+    // `POOL_TELEM_LOCK_OFF` is never held across `rt_try_run`, so any self-held instance belongs to
+    // the unwinding frame itself.
+    if unwind_self_holds(page + POOL_TELEM_LOCK_OFF, page + POOL_TELEM_OWNER_OFF, my_tid) {
+        std.rt.mutex_unlock_at(page + POOL_TELEM_LOCK_OFF, page + POOL_TELEM_OWNER_OFF)
     }
 }
 
