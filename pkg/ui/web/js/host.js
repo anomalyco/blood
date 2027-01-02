@@ -724,9 +724,12 @@ export function semantics(
           unparkNode(b)
         }
         const [x, y, w, h] = c.rect
-        b.style.transform = `translate3d(${x}px,${y}px,0)`
-        b.style.width = `${w}px`
-        b.style.height = `${h}px`
+        const transform = `translate3d(${x}px,${y}px,0)`
+        const width = `${w}px`
+        const height = `${h}px`
+        if (b.style.transform !== transform) b.style.transform = transform
+        if (b.style.width !== width) b.style.width = width
+        if (b.style.height !== height) b.style.height = height
         const disabled = !!(c.flags & A11Y_FLAG.disabled)
         if (b.disabled !== disabled) b.disabled = disabled
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
@@ -740,15 +743,23 @@ export function semantics(
         if (b.ariaLabel !== c.name) b.ariaLabel = c.name
         if (input) b.syncEditor(c, frame)
         const isPlainButton = !input && c.role !== ROLE.switch
-        if (isPlainButton && (c.flags & A11Y_FLAG.selectable)) b.ariaPressed = String(!!(c.flags & A11Y_FLAG.selected))
-        else b.removeAttribute('aria-pressed')
+        if (isPlainButton && (c.flags & A11Y_FLAG.selectable)) {
+          const pressed = String(!!(c.flags & A11Y_FLAG.selected))
+          if (b.ariaPressed !== pressed) b.ariaPressed = pressed
+        } else if (b.ariaPressed != null || b.getAttribute('aria-pressed') !== null) {
+          b.removeAttribute('aria-pressed')
+          if (b.ariaPressed != null) b.ariaPressed = null
+        }
         // Only emit aria-expanded="true" on plain buttons: the 6-bit A11Y_FLAG ABI has no EXPANDABLE
         // bit, and ARIA 1.2 disallows aria-expanded on textbox/switch (and aria-posinset/aria-setsize
         // on button/switch/checkbox/textbox; posInSet/setSize stay decoded for Phase 1 set roles).
-        if (isPlainButton && (c.flags & A11Y_FLAG.expanded)) b.setAttribute('aria-expanded', 'true')
-        else b.removeAttribute('aria-expanded')
-        b.removeAttribute('aria-posinset')
-        b.removeAttribute('aria-setsize')
+        if (isPlainButton && (c.flags & A11Y_FLAG.expanded)) {
+          if (b.getAttribute('aria-expanded') !== 'true') b.setAttribute('aria-expanded', 'true')
+        } else if (b.getAttribute('aria-expanded') !== null) {
+          b.removeAttribute('aria-expanded')
+        }
+        if (b.getAttribute('aria-posinset') !== null) b.removeAttribute('aria-posinset')
+        if (b.getAttribute('aria-setsize') !== null) b.removeAttribute('aria-setsize')
         const isMixedSwitch = c.role === ROLE.switch && c.value === 'mixed'
         if (c.role === ROLE.switch) {
           const wantRole = isMixedSwitch ? 'checkbox' : 'switch'
@@ -757,11 +768,18 @@ export function semantics(
           if (b.ariaChecked !== checked) b.ariaChecked = checked
         } else if (b.role) {
           b.removeAttribute('role')
-          b.removeAttribute('aria-checked')
+          if (b.ariaChecked != null || b.getAttribute('aria-checked') !== null) {
+            b.removeAttribute('aria-checked')
+            if (b.ariaChecked != null) b.ariaChecked = null
+          }
+          if (b.role) b.role = null
         }
         const desc = !input && c.value && c.value !== c.name && !isMixedSwitch ? c.value : ''
-        if (desc) b.setAttribute('aria-description', desc)
-        else b.removeAttribute('aria-description')
+        if (desc) {
+          if (b.getAttribute('aria-description') !== desc) b.setAttribute('aria-description', desc)
+        } else if (b.getAttribute('aria-description') !== null) {
+          b.removeAttribute('aria-description')
+        }
         const ref = host.children[idx] ?? null
         if (b.parentNode === host && (ref === b || b.nextSibling === ref)) {
           pendingMoves.delete(c.id)

@@ -218,6 +218,11 @@ typedef struct MacShell {
 
     _Atomic uint32_t   cursor_kind;
     UiMacA11y         *a11y;
+    atomic_bool        a11y_active;
+    // Guarded by s->mu: latched when UI_EV_A11Y_ACTIVE cannot fit in a full inbox.
+    bool               a11y_active_pending;
+    // NSWorkspace notification observer token (cleared in detach_appkit).
+    id                 a11y_ws_observer;
     UiImeCursor        ime_cursor;
     UiImeBuf           ime_preedit;
     uint32_t           ime_preedit_sel_start;
@@ -327,7 +332,7 @@ static bool match_live_inbox_pending(void *ptr, void *ctx) {
     MacShell *cand = (MacShell *)ptr;
     if (cand->headless) return false;
     pthread_mutex_lock(&cand->mu);
-    bool pending = (cand->inbox_head != cand->inbox_tail) || cand->wake_pending || cand->fd_overflow || cand->quit_pending || cand->alert_pending ||
+    bool pending = (cand->inbox_head != cand->inbox_tail) || cand->wake_pending || cand->fd_overflow || cand->quit_pending || cand->alert_pending || cand->a11y_active_pending ||
                    (cand->repaint_pending && !ui_shell_core_is_closing(&cand->core) &&
                     ui_shell_core_is_visible(&cand->core) &&
                     cand->ev_w_16 > 0 && cand->ev_h_16 > 0);
@@ -677,9 +682,27 @@ static bool inbox_flush_repaint_locked(MacShell *s) {
     return false;
 }
 
+static _Thread_local bool tl_in_a11y_update = false;
+
+static bool mac_enqueue_a11y_active_locked(MacShell *s) {
+    HostEvent ev = { .kind = UI_EV_A11Y_ACTIVE, .mods = 0u, .a = 1, .b = 0, .t_ns = shell_now_ns(s) };
+    if (inbox_push_locked(s, ev)) {
+        s->a11y_active_pending = false;
+        return true;
+    }
+    s->a11y_active_pending = true;
+    return false;
+}
+
+static void inbox_flush_a11y_active_locked(MacShell *s) {
+    if (!s->a11y_active_pending) return;
+    (void)mac_enqueue_a11y_active_locked(s);
+}
+
 static uint64_t inbox_drain_locked(MacShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     (void)inbox_flush_quit_locked(s);
     (void)inbox_flush_alert_locked(s);
+    inbox_flush_a11y_active_locked(s);
     (void)inbox_flush_repaint_locked(s);
     uint64_t written = 0u;
     HostEvent ev;
@@ -692,8 +715,15 @@ static uint64_t inbox_drain_locked(MacShell *s, HostEvent *ev_buf, uint64_t ev_c
         s->alert_pending = false;
         s->alert_pending_ev = (HostEvent){ 0 };
     }
+    if (s->a11y_active_pending && s->inbox_head == s->inbox_tail && written < ev_cap) {
+        ev_buf[written++] = (HostEvent){
+            .kind = UI_EV_A11Y_ACTIVE, .mods = 0u, .a = 1, .b = 0, .t_ns = shell_now_ns(s)
+        };
+        s->a11y_active_pending = false;
+    }
     if (s->quit_pending) (void)inbox_flush_quit_locked(s);
     if (s->alert_pending) (void)inbox_flush_alert_locked(s);
+    inbox_flush_a11y_active_locked(s);
     (void)inbox_flush_repaint_locked(s);
     return written;
 }
@@ -1251,16 +1281,77 @@ static NSCursor *ns_cursor_for(uint32_t kind) {
     }
 }
 
-static void apply_view_cursor_rects(NSView *view, uint64_t handle, bool include_a11y) {
+static bool mac_a11y_eager_env(void) {
+    const char *v = getenv("BLOOD_UI_A11Y_EAGER");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+static bool mac_a11y_at_running(void) {
+    if (mac_a11y_eager_env()) return true;
+    NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+    return ws.isVoiceOverEnabled || ws.isSwitchControlEnabled;
+}
+
+// Latches accessibility active on first AX query or AT-on notification. Releases the shell borrow
+// and holds neither a11y_mu nor s->mu before invoking tl_live_poll.fn so blood_ui_a11y_update can
+// re-enter cleanly; falls back to the inbox (with a11y_active_pending retry latch) otherwise.
+static void mac_request_a11y_active(uint64_t handle) {
+    if (handle == 0uLL) return;
+    bool can_sync = false;
+    bool entered_live = false;
+    bool need_wake = false;
+    uint64_t ts = 0uLL;
+    UiLiveEventFn cb = NULL;
+    uint64_t cb_ctx = 0uLL;
+    {
+        BORROW_SHELL(s, handle);
+        if (!s || ui_shell_core_is_closing(&s->core)) return;
+        if (atomic_load_explicit(&s->a11y_active, memory_order_acquire)) return;
+        if (atomic_exchange_explicit(&s->a11y_active, true, memory_order_acq_rel)) return;
+        ts = shell_now_ns(s);
+        if (tl_live_poll.active && tl_live_poll.fn && !tl_live_poll.in_callback &&
+            !tl_in_a11y_update && [NSThread isMainThread]) {
+            can_sync = true;
+            cb = tl_live_poll.fn;
+            cb_ctx = tl_live_poll.ctx;
+            entered_live = ui_shell_core_live_enter(&s->core);
+        } else {
+            pthread_mutex_lock(&s->mu);
+            (void)mac_enqueue_a11y_active_locked(s);
+            pthread_mutex_unlock(&s->mu);
+            need_wake = !s->headless && !tl_live_poll.in_appkit_send;
+        }
+    }
+    if (!can_sync) {
+        if (need_wake) post_wakeup_event();
+        return;
+    }
+    HostEvent ev = { .kind = UI_EV_A11Y_ACTIVE, .mods = 0u, .a = 1, .b = 0, .t_ns = ts };
+    tl_live_poll.in_callback = true;
+    uint64_t handled = cb(handle, &ev, cb_ctx);
+    tl_live_poll.in_callback = false;
+    {
+        BORROW_SHELL(after_s, handle);
+        if (!after_s) return;
+        if (entered_live) (void)ui_shell_core_live_leave(&after_s->core);
+        if (handled == 0u && !ui_shell_core_is_closing(&after_s->core)) {
+            pthread_mutex_lock(&after_s->mu);
+            (void)mac_enqueue_a11y_active_locked(after_s);
+            pthread_mutex_unlock(&after_s->mu);
+            need_wake = !after_s->headless && !tl_live_poll.in_appkit_send;
+        }
+    }
+    if (need_wake) post_wakeup_event();
+}
+
+static void apply_view_cursor_rects(NSView *view, uint64_t handle) {
     BORROW_SHELL(s, handle);
     if (!s) return;
     uint32_t kind = atomic_load_explicit(&s->cursor_kind, memory_order_acquire);
     if (kind != UI_CURSOR_DEFAULT) {
         NSRect bounds = view.bounds;
         if (!NSIsEmptyRect(bounds)) [view addCursorRect:bounds cursor:ns_cursor_for(kind)];
-        return;
     }
-    if (include_a11y && s->a11y) ui_mac_a11y_reset_cursor_rects(s->a11y);
 }
 
 static bool apply_view_cursor_update(uint64_t handle) {
@@ -1739,7 +1830,7 @@ static void shell_restore_traffic_lights(MacShell *s, NSWindow *win);
 
 - (void)resetCursorRects {
     [super resetCursorRects];
-    apply_view_cursor_rects(self, self.shellHandle, true);
+    apply_view_cursor_rects(self, self.shellHandle);
 }
 
 - (void)cursorUpdate:(NSEvent *)event {
@@ -1748,6 +1839,7 @@ static void shell_restore_traffic_lights(MacShell *s, NSWindow *win);
 }
 
 - (NSArray *)accessibilityChildren {
+    mac_request_a11y_active(self.shellHandle);
     BORROW_SHELL(s, self.shellHandle);
     if (!s || !s->a11y) return @[];
     NSArray *kids = (__bridge NSArray *)ui_mac_a11y_root_children(s->a11y);
@@ -1755,6 +1847,7 @@ static void shell_restore_traffic_lights(MacShell *s, NSWindow *win);
 }
 
 - (id)accessibilityFocusedUIElement {
+    mac_request_a11y_active(self.shellHandle);
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->a11y) {
@@ -1766,6 +1859,7 @@ static void shell_restore_traffic_lights(MacShell *s, NSWindow *win);
 }
 
 - (id)accessibilityHitTest:(NSPoint)point {
+    mac_request_a11y_active(self.shellHandle);
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->a11y) {
@@ -2740,6 +2834,10 @@ static void detach_appkit(MacShell *s) {
             [dl invalidate];
         }
     }
+    if (s->a11y_ws_observer) {
+        [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:s->a11y_ws_observer];
+        s->a11y_ws_observer = nil;
+    }
     pthread_mutex_lock(&s->a11y_mu);
     if (s->a11y) ui_mac_a11y_detach(s->a11y);
     pthread_mutex_unlock(&s->a11y_mu);
@@ -3200,6 +3298,12 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             }
             s->metal_trace = ui_metal_trace_enabled(s->metal);
             s->a11y = ui_mac_a11y_create(NULL, on_a11y_action, s);
+            if (mac_a11y_eager_env()) {
+                atomic_store_explicit(&s->a11y_active, true, memory_order_release);
+                pthread_mutex_lock(&s->mu);
+                (void)mac_enqueue_a11y_active_locked(s);
+                pthread_mutex_unlock(&s->mu);
+            }
             ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
             return handle;
         }
@@ -3344,6 +3448,22 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
 
         s->metal_trace = ui_metal_trace_enabled(s->metal);
         s->a11y = ui_mac_a11y_create((__bridge void *)mv, on_a11y_action, s);
+        if (mac_a11y_at_running()) {
+            atomic_store_explicit(&s->a11y_active, true, memory_order_release);
+            pthread_mutex_lock(&s->mu);
+            (void)mac_enqueue_a11y_active_locked(s);
+            pthread_mutex_unlock(&s->mu);
+        } else {
+            uint64_t obs_handle = handle;
+            s->a11y_ws_observer = [[NSWorkspace sharedWorkspace].notificationCenter
+                addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification *note) {
+                            (void)note;
+                            if (mac_a11y_at_running()) mac_request_a11y_active(obs_handle);
+                        }];
+        }
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
 
@@ -3772,8 +3892,9 @@ static uint64_t blood_ui_poll_impl(
     pthread_mutex_lock(&s->mu);
     (void)inbox_flush_quit_locked(s);
     (void)inbox_flush_alert_locked(s);
+    inbox_flush_a11y_active_locked(s);
     (void)inbox_flush_repaint_locked(s);
-    bool wake_pending = s->wake_pending || s->fd_overflow || s->quit_pending || s->alert_pending;
+    bool wake_pending = s->wake_pending || s->fd_overflow || s->quit_pending || s->alert_pending || s->a11y_active_pending;
     s->wake_pending = false;
     pthread_mutex_unlock(&s->mu);
     // Check all live shell inboxes before blocking on NSApp; wait_ms == 0 is strictly non-blocking.
@@ -4967,12 +5088,6 @@ static void apply_cursor_invalidation(uint64_t host) {
     {
         BORROW_SHELL(s, host);
         if (!s) return;
-        uint32_t kind = atomic_load_explicit(&s->cursor_kind, memory_order_acquire);
-        if (kind == UI_CURSOR_DEFAULT) {
-            pthread_mutex_lock(&s->a11y_mu);
-            if (s->a11y) ui_mac_a11y_sync_cursor_rects(s->a11y);
-            pthread_mutex_unlock(&s->a11y_mu);
-        }
         win = s->window;
         mv = s->metal_view;
         if (s->overlay_metal_view && !s->overlay_metal_view.isHidden) ov = s->overlay_metal_view;
@@ -4996,7 +5111,6 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
         bool changed = (prev != kind);
         if (changed) {
             atomic_store_explicit(&s->cursor_kind, kind, memory_order_release);
-            if (s->a11y) ui_mac_a11y_set_cursor_override(s->a11y, kind != UI_CURSOR_DEFAULT);
         }
         pthread_mutex_unlock(&s->mu);
         if (!changed) return 1u;
@@ -5314,6 +5428,8 @@ uint64_t blood_ui_a11y_update(
     BORROW_SHELL(s, host);
     if (!s) return 0u;
     pthread_mutex_lock(&s->a11y_mu);
+    bool prev_in_a11y = tl_in_a11y_update;
+    tl_in_a11y_update = true;
     UiMacA11y *a = s->a11y;
     uint64_t ok = 0u;
     if (a) {
@@ -5322,6 +5438,7 @@ uint64_t blood_ui_a11y_update(
             focus_id, focus_changed != 0uLL
         ) ? 1u : 0u;
     }
+    tl_in_a11y_update = prev_in_a11y;
     pthread_mutex_unlock(&s->a11y_mu);
     return ok;
 }
@@ -6197,7 +6314,6 @@ uint64_t blood_ui_adopt(uint64_t host) {
     // match a newly registered hotkey with the same id.
     atomic_store_explicit(&s->hotkey_sig, (uint32_t)mac_next_hotkey_signature(), memory_order_release);
     atomic_store_explicit(&s->cursor_kind, UI_CURSOR_DEFAULT, memory_order_release);
-    if (s->a11y) ui_mac_a11y_set_cursor_override(s->a11y, false);
     free(s->overlay_hits_heap);
     s->overlay_hits_heap = NULL;
     s->overlay_hits_len = 0u;
@@ -6232,6 +6348,9 @@ uint64_t blood_ui_adopt(uint64_t host) {
     (void)inbox_push_locked(s, (HostEvent){
         .kind = focused ? UI_EV_FOCUS : UI_EV_BLUR, .mods = 0u, .a = 0, .b = 0, .t_ns = ts
     });
+    if (atomic_load_explicit(&s->a11y_active, memory_order_acquire)) {
+        (void)mac_enqueue_a11y_active_locked(s);
+    }
     pthread_mutex_unlock(&s->mu);
     if (old_a11y) ui_mac_a11y_destroy(old_a11y);
     pthread_mutex_unlock(&s->a11y_mu);
@@ -6254,9 +6373,6 @@ uint64_t blood_ui_adopt(uint64_t host) {
                 }
                 s->traffic_light_defaults_valid = false;
                 s->traffic_light_has_container_h = false;
-                pthread_mutex_lock(&s->a11y_mu);
-                if (s->a11y) ui_mac_a11y_reset_cursor_rects(s->a11y);
-                pthread_mutex_unlock(&s->a11y_mu);
                 (void)sync_overlay_metal_view(s, false);
                 if (s->metal_view) [s->window invalidateCursorRectsForView:s->metal_view];
                 if (s->overlay_metal_view && !s->overlay_metal_view.isHidden) [s->window invalidateCursorRectsForView:s->overlay_metal_view];
