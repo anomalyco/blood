@@ -133,13 +133,15 @@ uint64_t ui_metal_dropped_quads(UiMetal *m);
 // the one-shot offscreen retry recovers the frame).
 uint64_t ui_metal_atlas_overflows(UiMetal *m);
 uint64_t ui_metal_dropped_glyphs(UiMetal *m);
-// Opt-in startup phase timings (nanoseconds) captured by ui_metal_create when
-// BLOOD_UI_STARTUP_TRACE=1; all zeros otherwise.
+// Opt-in startup phase timings (nanoseconds) captured by ui_metal_create while
+// ui_metal_set_startup_trace(true) is active (set by shell_mac.m when
+// BLOOD_UI_STARTUP_TRACE=1); all zeros otherwise.
 typedef struct {
     uint64_t device_ns;
     uint64_t library_ns;
     uint64_t pso_ns;
 } UiMetalStartupTrace;
+void     ui_metal_set_startup_trace(bool enabled);
 void     ui_metal_startup_trace(const UiMetal *m, UiMetalStartupTrace *out);
 bool     ui_metal_trace_enabled(const UiMetal *m);
 void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint64_t flush_ns);

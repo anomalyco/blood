@@ -404,15 +404,21 @@ typedef struct {
     uint64_t sync_reasons[5]; // resize, next, pre_show, caller, overlay
 } UiMetalTraceBucket;
 
-// Refcounted GPU timestamp sink shared with MTLCommandBuffer completion handlers so a late
+#define UI_METAL_GPU_TRACE_CAP (UI_METAL_TRACE_CAP + RING_COUNT)
+
+// ARC-retained GPU timestamp sink shared with MTLCommandBuffer completion handlers so a late
 // handler after ui_metal_destroy never dereferences a freed UiMetal. Allocated only when
-// BLOOD_UI_METAL_TRACE is enabled.
-typedef struct {
-    _Atomic uint32_t refs;
-    os_unfair_lock   lock;
-    uint32_t         n[2];
-    uint64_t         ns[2][UI_METAL_TRACE_CAP];
-} UiGpuTraceSink;
+// BLOOD_UI_METAL_TRACE is enabled; extra RING_COUNT slots absorb trailing in-flight frames.
+@interface UiGpuTraceSink : NSObject {
+@public
+    os_unfair_lock lock;
+    uint32_t       n[2];
+    uint64_t       ns[2][UI_METAL_GPU_TRACE_CAP];
+}
+@end
+
+@implementation UiGpuTraceSink
+@end
 
 typedef struct {
     bool                 enabled;
@@ -732,25 +738,12 @@ static inline void trace_width_inc(UiMetal *m, uint32_t slot) {
     atomic_fetch_add_explicit(&m->trace.width[slot], 1uLL, memory_order_relaxed);
 }
 
-static UiGpuTraceSink *gpu_sink_create(void) {
-    UiGpuTraceSink *s = calloc(1, sizeof(UiGpuTraceSink));
-    if (!s) return NULL;
-    atomic_init(&s->refs, 1u);
-    s->lock = OS_UNFAIR_LOCK_INIT;
-    return s;
-}
-static inline void gpu_sink_retain(UiGpuTraceSink *s) {
-    atomic_fetch_add_explicit(&s->refs, 1u, memory_order_relaxed);
-}
-static inline void gpu_sink_release(UiGpuTraceSink *s) {
-    if (s && atomic_fetch_sub_explicit(&s->refs, 1u, memory_order_acq_rel) == 1u) free(s);
-}
 static inline void gpu_sink_push(UiGpuTraceSink *s, uint32_t bi, uint64_t ns) {
     os_unfair_lock_lock(&s->lock);
-    if (s->n[bi] < UI_METAL_TRACE_CAP) s->ns[bi][s->n[bi]++] = ns;
+    if (s->n[bi] < UI_METAL_GPU_TRACE_CAP) s->ns[bi][s->n[bi]++] = ns;
     os_unfair_lock_unlock(&s->lock);
 }
-static uint32_t gpu_sink_drain(UiGpuTraceSink *s, uint32_t bi, uint64_t out[UI_METAL_TRACE_CAP]) {
+static uint32_t gpu_sink_drain(UiGpuTraceSink *s, uint32_t bi, uint64_t out[UI_METAL_GPU_TRACE_CAP]) {
     if (!s) return 0u;
     os_unfair_lock_lock(&s->lock);
     uint32_t n = s->n[bi];
@@ -762,15 +755,10 @@ static uint32_t gpu_sink_drain(UiGpuTraceSink *s, uint32_t bi, uint64_t out[UI_M
     return n;
 }
 
-static bool metal_startup_trace_enabled(void) {
-    static _Atomic int cached = -1;
-    int c = atomic_load_explicit(&cached, memory_order_relaxed);
-    if (c < 0) {
-        const char *v = getenv("BLOOD_UI_STARTUP_TRACE");
-        c = (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
-        atomic_store_explicit(&cached, c, memory_order_relaxed);
-    }
-    return c == 1;
+static atomic_bool g_metal_startup_trace = false;
+
+void ui_metal_set_startup_trace(bool enabled) {
+    atomic_store_explicit(&g_metal_startup_trace, enabled, memory_order_release);
 }
 
 void ui_metal_startup_trace(const UiMetal *m, UiMetalStartupTrace *out) {
@@ -791,7 +779,9 @@ static void trace_init(UiMetalTrace *t) {
         : (n > UI_METAL_TRACE_CAP ? UI_METAL_TRACE_CAP : (uint32_t)n);
     t->win_id = (uint64_t)atomic_fetch_add_explicit(&g_trace_win_seq, 1uLL, memory_order_relaxed) + 1uLL;
     for (uint32_t i = 0u; i < TRACE_W_COUNT; i++) atomic_init(&t->width[i], 0uLL);
-    t->gpu_sink = gpu_sink_create();
+    UiGpuTraceSink *sink = [UiGpuTraceSink new];
+    if (sink) sink->lock = OS_UNFAIR_LOCK_INIT;
+    t->gpu_sink = sink;
 }
 
 static void trace_percentiles(const uint32_t *vals, uint32_t n, uint32_t out[4]) {
@@ -839,7 +829,7 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
             if (w[i] != 0u) any_w = true;
         }
     }
-    uint64_t gpu_ns[UI_METAL_TRACE_CAP];
+    uint64_t gpu_ns[UI_METAL_GPU_TRACE_CAP];
     uint32_t gpu_n = gpu_sink_drain(t->gpu_sink, bi, gpu_ns);
     if (b->n == 0u && b->sync_tx == 0u && !any_w && gpu_n == 0u) return;
     uint32_t p[TRACE_PH_COUNT][4], sp[4];
@@ -6211,7 +6201,7 @@ static id<MTLDevice> ui_default_device(void) {
 }
 
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
-    const bool trace_startup = __builtin_expect(metal_startup_trace_enabled(), 0);
+    const bool trace_startup = __builtin_expect(atomic_load_explicit(&g_metal_startup_trace, memory_order_acquire), false);
     const uint64_t st_t0 = trace_startup ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0uLL;
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
@@ -7720,9 +7710,8 @@ uint64_t ui_metal_render_frame(
         dispatch_semaphore_t done_sem = use_offscreen ? dispatch_semaphore_create(0) : nil;
         dispatch_group_t slot_done = m->slot_done[ri];
         UiMetalAsyncState *astate = m->async_state;
-        UiGpuTraceSink *gpu_sink = tracing ? m->trace.gpu_sink : NULL;
+        UiGpuTraceSink *gpu_sink = tracing ? m->trace.gpu_sink : nil;
         const uint32_t gpu_bi = use_offscreen ? 1u : 0u;
-        if (gpu_sink) gpu_sink_retain(gpu_sink);
         dispatch_group_enter(slot_done);
         m->encode_pending = false;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull done) {
@@ -7733,13 +7722,13 @@ uint64_t ui_metal_render_frame(
                 NSError *cerr = done.error;
                 fprintf(stderr, "ui metal: command buffer failed (status=%lu): %s\n",
                         (unsigned long)done.status, cerr ? cerr.localizedDescription.UTF8String : "unknown");
-            } else if (gpu_sink) {
+            } else if (gpu_sink && done.GPUStartTime > 0.0) {
                 double dt = done.GPUEndTime - done.GPUStartTime;
                 if (isfinite(dt) && dt > 0.0 && dt < 60.0) {
-                    gpu_sink_push(gpu_sink, gpu_bi, (uint64_t)(dt * 1e9 + 0.5));
+                    uint64_t ns = (uint64_t)(dt * 1e9 + 0.5);
+                    if (ns > 0uLL) gpu_sink_push(gpu_sink, gpu_bi, ns);
                 }
             }
-            if (gpu_sink) gpu_sink_release(gpu_sink);
             dispatch_group_leave(slot_done);
             dispatch_group_leave(gpu_done);
             if (done_sem) dispatch_semaphore_signal(done_sem);
@@ -8069,8 +8058,7 @@ void ui_metal_destroy(UiMetal *m) {
         trace_flush_bucket(m, 0u, false);
         trace_flush_bucket(m, 1u, false);
         trace_flush_bucket(m, m->headless ? 1u : 0u, true);
-        gpu_sink_release(m->trace.gpu_sink);
-        m->trace.gpu_sink = NULL;
+        m->trace.gpu_sink = nil;
     }
     // Every permit is back, so no frame is on the GPU and no completion handler can take the
     // post-pass lock: only now is destroying it safe.

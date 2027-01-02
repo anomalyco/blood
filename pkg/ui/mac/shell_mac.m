@@ -3128,6 +3128,10 @@ static inline uint64_t startup_diff_ns(uint64_t t1, uint64_t t0) {
     return t1 >= t0 ? (t1 - t0) : 0uLL;
 }
 
+static inline void startup_trace_release_claim(bool st_open) {
+    if (st_open) atomic_store_explicit(&g_startup.claimed, false, memory_order_release);
+}
+
 static void startup_trace_finish_open(uint64_t handle, const UiMetal *m) {
     ui_metal_startup_trace(m, &g_startup.metal);
     g_startup.open_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -3170,7 +3174,7 @@ static void startup_trace_emit(uint64_t present_enter_ns, uint64_t present_done_
 }
 
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
-    const bool st_open = __builtin_expect(atomic_load_explicit(&g_startup.enabled, memory_order_relaxed), false) &&
+    const bool st_open = __builtin_expect(atomic_load_explicit(&g_startup.enabled, memory_order_acquire), false) &&
                          !atomic_exchange_explicit(&g_startup.claimed, true, memory_order_acq_rel);
     if (st_open) g_startup.open_enter_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     bool headless_daemon = (kind & UI_WINDOW_HEADLESS_DAEMON) != 0;
@@ -3203,16 +3207,17 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             // allocating a shell slot or initializing NSApp.
             if (bundle_info_bool([NSBundle mainBundle].infoDictionary, @"LSBackgroundOnly") &&
                 (!NSApp || [NSApp activationPolicy] == NSApplicationActivationPolicyProhibited)) {
+                startup_trace_release_claim(st_open);
                 return 0;
             }
         }
     }
 
     MacShell *s = calloc(1, sizeof(MacShell));
-    if (!s) return 0;
-    if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); return 0; }
-    if (pthread_mutex_init(&s->a11y_mu, NULL) != 0) { pthread_mutex_destroy(&s->mu); free(s); return 0; }
-    if (pthread_cond_init(&s->cv, NULL) != 0) { pthread_mutex_destroy(&s->a11y_mu); pthread_mutex_destroy(&s->mu); free(s); return 0; }
+    if (!s) { startup_trace_release_claim(st_open); return 0; }
+    if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); startup_trace_release_claim(st_open); return 0; }
+    if (pthread_mutex_init(&s->a11y_mu, NULL) != 0) { pthread_mutex_destroy(&s->mu); free(s); startup_trace_release_claim(st_open); return 0; }
+    if (pthread_cond_init(&s->cv, NULL) != 0) { pthread_mutex_destroy(&s->a11y_mu); pthread_mutex_destroy(&s->mu); free(s); startup_trace_release_claim(st_open); return 0; }
     ui_shell_core_init(&s->core, false);
     bool start_hidden = (kind & UI_WINDOW_START_HIDDEN) != 0;
     bool unified_toolbar = (kind & UI_WINDOW_UNIFIED_TOOLBAR) != 0;
@@ -3257,6 +3262,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         pthread_mutex_destroy(&s->a11y_mu);
         pthread_mutex_destroy(&s->mu);
         free(s);
+        startup_trace_release_claim(st_open);
         return 0;
     }
 
@@ -3267,15 +3273,20 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
                 uint64_t tn = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 g_startup.app_done_ns = tn;
                 g_startup.metal_enter_ns = tn;
+                ui_metal_set_startup_trace(true);
             }
             s->metal = ui_metal_create(NULL, s->w_pt, s->h_pt, s->scale, true);
-            if (st_open) g_startup.metal_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (st_open) {
+                ui_metal_set_startup_trace(false);
+                g_startup.metal_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            }
             if (!s->metal) {
                 (void)ui_host_table_release(&g_shells, handle, wake_shell_for_close);
                 pthread_cond_destroy(&s->cv);
                 pthread_mutex_destroy(&s->a11y_mu);
                 pthread_mutex_destroy(&s->mu);
                 free(s);
+                startup_trace_release_claim(st_open);
                 return 0;
             }
             s->metal_trace = ui_metal_trace_enabled(s->metal);
@@ -3411,9 +3422,15 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         s->metal_view = mv;
         s->scale = (float)win.backingScaleFactor;
         if (s->scale < 1.0f) s->scale = 2.0f;
-        if (st_open) g_startup.metal_enter_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (st_open) {
+            g_startup.metal_enter_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            ui_metal_set_startup_trace(true);
+        }
         s->metal = ui_metal_create((__bridge void *)mv.layer, s->w_pt, s->h_pt, s->scale, false);
-        if (st_open) g_startup.metal_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (st_open) {
+            ui_metal_set_startup_trace(false);
+            g_startup.metal_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        }
         if (!s->metal) {
             // No GPU pipeline means no frame can ever be drawn: put the window back and answer
             // failure, rather than hand the host a shell whose every present returns 0.
@@ -3423,6 +3440,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             pthread_mutex_destroy(&s->a11y_mu);
             pthread_mutex_destroy(&s->mu);
             free(s);
+            startup_trace_release_claim(st_open);
             return 0;
         }
 
@@ -4502,7 +4520,7 @@ uint64_t blood_ui_present_frame(
     tl_test_last_present_sync_tx = sync_tx;
     tl_test_present_seq++;
 #endif
-    const bool st_present = __builtin_expect(atomic_load_explicit(&g_startup.enabled, memory_order_relaxed), false) &&
+    const bool st_present = __builtin_expect(atomic_load_explicit(&g_startup.enabled, memory_order_acquire), false) &&
                             (!offscreen_only || s->headless) &&
                             !atomic_load_explicit(&g_startup.emitted, memory_order_relaxed) &&
                             atomic_load_explicit(&g_startup.ready, memory_order_acquire) &&

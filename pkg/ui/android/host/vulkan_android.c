@@ -2091,6 +2091,7 @@ static bool vk_record_frame(
     rc = r->vk.BeginCommandBuffer(f->cmd_buf, &bi);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
     if (r->gpu_trace.enabled) {
+        // Wait is at COLOR_ATTACHMENT_OUTPUT_BIT, so TOP_OF_PIPE can include acquire wait.
         const uint32_t q0 = frame_idx * 2u;
         r->gpu_trace.CmdResetQueryPool(f->cmd_buf, r->gpu_trace.pool, q0, 2u);
         r->gpu_trace.CmdWriteTimestamp(f->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, r->gpu_trace.pool, q0);
@@ -2329,8 +2330,13 @@ static void vk_gpu_trace_flush(BloodAndroidRenderer *r) {
         (unsigned long long)p99, (unsigned long long)pmax);
     if (len > 0) {
         size_t nwrite = (size_t)len < sizeof(line) ? (size_t)len : sizeof(line) - 1u;
+#if defined(__ANDROID__)
+        if (nwrite > 0u && line[nwrite - 1u] == '\n') line[nwrite - 1u] = '\0';
+        __android_log_print(ANDROID_LOG_INFO, BLOOD_VK_LOG_TAG, "%s", line);
+#else
         (void)fwrite(line, 1u, nwrite, stderr);
         (void)fflush(stderr);
+#endif
     }
 }
 
@@ -2349,8 +2355,10 @@ static void vk_gpu_trace_collect(BloodAndroidRenderer *r, uint32_t frame_idx) {
     if (delta == 0uLL) return;
     const double ns_d = (double)delta * r->gpu_trace.period_ns;
     if (!isfinite(ns_d) || !(ns_d > 0.0) || !(ns_d < 60e9)) return;
+    const uint64_t ns = (uint64_t)(ns_d + 0.5);
+    if (ns == 0uLL) return;
     if (r->gpu_trace.n < BLOOD_VK_TRACE_CAP) {
-        r->gpu_trace.ns[r->gpu_trace.n++] = (uint64_t)(ns_d + 0.5);
+        r->gpu_trace.ns[r->gpu_trace.n++] = ns;
     }
     if (r->gpu_trace.n >= r->gpu_trace.interval) vk_gpu_trace_flush(r);
 }
@@ -2395,6 +2403,7 @@ static void vk_gpu_trace_init(BloodAndroidRenderer *r) {
 static void blood_vk_destroy(BloodAndroidRenderer *r) {
     if (r == NULL) return;
     bool safe_to_destroy = true;
+    bool can_collect_trace = false;
     if (r->device != VK_NULL_HANDLE) {
         if (r->vk.DestroyDevice == NULL) {
             safe_to_destroy = false;
@@ -2404,10 +2413,13 @@ static void blood_vk_destroy(BloodAndroidRenderer *r) {
                 ? r->vk.DeviceWaitIdle(r->device)
                 : VK_ERROR_OUT_OF_HOST_MEMORY;
             safe_to_destroy = acq_ok && (wait_rc == VK_SUCCESS || wait_rc == VK_ERROR_DEVICE_LOST);
+            can_collect_trace = acq_ok && (wait_rc == VK_SUCCESS);
         }
         if (safe_to_destroy) {
             if (r->gpu_trace.enabled) {
-                for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) vk_gpu_trace_collect(r, i);
+                if (can_collect_trace) {
+                    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) vk_gpu_trace_collect(r, i);
+                }
                 vk_gpu_trace_flush(r);
                 if (r->gpu_trace.pool != VK_NULL_HANDLE && r->gpu_trace.DestroyQueryPool != NULL) {
                     r->gpu_trace.DestroyQueryPool(r->device, r->gpu_trace.pool, NULL);

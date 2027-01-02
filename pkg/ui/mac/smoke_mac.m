@@ -848,13 +848,31 @@ static bool verify_metal_trace(void) {
          strstr(log_on, "OVERLAY_PII") == NULL &&
          strstr(log_on, "Menlo") == NULL;
     if (ok) {
+        // Explicit capability probe: virtualized CI GPUs may leave GPUStartTime/GPUEndTime at 0.
+        bool has_gpu_ts = false;
+        @autoreleasepool {
+            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            id<MTLCommandQueue> q = [dev newCommandQueue];
+            id<MTLBuffer> buf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (buf && blit) [blit fillBuffer:buf range:NSMakeRange(0, 64) value:1];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            has_gpu_ts = cb.status == MTLCommandBufferStatusCompleted &&
+                         cb.GPUStartTime > 0.0 && cb.GPUEndTime > cb.GPUStartTime;
+        }
         const char *gp = strstr(log_on, " gpu_n=");
-        if (gp) {
+        if (has_gpu_ts) {
             unsigned gn = 0u;
             unsigned long long p50 = 0, p95 = 0, p99 = 0, pmax = 0;
-            ok = sscanf(gp, " gpu_n=%u gpu_p50_ns=%llu gpu_p95_ns=%llu gpu_p99_ns=%llu gpu_max_ns=%llu",
+            ok = gp != NULL &&
+                 sscanf(gp, " gpu_n=%u gpu_p50_ns=%llu gpu_p95_ns=%llu gpu_p99_ns=%llu gpu_max_ns=%llu",
                         &gn, &p50, &p95, &p99, &pmax) == 5 &&
-                 gn >= 1u && gn <= 2u && p50 > 0 && p50 <= p95 && p95 <= p99 && p99 <= pmax;
+                 gn == 2u && p50 > 0 && p50 <= p95 && p95 <= p99 && p99 <= pmax;
+        } else {
+            printf("metal_trace_gpu_ts=skipped_unsupported\n");
         }
     }
     if (ok) {
