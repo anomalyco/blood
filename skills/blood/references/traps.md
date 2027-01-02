@@ -155,11 +155,11 @@ Other ownership and clone traps:
 - **Temporary `.view_of()` bindings:** bind the owning `Vec` to a `let` local before borrowing its
   `.view_of()` slice or passing it across calls so the borrow stays tied to a live binding.
 - **Keep `: view str` on string-slice `let` bindings:** write `let tail: view str = s[a..b]` (or
-  `s[a..]`) rather than dropping the annotation to `let tail = s[a..b]`. `byte_slice_with`
-  (`compiler/check/expr/coerce.blood`) emits a zero-alloc borrowed view slice only when the expected
-  type is `view str`; without it, synthesis yields an owned `str` (via `str_slice_v2`, which can allocate on
-  the heap for slices `> 23` bytes whenever ownership cannot prove it slices a borrowed/static source and is strictly view-only). Helpers already returning `view str` (such as `.trim_view()`)
-  do not need the annotation.
+  `s[a..]`) rather than `let tail = s[a..b]`. `byte_slice_with` (`compiler/check/expr/coerce.blood`)
+  emits a zero-alloc `view str` slice only when `view str` is expected; without it, synthesis gives
+  type `str` that still borrows `s` (use `s[a..b].clone()` to store/own it, not `.to_owned()`), via
+  `str_slice_v2` (may heap-alloc for `> 23` B unless proven view-only on a borrowed/static source).
+  Helpers returning `view str` (like `.trim_view()`) need no annotation.
 - **Guarded trailing pop:** after reading `v[last_idx]`, prefer infallible `v.truncate(last_idx)`
   over `let _ = try v.pop()`.
 - **In-place truncation and FIFO draining:** `std.bytes.Bytes.truncate(mut b, len)` keeps the first
