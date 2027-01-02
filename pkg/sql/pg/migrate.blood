@@ -1,0 +1,493 @@
+/// Pinned-connection PostgreSQL migration runner with optional session-level advisory locking and
+/// session-scoped `lock_timeout` / `statement_timeout`.
+namespace sql.pg
+
+/// Monotonic deadline (in milliseconds) bounding cleanup `ROLLBACK` and teardown
+/// `RESET` + `pg_advisory_unlock` I/O on a pinned migration connection, since task-scope
+/// cancellation is masked inside `defer`.
+priv const CLEANUP_TIMEOUT_MS: u64 = 5_000u64
+priv const LOCK_POLL_MIN_NS: u64 = 10_000_000u64
+priv const LOCK_POLL_MAX_NS: u64 = 100_000_000u64
+
+/// Session-level PostgreSQL advisory lock mode for [[Pool.migrate]], [[Pool.migrate_with_roots]],
+/// and [[Pg.migrate]].
+@derive(Copy, Eq, Show)
+pub enum AdvisoryLock {
+    /// Do not acquire an advisory lock; the caller coordinates concurrent migrators externally.
+    Off,
+    /// Hold a session advisory lock for this 64-bit key (polled via
+    /// `pg_catalog.pg_try_advisory_lock`) across the entire migration run.
+    Key(i64),
+}
+
+/// Options controlling [[Pool.migrate]], [[Pool.migrate_with_roots]], and [[Pg.migrate]].
+///
+/// Timeout fields use [[pg.Timeout]]: `.Inherit` leaves the session default unchanged, `.Off` sets
+/// the PostgreSQL GUC to `0ms` (disabling that timeout), and `.Millis(ms)` sets a finite limit in
+/// `1..=2_147_483_647`. `.Millis(0)` and values above `2_147_483_647` fail with `sql.Error.Usage`
+/// before acquiring a connection. Explicit `.Millis` values also bound the client-side
+/// `pg_try_advisory_lock` poll loop (`lock_timeout` -> `Busy`, `statement_timeout` -> `Timeout`,
+/// `lock_timeout` winning ties); `.Inherit` and `.Off` impose no client-side poll deadline (a
+/// server-side default GUC still applies to each individual query, not across poll sleeps).
+@derive(Copy, Eq, Show)
+pub struct MigrateOptions {
+    /// Session-level advisory lock acquired before creating or reading `schema_migrations`.
+    /// Defaults to `.Key(0x626c_6f6f_646d_6967)` (`7092166037418633575`, ASCII `bloodmig`).
+    pub lock: AdvisoryLock = .Key(0x626c_6f6f_646d_6967i64),
+    /// Session `lock_timeout`, applied before polling the advisory lock (and bounding the poll
+    /// loop with `sql.Error.Busy` when `.Millis`).
+    pub lock_timeout: pg.Timeout = .Inherit,
+    /// Session `statement_timeout`, applied before polling the advisory lock (and bounding the
+    /// poll loop with `sql.Error.Timeout` when `.Millis`).
+    pub statement_timeout: pg.Timeout = .Inherit,
+}
+
+priv struct PinnedState {
+    priv lease: Option<Lease>,
+    priv active_tx: u64,
+    priv set_lock_timeout: bool,
+    priv set_stmt_timeout: bool,
+    priv held_lock: Option<i64>,
+    priv dirty: bool,
+}
+
+priv fn validate_timeout(t: pg.Timeout) fails { sql.Error } {
+    try { t.validate()? } catch { e => fail map_pg_error(e) }
+}
+
+priv fn timeout_guc_ms(t: pg.Timeout) -> Option<u64> {
+    match t {
+        .Inherit => .None,
+        .Off => .Some(0u64),
+        .Millis(ms) => .Some(ms),
+    }
+}
+
+priv fn pinned_put(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    move lease: Lease,
+    active_tx: u64,
+    health: LeaseHealth,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let prev: Option<Lease> = std.sync.Shared.with_mutex<PinnedState, Option<Lease>>(pinned, |mut st: PinnedState| -> Option<Lease> {
+        st.active_tx = active_tx
+        if health is .Dirty { st.dirty = true }
+        std.mem.replace<Option<Lease>>(mut st.lease, .Some(move lease))
+    })
+    if move prev is .Some(extra) {
+        p.discard(move extra)
+    }
+}
+
+priv fn pinned_put_disp(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    tx_id: u64,
+    move lease: Lease,
+    disp: TxDisposition,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match disp {
+        .Keep => pinned_put(p, pinned, move lease, tx_id, .Keep),
+        .Retire(health) => pinned_put(p, pinned, move lease, 0u64, health),
+    }
+}
+
+priv fn pinned_mark_dirty(pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>) {
+    std.sync.Shared.with_mutex<PinnedState, ()>(pinned, |mut st: PinnedState| {
+        st.dirty = true
+    })
+}
+
+priv fn pinned_take_for(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    scope: sql.TxScope,
+) -> Lease needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let (got, cur_tx): (Option<Lease>, u64) = std.sync.Shared.with_mutex<PinnedState, (Option<Lease>, u64)>(pinned, |mut st: PinnedState| -> (Option<Lease>, u64) {
+        (std.mem.replace<Option<Lease>>(mut st.lease, .None), st.active_tx)
+    })
+    let .Some(lease) = move got else { fail sql.Error.Connection }
+    match scope {
+        .Auto => {
+            if cur_tx != 0u64 {
+                pinned_put(p, pinned, move lease, cur_tx, .Keep)
+                fail sql.Error.Transaction
+            }
+            match auto_state_of(lease.conn) {
+                .Idle => (),
+                .Closed => {
+                    pinned_put(p, pinned, move lease, 0u64, .Dirty)
+                    fail sql.Error.Connection
+                }
+                .Dangling => {
+                    pinned_put(p, pinned, move lease, 0u64, .Dirty)
+                    fail sql.Error.Transaction
+                }
+            }
+        }
+        .In(tx_id) => {
+            if tx_id == 0u64 || cur_tx != tx_id {
+                pinned_put(p, pinned, move lease, cur_tx, .Keep)
+                fail sql.Error.Transaction
+            }
+            if lease.conn.is_closed() {
+                pinned_put(p, pinned, move lease, 0u64, .Dirty)
+                fail sql.Error.Connection
+            }
+        }
+    }
+    move lease
+}
+
+priv fn pinned_finish_auto<T>(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    move lease: Lease,
+    move ran: Result<T, pg.Error>,
+) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let state: AutoState = auto_state_of(lease.conn)
+    pinned_put(p, pinned, move lease, 0u64, if state is .Idle { .Keep } else { .Dirty })
+    resolve_auto_pg(p, state, move ran)?
+}
+
+priv fn pinned_run(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    tx: sql.TxScope,
+    kind: sql.BatchKind,
+    query: str,
+    params: [sql.Val],
+    stmt_id: u64,
+) -> sql.BatchOut needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let pg_prep: pg.PrepareMode = effective_prepare(stmt_id, p.config.prepare)
+    match tx {
+        .Auto => {
+            let (pg_sql, pg_params): (str, Vec<pg.Param>) = prepare_stmt_inputs(query, params)?
+            let lease: Lease = pinned_take_for(p, pinned, .Auto)?
+            let ran: Result<RawStmtOut, pg.Error> = conn_run_raw(mut lease.conn, kind, pg_sql, pg_params.view_of(), stmt_id, pg_prep)
+            decode_raw_stmt(pinned_finish_auto(p, pinned, move lease, move ran)?)?
+        }
+        .In(tx_id) => {
+            let lease: Lease = pinned_take_for(p, pinned, .In(tx_id))?
+            let pre: Result<Result<RawStmtOut, pg.Error>, sql.Error> = conn_run_tx_raw(mut lease.conn, kind, query, params, stmt_id, pg_prep)
+            let disp: TxDisposition = tx_step_disposition(lease.conn)
+            pinned_put_disp(p, pinned, tx_id, move lease, disp)
+            decode_raw_stmt(resolve_tx_pre(p, move pre, .Record)?)?
+        }
+    }
+}
+
+priv fn pinned_begin(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    mode: sql.TxMode,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let lease: Lease = pinned_take_for(p, pinned, .Auto)?
+    if conn_begin_sql(p, mut lease.conn, tx_begin_sql(mode)) is .Err((health, err)) {
+        pinned_put(p, pinned, move lease, 0u64, health)
+        fail err
+    }
+    let id: u64 = next_tx_id()
+    if id == 0u64 {
+        pinned_put(p, pinned, move lease, 0u64, .Dirty)
+        fail sql.Error.Transaction
+    }
+    pinned_put(p, pinned, move lease, id, .Keep)
+    id
+}
+
+priv fn pinned_commit(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    tx_id: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let lease: Lease = pinned_take_for(p, pinned, .In(tx_id))?
+    let (disp, res) = conn_commit_tx(p, mut lease.conn)
+    pinned_put_disp(p, pinned, tx_id, move lease, disp)
+    if res is .Err(err) { fail err }
+}
+
+priv fn pinned_rollback(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    tx_id: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let lease: Lease = pinned_take_for(p, pinned, .In(tx_id))?
+    if lease.conn.tx_status() is .Idle {
+        pinned_put(p, pinned, move lease, 0u64, .Keep)
+        return
+    }
+    let policy: ErrRecord = if lease.conn.tx_status() is .Failed { .Preserve } else { .Record }
+    let ran: Result<Vec<pg.QueryResult>, pg.Error> = try lease.conn.simple_query_within("ROLLBACK", CLEANUP_TIMEOUT_MS)
+    let (health, res) = conn_rollback_finish(p, lease.conn, policy, move ran)
+    pinned_put(p, pinned, move lease, 0u64, health)
+    if res is .Err(err) { fail err }
+}
+
+/// Single-connection `sql.Db` layer scoped strictly to [[sql.migrate]] inside [[Pool.migrate]].
+priv layer PinnedDb(p: Pool, pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>): sql.Db needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pinned_run(p, pinned, tx, kind, s, params, stmt_id)? }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pinned_begin(p, pinned, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { pinned_commit(p, pinned, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { pinned_rollback(p, pinned, tx_id)? }
+}
+
+priv fn pinned_set_timeout(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    guc: str,
+    ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    let lease: Lease = pinned_take_for(p, pinned, .Auto)?
+    let ran: Result<Vec<pg.QueryResult>, pg.Error> = try lease.conn.simple_query("SET ${guc} = '${ms}ms'")
+    let results: Vec<pg.QueryResult> = pinned_finish_auto(p, pinned, move lease, move ran)?
+    if results.len() != 1u64 || results[0u64].command_tag != "SET" {
+        pinned_mark_dirty(pinned)
+        fail sql.Error.Transaction
+    }
+}
+
+priv fn pinned_setup(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    options: MigrateOptions,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if timeout_guc_ms(options.lock_timeout) is .Some(ms) {
+        pinned_set_timeout(p, pinned, "lock_timeout", ms)?
+        std.sync.Shared.with_mutex<PinnedState, ()>(pinned, |mut st: PinnedState| {
+            st.set_lock_timeout = true
+        })
+    }
+    if timeout_guc_ms(options.statement_timeout) is .Some(ms) {
+        pinned_set_timeout(p, pinned, "statement_timeout", ms)?
+        std.sync.Shared.with_mutex<PinnedState, ()>(pinned, |mut st: PinnedState| {
+            st.set_stmt_timeout = true
+        })
+    }
+    if options.lock is .Key(key) {
+        pinned_acquire_lock(p, pinned, key, options)?
+    }
+}
+
+@derive(Copy)
+priv struct LockDeadline {
+    priv at_ns: u64,
+    priv err: sql.Error,
+}
+
+/// Client-side poll deadline from explicit `.Millis` timeouts (already validated to
+/// `1..=2_147_483_647`, so `ms * NS_PER_MS` cannot overflow `u64`). On a tie, `lock_timeout`
+/// (`Busy`) wins over `statement_timeout` (`Timeout`).
+priv fn lock_poll_deadline(options: MigrateOptions, start_ns: u64) -> Option<LockDeadline> {
+    let (ms, err): (u64, sql.Error) = match (options.lock_timeout, options.statement_timeout) {
+        (.Millis(l), .Millis(s)) => if l <= s { (l, .Busy) } else { (s, .Timeout) },
+        (.Millis(l), _) => (l, .Busy),
+        (_, .Millis(s)) => (s, .Timeout),
+        _ => return .None,
+    }
+    .Some(LockDeadline { at_ns: start_ns.saturating_add(ms * NS_PER_MS), err })
+}
+
+priv fn parse_single_pg_bool(res: pg.QueryResult) -> Option<bool> {
+    if res.command_tag != "SELECT 1" { return .None }
+    if res.rows.len() != 1u64 || res.rows[0u64].len() != 1u64 { return .None }
+    match res.rows[0u64][0u64] {
+        .Some(bs) => {
+            if bs.len() != 1u64 { return .None }
+            if bs[0u64] == 't' { .Some(true) } else if bs[0u64] == 'f' { .Some(false) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Poll `pg_catalog.pg_try_advisory_lock` with bounded exponential backoff (10..=100 ms) instead
+/// of blocking in `pg_advisory_lock`. A blocked `SELECT pg_advisory_lock(...)` holds an active
+/// snapshot (`xmin`), which deadlocks (`40P01`) against `CREATE INDEX CONCURRENTLY`'s
+/// `WaitForOlderSnapshots` on another migrator and can leave an `INVALID` index behind.
+priv fn pinned_acquire_lock(
+    p: Pool,
+    pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+    key: i64,
+    options: MigrateOptions,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    // Quote the literal before casting so `i64.MIN` does not overflow unary-minus `int8`,
+    // and qualify with `pg_catalog` to avoid `search_path` shadowing.
+    let lock_sql: str = "SELECT pg_catalog.pg_try_advisory_lock('${key}'::pg_catalog.int8)"
+    let deadline: Option<LockDeadline> = lock_poll_deadline(options, std.sys.Clock.now())
+    let wait_ns: u64 = LOCK_POLL_MIN_NS
+    while true {
+        if std.tasks.scope_cancelled() { fail sql.Error.Connection }
+        let lease: Lease = pinned_take_for(p, pinned, .Auto)?
+        let ran: Result<Vec<pg.QueryResult>, pg.Error> = try lease.conn.simple_query(lock_sql)
+        if ran is .Err(_) {
+            // In PostgreSQL, a timeout (55P03/57014) or cancel racing with lock grant can return
+            // ErrorResponse + ReadyForQuery('I') while the non-transactional session advisory
+            // lock remains held; discard the session.
+            pinned_mark_dirty(pinned)
+        }
+        let results: Vec<pg.QueryResult> = pinned_finish_auto(p, pinned, move lease, move ran)?
+        let got: Option<bool> = if results.len() == 1u64 {
+            parse_single_pg_bool(results[0u64])
+        } else {
+            .None
+        }
+        match got {
+            .Some(true) => {
+                std.sync.Shared.with_mutex<PinnedState, ()>(pinned, |mut st: PinnedState| {
+                    st.held_lock = .Some(key)
+                })
+                return
+            }
+            .Some(false) => (),
+            .None => {
+                pinned_mark_dirty(pinned)
+                fail sql.Error.Transaction
+            }
+        }
+        let nap_ns: u64 = match deadline {
+            .Some(dl) => {
+                let now_ns: u64 = std.sys.Clock.now()
+                if now_ns >= dl.at_ns { fail dl.err }
+                let rem: u64 = dl.at_ns - now_ns
+                if rem < wait_ns { rem } else { wait_ns }
+            }
+            .None => wait_ns,
+        }
+        if std.tasks.scope_cancelled() { fail sql.Error.Connection }
+        std.sys.Clock.sleep(std.time.nanos(nap_ns))
+        wait_ns = if wait_ns >= LOCK_POLL_MAX_NS / 2u64 { LOCK_POLL_MAX_NS } else { wait_ns * 2u64 }
+    }
+}
+
+priv fn push_cleanup_stmt(mut out: str, stmt: str) {
+    if out.len() > 0u64 { out.push("; ") }
+    out.push(stmt)
+}
+
+priv fn cleanup_reply_ok(results: [pg.QueryResult], resets: u64, held_lock: Option<i64>) -> bool {
+    let want_len: u64 = resets + (if held_lock is .Some { 1u64 } else { 0u64 })
+    if results.len() != want_len { return false }
+    for i in 0u64..resets {
+        if results[i].command_tag != "RESET" { return false }
+    }
+    if held_lock is .Some {
+        return parse_single_pg_bool(results[resets]) == .Some(true)
+    }
+    true
+}
+
+priv fn cleanup_pinned(
+    p: Pool,
+    move pinned: std.sync.Shared<std.sync.Mutex<PinnedState>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let PinnedState { lease, active_tx, set_lock_timeout, set_stmt_timeout, held_lock, dirty } =
+        unwrap_sole_mutex<PinnedState>(move pinned)
+    let .Some(lease) = move lease else { return }
+    if dirty || active_tx != 0u64 || !is_conn_idle(lease.conn) {
+        p.discard(move lease)
+        return
+    }
+    let cleanup_sql: str = ""
+    let resets: u64 = 0u64
+    // Reset statement_timeout first so a short migration timeout does not cancel later cleanup.
+    if set_stmt_timeout {
+        push_cleanup_stmt(mut cleanup_sql, "RESET statement_timeout")
+        resets += 1u64
+    }
+    if set_lock_timeout {
+        push_cleanup_stmt(mut cleanup_sql, "RESET lock_timeout")
+        resets += 1u64
+    }
+    if held_lock is .Some(key) {
+        push_cleanup_stmt(mut cleanup_sql, "SELECT pg_catalog.pg_advisory_unlock('${key}'::pg_catalog.int8)")
+    }
+    if cleanup_sql.len() == 0u64 {
+        p.release(move lease)
+        return
+    }
+    // Intentionally do not record cleanup server errors so the primary `last_server_error` stays.
+    let ran: Result<Vec<pg.QueryResult>, pg.Error> =
+        try lease.conn.simple_query_within(cleanup_sql, CLEANUP_TIMEOUT_MS)
+    let ok: bool = match ran {
+        .Ok(results) => is_conn_idle(lease.conn) && cleanup_reply_ok(results.view_of(), resets, held_lock),
+        .Err(_) => false,
+    }
+    if ok { p.release(move lease) } else { p.discard(move lease) }
+}
+
+/// Apply pending forward-only migrations on one pinned pooled [[Lease]] and return the number
+/// newly applied.
+///
+/// Validates `options` before acquiring a connection (failing `sql.Error.Usage` on `.Millis(0)` or
+/// values above `2_147_483_647` ms), and returns `0` without acquiring a connection when
+/// `migrations` is empty. Otherwise acquires a single `Lease` (so this works at `max_size = 1`),
+/// applies any configured session `SET lock_timeout` / `SET statement_timeout`, acquires the
+/// advisory lock by polling `pg_catalog.pg_try_advisory_lock` (10..=100 ms exponential backoff via
+/// `std.sys.Clock.sleep` so waiters hold no active snapshot and cannot deadlock with
+/// `CREATE INDEX CONCURRENTLY`), and runs both `.Transactional` and `.Autocommit` migrations via
+/// [[sql.migrate]] on that connection. Explicit `.Millis` timeouts bound the poll loop
+/// (`lock_timeout` -> `sql.Error.Busy`, `statement_timeout` -> `sql.Error.Timeout`, `lock_timeout`
+/// winning ties; `.Inherit` and `.Off` impose no client-side poll deadline), and task-scope
+/// cancellation aborts polling with `sql.Error.Connection`; on poll-deadline expiry or
+/// cancellation between attempts the lock is not held, so teardown resets applied GUCs and returns
+/// the lease to the pool.
+///
+/// On exit (including failure), if the connection is closed, not `Idle`, or marked unhealthy after
+/// a failed `pg_try_advisory_lock` (which in PostgreSQL can race with a timeout or cancel and
+/// still hold the session lock), a failed rollback, or an unexpected control reply, it is discarded
+/// immediately via [[Pool.discard]] (dropping the session and releasing any advisory lock on the
+/// server). Otherwise any applied session timeouts are reset with `RESET` (restoring the
+/// session-startup default, not an earlier ad-hoc `SET`) and any held advisory lock is released
+/// with `pg_catalog.pg_advisory_unlock` in one bounded 5,000 ms [[pg.Conn.simple_query_within]]
+/// call; the lease is discarded unless every `RESET` tag, a single-row single-column `t` unlock
+/// result, and `TxStatus.Idle` are observed. Failed-transaction `ROLLBACK` is likewise bounded to
+/// 5,000 ms. Teardown `RESET`/unlock errors (and failed `ROLLBACK` while already `TxStatus.Failed`)
+/// do not overwrite `last_server_error`.
+///
+/// **PgBouncer / pooling proxies:** session-level advisory locks and session `SET` require a
+/// direct PostgreSQL connection or session-mode pooling; they are incompatible with transaction-
+/// or statement-mode pooling (where consecutive statements may hit different backends).
+///
+/// **Active transactions / `sql.InTx`:** this always acquires its own `Lease` and does not run
+/// inside an enclosing `sql.InTx` or `sql.Db` middleware (`ReadOnly`, `QueryBudget`, `SlowLog`).
+/// Calling it while holding the only connection of a `max_size = 1` pool (for example inside
+/// `sql.tx` or `sql.InTx`) contends until `acquire_timeout_ms` expires (`Busy` or `Timeout`).
+pub fn Pool.migrate(
+    p: Pool,
+    migrations: [sql.Migration],
+    options: MigrateOptions = MigrateOptions {},
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { sql.Error } {
+    validate_timeout(options.lock_timeout)?
+    validate_timeout(options.statement_timeout)?
+    if migrations.len() == 0u64 { return 0u64 }
+    let lease: Lease = p.acquire()?
+    let pinned: std.sync.Shared<std.sync.Mutex<PinnedState>> = std.sync.Shared.new_mutex<PinnedState>(PinnedState {
+        lease: .Some(move lease),
+        active_tx: 0u64,
+        set_lock_timeout: false,
+        set_stmt_timeout: false,
+        held_lock: .None,
+        dirty: false,
+    })
+    defer cleanup_pinned(p, move pinned)
+    pinned_setup(p, pinned, options)?
+    provide { PinnedDb(p, pinned) } {
+        sql.migrate(migrations)?
+    }
+}
+
+/// Like [[Pool.migrate]], for a pool opened via [[Pool.open_with_roots]] without requiring
+/// `std.sys.TlsRoots`. Fails with `sql.Error.Usage` if `p` has no explicit `tls.TrustStore`.
+pub fn Pool.migrate_with_roots(
+    p: Pool,
+    migrations: [sql.Migration],
+    options: MigrateOptions = MigrateOptions {},
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, crypto.Crypto, tls.Tls } fails { sql.Error } {
+    require_pool_roots(p)?
+    provide { UnusedTlsRoots } {
+        p.migrate(migrations, options)?
+    }
+}
