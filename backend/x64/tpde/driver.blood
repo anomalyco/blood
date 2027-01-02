@@ -28,7 +28,7 @@ priv fn tp_pass0_record_call(mut ctx: X64TpdeState, m: backend.ir.Module, f: bac
         for ai in 0..nargs {
             ctx.sc.arg_tys.push(f.ty_of(backend.ir.Val { id: f.pool[args_start + ai] }))
         }
-        let cabi = classify_call(m.sigs[si], ctx.sc.arg_tys.view_of())?
+        let cabi = classify_call(m.sigs[si], ctx.sc.arg_tys.view_of(), ctx.spec.os)?
         out_bytes = cabi.stack_arg_bytes
         st_align = cabi.max_stack_align
         if cabi.has_ymm_arg || cabi.has_ymm_ret {
@@ -42,6 +42,22 @@ priv fn tp_pass0_record_call(mut ctx: X64TpdeState, m: backend.ir.Module, f: bac
     if st_align.to_u64() > ctx.func.stack_align {
         ctx.func.stack_align = st_align.to_u64()
     }
+}
+
+priv fn tp_win64_needs_libcall_shadow(ctx: X64TpdeState, f: backend.ir.Func) -> bool {
+    if ctx.func.has_dyn_alloca { return true }
+    let blocks = f.blocks.view_of()
+    let insts = f.insts.view_of()
+    for oi in 0..ctx.plan.order.len() {
+        let binsts = blocks[ctx.plan.order[oi].idx()].insts.view_of()
+        for ii in 0..binsts.len() {
+            match insts[binsts[ii].idx()].op {
+                .Memcpy | .Memmove | .Memset | .FRem => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 // Returns true to keep compiling in TPDE, or false to delegate to standard lowering.
@@ -89,6 +105,17 @@ priv fn tp_pass0(
         tp_pass0_record_call(mut ctx, m, f, inst)?
     }
     if delegate { return false }
+
+    if ctx.spec.os == .WindowsMsvc {
+        if ctx.func.has_va_start {
+            fail .Unsupported { item: "x64.tpde", what: "x64 tpde: Win64 va_start is not yet supported" }
+        }
+        // Reserve the 32-byte shadow space up front for libcalls and DynAlloca
+        // (so DynAlloca preserves shadow space before a later Memcpy/FRem runs).
+        if ctx.func.max_out_arg_bytes < WIN64_SHADOW_BYTES && tp_win64_needs_libcall_shadow(ctx, f) {
+            ctx.func.max_out_arg_bytes = WIN64_SHADOW_BYTES
+        }
+    }
 
     // Preserve sret pointer across the whole function.
     if fn_has_sret && !f.entry.is_none() && !f.blocks[f.entry.idx()].params.is_empty() {
@@ -325,6 +352,10 @@ priv fn tp_reset_func_tables(
     ctx.func.has_va_start = false
     ctx.func.has_dyn_alloca = false
     ctx.func.uses_ymm = has_ymm_arg || has_ymm_ret
+    ctx.func.used_csr_gpr = 0
+    ctx.func.used_csr_xmm = 0
+    ctx.func.epilogue_lbl = if spec.os == .WindowsMsvc { ctx.asm.new_label() } else { Label.none() }
+    ctx.func.has_ret = false
     ctx.func.tramps.clear()
     ctx.debug = TpDebug {
         cfi: [],
@@ -388,9 +419,41 @@ priv fn tp_bind_entry_args(mut ctx: X64TpdeState, f: backend.ir.Func, fn_abi: Ab
     if nparams != fn_abi.args.len() {
         fail .Internal { item: "x64.tpde", what: "tpde: entry param count does not match ABI signature" }
     }
+    let has_ind = !fn_abi.indirect_offs.is_empty()
     for pi in 0..nparams {
         let pv = f.blocks[ebi].params[pi]
         let pcv = ctx.plan.canon[pv.idx()]
+        if has_ind && fn_abi.indirect_offs[pi] != TP_NONE {
+            let ci = pcv.to_u64()
+            let live = ctx.plan.rem_uses[ci] > 0 || !ctx.plan.is_local[ci]
+            let pty = f.val_ty[ci]
+            match fn_abi.args[pi] {
+                .Reg(p) => {
+                    // Win64 slots 0..3 are positional, so the paired XMM0..XMM3
+                    // never holds another incoming parameter.
+                    if live {
+                        let pr = preg_hw(p)
+                        let xr = x64_abi_win64_slot_of_gpr(pr)
+                        x64_em_load_mem(mut ctx.asm, pty, xr, Mem.base(pr, 0))
+                        tp_bind_xmm(mut ctx, pcv, xr)
+                    }
+                }
+                .Stack { off, size: _ } => {
+                    let disp = tp_in_arg_disp(off)?
+                    if live {
+                        let soff = tp_ensure_slot(mut ctx, f, pcv)?
+                        // XMM4 is volatile on Win64 and never carries an incoming arg.
+                        ctx.asm.mov_rm(.Q64, R11, Mem.base(RBP, disp))
+                        x64_em_load_mem(mut ctx.asm, pty, XMM4, Mem.base(R11, 0))
+                        tp_store_slot(mut ctx, pty, soff, XMM4)
+                    }
+                }
+                .ByVal { off: _, size: _ } => {
+                    fail .Internal { item: "x64.tpde", what: "tpde: unexpected indirect byval parameter" }
+                }
+            }
+            continue
+        }
         match fn_abi.args[pi] {
             .Reg(p) => {
                 if preg_is_xmm(p) {
@@ -420,13 +483,89 @@ priv fn tp_bind_entry_args(mut ctx: X64TpdeState, f: backend.ir.Func, fn_abi: Ab
                 let off = tp_ensure_slot(mut ctx, f, pcv)?
                 let pty = f.val_ty[ci]
                 let disp = tp_in_arg_disp(ctx.func.val_in_arg[ci])?
-                let tmp: u8 = if tp_is_float_ty(pty) { XMM15 } else { R11 }
+                let tmp: u8 = if tp_is_float_ty(pty) {
+                    tp_note_xmm15(mut ctx)
+                    XMM15
+                } else {
+                    R11
+                }
                 x64_em_load_mem(mut ctx.asm, pty, tmp, Mem.base(RBP, disp))
                 tp_store_slot(mut ctx, pty, off, tmp)
             }
         }
         tp_clear_regs(mut ctx)
     }
+}
+
+@derive(Copy)
+priv struct TpWin64Csrs {
+    priv rsi_off: u32,
+    priv rdi_off: u32,
+    priv xmm_offs: [u32; 10], // index k holds save offset for XMM(6 + k), 0 = unused
+    priv any: bool,
+}
+
+priv fn tp_empty_win64_csrs() -> TpWin64Csrs {
+    TpWin64Csrs { rsi_off: 0, rdi_off: 0, xmm_offs: [0u32; 10], any: false }
+}
+
+priv fn tp_alloc_win64_csrs(mut ctx: X64TpdeState) -> TpWin64Csrs fails { backend.codegen.Error } {
+    let out = tp_empty_win64_csrs()
+    let one: u16 = 1
+    let gmask = ctx.func.used_csr_gpr
+    let xmask = ctx.func.used_csr_xmm
+    if (gmask & (one << RSI.to_u16())) != 0 {
+        out.rsi_off = ctx.slots.alloc(8, 8)?
+        out.any = true
+    }
+    if (gmask & (one << RDI.to_u16())) != 0 {
+        out.rdi_off = ctx.slots.alloc(8, 8)?
+        out.any = true
+    }
+    for k in 0..10u64 {
+        let xr = (6 + k).to_u16()
+        if (xmask & (one << xr)) != 0 {
+            out.xmm_offs[k] = ctx.slots.alloc(16, 16)?
+            out.any = true
+        }
+    }
+    out
+}
+
+priv fn tp_emit_win64_csr_saves(mut a: Asm, fb: u8, csrs: TpWin64Csrs) {
+    if csrs.rsi_off != 0 { a.mov_mr(.Q64, tp_slot_mem(fb, csrs.rsi_off), RSI) }
+    if csrs.rdi_off != 0 { a.mov_mr(.Q64, tp_slot_mem(fb, csrs.rdi_off), RDI) }
+    for k in 0..10u64 {
+        let off = csrs.xmm_offs[k]
+        if off != 0 {
+            a.vmovap_mr(.F32, .W128, tp_slot_mem(fb, off), (6 + k).to_u8())
+        }
+    }
+}
+
+priv fn tp_emit_win64_epilogue(mut ctx: X64TpdeState, csrs: TpWin64Csrs) {
+    let ep = ctx.func.epilogue_lbl
+    ctx.asm.bind(ep)
+    if ctx.func.uses_ymm && !ctx.func.fn_has_ymm_ret {
+        ctx.asm.vzeroupper()
+    }
+    let fb = ctx.func.frame_base
+    for k in 0..10u64 {
+        let off = csrs.xmm_offs[k]
+        if off != 0 {
+            ctx.asm.vmovap_rm(.F32, .W128, (6 + k).to_u8(), tp_slot_mem(fb, off))
+        }
+    }
+    if csrs.rdi_off != 0 { ctx.asm.mov_rm(.Q64, RDI, tp_slot_mem(fb, csrs.rdi_off)) }
+    if csrs.rsi_off != 0 { ctx.asm.mov_rm(.Q64, RSI, tp_slot_mem(fb, csrs.rsi_off)) }
+    if ctx.slots.realign {
+        ctx.asm.lea(.Q64, RSP, Mem.base(RBP, -8))
+        ctx.asm.pop_r(RBX)
+    } else {
+        ctx.asm.mov_rr(.Q64, RSP, RBP)
+    }
+    ctx.asm.pop_r(RBP)
+    ctx.asm.ret()
 }
 
 priv fn tp_emit_tail(
@@ -448,24 +587,43 @@ priv fn tp_emit_tail(
         x64_em_jmp(mut ctx.asm, tlbl)
     }
 
-    // Backpatch `sub rsp, imm32` (or redirect to a trailing probe loop when dynamic
-    // spills or late outgoing-arg growth push the unprobed remainder to >= 4 KiB).
+    // Allocate Win64 callee-saved slots only after edge trampolines (which may
+    // touch XMM15 via parallel moves) and emit the shared epilogue.
+    let csrs = if ctx.spec.os == .WindowsMsvc {
+        let c = tp_alloc_win64_csrs(mut ctx)?
+        if ctx.func.has_ret {
+            tp_emit_win64_epilogue(mut ctx, c)
+        }
+        c
+    } else {
+        tp_empty_win64_csrs()
+    }
+
+    // Backpatch `sub rsp, imm32` (or redirect to a trailing thunk when dynamic
+    // spills/outgoing-arg growth push the unprobed remainder to >= 4 KiB, or when
+    // Win64 callee-saved registers must be saved after allocating the frame).
     let out_bytes = backend.codegen.align_up_u64(ctx.func.max_out_arg_bytes.to_u64(), 16)
     let total = backend.codegen.align_up_u64(ctx.slots.frame_used + out_bytes, align_to)
     let rem_sub = total - patch.probed_bytes
     if rem_sub > 0x7FFF_FFFF {
         fail .Unsupported { item: "x64.tpde", what: "tpde: stack frame exceeds 2 GiB" }
     }
-    if rem_sub >= backend.codegen.STACK_PROBE_PAGE {
+    if rem_sub >= backend.codegen.STACK_PROBE_PAGE || csrs.any {
         let ok = x64_enc_redirect_sub_rsp_to_here(mut ctx.asm, patch.sub_rsp_off)?
         if !ok {
             fail .Unsupported { item: "x64.tpde", what: "tpde: stack probe jump exceeds rel32 range" }
         }
         let extra_pages = rem_sub / backend.codegen.STACK_PROBE_PAGE
         let tail = rem_sub % backend.codegen.STACK_PROBE_PAGE
-        x64_em_stack_probe_pages(mut ctx.asm, extra_pages)
+        if extra_pages > 0 {
+            x64_em_stack_probe_pages(mut ctx.asm, extra_pages)
+        }
         if tail > 0 {
             ctx.asm.alu_ri(.Q64, .Sub, RSP, tail.to_i32())
+        }
+        if csrs.any {
+            let fb = ctx.func.frame_base
+            tp_emit_win64_csr_saves(mut ctx.asm, fb, csrs)
         }
         ctx.asm.jmp_label(patch.after_sub_lbl)
     } else {
@@ -505,6 +663,15 @@ priv fn x64_tp_compile_func_or_delegate(
 ) -> Option<TpdeResult> fails { backend.codegen.Error } {
     if f.has_returns_twice {
         fail .Unsupported { item: "x64.tpde", what: "tpde: returns_twice functions must use normal lowering" }
+    }
+    if spec.os == .WindowsMsvc && spec.wants_eh_frame(f.attrs) {
+        fail .Unsupported { item: f.name.clone(), what: "x64 win64: unwind/CFI tables (.eh_frame / SEH .pdata/.xdata) are not yet supported" }
+    }
+    if ctx.spec.os != spec.os {
+        ctx.abi.sigs.clear()
+        ctx.abi.sig_idx.clear()
+        ctx.cache = x64_tp_make_cache(spec.os)
+        ctx.spec = spec
     }
     if ctx.abi.sigs.is_empty() && !ctx.abi.sig_idx.is_empty() {
         ctx.abi.sig_idx.clear()

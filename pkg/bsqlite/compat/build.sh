@@ -317,6 +317,11 @@ SHIM_OBJ="$TMP/sqlite3_shim.o"
     -I"$INC" -I"$SCRIPT_DIR" \
     -c "$SCRIPT_DIR/sqlite3_shim.c" -o "$SHIM_OBJ"
 
+# Verify reverse include order so mirrored macros match generated blood_sqlite.h.
+printf '#include "bsqlite_ext.h"\n#include "blood_sqlite.h"\n' | \
+    "$CLANG" -std=c11 -Wall -Wextra -Werror $SHARED_FLAGS -fsyntax-only \
+    -I"$INC" -I"$SCRIPT_DIR" -x c -
+
 # Build object list strictly from MANIFEST.txt + shim (avoiding stale files in OBJ_DIR).
 OBJ="$OBJ" awk '{ print ENVIRON["OBJ"] "/" $0 ".o" }' "$TMP/shards.list" >"$TMP/objs.list"
 sed -n 's/^native-src: \([^ ]*\) [0-9].*/\1/p' "$MANIFEST" | while IFS= read -r c; do
