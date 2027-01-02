@@ -3173,6 +3173,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             s->max_frames = 0;
         } else {
             s->custom_headless = true;
+            if (s->max_frames == 0) s->max_frames = 1;
         }
     }
 
