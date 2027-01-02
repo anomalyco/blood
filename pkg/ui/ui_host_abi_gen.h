@@ -101,6 +101,63 @@ _Static_assert(offsetof(ImeCursor, sel_end) == 20, "ImeCursor.sel_end: offset");
 _Static_assert(offsetof(ImeCursor, active) == 24, "ImeCursor.active: offset");
 _Static_assert(offsetof(ImeCursor, pad) == 28, "ImeCursor.pad: offset");
 
+#ifndef blood_f16x4_defined
+#define blood_f16x4_defined
+#if defined(__clang__) && defined(__FLT16_MANT_DIG__)
+typedef _Float16 blood_f16x4 __attribute__((ext_vector_type(4)));
+#elif defined(__clang__)
+typedef uint16_t blood_f16x4 __attribute__((ext_vector_type(4)));
+#elif defined(__GNUC__) && defined(__FLT16_MANT_DIG__)
+typedef _Float16 blood_f16x4 __attribute__((vector_size(8)));
+#elif defined(__GNUC__)
+typedef uint16_t blood_f16x4 __attribute__((vector_size(8)));
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <arm_neon.h>
+typedef __n64 blood_f16x4;
+#else
+#error "blood_f16x4 requires Clang, GCC, or MSVC ARM64 vector ABI support"
+#endif
+#endif
+#ifndef blood_u32x4_defined
+#define blood_u32x4_defined
+#if defined(__clang__)
+typedef uint32_t blood_u32x4 __attribute__((ext_vector_type(4)));
+#elif defined(__GNUC__)
+typedef uint32_t blood_u32x4 __attribute__((vector_size(16)));
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <arm_neon.h>
+typedef __n128 blood_u32x4;
+#else
+#error "blood_u32x4 requires Clang, GCC, or MSVC ARM64 vector ABI support"
+#endif
+#endif
+typedef struct DriftLift {
+    StrokeInst rest;
+    uint64_t key;
+    uint64_t period_ns;
+    uint32_t stroke_ix;
+    uint32_t kind;
+    float rad_per_s;
+    float low;
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+} DriftLift;
+_Static_assert(sizeof(DriftLift) == 112, "DriftLift: size");
+_Static_assert(_Alignof(DriftLift) == 16, "DriftLift: align");
+_Static_assert(offsetof(DriftLift, rest) == 0, "DriftLift.rest: offset");
+_Static_assert(offsetof(DriftLift, key) == 64, "DriftLift.key: offset");
+_Static_assert(offsetof(DriftLift, period_ns) == 72, "DriftLift.period_ns: offset");
+_Static_assert(offsetof(DriftLift, stroke_ix) == 80, "DriftLift.stroke_ix: offset");
+_Static_assert(offsetof(DriftLift, kind) == 84, "DriftLift.kind: offset");
+_Static_assert(offsetof(DriftLift, rad_per_s) == 88, "DriftLift.rad_per_s: offset");
+_Static_assert(offsetof(DriftLift, low) == 92, "DriftLift.low: offset");
+_Static_assert(offsetof(DriftLift, x0) == 96, "DriftLift.x0: offset");
+_Static_assert(offsetof(DriftLift, y0) == 100, "DriftLift.y0: offset");
+_Static_assert(offsetof(DriftLift, x1) == 104, "DriftLift.x1: offset");
+_Static_assert(offsetof(DriftLift, y1) == 108, "DriftLift.y1: offset");
+
 typedef DisplayMetrics UiDisplayMetrics;
 typedef A11yNode UiA11yNode;
 typedef ImeCursor UiImeCursor;
@@ -130,6 +187,8 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 extern uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_ptr, uint64_t ev_len);
 extern uint64_t blood_ui_poll_live(uint64_t host, uint64_t wait_ms, HostEvent *ev_ptr, uint64_t ev_len, UiLiveEventFn on_live, uint64_t ctx);
 extern void blood_ui_wait(uint64_t wait_ms);
+extern uint64_t blood_ui_set_drift_lifts(uint64_t host, const DriftLift *lifts_ptr, uint64_t lifts_len, uint64_t drift_total, uint64_t flags);
+extern uint64_t blood_ui_drift_all_lifted(uint64_t host);
 extern uint64_t blood_ui_present_frame(uint64_t host, const QuadInst *quads_ptr, uint64_t quads_len, const TriInst *tris_ptr, uint64_t tris_len, const IconRun *icons_ptr, uint64_t icons_len, const TextRun *runs_ptr, uint64_t runs_len, const uint8_t *text_bytes_ptr, uint64_t text_bytes_len, const StrokeInst *strokes_ptr, uint64_t strokes_len, const ImageInst *images_ptr, uint64_t images_len, const ClipRect *clips_ptr, uint64_t clips_len, uint64_t flags, uint64_t sidebar_w_milli);
 extern uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token);
 extern uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec_ptr, uint64_t spec_len, uint64_t weight);
