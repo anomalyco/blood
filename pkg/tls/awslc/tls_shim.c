@@ -657,10 +657,16 @@ static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
              * post-handshake TrustStore.is_denied checks before draining client Finished. */
             STACK_OF(X509) *cur = X509_STORE_CTX_get0_chain(xctx);
             size_t cur_n = (cur != NULL) ? sk_X509_num(cur) : 0u;
+            if (cur_n == 0u) {
+                c->verify_err = verr;
+                c->verify_depth = d;
+                return 0;
+            }
             size_t prev_n = (c->bypassed_chain != NULL) ? sk_X509_num(c->bypassed_chain) : 0u;
             if (cur_n > prev_n) {
                 STACK_OF(X509) *copy = X509_STORE_CTX_get1_chain(xctx);
-                if (copy == NULL) {
+                if (copy == NULL || sk_X509_num(copy) == 0u) {
+                    if (copy != NULL) sk_X509_pop_free(copy, X509_free);
                     X509_STORE_CTX_set_error(xctx, X509_V_ERR_OUT_OF_MEM);
                     c->verify_err = X509_V_ERR_OUT_OF_MEM;
                     c->verify_depth = d;
@@ -1417,6 +1423,7 @@ static int configure_server_name(SSL *ssl, X509_VERIFY_PARAM *param,
         param, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
     if (name_kind == NAME_KIND_DNS) {
         if (name_len == 0u || name_len > MAX_DNS_LEN) return 0;
+        if (memchr(name, '\0', name_len) != NULL) return 0;
         char host[MAX_DNS_LEN + 1u];
         memcpy(host, name, name_len);
         host[name_len] = '\0';
