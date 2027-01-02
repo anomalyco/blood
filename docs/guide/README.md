@@ -2,7 +2,7 @@
 
 Offline reference cards in `share/guide/` (`share/blood/guide/` on Windows); work outside a project.
 
-`blood guide` prints a one-screen start, `blood guide std` everyday `std` signatures, `blood pkg search [query]` the offline package catalog (check before hand-rolling), and `blood guide <topic>` a card:
+`blood guide` prints a one-screen start, `blood guide std` everyday `std` signatures, `blood guide errors` live diagnostic codes, `blood pkg search [query]` the offline package catalog (check before hand-rolling), and `blood guide <topic>` a card:
 
 | Topic | Covers |
 | --- | --- |

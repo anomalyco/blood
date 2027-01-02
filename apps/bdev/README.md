@@ -30,7 +30,7 @@ blood build bdev.main -o target/bdev
 | `bench-bsqlite`, `bench-bsqlite-native`, `bench-io-uring`, `bench-scheduler-eval`, `bench-tui-stack` | Dedicated benchmark suite runners for `bsqlite` (vs SQLite and native), `io-uring`, `scheduler-eval`, and `tui-stack` |
 | `ab` | Run isolated, interleaved AB/BA benchmarks for two `blood` binaries |
 | `strobe` | Interleaved ABBA statistical regression benchmarking over `std.perf.stats` |
-| `gen-std-sig`, `gen-errors`, `gen-guide`, `gen-packages`, `check-examples` | Generate stdlib signature, error, and package-catalog tables, stage/check guide cards, and run `skills/blood/examples/` |
+| `gen-std-sig`, `gen-guide`, `gen-packages`, `check-examples` | Generate stdlib signature and package-catalog tables, stage/check guide cards, and run `skills/blood/examples/` |
 | `build-example`, `build-prof` | Build standalone `examples/` packages and Linux `LD_PRELOAD` profiling helpers in `tools/prof` |
 | `tls-audit-dump`, `tls-bogo` | Dump reproducible LLVM IR and disassembly for `std.crypto`/`pkg/tls`, and run BoringSSL's BoGo suite against the Blood TLS 1.3 shim |
 | `tls-limbo` | Fetch or reuse pinned C2SP/x509-limbo, verify SHA-256, stage/build `tools/tls-limbo`, and run it (`tools/tls-limbo/run.sh` remains until the workflow caller swap) |
