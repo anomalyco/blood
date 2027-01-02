@@ -38,12 +38,16 @@ Pure-Blood, zero-`unsafe`, zero-FFI, transport-independent JSON-RPC 2.0 implemen
 
 - **Types & constants:** `VERSION`, `ERR_PARSE_ERROR` (`-32700`), `ERR_INVALID_REQUEST` (`-32600`),
   `ERR_METHOD_NOT_FOUND` (`-32601`), `ERR_INVALID_PARAMS` (`-32602`), `ERR_INTERNAL_ERROR` (`-32603`),
-  `ERR_SERVER_ERROR_MIN`/`MAX`, `Options`, `Id`, `IdView`, `RpcError`, `ErrorKind`, `Error`,
+  `ERR_SERVER_ERROR_MIN`/`MAX`, `Options`, `Id`, `IdView`, `IdView.RawString` (`from_raw`,
+  `as_bytes`), `RpcError`, `ErrorKind`, `Error` (with `id: Option<Id>` preserved on
+  `InvalidMessage` from `parse_message*`),
   `Request`, `Notification`, `Outcome`, `Response`, `Message`, `IncomingItem`, `Incoming`,
   `ResponsePacket`, `RequestView`, `ResponseView`, `IncomingViewItem`.
 - **Parsing:** `parse_request_view*`, `parse_incoming*`, `parse_response_view*`, `parse_response*`,
-  `parse_response_packet*`, `parse_message*`, `parse_id*`, `validate_json_value_bytes`,
-  `validate_params_bytes`.
+  `parse_response_packet*`, `parse_message*`, `parse_id*` (optional `Options`; `parse_id` and
+  `parse_id_bytes` now default to the 16 MiB `DEFAULT_MAX_PAYLOAD_BYTES` limit, tightened from
+  `MAX_SAFE_PAYLOAD_BYTES` only, and clamp explicit limits to `MAX_SAFE_PAYLOAD_BYTES`),
+  `validate_json_value_bytes`, `validate_params_bytes`.
 - **Encoding:** `encode_id_into`, `encode_id_view_into`, `encode_rpc_error_object_into`,
   `encode_request*`, `encode_notification*`, `encode_result*`, `encode_error*`, `encode_response*`,
   `encode_response_batch_into`, `encode_message*`, `write_json_value_into`.
@@ -54,7 +58,9 @@ Pure-Blood, zero-`unsafe`, zero-FFI, transport-independent JSON-RPC 2.0 implemen
 - **Client:** `Client.Config`, `Client` (`new`, `with_config`, `call*`, `call_with_id*`, `notify*`,
   `begin_batch`, `begin_batch_with_capacity`, `begin_batch_into`, `receive_one_typed`,
   `receive_with`, `receive`, `request`, `request_into`, `pending_count`, `is_pending`, `cancel`,
-  `clear_pending`), `BatchBuilder`.
+  `clear_pending`), `BatchBuilder`. The client caches one integer ID inline and stores remaining
+  integers and string IDs in `std.BTreeSet`, with `O(log n)` key comparisons per lookup,
+  insertion, or removal and no hash key, keeping `caps: []`.
 
 ## Verification
 
