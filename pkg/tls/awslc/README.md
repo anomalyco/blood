@@ -118,6 +118,9 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   `65537..2^33`, or `3..2^33` on issuing trust anchors), EC P-256/P-384, Ed25519, SHA-2/Ed25519
   signature algorithms (RSA-PSS requiring matching SHA-2 digest, MGF1 hash, and salt length; SHA-1
   allowed only on issuing trust anchors), and `EXFLAG_INVALID` / `EXFLAG_CRITICAL` rejection.
+  Non-minimal encodings accepted by AWS-LC `d2i_X509` do not have 1:1 parity with `tls.Unaudited`,
+  malformed extra wire entries report `depth: 0`, and certificate policy rejections emit a fatal
+  alert without sending client `Finished`.
   RFC 8879 receive certificate compression is disabled when `SSL_OP_NO_RX_CERTIFICATE_COMPRESSION`
   is available.
 

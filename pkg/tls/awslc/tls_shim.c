@@ -550,8 +550,16 @@ static int check_pubkey_policy(const X509 *cert, int is_trust_anchor) {
             return X509_V_ERR_EE_KEY_TOO_SMALL;
         }
         if (id == EVP_PKEY_RSA_PSS) {
-            const RSA_PSS_PARAMS *kp = RSA_get0_pss_params(rsa);
-            if (kp != NULL && !check_pss_params_struct(kp)) {
+            /* AWS-LC's RSA_get0_pss_params always returns NULL; inspect SPKI AlgorithmIdentifier. */
+            X509_PUBKEY *xpk = X509_get_X509_PUBKEY(cert);
+            X509_ALGOR *spki_alg = NULL;
+            if (xpk == NULL || X509_PUBKEY_get0_param(NULL, NULL, NULL, &spki_alg, xpk) != 1 ||
+                spki_alg == NULL) {
+                return X509_V_ERR_EE_KEY_TOO_SMALL;
+            }
+            int ptype = V_ASN1_UNDEF;
+            X509_ALGOR_get0(NULL, &ptype, NULL, spki_alg);
+            if (ptype != V_ASN1_UNDEF && !check_pss_algor(spki_alg)) {
                 return X509_V_ERR_EE_KEY_TOO_SMALL;
             }
         }
