@@ -494,6 +494,18 @@ float blood_ui_measure_text(uint64_t h, const uint8_t *p, uint64_t n, float pt, 
     return ui_metal_measure_text(surface(h).renderer, p, n, pt, (uint32_t)weight, family, len);
 }
 
+uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len,
+                       uint64_t weight) {
+    BloodSurface *s = surface(host);
+    if (!s || !s.renderer || face > 255u) return 0;
+    bool ok;
+    @autoreleasepool {
+        ok = ui_metal_register_face(s.renderer, (uint32_t)face, spec, spec_len,
+                                    (uint32_t)(weight > 3u ? 3u : weight));
+    }
+    return ok ? 1u : 0u;
+}
+
 uint64_t blood_ui_font_metrics(uint64_t h, float size_pt, uint64_t face, float *out, uint64_t out_cap) {
     BloodSurface *s = surface(h);
     if (!s || !s.renderer || !out || out_cap < 4u || face > UINT32_MAX) return 0;

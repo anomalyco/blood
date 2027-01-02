@@ -77,7 +77,7 @@ priv fn is_pg_ident_char(b: u8) -> bool {
 
 /// True when the whole run of identifier bytes ending at `pos` is one or more `$N` parameters.
 /// No dollar-quote tag fits in such a run, so outside literals it ends at a token boundary,
-/// as [[guard_scan_advance]] tracks forward through `GuardLexMode.DollarParam`.
+/// as [[guard_scan_advance]] tracks forward through `GuardLexMode.NumParam`.
 priv fn follows_dollar_params(bs: [u8], pos: u64) -> bool {
     let k = pos
     while k > 0 && std.text.is_ascii_digit(bs[k - 1]) {
@@ -266,41 +266,113 @@ priv fn skip_sql_dollar_quoted(src: str, start: u64, tag_end: u64) -> u64 fails 
     pos + (tag_end - start)
 }
 
+/// True when `b` is a SQLite `CC_VARALPHA` sigil (`:`, `@`, `#`) that always starts a named
+/// parameter outside literals and comments (unlike `$`, which is also an identifier byte).
+@inline(always)
+priv fn is_sqlite_var_alpha(b: u8) -> bool {
+    b == ':' || b == '@' || b == '#'
+}
+
+/// True when `bs[..pos]` ends with a SQLite `?NNN` positional parameter (1+ ASCII digits after
+/// `?`). Call only when `bs[pos] == '$'` so a forward scan walks back over each digit run once.
+priv fn follows_qmark_param(bs: [u8], pos: u64) -> bool {
+    let k = pos
+    while k > 0 && std.text.is_ascii_digit(bs[k - 1]) { k -= 1 }
+    k < pos && k > 0 && bs[k - 1] == '?'
+}
+
+/// Scan a SQLite named-parameter token starting at `start` (`:`, `@`, `#`, or token-start `$`),
+/// matching SQLite 3.55.0's `CC_VARALPHA` rule: identifier bytes (`is_pg_ident_char`), `::` pairs,
+/// and (after at least one identifier byte) an optional `(...)` suffix with no NUL or ASCII
+/// whitespace. Fails with `Error.Syntax { at }` at the opening `(` on an unclosed suffix or one
+/// containing NUL or ASCII whitespace. Returns `.Param { end }` whenever `end > start + 1`
+/// (including nameless `::` runs such as `:::`) so forward scans stay linear-time.
+priv fn scan_sqlite_named_param(bs: [u8], start: u64) -> SqlSpan fails { Error } {
+    let n = bs.len()
+    let i = start + 1
+    let has_name = false
+    while i < n {
+        let c = bs[i]
+        if is_pg_ident_char(c) {
+            has_name = true
+            i += 1
+        } else if c == '(' && has_name {
+            let paren_at = i
+            i += 1
+            while i < n {
+                let ch = bs[i]
+                if ch == ')' { return .Param { end: i + 1 } }
+                if ch == 0 || is_ascii_ws(ch) { fail Error.Syntax { at: paren_at } }
+                i += 1
+            }
+            fail Error.Syntax { at: paren_at }
+        } else if c == ':' && i + 1 < n && bs[i + 1] == ':' {
+            i += 2
+        } else {
+            break
+        }
+    }
+    if i > start + 1 { .Param { end: i } } else { .Plain }
+}
+
 @derive(Copy)
 priv enum SqlSpan {
     Quote { end: u64 },
+    Param { end: u64 },
     LineComment { end: u64 },
     BlockComment { end: u64 },
     Plain,
 }
 
-/// True when `b` can start a quoted literal or identifier, a comment, a PostgreSQL dollar-quote,
-/// or a `?` bind placeholder. Every other byte (other than `#` when `syn.hash_comment` is
-/// enabled) is always `SqlSpan.Plain` and not a placeholder, so scanners can skip it without
-/// calling `scan_sql_span_with`.
+@derive(Copy, Eq)
+priv enum SqlScanSet { Base, Mysql, Sqlite, Migrate, MigrateSqlite }
+
+/// True when `b` can start a quoted literal or identifier, a comment, a `$` token, or a `?` bind
+/// placeholder. Pair with [[is_sql_span_start]] or [[SqlScanSet]] for dialect-specific `#`, `:`,
+/// and `@` bytes before calling [[scan_sql_span_with]].
 @inline(always)
 priv fn is_sql_special_byte(b: u8) -> bool {
     b == 39u8 || b == 34u8 || b == 96u8 || b == 91u8 || b == 45u8 || b == 47u8 || b == 36u8 || b == 63u8
 }
 
-/// First offset in `bs[start..n]` matching [[is_sql_special_byte]], `extra0`, or `extra1`, or `n`.
-/// While at least 32 bytes remain, the two-nibble `vpshufb` LUT (1 `bitmask` per 32B) only
-/// specializes `(59u8, 239u8)` (`;` / `0xef`, migrate-10) and `(35u8, 35u8)` (`#`, MySQL),
-/// using the base-8 LUT otherwise (any other `extra0`/`extra1` must be in [[is_sql_special_byte]]).
+@inline(always)
+priv fn is_sql_span_start(b: u8, syn: SpanSyntax) -> bool {
+    (is_sql_special_byte(b) && b != '?')
+        || (syn.hash_comment && b == '#')
+        || (syn.sqlite_param && is_sqlite_var_alpha(b))
+}
+
+@inline(always)
+priv fn in_sql_scan_set(b: u8, set: SqlScanSet) -> bool {
+    if is_sql_special_byte(b) { return true }
+    match set {
+        .Base => false,
+        .Mysql => b == '#',
+        .Sqlite => is_sqlite_var_alpha(b),
+        .Migrate => b == ';' || b == 0xef,
+        .MigrateSqlite => b == ';' || b == 0xef || is_sqlite_var_alpha(b),
+    }
+}
+
+/// First offset in `bs[start..n]` matching [[in_sql_scan_set]] for `set`, or `n`.
+/// Uses a two-nibble `vpshufb` LUT (1 `bitmask` per 32B) while at least 32 bytes remain.
 @inline(always)
 @overflow(wrap)
-priv fn find_sql_special_extra(bs: [u8], start: u64, n: u64, extra0: u8, extra1: u8) -> u64 {
+priv fn find_sql_special(bs: [u8], start: u64, n: u64, set: SqlScanSet) -> u64 {
     let i = start
     if n >= 32 && i <= n - 32 {
-        let is_mig = extra0 == ';' && extra1 == 0xef
-        let h: u8 = if extra0 == '#' { 1 } else { 0 }
+        let is_mig = set is .Migrate || set is .MigrateSqlite
+        let is_sq = set is .Sqlite || set is .MigrateSqlite
+        let h: u8 = if set is .Mysql || is_sq { 1 } else { 0 }
+        let c: u8 = if is_sq { 2 } else { 0 }
+        let a: u8 = if is_sq { 32 } else { 0 }
         let m: u8 = if is_mig { 2 } else { 0 }
         let e: u8 = if is_mig { 16 } else { 0 }
         let lo_tbl = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(
-            [8u8, 0, 1, h, 1, 0, 0, 1, 0, 0, 0, 4 | m, 0, 1, 0, 3 | e],
+            [8u8 | a, 0, 1, h, 1, 0, 0, 1, 0, 0, c, 4 | m, 0, 1, 0, 3 | e],
         ))
         let hi_tbl = std.simd.u8x32.from_array(std.bytes.repeat_lut16_to_32(
-            [0u8, 0, 1, 2, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, e, 0],
+            [0u8, 0, 1, 2, a, 4, 8, 0, 0, 0, 0, 0, 0, 0, e, 0],
         ))
         let mask_f = std.simd.u8x32.splat(15)
         let zero = std.simd.u8x32.splat(0)
@@ -314,8 +386,7 @@ priv fn find_sql_special_extra(bs: [u8], start: u64, n: u64, extra0: u8, extra1:
         }
     }
     while i < n {
-        let b = bs[i]
-        if is_sql_special_byte(b) || b == extra0 || b == extra1 { return i }
+        if in_sql_scan_set(bs[i], set) { return i }
         i += 1
     }
     n
@@ -357,6 +428,7 @@ priv struct SpanSyntax {
     priv stop_on_cr: bool,
     priv nested_block: bool,
     priv dollar_quote: bool,
+    priv sqlite_param: bool,
 }
 
 priv fn span_syntax_for(dialect: Dialect) -> SpanSyntax {
@@ -364,17 +436,17 @@ priv fn span_syntax_for(dialect: Dialect) -> SpanSyntax {
         .Postgres | .Duckdb => SpanSyntax {
             quote_escape: .EString, backtick: false, bracket: false,
             dash_needs_ws: false, hash_comment: false, stop_on_cr: true,
-            nested_block: true, dollar_quote: true,
+            nested_block: true, dollar_quote: true, sqlite_param: false,
         },
         .Sqlite => SpanSyntax {
             quote_escape: .None, backtick: true, bracket: true,
             dash_needs_ws: false, hash_comment: false, stop_on_cr: false,
-            nested_block: false, dollar_quote: false,
+            nested_block: false, dollar_quote: false, sqlite_param: true,
         },
         .Mysql => SpanSyntax {
             quote_escape: .Backslash, backtick: true, bracket: false,
             dash_needs_ws: true, hash_comment: true, stop_on_cr: false,
-            nested_block: false, dollar_quote: false,
+            nested_block: false, dollar_quote: false, sqlite_param: false,
         },
     }
 }
@@ -421,23 +493,32 @@ priv fn scan_sql_span_with(src: str, i: u64, syn: SpanSyntax) -> SqlSpan fails {
             return SqlSpan.Quote { end: skip_sql_dollar_quoted(src, i, tag_end)? }
         }
     }
+    if syn.sqlite_param && (is_sqlite_var_alpha(b)
+        || (b == '$' && (sql.internal.can_start_dollar_token(src, i) || follows_qmark_param(bs, i))))
+    {
+        return scan_sqlite_named_param(bs, i)?
+    }
     SqlSpan.Plain
 }
 
 /// If a quoted literal (including PostgreSQL/DuckDB `E'...'` newline continuations), quoted
-/// identifier, line comment (`--`, plus `#` on MySQL), `/* ... */`
-/// block comment (nested on PostgreSQL/DuckDB), or PostgreSQL/DuckDB `$tag$...$tag$` literal
+/// identifier, line comment (`--`, plus `#` on MySQL), `/* ... */` block comment (nested on
+/// PostgreSQL/DuckDB), PostgreSQL/DuckDB `$tag$...$tag$` literal, or SQLite named-parameter token
+/// (`:`, `@`, `#`, or token-start `$` plus identifier bytes, `::` pairs, and an optional `(...)`
+/// suffix; also skips nameless `::` runs such as `:::` to keep forward scans linear)
 /// begins at byte offset `i` in `src` under `dialect`, return the offset immediately past it (`> i`)
 /// — for line comments, the offset *of* the terminating LF (or LF/CR on PostgreSQL/DuckDB), or
 /// `src.len()` at EOF. Otherwise (including `i >= src.len()`) return `i`.
 /// Assumes default server modes: MySQL `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` off (with `--`
 /// requiring trailing whitespace/control/EOF) and PostgreSQL/DuckDB `standard_conforming_strings = on`.
-/// Fails with `Error.Syntax { at }` on unterminated literals, identifiers, or block comments
-/// (`at` is `i`, or the opening `'` of an unterminated `E'...'` newline continuation segment).
+/// Fails with `Error.Syntax { at }` on unterminated literals, identifiers, block comments, or
+/// SQLite named-parameter `(...)` suffixes (including those containing NUL or ASCII whitespace);
+/// `at` is `i`, the opening `'` of an unterminated `E'...'` continuation segment, or the opening
+/// `(` of an invalid SQLite named-parameter `(...)` suffix.
 pub fn sql.internal.skip_sql_span(src: str, i: u64, dialect: Dialect) -> u64 fails { Error } {
     if i >= src.len() { return i }
     match scan_sql_span_with(src, i, span_syntax_for(dialect))? {
-        .Quote { end } | .LineComment { end } | .BlockComment { end } => end,
+        .Quote { end } | .Param { end } | .LineComment { end } | .BlockComment { end } => end,
         .Plain => i,
     }
 }
@@ -452,7 +533,9 @@ priv enum GuardLexMode {
     MysqlDash2 { at: u64, depth: u64 },
     Slash { at: u64 },
     DollarOpen { at: u64, had_ident: bool },
-    DollarParam,
+    NumParam,
+    SqliteParam { has_name: bool, pending_colon: bool },
+    SqliteParamParen { at: u64, depth: u64, broken: bool },
     Quote { quote: u8, esc: bool, pending_bs: bool, pending_q: bool, at: u64, depth: u64 },
     Bracket { at: u64, depth: u64 },
     LineComment { stop_on_cr: bool, at: u64, depth: u64 },
@@ -536,8 +619,8 @@ priv fn guard_scan_advance(mut s: GuardScan, buf: str) {
         let mode: GuardLexMode = s.mode
         match mode {
             GuardLexMode.Plain => {
-                let extra: u8 = if s.syn.hash_comment { '#' } else { '\'' }
-                let next: u64 = find_sql_special_extra(bs, i, n, extra, extra)
+                let set: SqlScanSet = if s.syn.hash_comment { .Mysql } else if s.syn.sqlite_param { .Sqlite } else { .Base }
+                let next: u64 = find_sql_special(bs, i, n, set)
                 if next > i {
                     if !(s.esc_cont is .Idle) {
                         s.esc_cont = step_esc_cont_plain(s.esc_cont, bs, i, next)
@@ -568,6 +651,10 @@ priv fn guard_scan_advance(mut s: GuardScan, buf: str) {
                     s.mode = GuardLexMode.Slash { at: i }
                 } else if s.syn.dollar_quote && b == 36u8 && !s.prev_pg_ident {
                     s.mode = GuardLexMode.DollarOpen { at: i, had_ident: false }
+                } else if s.syn.sqlite_param && (is_sqlite_var_alpha(b) || (b == '$' && !s.prev_pg_ident)) {
+                    s.mode = .SqliteParam { has_name: false, pending_colon: false }
+                } else if s.syn.sqlite_param && b == '?' {
+                    s.mode = .NumParam
                 } else {
                     next_pg_ident = is_pg_ident_char(b)
                 }
@@ -618,7 +705,7 @@ priv fn guard_scan_advance(mut s: GuardScan, buf: str) {
                 } else if had_ident && is_sql_ident_continue(b) {
                     i += 1u64
                 } else if std.text.is_ascii_digit(b) {
-                    s.mode = .DollarParam
+                    s.mode = .NumParam
                     i += 1
                 } else {
                     // Mirror sql.internal.can_start_dollar_token / scan_sql_span_with (previous byte was an ident char or '$').
@@ -626,11 +713,51 @@ priv fn guard_scan_advance(mut s: GuardScan, buf: str) {
                     s.prev_pg_ident = true
                 }
             },
-            .DollarParam => {
+            .NumParam => {
                 if std.text.is_ascii_digit(bs[i]) {
                     i += 1
                 } else {
                     guard_scan_reset_plain(mut s)
+                }
+            },
+            .SqliteParam { has_name, pending_colon } => {
+                let b = bs[i]
+                if pending_colon {
+                    if b == ':' {
+                        s.mode = .SqliteParam { has_name, pending_colon: false }
+                        i += 1
+                    } else {
+                        // A single ':' ends the prior token and starts a new named parameter.
+                        s.mode = .SqliteParam { has_name: false, pending_colon: false }
+                    }
+                } else if is_pg_ident_char(b) {
+                    s.mode = .SqliteParam { has_name: true, pending_colon: false }
+                    i += 1
+                } else if b == ':' {
+                    s.mode = .SqliteParam { has_name, pending_colon: true }
+                    i += 1
+                } else if b == '(' && has_name {
+                    s.mode = .SqliteParamParen { at: i, depth: s.depth, broken: false }
+                    i += 1
+                } else {
+                    guard_scan_reset_plain(mut s)
+                }
+            },
+            .SqliteParamParen { at, depth, broken } => {
+                if broken { i = n; break }
+                while i < n {
+                    let b = bs[i]
+                    if b == ')' {
+                        guard_scan_reset_plain(mut s)
+                        i += 1
+                        break
+                    }
+                    if b == 0 || is_ascii_ws(b) {
+                        s.mode = .SqliteParamParen { at, depth, broken: true }
+                        i = n
+                        break
+                    }
+                    i += 1
                 }
             },
             .Quote { quote, esc, pending_bs, pending_q, at, depth } => {
@@ -717,7 +844,8 @@ priv fn guard_scan_finish_where(s: GuardScan) -> bool fails { Error } {
         GuardLexMode.Quote { pending_q, at, .. } => if pending_q { false } else { fail Error.Syntax { at: at - s.base } },
         GuardLexMode.Bracket { at, .. }
         | GuardLexMode.BlockComment { at, .. }
-        | GuardLexMode.DollarQuote { at, .. } => fail Error.Syntax { at: at - s.base },
+        | GuardLexMode.DollarQuote { at, .. }
+        | GuardLexMode.SqliteParamParen { at, .. } => fail Error.Syntax { at: at - s.base },
         _ => false,
     }
 }
