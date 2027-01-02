@@ -65,10 +65,12 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   `open_record` emits `KeyUpdate(update_requested)` once per read-key epoch at `2^23 + 2^20`
   inbound records (skipping `close_notify`, resetting when a peer `KeyUpdate` arrives, and deferring
   until a later `open_record` if the 864 B undrained `KeyUpdate` tail cannot fit 27 B). At `2^24`
-  inbound records under one key, `open_record` fails closed with `Rule.SeqOverflow` at
-  `Phase.Connected` before decrypting the next `application_data` record, leaving `rx` unconsumed
-  and `plain` untouched (like the idle-record cap, this layer-enforced rejection sends no fatal
-  alert).
+  inbound records under one key, `open_record` rejects every complete frame and malformed header
+  locally before reaching AWS-LC (`Rule.SeqOverflow` for `application_data`,
+  `Rule.BadChangeCipherSpec` for `change_cipher_spec`, `Rule.BadRecord` for `alert` or `handshake`,
+  and `Rule.BadRecord`/`Rule.RecordOverflow` for invalid headers, all at `Phase.Connected`), leaving
+  `rx` unconsumed and `plain` untouched with no fatal alert (partial frames still return
+  `NeedMore`).
 - **Idle records and queued `KeyUpdate` records:** like `tls.Unaudited`, `Live` rejects more than
   32 consecutive inbound records or post-handshake messages delivering no application data
   (`Rule.UnexpectedMessage` at `Phase.Connected`, reset on non-empty inbound data or non-empty

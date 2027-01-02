@@ -11,7 +11,8 @@ priv const RECORD_OVERHEAD: u64 = tls.RECORD_HEADER_LEN + 1 + tls.AEAD_TAG_LEN
 priv const MAX_IDLE_RECORDS: u64 = 32
 priv const KEY_UPDATE_RECORD_LEN: u64 = RECORD_OVERHEAD + 5
 priv const MAX_QUEUED_KEY_UPDATE_BYTES: u64 = MAX_IDLE_RECORDS * KEY_UPDATE_RECORD_LEN
-// RFC 8446 §5.5 thresholds matching pkg/tls/record.blood and pkg/tls/handshake/client.blood.
+// RFC 8446 §5.5 limits matching pkg/tls; kept local priv const (like MAX_IDLE_RECORDS) because
+// tls.awslc is a separate package and any pub export (even tls.internal) widens api-diff.
 priv const KEY_UPDATE_AFTER: u64 = 8_388_608
 priv const READ_UPDATE_AFTER: u64 = KEY_UPDATE_AFTER + 1_048_576
 priv const RECORD_READ_LIMIT: u64 = 16_777_216
@@ -35,11 +36,11 @@ priv struct KeyEpoch {
     priv read_seq: u64,
     priv write_seq: u64,
     priv limits: KeyLimits,
-    priv read_ku_requested: bool,
+    priv read_key_update_requested: bool,
 }
 
 priv fn new_key_epoch(read_seq: u64, write_seq: u64, limits: KeyLimits) -> KeyEpoch {
-    KeyEpoch { read_seq, write_seq, limits, read_ku_requested: false }
+    KeyEpoch { read_seq, write_seq, limits, read_key_update_requested: false }
 }
 
 /// Trailing 16-byte public AEAD tag of the last `KeyUpdate` appended to `tx`, the `tx` length it
@@ -462,32 +463,6 @@ priv fn encode_sig_codes(sig_schemes: [tls.SigScheme]) -> Vec<u16> fails { tls.E
     out
 }
 
-priv fn checked_part_sealed_len(n: u64) -> Option<u64> {
-    if n == 0 { return .Some(0) }
-    let records = 1 + (n - 1) / MAX_PLAIN_RECORD
-    if records > std.u64.MAX / RECORD_OVERHEAD { return .None }
-    let extra = records * RECORD_OVERHEAD
-    if extra > std.u64.MAX - n { return .None }
-    .Some(n + extra)
-}
-
-/// Upper bound on ciphertext appended by `seal_pair`, returning `None` if `tx_len + need` wraps.
-priv fn checked_seal_spare(head_len: u64, body_len: u64, tx_len: u64) -> Option<u64> {
-    if head_len > std.u64.MAX - body_len { return .None }
-    let total = head_len + body_len
-    if total == 0 { return .Some(0) }
-    let need = if total <= MAX_PLAIN_RECORD {
-        total + RECORD_OVERHEAD
-    } else {
-        let .Some(h) = checked_part_sealed_len(head_len) else { return .None }
-        let .Some(b) = checked_part_sealed_len(body_len) else { return .None }
-        if h > std.u64.MAX - b { return .None }
-        h + b
-    }
-    if need > std.u64.MAX - tx_len { return .None }
-    .Some(need)
-}
-
 priv fn part_record_count(n: u64) -> u64 {
     if n == 0 { 0 } else { 1 + (n - 1) / MAX_PLAIN_RECORD }
 }
@@ -500,11 +475,28 @@ priv fn seal_record_count(head_len: u64, body_len: u64) -> u64 {
     part_record_count(head_len) + part_record_count(body_len)
 }
 
+/// Upper bound on ciphertext appended by `seal_pair`, returning `None` if `tx_len + need` wraps.
+priv fn checked_seal_spare(head_len: u64, body_len: u64, tx_len: u64) -> Option<u64> {
+    if head_len > std.u64.MAX - body_len { return .None }
+    let total = head_len + body_len
+    let records = seal_record_count(head_len, body_len)
+    if records > std.u64.MAX / RECORD_OVERHEAD { return .None }
+    let extra = records * RECORD_OVERHEAD
+    if extra > std.u64.MAX - total { return .None }
+    let need = total + extra
+    if need > std.u64.MAX - tx_len { return .None }
+    .Some(need)
+}
+
 priv fn planned_key_updates(write_seq: u64, max_recs: u64, write_after: u64) -> u64 {
     if max_recs == 0 { return 0 }
     if write_seq < write_after && max_recs <= write_after - write_seq { return 0 }
     let step = std.num.max(write_after, 1)
-    let after = if write_seq >= write_after { max_recs } else { max_recs - (write_after - write_seq) }
+    let after = if write_seq >= write_after {
+        max_recs
+    } else {
+        max_recs - (write_after - write_seq)
+    }
     1 + (after - 1) / step
 }
 
@@ -1109,7 +1101,7 @@ priv fn request_read_key_update(
     if !drain_tx(handle, out.tx_pending, mut tx) { fail internal_error(.Connected) }
     tail = advance_key_update_tail(tail, tx.len() - tx_before, tx.view_of())
     epoch.write_seq = 0
-    epoch.read_ku_requested = true
+    epoch.read_key_update_requested = true
 }
 
 priv fn open_one_record(
@@ -1152,9 +1144,19 @@ priv fn open_one_record(
                 return .NeedMore
             }
             .Ok(.Whole { kind, len }) => {
-                if kind is .ApplicationData && epoch.read_seq >= epoch.limits.read_limit {
+                // Reject every complete frame locally at read_limit: AWS-LC attempts AEAD opening
+                // before checking the outer content type. Rules match Session.open / HalfConn.open.
+                if epoch.read_seq >= epoch.limits.read_limit {
                     retire_slot(state, key, handle, .Session)
-                    fail dead_session_error()
+                    match kind {
+                        .ApplicationData => fail dead_session_error()
+                        .ChangeCipherSpec => fail .Protocol {
+                            rule: .BadChangeCipherSpec, at: .Connected,
+                        }
+                        .Alert | .Handshake => fail .Protocol {
+                            rule: .BadRecord, at: .Connected,
+                        }
+                    }
                 }
                 (
                     tls.RECORD_HEADER_LEN + len,
@@ -1162,7 +1164,13 @@ priv fn open_one_record(
                     .None,
                 )
             }
-            .Err(tls.RuleBroken { rule }) => (tls.RECORD_HEADER_LEN, 1, .Some(rule))
+            .Err(tls.RuleBroken { rule }) => {
+                if epoch.read_seq >= epoch.limits.read_limit {
+                    retire_slot(state, key, handle, .Session)
+                    fail .Protocol { rule, at: .Connected }
+                }
+                (tls.RECORD_HEADER_LEN, 1, .Some(rule))
+            }
         }
     }
     if read_cap > std.u64.MAX - plain.len() {
@@ -1224,14 +1232,16 @@ priv fn open_one_record(
         let next_tail = advance_key_update_tail(cur_tail, tx.len() - tx_before, tx.view_of())
         let next_epoch = epoch
         next_epoch.write_seq = out.write_seq
-        if out.saw_rx_key_update != 0 || out.read_seq < epoch.read_seq {
-            next_epoch.read_ku_requested = false
+        // Only set when read_seq >= read_after >= 1, and each call feeds at most one record, so a
+        // peer KeyUpdate resets SSL_get_read_sequence to 0 < epoch.read_seq.
+        if out.read_seq < epoch.read_seq {
+            next_epoch.read_key_update_requested = false
         }
         next_epoch.read_seq = out.read_seq
         if out.consumed > 0
             && !next_closed
-            && !next_epoch.read_ku_requested
-            && next_epoch.read_seq >= next_epoch.limits.read_after
+            && !next_epoch.read_key_update_requested
+            && next_epoch.read_seq >= std.num.max(next_epoch.limits.read_after, 1)
             && (what is .Data | .Handled)
         {
             let ku_res: Result<(), tls.Error> =
@@ -1284,7 +1294,7 @@ priv fn seal_chunk_rotating(
     mut tx: Vec<u8>,
 ) needs { Sys } fails { tls.Error } {
     if write_seq >= write_after {
-        // Application data immediately follows and clears key_update_tail, matching Session.seal_pair.
+        // App data immediately follows and clears key_update_tail, matching Session.seal_pair.
         let ku_out = empty_seal_out()
         let ku_err = empty_error()
         let ku_rc = Sys.conn_update_keys(handle, 0, mut ku_out, mut ku_err)
@@ -1307,10 +1317,12 @@ priv fn seal_slice_rotating(
     mut tx: Vec<u8>,
 ) needs { Sys } fails { tls.Error } {
     let off: u64 = 0
-    let empty: [u8] = ""
+    let empty: [u8] = []
     while off < data.len() {
         let take = std.num.min(data.len() - off, MAX_PLAIN_RECORD)
-        seal_chunk_rotating(handle, data[off..off + take], empty, write_after, mut write_seq, mut tx)?
+        seal_chunk_rotating(
+            handle, data[off..off + take], empty, write_after, mut write_seq, mut tx,
+        )?
         off += take
     }
 }
@@ -1860,8 +1872,9 @@ priv fn close_server_now(
 /// Matching `tls.Unaudited` (RFC 8446 §5.5), `seal_pair` rotates write keys via
 /// `KeyUpdate(update_not_requested)` at `2^23` records, `open_record` requests
 /// `KeyUpdate(update_requested)` once per read-key epoch at `2^23 + 2^20` records (deferred
-/// while the 864 B `KeyUpdate` tail is full), and `open_record` fails closed with
-/// `Rule.SeqOverflow` at `Phase.Connected` before decrypting at `2^24` records (no fatal alert).
+/// while the 864 B `KeyUpdate` tail is full), and at `2^24` records rejects every complete frame
+/// and malformed header locally before AWS-LC (`Rule.SeqOverflow` for `application_data`, the
+/// matching framing rule otherwise, `rx` unconsumed, `plain` untouched, no fatal alert).
 pub layer Live: tls.Tls needs { Sys } {
     let issuer: tls.Conn.Issuer = tls.Conn.Issuer.next()
     let ctx: OwnedCtx = open_ctx()

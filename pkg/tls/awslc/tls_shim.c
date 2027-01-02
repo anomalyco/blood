@@ -220,8 +220,6 @@ typedef struct {
     uint64_t write_seq;
     uint32_t has_pending;
     uint32_t peer_closed;
-    uint32_t saw_rx_key_update;
-    uint32_t reserved;
 } raw_open_out;
 
 typedef struct {
@@ -236,11 +234,10 @@ _Static_assert(offsetof(raw_step_out, suite_code) == 32u, "raw_step_out suite_co
 _Static_assert(offsetof(raw_step_out, wire_count) == 40u, "raw_step_out wire_count offset");
 _Static_assert(offsetof(raw_step_out, read_seq) == 48u, "raw_step_out read_seq offset");
 _Static_assert(offsetof(raw_step_out, write_seq) == 56u, "raw_step_out write_seq offset");
-_Static_assert(sizeof(raw_open_out) == 56u, "raw_open_out ABI size");
+_Static_assert(sizeof(raw_open_out) == 48u, "raw_open_out ABI size");
 _Static_assert(offsetof(raw_open_out, read_seq) == 24u, "raw_open_out read_seq offset");
 _Static_assert(offsetof(raw_open_out, write_seq) == 32u, "raw_open_out write_seq offset");
 _Static_assert(offsetof(raw_open_out, has_pending) == 40u, "raw_open_out has_pending offset");
-_Static_assert(offsetof(raw_open_out, saw_rx_key_update) == 48u, "raw_open_out saw_rx_key_update offset");
 _Static_assert(sizeof(raw_seal_out) == 16u, "raw_seal_out ABI size");
 _Static_assert(offsetof(raw_seal_out, write_seq) == 8u, "raw_seal_out write_seq offset");
 
@@ -302,7 +299,6 @@ typedef struct blood_tls_conn {
     uint8_t saw_app_header;
     uint8_t saw_non_app;
     uint8_t saw_rx_record;
-    uint8_t saw_rx_key_update;
     uint8_t hs_phase;
     uint8_t is_server;
     uint8_t has_srv_err;
@@ -917,7 +913,6 @@ static void msg_record_cb(int write_p, int version, int content_type,
         else c->saw_non_app = 1u;
     } else if (content_type == SSL3_RT_HANDSHAKE) {
         c->saw_non_app = 1u;
-        if (bytes[0] == SSL3_MT_KEY_UPDATE) c->saw_rx_key_update = 1u;
         if (c->rx_hs_msgs <= MAX_IDLE_RECORDS) c->rx_hs_msgs++;
     } else if (content_type == SSL3_RT_ALERT || content_type == SSL3_RT_CHANGE_CIPHER_SPEC) {
         c->saw_non_app = 1u;
@@ -1839,7 +1834,6 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
         goto done;
     }
 
-    c->saw_rx_key_update = 0u;
     size_t wbio_before = BIO_ctrl_pending(c->wbio);
     int had_buffered = (SSL_has_pending(c->ssl) != 0) || (BIO_ctrl_pending(c->rbio) > 0u);
     size_t fed = 0u;
@@ -1932,7 +1926,6 @@ finish:
     out->write_seq = SSL_get_write_sequence(c->ssl);
     out->has_pending = (SSL_has_pending(c->ssl) != 0 || BIO_ctrl_pending(c->rbio) > 0u) ? 1u : 0u;
     out->peer_closed = c->peer_closed;
-    out->saw_rx_key_update = c->saw_rx_key_update;
 
 done:
     leave_ssl();
