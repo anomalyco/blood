@@ -171,6 +171,9 @@ typedef struct MacShell {
     // CADisplayLink instance on macOS 14.0+ (typed as id for pre-14 deployment-target safety).
     id                 display_link;
     bool               link_running;
+    // Off-main set_display_link_active latch drained on main in blood_ui_poll_impl:
+    // 0 = none, 1 = inactive, 2 = active.
+    atomic_uint_fast8_t pending_display_link;
     bool               in_live_resize;
     bool               in_set_frame_size;
     atomic_bool        sync_next_present;
@@ -262,6 +265,10 @@ static void sync_close_menu_for_key_window(NSWindow *ignoring);
 static bool            g_app_inited = false;
 static bool            g_menus_built = false;
 static NSString       *g_app_name = nil;
+static NSMenu         *g_initial_main_menu = nil;
+static NSInteger       g_initial_main_menu_items = 0;
+static CFRunLoopObserverRef g_menu_modal_obs = NULL;
+static void ensure_native_menus(void);
 static int32_t         g_launch_prev_pid = 0;
 static atomic_bool     g_launch_prev_pid_captured = false;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
@@ -847,6 +854,7 @@ static void layout_backdrop(MacShell *s, NSSize size) {
                 vev.appearance = [NSAppearance appearanceNamed:
                     light ? NSAppearanceNameVibrantLight : NSAppearanceNameVibrantDark];
                 vev.autoresizingMask = NSViewHeightSizable;
+                vev.hidden = s->glass_was_active;
                 NSView *above = s->content_bg ?: (s->frost_view ?: (s->glass_view ?: s->metal_view));
                 [root addSubview:vev
                       positioned:NSWindowBelow
@@ -1045,8 +1053,13 @@ static void on_shader_ready(void *ctx) {
 
 static void set_display_link_active(MacShell *s, bool active) {
     if (!s || s->headless) return;
+    if (![NSThread isMainThread]) {
+        atomic_store_explicit(&s->pending_display_link, active ? 2u : 1u, memory_order_release);
+        return;
+    }
+    atomic_store_explicit(&s->pending_display_link, 0u, memory_order_relaxed);
     if (!s->display_link) {
-        if (!active || !s->window || !s->delegate || ![NSThread isMainThread]) return;
+        if (!active || !s->window || !s->delegate) return;
         if (@available(macOS 14.0, *)) {
             @autoreleasepool {
                 NSWindow *win = s->window;
@@ -2868,8 +2881,6 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 }
 @end
 
-// Unhooks every AppKit callback that names s and drops s's strong fields: ARC releases a field
-// only when it is assigned, and free(s) assigns nothing, so each one goes to nil here first.
 static void capture_launch_prev_pid_once(void) {
     if (atomic_load_explicit(&g_launch_prev_pid_captured, memory_order_acquire)) return;
     if (![NSThread isMainThread]) return;
@@ -2905,12 +2916,13 @@ static bool shell_order_front_no_activate(MacShell *s) {
 
 static void shell_activate_after_flush(void) {
     capture_launch_prev_pid_once();
+    ensure_native_menus();
     [NSApp activateIgnoringOtherApps:YES];
 }
 
 // Flushes a deferred hidden presentsWithTransaction drawable on the main thread's implicit
-// CATransaction, activating NSApp only after the flush commits.
-static void shell_flush_pre_show(MacShell *s, bool want_activate) {
+// CATransaction. Callers activate NSApp afterwards when needed.
+static void shell_flush_pre_show(MacShell *s) {
     if (!s || !s->pre_show_pending_flush || ![NSThread isMainThread]) return;
     uint32_t reason = s->pre_show_sync_reason;
     s->pre_show_pending_flush = false;
@@ -2924,7 +2936,6 @@ static void shell_flush_pre_show(MacShell *s, bool want_activate) {
             uint64_t ft1 = shell_now_ns(s);
             flush_ns = ft1 >= ft0 ? (ft1 - ft0) : 0uLL;
         }
-        if (want_activate) shell_activate_after_flush();
     }
     if (trace_on && reason != 0u && s->metal) {
         ui_metal_trace_sync_tx(s->metal, reason, true, flush_ns);
@@ -2936,18 +2947,21 @@ static void shell_flush_deferred_show(MacShell *s) {
     s->deferred_initial_show = false;
     @autoreleasepool {
         bool want_activate = shell_order_front_no_activate(s);
-        if (s->pre_show_pending_flush) {
-            shell_flush_pre_show(s, want_activate);
-        } else if (want_activate) {
+        if (s->pre_show_pending_flush && !(s->in_live_resize || s->in_set_frame_size)) {
+            shell_flush_pre_show(s);
+        }
+        if (want_activate && ui_shell_core_is_visible(&s->core)) {
             shell_activate_after_flush();
         }
     }
 }
 
+// Unhooks every AppKit callback that names s and drops s's strong fields: ARC releases a field
+// only when it is assigned, and free(s) assigns nothing, so each one goes to nil here first.
 // Leaves the singleton NSApp delegate intact for any other open or future windows.
 static void detach_appkit(MacShell *s) {
     s->deferred_initial_show = false;
-    if (s->pre_show_pending_flush) shell_flush_pre_show(s, false);
+    atomic_store_explicit(&s->pending_display_link, 0u, memory_order_relaxed);
     if (s->display_link) {
         if (@available(macOS 14.0, *)) {
             CADisplayLink *dl = (CADisplayLink *)s->display_link;
@@ -2961,6 +2975,8 @@ static void detach_appkit(MacShell *s) {
     if (s->delegate) s->delegate.shellHandle = 0uLL;
     if ([s->metal_view isKindOfClass:[UiMetalView class]]) ((UiMetalView *)s->metal_view).shellHandle = 0uLL;
     if ([s->overlay_metal_view isKindOfClass:[UiOverlayMetalView class]]) ((UiOverlayMetalView *)s->overlay_metal_view).shellHandle = 0uLL;
+    if (s->window) s->window.delegate = nil;
+    if (s->pre_show_pending_flush) shell_flush_pre_show(s);
     s->fullscreen_toolbar = nil;
     s->entering_fullscreen = false;
     s->has_traffic_light_inset = false;
@@ -3071,8 +3087,6 @@ static void build_native_menus(UiAppDelegate *del, NSString *app_name) {
     [NSApp setMainMenu:menubar];
     [NSApp setWindowsMenu:winMenu];
 }
-
-static void ensure_native_menus(void);
 
 // Keeps Window -> Close in sync with the key window's `tabbed` flag: when true, moves it to
 // Close Window (Cmd+Shift+W) so Cmd+W reaches the app as EV_KEY to close a tab. Only writes on
@@ -3263,23 +3277,50 @@ static NSApplicationActivationPolicy initial_activation_policy(NSDictionary *inf
     return NSApplicationActivationPolicyRegular;
 }
 
-// Builds the main menu bar once on the first poll, wait, or menu key lookup so menu construction
-// stays off the open-to-first-frame path. One-shot so callers clearing NSApp.mainMenu keep it nil.
+static void on_menu_modal_runloop_entry(
+    CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info
+) {
+    (void)observer;
+    (void)activity;
+    (void)info;
+    ensure_native_menus();
+}
+
+// Builds the main menu bar once on the first activation, poll, wait, modal/tracking run-loop
+// entry, alert, or menu key lookup so menu construction stays off the open-to-first-frame path.
+// One-shot and preserves any post-init caller edit, replacement, or clearing of NSApp.mainMenu.
 static void ensure_native_menus(void) {
     if (g_menus_built || !g_app_inited || !NSApp || !g_app_delegate) return;
     if (![NSThread isMainThread]) return;
     g_menus_built = true;
-    NSString *name = g_app_name ? g_app_name : resolve_app_name([NSBundle mainBundle]);
-    build_native_menus(g_app_delegate, name);
-    // Register any standard window already ordered front on frame 0 before setWindowsMenu:.
-    for (NSWindow *w in NSApp.windows) {
-        if (w.isVisible && !w.isExcludedFromWindowsMenu && ![w isKindOfClass:[NSPanel class]]) {
-            [NSApp addWindowsItem:w title:(w.title ?: @"") filename:NO];
-        }
+    if (g_menu_modal_obs) {
+        CFRunLoopObserverInvalidate(g_menu_modal_obs);
+        CFRelease(g_menu_modal_obs);
+        g_menu_modal_obs = NULL;
     }
-    // build_native_menus resets g_close_menu_{tabbed,desired} = false;
-    // converge if a tabbed window already became key during frame 0's reveal.
-    sync_close_menu_for_key_window(nil);
+    NSMenu *init_menu = g_initial_main_menu;
+    NSInteger init_items = g_initial_main_menu_items;
+    g_initial_main_menu = nil;
+    g_initial_main_menu_items = 0;
+    @autoreleasepool {
+        if (NSApp.mainMenu != init_menu ||
+            (NSApp.mainMenu != nil && NSApp.mainMenu.numberOfItems != init_items)) {
+            return;
+        }
+        NSString *name = g_app_name ? g_app_name : resolve_app_name([NSBundle mainBundle]);
+        build_native_menus(g_app_delegate, name);
+        // Register any standard titled window already ordered front or miniaturized before setWindowsMenu:.
+        for (NSWindow *w in NSApp.windows) {
+            if ((w.isVisible || w.isMiniaturized) && !w.isSheet && !w.isExcludedFromWindowsMenu &&
+                ![w isKindOfClass:[NSPanel class]] &&
+                (w.styleMask & NSWindowStyleMaskTitled) != 0 && w.title.length > 0) {
+                [NSApp addWindowsItem:w title:w.title filename:NO];
+            }
+        }
+        // build_native_menus resets g_close_menu_{tabbed,desired} = false;
+        // converge if a tabbed window already became key during frame 0's reveal.
+        sync_close_menu_for_key_window(nil);
+    }
 }
 
 static void ensure_app_initialized(void) {
@@ -3294,8 +3335,20 @@ static void ensure_app_initialized(void) {
     if (cur != policy) [NSApp setActivationPolicy:policy];
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
-    g_app_name = resolve_app_name(bundle);
+    g_app_name = [resolve_app_name(bundle) copy];
     [NSApp finishLaunching];
+    g_initial_main_menu = NSApp.mainMenu;
+    g_initial_main_menu_items = g_initial_main_menu ? g_initial_main_menu.numberOfItems : 0;
+    if (!g_menus_built && !g_menu_modal_obs) {
+        CFRunLoopObserverRef obs = CFRunLoopObserverCreate(
+            kCFAllocatorDefault, kCFRunLoopEntry, false, 0, on_menu_modal_runloop_entry, NULL);
+        if (obs) {
+            CFRunLoopRef main_rl = CFRunLoopGetMain();
+            CFRunLoopAddObserver(main_rl, obs, (__bridge CFStringRef)NSModalPanelRunLoopMode);
+            CFRunLoopAddObserver(main_rl, obs, (__bridge CFStringRef)NSEventTrackingRunLoopMode);
+            g_menu_modal_obs = obs;
+        }
+    }
     // Install after finishLaunching so AppKit does not replace it with its default quit handler.
     [[NSAppleEventManager sharedAppleEventManager]
         setEventHandler:g_app_delegate
@@ -3604,14 +3657,15 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             shell_clear_pointer_latch(s);
             set_display_link_active(s, false);
             [s->window orderOut:nil];
-            if (s->pre_show_pending_flush) shell_flush_pre_show(s, false);
+            if (s->pre_show_pending_flush) shell_flush_pre_show(s);
         } else if (s->pre_show_pending_flush && [NSThread isMainThread]) {
             [CATransaction setDisableActions:YES];
             bool want_activate = shell_order_front_no_activate(s);
-            shell_flush_pre_show(s, want_activate);
+            shell_flush_pre_show(s);
+            if (want_activate && ui_shell_core_is_visible(&s->core)) shell_activate_after_flush();
         } else {
             bool want_activate = shell_order_front_no_activate(s);
-            if (want_activate) shell_activate_after_flush();
+            if (want_activate && ui_shell_core_is_visible(&s->core)) shell_activate_after_flush();
         }
     }
     return 1;
@@ -3974,6 +4028,99 @@ static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt) {
     return [root hitTest:local_pt];
 }
 
+typedef struct PollFlushBatch {
+    uint64_t self_handle;
+    bool     include_sibling_shows;
+    uint64_t pre_show[UI_MAX_WINDOWS];
+    uint32_t pre_show_n;
+    uint64_t deferred_show[UI_MAX_WINDOWS];
+    uint32_t deferred_show_n;
+} PollFlushBatch;
+
+static bool visit_collect_poll_flushes(void *ptr, void *ctx) {
+    MacShell *cand = (MacShell *)ptr;
+    PollFlushBatch *b = (PollFlushBatch *)ctx;
+    if (cand->headless) return false;
+    if (cand->pre_show_pending_flush && b->pre_show_n < UI_MAX_WINDOWS) {
+        b->pre_show[b->pre_show_n++] = cand->handle;
+    }
+    if (cand->deferred_initial_show &&
+        (cand->handle == b->self_handle || b->include_sibling_shows) &&
+        b->deferred_show_n < UI_MAX_WINDOWS) {
+        b->deferred_show[b->deferred_show_n++] = cand->handle;
+    }
+    return false;
+}
+
+// Drains pending hidden presents (sharing one [CATransaction flush]) and deferred initial reveals
+// across live non-headless shells before blood_ui_poll_impl checks inboxes or enters AppKit.
+// Never invokes AppKit while holding g_shells.mu. Main thread only.
+static void poll_flush_pending_shells(uint64_t self_handle, bool include_sibling_shows) {
+    PollFlushBatch batch = {
+        .self_handle = self_handle,
+        .include_sibling_shows = include_sibling_shows,
+    };
+    (void)ui_host_table_for_each(&g_shells, visit_collect_poll_flushes, &batch);
+
+    if (batch.pre_show_n > 0u) {
+        MacShell *flushed[UI_MAX_WINDOWS] = { 0 };
+        uint32_t reasons[UI_MAX_WINDOWS] = { 0 };
+        bool traced[UI_MAX_WINDOWS] = { 0 };
+        uint32_t flushed_n = 0u;
+        bool any_trace = false;
+        bool any_resizing = false;
+        for (uint32_t i = 0u; i < batch.pre_show_n; i++) {
+            MacShell *ps = borrow_shell(batch.pre_show[i]);
+            if (!ps) continue;
+            if (ps->headless || !ps->pre_show_pending_flush) {
+                end_shell_borrow(ps);
+                continue;
+            }
+            if (ps->in_live_resize || ps->in_set_frame_size) {
+                any_resizing = true;
+                end_shell_borrow(ps);
+                continue;
+            }
+            flushed[flushed_n++] = ps;
+        }
+        if (any_resizing) {
+            for (uint32_t i = 0u; i < flushed_n; i++) end_shell_borrow(flushed[i]);
+        } else if (flushed_n > 0u) {
+            for (uint32_t i = 0u; i < flushed_n; i++) {
+                MacShell *ps = flushed[i];
+                reasons[i] = ps->pre_show_sync_reason;
+                traced[i] = __builtin_expect(ps->metal_trace, 0);
+                if (traced[i]) any_trace = true;
+                ps->pre_show_pending_flush = false;
+                ps->pre_show_sync_reason = 0u;
+            }
+            uint64_t flush_ns = 0uLL;
+            @autoreleasepool {
+                uint64_t ft0 = any_trace ? mac_mono_ns() : 0uLL;
+                [CATransaction flush];
+                if (any_trace) {
+                    uint64_t ft1 = mac_mono_ns();
+                    flush_ns = ft1 >= ft0 ? (ft1 - ft0) : 0uLL;
+                }
+            }
+            for (uint32_t i = 0u; i < flushed_n; i++) {
+                MacShell *ps = flushed[i];
+                if (traced[i] && reasons[i] != 0u && ps->metal) {
+                    ui_metal_trace_sync_tx(ps->metal, reasons[i], true, flush_ns);
+                }
+                end_shell_borrow(ps);
+            }
+        }
+    }
+
+    for (uint32_t i = 0u; i < batch.deferred_show_n; i++) {
+        BORROW_SHELL(ds, batch.deferred_show[i]);
+        if (ds && !ds->headless && ds->deferred_initial_show) {
+            shell_flush_deferred_show(ds);
+        }
+    }
+}
+
 static uint64_t blood_ui_poll_impl(
     uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap,
     UiLiveEventFn on_live, uint64_t ctx
@@ -3985,8 +4132,11 @@ static uint64_t blood_ui_poll_impl(
         return poll_headless_shell(host, s, wait_ms, ev_buf, ev_cap, on_live, ctx);
     }
 
-    shell_flush_deferred_show(s);
-    if (s->pre_show_pending_flush) shell_flush_pre_show(s, false);
+    if ([NSThread isMainThread]) {
+        uint_fast8_t dl_req = atomic_exchange_explicit(&s->pending_display_link, 0u, memory_order_acq_rel);
+        if (dl_req != 0u) set_display_link_active(s, dl_req == 2u);
+        poll_flush_pending_shells(host, wait_ms > 0uLL);
+    }
     flush_fd_overflow(host, s);
     pthread_mutex_lock(&s->mu);
     (void)inbox_flush_quit_locked(s);
@@ -4444,6 +4594,7 @@ void blood_ui_wait(uint64_t wait_ms) {
     uint64_t capped = wait_ms > 2000uLL ? 2000uLL : wait_ms;
     if ([NSThread isMainThread] && NSApp != nil && !tl_live_poll.in_appkit_send && !any_live_windowed_shell()) {
         @autoreleasepool {
+            capture_launch_prev_pid_once();
             ensure_native_menus();
             NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)capped / 1000.0];
             for (uint32_t i = 0u; i < 64u; i++) {
@@ -4585,6 +4736,14 @@ uint64_t blood_ui_present_frame(
     uint32_t sn = (uint32_t)(stroke_count < UINT32_MAX ? stroke_count : UINT32_MAX);
     uint32_t img_n = (uint32_t)(image_count < UINT32_MAX ? image_count : UINT32_MAX);
     uint32_t clip_n = (uint32_t)(clip_count < UINT32_MAX ? clip_count : UINT32_MAX);
+    if (!offscreen_only && !s->headless && on_main && s->pre_show_pending_flush &&
+        !(s->in_live_resize || s->in_set_frame_size)) {
+        // Flush any prior hidden presentsWithTransaction drawable before requesting another (and
+        // before this frame's backdrop/overlay mutations) so consecutive hidden presents cannot
+        // exhaust CAMetalLayer's drawable pool.
+        shell_flush_pre_show(s);
+    }
+
     float side_w = (float)sidebar_w_milli / 256.0f;
     if (side_w != s->side_w && on_main) {
         s->side_w = side_w;
@@ -4607,12 +4766,6 @@ uint64_t blood_ui_present_frame(
         } else {
             s->sync_next_present = true;
         }
-    }
-
-    if (!offscreen_only && !s->headless && on_main && s->pre_show_pending_flush) {
-        // Flush any prior hidden presentsWithTransaction drawable before requesting another so
-        // consecutive hidden presents cannot exhaust CAMetalLayer's drawable pool.
-        shell_flush_pre_show(s, false);
     }
 
     const bool trace_on = __builtin_expect(s->metal_trace, 0);
@@ -4728,6 +4881,10 @@ uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
     if (!s || s->headless || !s->window || s->is_panel) return 0;
     @autoreleasepool {
         shell_flush_deferred_show(s);
+        if (s->pre_show_pending_flush && [NSThread isMainThread] &&
+            !(s->in_live_resize || s->in_set_frame_size)) {
+            shell_flush_pre_show(s);
+        }
         [s->window toggleFullScreen:nil];
     }
     return 1;
@@ -5533,11 +5690,12 @@ uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) {
         shell_clear_pointer_latch(s);
         set_display_link_active(s, false);
         [s->window orderOut:nil];
-        if (s->pre_show_pending_flush) shell_flush_pre_show(s, false);
+        if (s->pre_show_pending_flush) shell_flush_pre_show(s);
         NSRunningApplication *target = target_pid > 0
             ? [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid]
             : nil;
         if (target && !target.terminated && !target.isActive) {
+            capture_launch_prev_pid_once();
             if (NSApp.isActive) {
                 if (@available(macOS 14.0, *)) {
                     if ([NSApp respondsToSelector:@selector(yieldActivationToApplication:)]) {
@@ -5547,6 +5705,7 @@ uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) {
             }
             (void)[target activateWithOptions:0];
         } else if (s->is_panel && NSApp.isActive) {
+            capture_launch_prev_pid_once();
             [NSApp hide:nil];
         }
     }
@@ -6141,6 +6300,7 @@ uint64_t blood_ui_show_alert(
             return 0uLL;
         }
 
+        ensure_native_menus();
         [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse resp) {
             bool wake = false;
             __attribute__((objc_precise_lifetime)) NSAlert *drop_alert = nil;
