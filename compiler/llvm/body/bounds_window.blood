@@ -1,0 +1,847 @@
+/// Same-block fixed-window bounds-check coalescing for LLVM emission.
+///
+/// When a straight-line basic-block segment performs two or more checked, non-owning reads from the
+/// same unmodified container at `u64` indices `base + c_i` with only trap-free, effect-free ops
+/// (plus unexposed scalar/bool local writes and same-base `IntAddChecked` index adds) between them,
+/// emit one overflow-safe upfront guard `uadd.with.overflow.i64(base, max_c)` + `icmp uge sum, len`
+/// right before the first read. Its cold slow block replays only the ordered overflow and bounds
+/// checks with each original instruction's `InstPosition` and debug location, preserving exact trap
+/// kind, site, index, and length with zero duplicated loads and zero `phi` nodes. The fast path
+/// keeps the dominating `base + max_c < len` bound, lowers covered `IntAddChecked` ops as
+/// `IntAddNoWrap`, and emits covered reads with `Bounds.Proved`.
+namespace compiler;
+
+/// Maximum replayed checks in one coalesced window so pathological blocks stay compact.
+priv const BW_MAX_CHECKS: u64 = 128
+
+@derive(Copy, Eq)
+priv enum BwWrap { Exact, Wrapped }
+
+@derive(Copy, Eq)
+priv enum BwBase {
+    Zero
+    Reg { reg: u32, ver: u64 }
+    Slot { slot: u32, epoch: u64, ver: u64 }
+}
+
+@derive(Copy, Eq)
+priv struct BwExpr {
+    priv base: BwBase
+    priv base_reg: u32
+    priv base_reg_ver: u64
+    priv off: u64
+    priv wrap: BwWrap
+}
+
+@derive(Copy, Eq)
+priv enum BwPlaceKind {
+    Array { len: u32 }
+    SsaSlice
+    Slice
+    Buf
+}
+
+@derive(Eq)
+priv enum BwSeq {
+    Place { kind: BwPlaceKind, place: BirPlace }
+    ConstBuf { def: u32, fields: Vec<u64> }
+}
+
+@derive(Copy, Eq)
+priv enum BwAnchorBase {
+    Zero
+    Reg { reg: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum BwCheckKind {
+    AddOvf
+    BufGet
+    PlaceLoad { idx_pos: u32 }
+}
+
+@derive(Copy, Eq)
+priv struct BwCheck {
+    priv flat: u64
+    priv inst_j: u64
+    priv origin: Option<u32>
+    priv off: u64
+    priv wrap: BwWrap
+    priv kind: BwCheckKind
+}
+
+priv struct BwWindow {
+    priv anchor: u64
+    priv seq: BwSeq
+    priv base: BwAnchorBase
+    priv max_c: u64
+    priv wrap: BwWrap
+    priv checks: Vec<BwCheck>
+}
+
+@derive(Copy, Eq)
+priv struct BwSite {
+    priv flat: u64
+    priv kind: BwCheckKind
+}
+
+/// Planned fixed-window bounds guards and covered instruction sites, both strictly sorted by flat
+/// instruction index.
+priv struct BoundsWindowPlan {
+    priv windows: Vec<BwWindow> = []
+    priv sites: Vec<BwSite> = []
+}
+
+priv struct BwActive {
+    priv seq: BwSeq
+    priv base: BwBase
+    priv anchor_base: BwAnchorBase
+}
+
+priv struct BwState {
+    priv block_stamp: u64 = 0
+    priv epoch: u64 = 0
+    priv next_ver: u64 = 0
+    priv slot_epoch: buf<u64>
+    priv slot_ver: buf<u64>
+    priv reg_stamp: buf<u64>
+    priv reg_ver: buf<u64>
+    priv reg_expr: Vec<BwExpr>
+    priv exposed: buf<bool> = std.buf.new()
+    priv exposed_ready: bool = false
+    priv active: Option<BwActive> = .None
+    priv active_checks: Vec<BwCheck> = []
+    priv plan: BoundsWindowPlan = BoundsWindowPlan {}
+}
+
+priv struct BwAccess {
+    priv seq: BwSeq
+    priv index: u32
+    priv kind: BwCheckKind
+}
+
+@derive(Copy, Eq)
+priv enum BwDbg { Off, On }
+
+priv fn bw_const_u64(frame: ValueFrame, reg: u32) -> Option<u64> {
+    let ri = reg.to_u64()
+    if ri < frame.consts.len() {
+        if frame.consts[ri] is .Some(BirLiteral.Scalar { scalar, bits })
+            && is_int(scalar) && !is_signed_int(scalar) && bit_width(scalar) == 64
+        {
+            return .Some(bits)
+        }
+    }
+    .None
+}
+
+priv fn bw_reg_def_ver(st: BwState, reg: u32) -> u64 {
+    let ri = reg.to_u64()
+    if ri < st.reg_stamp.len() && st.reg_stamp.get(ri) == st.block_stamp {
+        st.reg_ver.get(ri)
+    } else {
+        0
+    }
+}
+
+priv fn bw_bump_reg_ver(mut st: BwState, reg: u32) -> u64 {
+    let ri = reg.to_u64()
+    st.next_ver += 1
+    let v = st.next_ver
+    if ri < st.reg_stamp.len() {
+        st.reg_stamp.set(ri, st.block_stamp)
+        st.reg_ver.set(ri, v)
+    }
+    v
+}
+
+priv fn bw_set_reg(mut st: BwState, reg: u32, expr: BwExpr) {
+    let ri = reg.to_u64()
+    if ri < st.reg_expr.len() {
+        let _ = bw_bump_reg_ver(mut st, reg)
+        st.reg_expr[ri] = expr
+    }
+}
+
+priv fn bw_kill_reg(mut st: BwState, reg: u32) {
+    let ri = reg.to_u64()
+    if ri < st.reg_expr.len() {
+        let v = bw_bump_reg_ver(mut st, reg)
+        st.reg_expr[ri] = BwExpr {
+            base: .Reg { reg, ver: v }, base_reg: reg, base_reg_ver: v, off: 0, wrap: .Exact,
+        }
+    }
+}
+
+priv fn bw_lookup(st: BwState, frame: ValueFrame, reg: u32) -> BwExpr {
+    if bw_const_u64(frame, reg) is .Some(bits) {
+        return BwExpr { base: .Zero, base_reg: 0, base_reg_ver: 0, off: bits, wrap: .Exact }
+    }
+    let ri = reg.to_u64()
+    if ri < st.reg_stamp.len() && st.reg_stamp.get(ri) == st.block_stamp {
+        return st.reg_expr[ri]
+    }
+    BwExpr { base: .Reg { reg, ver: 0 }, base_reg: reg, base_reg_ver: 0, off: 0, wrap: .Exact }
+}
+
+priv fn bw_base_reg_live(st: BwState, expr: BwExpr) -> bool {
+    expr.base is .Zero || bw_reg_def_ver(st, expr.base_reg) == expr.base_reg_ver
+}
+
+priv fn bw_slot_base(st: BwState, slot: u32) -> BwBase {
+    let si = slot.to_u64()
+    let ver = if si < st.slot_epoch.len() && st.slot_epoch.get(si) == st.epoch {
+        st.slot_ver.get(si)
+    } else {
+        0
+    }
+    .Slot { slot, epoch: st.epoch, ver }
+}
+
+priv fn bw_write_slot(mut st: BwState, slot: u32) {
+    let si = slot.to_u64()
+    if si < st.slot_epoch.len() {
+        st.next_ver += 1
+        st.slot_epoch.set(si, st.epoch)
+        st.slot_ver.set(si, st.next_ver)
+    }
+}
+
+priv fn bw_flush(mut st: BwState) {
+    let Option.Some(act) = std.mem.replace(mut st.active, Option<BwActive>.None) else {
+        st.active_checks.clear()
+        return
+    }
+    let checks = std.mem.replace(mut st.active_checks, Vec.new<BwCheck>())
+    let end = checks.len()
+    // Trim trailing index-only adds and truncate before any `AddOvf` whose offset exceeds the
+    // largest remaining indexed offset, repeating to a fixed point so every kept `AddOvf` is
+    // strictly implied by `base + max_c < len`.
+    let max_c: u64 = 0
+    let n_bounds: u64 = 0
+    let has_wrapped = false
+    let has_zero_exact = false
+    loop {
+        while end > 0 && checks[end - 1].kind is .AddOvf { end -= 1 }
+        max_c = 0
+        n_bounds = 0
+        has_wrapped = false
+        has_zero_exact = false
+        for i in 0..end {
+            let ck = checks[i]
+            if !(ck.kind is .AddOvf) {
+                n_bounds += 1
+                if ck.off > max_c { max_c = ck.off }
+                if ck.wrap is .Wrapped { has_wrapped = true }
+                else if ck.off == 0 { has_zero_exact = true }
+            }
+        }
+        if n_bounds < 2 { return }
+        let cut: u64 = for i in 0..end {
+            if checks[i].kind is .AddOvf && checks[i].off > max_c { break i }
+        } else { end }
+        if cut == end { break }
+        end = cut
+    }
+    // A wrapping index `base +_wrap c` can wrap below `len` when `base + max_c` overflows `u64`
+    // (e.g. `base = u64.MAX, c = 1`). Requiring an exact `base + 0` access in the same window and
+    // `max_c <= SLICE_NICHE_FIRST` guarantees `base >= 2^63 > len` whenever `base + max_c` wraps
+    // on any container with `len < SLICE_NICHE_FIRST`, so the `base + 0` replay must trap.
+    if has_wrapped && (!has_zero_exact || max_c > SLICE_NICHE_FIRST) { return }
+    let kept: Vec<BwCheck> = Vec.with_capacity(end)
+    for i in 0..end {
+        let ck = checks[i]
+        kept.push(ck)
+        st.plan.sites.push(BwSite { flat: ck.flat, kind: ck.kind })
+    }
+    let anchor = kept[0].flat
+    let wrap: BwWrap = if has_wrapped { .Wrapped } else { .Exact }
+    st.plan.windows.push(BwWindow {
+        anchor, seq: act.seq, base: act.anchor_base, max_c, wrap, checks: kept,
+    })
+}
+
+priv fn bw_clobber(mut st: BwState) {
+    bw_flush(mut st)
+    st.epoch += 1
+}
+
+priv fn bw_seq_uses_slot(seq: BwSeq, slot: u32) -> bool {
+    match seq {
+        .Place { place, .. } => place.root == slot
+        .ConstBuf { .. } => false
+    }
+}
+
+priv fn bw_projs_field_or_deref(projs: Vec<BirProj>, lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        if !(projs[i] is BirProj.Field { .. } | BirProj.Deref { .. }) { return false }
+    }
+    true
+}
+
+priv fn bw_reg_elided_or_borrow_place(frame: ValueFrame, reg: u32) -> bool {
+    let ri = reg.to_u64()
+    if ri >= frame.homes.len() { return false }
+    match frame.homes[ri] {
+        RegHome.BorrowedPtr { slot } =>
+            slot.to_u64() < frame.slots.len() && frame.slots[slot.to_u64()] is SlotStorage.Ptr
+        RegHome.DestPlace { elide_def, .. } => elide_def
+        RegHome.BorrowPlace { .. } => true
+        _ => false
+    }
+}
+
+priv fn bw_match_place_read(
+    m: BirModule, f: BirFunction, frame: ValueFrame, place: BirPlace,
+) -> Option<BwAccess> {
+    let ru = place.root.to_u64()
+    if ru >= f.slots.len() || ru >= frame.slots.len() { return .None }
+    if frame.slots[ru] is SlotStorage.Dead { return .None }
+    let n = place.projections.len()
+    let found: Option<(u64, u32, Bounds)> = .None
+    for i in 0..n {
+        if place.projections[i] is BirProj.Index { index, bounds, .. } {
+            if found is .Some { return .None }
+            found = .Some((i, index, bounds))
+        }
+    }
+    let Option.Some((idx_pos, index, bounds)) = found else { return .None }
+    if bounds is Bounds.Proved || idx_pos > std.u32.MAX.to_u64() { return .None }
+    if !bw_projs_field_or_deref(place.projections, 0, idx_pos) { return .None }
+    if !bw_projs_field_or_deref(place.projections, idx_pos + 1, n) { return .None }
+    if frame.slots[ru] is SlotStorage.SsaSlice {
+        if idx_pos == 0 || (idx_pos == 1 && place.projections[0] is BirProj.Deref) {
+            return .Some(BwAccess {
+                seq: .Place { kind: .SsaSlice, place: BirPlace { root: place.root, projections: [] } },
+                index,
+                kind: .PlaceLoad { idx_pos: idx_pos.to_u32() },
+            })
+        }
+        return .None
+    }
+    let cty = f.slots[ru].ty
+    let prefix: Vec<BirProj> = Vec.with_capacity(idx_pos)
+    for i in 0..idx_pos {
+        let p = place.projections[i]
+        cty = match p {
+            BirProj.Field { field_ty, .. } => field_ty
+            BirProj.Deref { elem_ty, .. } => elem_ty
+            _ => return .None
+        }
+        prefix.push(p)
+    }
+    if cty.to_u64() >= m.types.len() { return .None }
+    let pkind: BwPlaceKind = match m.types[cty.to_u64()] {
+        BirTypeNode.Array { len, .. } => .Array { len }
+        BirTypeNode.Slice { .. } => .Slice
+        BirTypeNode.Buf { .. } => .Buf
+        _ => return .None
+    }
+    .Some(BwAccess {
+        seq: .Place { kind: pkind, place: BirPlace { root: place.root, projections: prefix } },
+        index,
+        kind: .PlaceLoad { idx_pos: idx_pos.to_u32() },
+    })
+}
+
+priv fn bw_match_buf_get(
+    f: BirFunction, frame: ValueFrame, source: BirBufRead, index: u32, bounds: Bounds,
+) -> Option<BwAccess> {
+    if bounds is Bounds.Proved { return .None }
+    let seq: BwSeq = match source {
+        BirBufRead.Const { def, fields } => .ConstBuf { def, fields: fields.clone() }
+        BirBufRead.Place { place } => {
+            let ru = place.root.to_u64()
+            if ru >= f.slots.len() || ru >= frame.slots.len() { return .None }
+            if frame.slots[ru] is SlotStorage.Dead | SlotStorage.SsaSlice { return .None }
+            if !bw_projs_field_or_deref(place.projections, 0, place.projections.len()) {
+                return .None
+            }
+            .Place { kind: .Buf, place: place.clone() }
+        }
+    }
+    .Some(BwAccess { seq, index, kind: .BufGet })
+}
+
+priv fn bw_inst_maybe_checked_read(inst: BirInst, op: BirOp) -> bool {
+    match inst.ownership {
+        .Some(OwnershipOp.Read { access, .. } | OwnershipOp.Copy { access, .. }) => {
+            let p = match access { .Root { at } | .Through { at, .. } => at }
+            for pr in p.projections {
+                if pr is BirProj.Index { bounds, .. } && !(bounds is Bounds.Proved) { return true }
+            }
+            false
+        }
+        .Some(_) => false
+        .None => op is BirOp.BufGet { bounds, take: false, .. } && !(bounds is Bounds.Proved)
+    }
+}
+
+priv fn bw_block_has_two_reads(blk: BirBlock, ops: Vec<BirOp>, bstart: u64) -> bool {
+    let count: u64 = 0
+    for j in 0..blk.insts.len() {
+        if bw_inst_maybe_checked_read(blk.insts[j], ops[bstart + j]) {
+            count += 1
+            if count >= 2 { return true }
+        }
+    }
+    false
+}
+
+priv fn bw_record_access(
+    mut st: BwState, frame: ValueFrame, flat: u64, inst_j: u64, origin: Option<u32>,
+    move acc: BwAccess,
+) {
+    let expr = bw_lookup(st, frame, acc.index)
+    let ck = BwCheck { flat, inst_j, origin, off: expr.off, wrap: expr.wrap, kind: acc.kind }
+    let matches = st.active_checks.len() < BW_MAX_CHECKS
+        && st.active is .Some(act) && act.base == expr.base && act.seq == acc.seq
+    if matches {
+        st.active_checks.push(ck)
+        return
+    }
+    bw_flush(mut st)
+    if !bw_base_reg_live(st, expr) { return }
+    let anchor_base: BwAnchorBase = if expr.base is .Zero { .Zero } else { .Reg { reg: expr.base_reg } }
+    st.active = .Some(BwActive { seq: move acc.seq, base: expr.base, anchor_base })
+    st.active_checks.push(ck)
+}
+
+priv fn bw_add_expr(
+    st: BwState, frame: ValueFrame, lhs: u32, rhs: u32, op: BirBinOp,
+) -> Option<BwExpr> {
+    let lc = bw_const_u64(frame, lhs)
+    let rc = bw_const_u64(frame, rhs)
+    let (base_expr, k): (BwExpr, u64) = match (lc, rc) {
+        (.Some(a), .Some(b)) => {
+            if a > std.u64.MAX - b { return .None }
+            return .Some(BwExpr {
+                base: .Zero, base_reg: 0, base_reg_ver: 0, off: a + b, wrap: .Exact,
+            })
+        }
+        (.None, .Some(b)) => (bw_lookup(st, frame, lhs), b)
+        (.Some(a), .None) => (bw_lookup(st, frame, rhs), a)
+        (.None, .None) => return .None
+    }
+    if base_expr.off > std.u64.MAX - k { return .None }
+    if op is BirBinOp.IntAddChecked && base_expr.wrap is .Wrapped { return .None }
+    let wrap: BwWrap = if op is BirBinOp.IntAddWrap { .Wrapped } else { base_expr.wrap }
+    .Some(BwExpr {
+        base: base_expr.base,
+        base_reg: base_expr.base_reg,
+        base_reg_ver: base_expr.base_reg_ver,
+        off: base_expr.off + k,
+        wrap,
+    })
+}
+
+priv fn bw_try_local_scalar_write(
+    mut st: BwState, m: BirModule, mut abi: AbiMemo, c: FnCtx, frame: ValueFrame,
+    ops: Vec<BirOp>, slot_homes: Vec<SlotHome>, place: BirPlace, own_inst: InstOwnership,
+) -> bool {
+    let ru = place.root.to_u64()
+    if place.projections.len() != 0 || ru >= c.f.slots.len() || ru >= slot_homes.len()
+        || ru >= frame.slots.len()
+    {
+        return false
+    }
+    if c.f.slots[ru].guarded || !(slot_homes[ru] is SlotHome.Own)
+        || !(frame.slots[ru] is SlotStorage.Ptr)
+    {
+        return false
+    }
+    cow_ensure_exposed(c.f, abi, frame, ops, mut st.exposed, mut st.exposed_ready)
+    if !cow_is_dead_local_write(m, mut abi, c, place, st.exposed, own_inst) { return false }
+    if st.active is .Some(act) && bw_seq_uses_slot(act.seq, place.root) {
+        bw_flush(mut st)
+    }
+    bw_write_slot(mut st, place.root)
+    true
+}
+
+@derive(Copy)
+priv struct BwPos { priv flat: u64, priv inst_j: u64 }
+
+priv fn bw_step_inst(
+    mut st: BwState, m: BirModule, mut abi: AbiMemo, c: FnCtx, frame: ValueFrame,
+    ops: Vec<BirOp>, slot_homes: Vec<SlotHome>, nowrap_adds: buf<u64>,
+    pos: BwPos, inst: BirInst, own_inst: InstOwnership,
+) {
+    let flat = pos.flat
+    let inst_j = pos.inst_j
+    let f = c.f
+    let op = ops[flat]
+    let has_kill = cow_own_inst_has_owning_kill(m, mut abi, c, own_inst)
+    match inst.ownership {
+        .Some(own) => match own {
+            OwnershipOp.Read { dst, access, .. } | OwnershipOp.Copy { dst, access } => {
+                let at = match access { .Root { at } | .Through { at, .. } => at }
+                if at.projections.is_empty() && access is .Root
+                    && wide_mul_reg_uint_bw(m, f.reg_types, dst) == .Some(64)
+                    && wide_mul_slot_readable(m, f.slots, frame.slots, slot_homes, at.root, 64)
+                {
+                    let base = bw_slot_base(st, at.root)
+                    let v = bw_bump_reg_ver(mut st, dst)
+                    st.reg_expr[dst.to_u64()] = BwExpr {
+                        base, base_reg: dst, base_reg_ver: v, off: 0, wrap: .Exact,
+                    }
+                    if has_kill { bw_clobber(mut st) }
+                    return
+                }
+                if !bw_reg_elided_or_borrow_place(frame, dst)
+                    && cow_ty_non_owning(m, mut abi, f, dst)
+                    && bw_match_place_read(m, f, frame, at) is .Some(acc)
+                {
+                    bw_record_access(mut st, frame, flat, inst_j, inst.origin, move acc)
+                    bw_kill_reg(mut st, dst)
+                    if has_kill { bw_clobber(mut st) }
+                    return
+                }
+                let borrow_hits = if dst.to_u64() < frame.homes.len()
+                    && frame.homes[dst.to_u64()] is RegHome.BorrowPlace { slot }
+                {
+                    st.active is .Some(act) && bw_seq_uses_slot(act.seq, slot)
+                } else {
+                    false
+                }
+                let pure_through = !has_kill && !borrow_hits && access is .Through
+                    && cow_place_bounds_proved(at) && cow_ty_non_owning(m, mut abi, f, dst)
+                let pure = pure_through || (!borrow_hits && cow_inst_trap_and_effect_free(
+                    m, mut abi, c, inst, op, own_inst, nowrap_adds, frame.homes,
+                ))
+                bw_kill_reg(mut st, dst)
+                if !pure { bw_clobber(mut st) }
+            }
+            OwnershipOp.CopyReg { dst, src } => {
+                let sreg = operand_reg(src)
+                if wide_mul_reg_uint_bw(m, f.reg_types, dst) == .Some(64) {
+                    let expr = bw_lookup(st, frame, sreg)
+                    bw_set_reg(mut st, dst, expr)
+                    if has_kill { bw_clobber(mut st) }
+                } else {
+                    bw_kill_reg(mut st, dst)
+                    if !cow_inst_trap_and_effect_free(
+                        m, mut abi, c, inst, op, own_inst, nowrap_adds, frame.homes,
+                    ) {
+                        bw_clobber(mut st)
+                    }
+                }
+            }
+            OwnershipOp.Fill { access: .Root { at }, .. }
+            | OwnershipOp.Replace { access: .Root { at }, .. } => {
+                if !bw_try_local_scalar_write(
+                    mut st, m, mut abi, c, frame, ops, slot_homes, at, own_inst,
+                ) {
+                    bw_clobber(mut st)
+                }
+            }
+            _ => {
+                if !cow_inst_trap_and_effect_free(
+                    m, mut abi, c, inst, op, own_inst, nowrap_adds, frame.homes,
+                ) {
+                    bw_clobber(mut st)
+                }
+            }
+        }
+        .None => match op {
+            BirOp.BufGet { dst, source, index, bounds, take: false }
+                if !(bounds is Bounds.Proved) =>
+            {
+                if cow_ty_non_owning(m, mut abi, f, dst)
+                    && bw_match_buf_get(f, frame, source, index, bounds) is .Some(acc)
+                {
+                    bw_record_access(mut st, frame, flat, inst_j, inst.origin, move acc)
+                    bw_kill_reg(mut st, dst)
+                    if has_kill { bw_clobber(mut st) }
+                } else {
+                    bw_kill_reg(mut st, dst)
+                    bw_clobber(mut st)
+                }
+            }
+            BirOp.Binary { dst, operand_ty, op: bo, lhs, rhs }
+                if (bo is .IntAddChecked | .IntAddNoWrap | .IntAddWrap)
+                    && wide_mul_ty_uint_bw(m, operand_ty) == .Some(64) => {
+                let eff_op: BirBinOp = if bo is .IntAddChecked && is_nowrap_add(nowrap_adds, dst) {
+                    .IntAddNoWrap
+                } else {
+                    bo
+                }
+                let next_expr = bw_add_expr(st, frame, lhs, rhs, eff_op)
+                if eff_op is .IntAddChecked {
+                    let keep = match next_expr {
+                        .Some(ex) if ex.base is .Zero => true
+                        .Some(ex) if st.active_checks.len() < BW_MAX_CHECKS
+                            && st.active is .Some(act) && act.base == ex.base =>
+                        {
+                            st.active_checks.push(BwCheck {
+                                flat, inst_j, origin: inst.origin, off: ex.off,
+                                wrap: .Exact, kind: .AddOvf,
+                            })
+                            true
+                        }
+                        _ => false
+                    }
+                    if !keep { bw_flush(mut st) }
+                }
+                match next_expr {
+                    .Some(ex) => bw_set_reg(mut st, dst, ex)
+                    .None => bw_kill_reg(mut st, dst)
+                }
+                if has_kill { bw_clobber(mut st) }
+            }
+            BirOp.StorePlace { place, .. } => {
+                if !bw_try_local_scalar_write(
+                    mut st, m, mut abi, c, frame, ops, slot_homes, place, own_inst,
+                ) {
+                    bw_clobber(mut st)
+                }
+            }
+            _ => {
+                let pure = cow_inst_trap_and_effect_free(
+                    m, mut abi, c, inst, op, own_inst, nowrap_adds, frame.homes,
+                )
+                let (d0, d1) = op_defs(op)
+                if d0 is .Some(r) { bw_kill_reg(mut st, r) }
+                if d1 is .Some(r) { bw_kill_reg(mut st, r) }
+                if !pure { bw_clobber(mut st) }
+            }
+        }
+    }
+}
+
+/// Plan same-block fixed-window bounds guards for `c.f`. Returns an empty plan with zero
+/// allocations when no block contains at least two checked index reads.
+priv fn plan_bounds_windows(
+    c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, frame: ValueFrame,
+    slot_homes: Vec<SlotHome>, nowrap_adds: buf<u64>,
+    buf_pushes: Vec<BufPushPlan>, vec_lits: Vec<VecLitPlan>,
+) -> BoundsWindowPlan {
+    let f = c.f
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    if nb == 0 || nb != c.ownership.blocks.len() || ns != frame.slots.len()
+        || ns != slot_homes.len() || nr == 0 || ops.len() > COUNTER_MAX_OPS
+        || !cow_slots_identity(f) || !cow_ops_match_blocks(f, ops.len())
+    {
+        return BoundsWindowPlan {}
+    }
+    let scan_flat: u64 = 0
+    let any = for b in 0..nb {
+        let hit = bw_block_has_two_reads(f.blocks[b], ops, scan_flat)
+        scan_flat += f.blocks[b].insts.len()
+        if hit { break true }
+    } else { false }
+    if !any { return BoundsWindowPlan {} }
+    let init_expr = BwExpr {
+        base: .Reg { reg: 0, ver: 0 }, base_reg: 0, base_reg_ver: 0, off: 0, wrap: .Exact,
+    }
+    let st = BwState {
+        slot_epoch: std.buf.filled<u64>(ns, 0),
+        slot_ver: std.buf.filled<u64>(ns, 0),
+        reg_stamp: std.buf.filled<u64>(nr, 0),
+        reg_ver: std.buf.filled<u64>(nr, 0),
+        reg_expr: Vec.filled(nr, init_expr),
+    }
+    let bp_cur: u64 = 0
+    let vl_cur: u64 = 0
+    let flat: u64 = 0
+    for b in 0..nb {
+        let len = f.blocks[b].insts.len()
+        if len != c.ownership.blocks[b].insts.len() || !bw_block_has_two_reads(f.blocks[b], ops, flat) {
+            flat += len
+            continue
+        }
+        st.block_stamp = b + 1
+        st.epoch += 1
+        for j in 0..len {
+            let idx = flat + j
+            while bp_cur < buf_pushes.len() && buf_pushes[bp_cur].push_inst < idx { bp_cur += 1 }
+            while vl_cur < vec_lits.len()
+                && vec_lits[vl_cur].buf_new_inst + 2 + vec_lits[vl_cur].count <= idx
+            {
+                vl_cur += 1
+            }
+            let in_bp = bp_cur < buf_pushes.len() && idx >= buf_pushes[bp_cur].reserve_inst
+            let in_vl = vl_cur < vec_lits.len() && idx >= vec_lits[vl_cur].buf_new_inst
+            if in_bp || in_vl {
+                bw_clobber(mut st)
+                continue
+            }
+            bw_step_inst(
+                mut st, m, mut abi, c, frame, ops, slot_homes, nowrap_adds,
+                BwPos { flat: idx, inst_j: j }, f.blocks[b].insts[j], c.ownership.blocks[b].insts[j],
+            )
+        }
+        bw_flush(mut st)
+        flat += len
+    }
+    st.plan
+}
+
+/// Emit the container length for `seq` at the window anchor, returning `(len_ssa, under_half)`
+/// where `under_half` is true when `len < SLICE_NICHE_FIRST` is guaranteed.
+priv fn emit_bw_len(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    seq: BwSeq, n: u64,
+) -> (str, bool) fails { BodyGap } {
+    match seq {
+        .ConstBuf { def, fields } => {
+            let l = memo_const_buf_len(m, memo, def, fields)?
+            (ir_id("", l), l < SLICE_NICHE_FIRST)
+        }
+        .Place { kind, place } => match kind {
+            .Array { len } => (ir_id("", len.to_u64()), true)
+            .SsaSlice => match fe.frame.slots[place.root.to_u64()] {
+                SlotStorage.SsaSlice { len, .. } => (len.clone(), true)
+                _ => fail BodyGap { reason: "bounds window expected SsaSlice slot" }
+            }
+            .Slice => {
+                let (p, sty) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+                let lp = ir_id("%bwlp_", n)
+                let dst = ir_id("%bwl_", n)
+                emit_slice_len_load(mut out, fe, m, mut memo.abi, lp, dst, p, sty)
+                (dst, true)
+            }
+            .Buf => {
+                let (raw_p, raw_ty) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+                let (p, bty) = deref_thin_view_ptr(mut out, mut fe, m, move raw_p, raw_ty)
+                let rng = buf_len_range(c, fe, m, memo, place, raw_ty, bty)
+                let lp = ir_id("%bwlp_", n)
+                let dst = ir_id("%bwl_", n)
+                emit_buf_len_load(mut out, fe, p, rng, dst, lp)
+                (dst, !(rng is BufLenRange.None))
+            }
+        }
+    }
+}
+
+/// Emit the upfront overflow-safe window guard and cold exact-order trap-replay block for
+/// `run.flow.bounds_windows.windows[wi]`, leaving emission in `bw_ok_<n>`.
+priv fn emit_bounds_window_guard(
+    mut e: Emit, mut run: FnEmit, m: BirModule, block_id: u32, wi: u64, dbg: BwDbg,
+) fails { BodyGap } {
+    let win_base = run.flow.bounds_windows.windows[wi].base
+    let win_max_c = run.flow.bounds_windows.windows[wi].max_c
+    let win_wrap = run.flow.bounds_windows.windows[wi].wrap
+    let n_checks = run.flow.bounds_windows.windows[wi].checks.len()
+    let n = fresh_tmp(mut run.state)
+    let (len_ssa, under_half) = emit_bw_len(
+        mut e.out, mut run.state, run.ctx, m, mut e.memo,
+        run.flow.bounds_windows.windows[wi].seq, n,
+    )?
+    let base_ssa: str = match win_base {
+        .Zero => "0"
+        .Reg { reg } => reg_ssa(run.state, reg)
+    }
+    let max_s = ir_id("", win_max_c)
+    if win_base is .Zero {
+        emit_ir2(mut e.out, run.state, "  %bwbad_~n = icmp uge i64 ~0, ~1\n", n, max_s, len_ssa)
+    } else if win_max_c == 0 {
+        emit_ir2(mut e.out, run.state, "  %bwbad_~n = icmp uge i64 ~0, ~1\n", n, base_ssa, len_ssa)
+    } else {
+        emit_ir3(
+            mut e.out, run.state,
+            "  %bwp_~n = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 ~0, i64 ~1)\n  %bws_~n = extractvalue { i64, i1 } %bwp_~n, 0\n  %bwov_~n = extractvalue { i64, i1 } %bwp_~n, 1\n  %bwoob_~n = icmp uge i64 %bws_~n, ~2\n  %bwbad_~n = or i1 %bwov_~n, %bwoob_~n\n",
+            n, base_ssa, max_s, len_ssa,
+        )
+    }
+    emit_ir0(
+        mut e.out, run.state,
+        "  br i1 %bwbad_~n, label %bw_slow_~n, label %bw_ok_~n~T\nbw_slow_~:",
+        n,
+    )
+    let saved_at = run.state.at
+    let saved_dbg = run.state.debug
+    for ci in 0..n_checks {
+        let ck = run.flow.bounds_windows.windows[wi].checks[ci]
+        run.state.at = .Some(InstPosition { block: block_id, index: ck.inst_j, origin: ck.origin })
+        if dbg is .On {
+            let scope = dwarf_origin_scope(run.flow, ck.origin)
+            let (ln, col) = profile_origin_loc(run.source, ck.origin)
+            run.state.debug = .Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
+        }
+        match ck.kind {
+            .AddOvf => {
+                if !(win_base is .Zero) && ck.off != 0 {
+                    let k = fresh_tmp(mut run.state)
+                    emit_ir2(
+                        mut e.out, run.state,
+                        "  %bwap_~n = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 ~0, i64 ~1)\n  %bwao_~n = extractvalue { i64, i1 } %bwap_~n, 1\n",
+                        k, base_ssa, ir_id("", ck.off),
+                    )
+                    trap_guard(
+                        mut e.out, mut run.state,
+                        TrapGuard { cond: "%bwao_$k", bad: "bwa_trap_$k", ok: "bwa_ok_$k" },
+                        "integer_overflow",
+                    )
+                }
+            }
+            .BufGet | .PlaceLoad { .. } => {
+                if win_base is .Zero {
+                    bounds_branch(mut e.out, mut run.state, ir_id("", ck.off), len_ssa)
+                } else if ck.off == 0 {
+                    bounds_branch(mut e.out, mut run.state, base_ssa, len_ssa)
+                } else {
+                    let k = fresh_tmp(mut run.state)
+                    emit_ir2(
+                        mut e.out, run.state, "  %bwi_~n = add i64 ~0, ~1\n",
+                        k, base_ssa, ir_id("", ck.off),
+                    )
+                    bounds_branch(mut e.out, mut run.state, ir_id("%bwi_", k), len_ssa)
+                }
+            }
+        }
+    }
+    run.state.debug = saved_dbg
+    run.state.at = saved_at
+    if win_wrap is .Wrapped && !under_half {
+        emit_ir0(mut e.out, run.state, "  br label %bw_ok_~n\n", n)
+    } else {
+        inst_push(mut e.out, run.state, "  unreachable")
+    }
+    emit_ir0(mut e.out, run.state, "bw_ok_~:", n)
+}
+
+/// Emit an `OwnershipOp.Read` or `OwnershipOp.Copy` covered by an active bounds window with its
+/// single `BirProj.Index` marked `Bounds.Proved`.
+priv fn emit_bw_proved_place_load(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    op: OwnershipOp, idx_pos: u32,
+) fails { BodyGap } {
+    let (dst, place, retain): (u32, BirPlace, bool) = match op {
+        OwnershipOp.Read { dst, access, .. } => (dst, access_place(access), false)
+        OwnershipOp.Copy { dst, access } =>
+            (dst, access_place(access), owns_buf(m, body_reg_ty(c, dst), mut memo.abi))
+        _ => fail BodyGap { reason: "bounds window expected Read or Copy" }
+    }
+    let pi = idx_pos.to_u64()
+    if pi < place.projections.len()
+        && place.projections[pi] is BirProj.Index { index, elem_ty, .. }
+    {
+        place.projections[pi] = BirProj.Index { index, elem_ty, bounds: Bounds.Proved }
+    } else {
+        fail BodyGap { reason: "bounds window index projection mismatch" }
+    }
+    push_place_load(mut out, mut fe, c, m, mut memo, dst, place, retain)?
+}
+
+/// Emit a plain `BirOp` (`IntAddChecked` or `BufGet`) covered by an active bounds window.
+priv fn emit_bw_proved_plain_op(
+    mut e: Emit, mut run: FnEmit, m: BirModule, at: u64, kind: BwCheckKind,
+) fails { BodyGap } {
+    match (kind, run.ops[at]) {
+        (.AddOvf, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs }) =>
+            push_scalar_op(
+                mut e, mut run.state, run.ctx, m,
+                BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddNoWrap, lhs, rhs },
+            )?
+        (.BufGet, BirOp.BufGet { dst, source, index, take, .. }) =>
+            push_buf_get(
+                mut e.out, mut run.state, run.ctx, m, mut e.memo,
+                dst, source, index, Bounds.Proved, take,
+            )?
+        _ => fail BodyGap { reason: "bounds window plain op mismatch" }
+    }
+}
