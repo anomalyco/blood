@@ -279,6 +279,12 @@ typedef struct LinuxShell {
     uint8_t           x11_withdraw_state; // 0 = idle, 1 = pending, 2 = show pending
     bool              x11_mapped;         // non-synthetic MapNotify seen since open or last hide
     bool              x11_acked_full;     // last WM-observed _NET_WM_STATE_FULLSCREEN while mapped
+    bool              x11_disp_can_cache; // invalidation events subscribed (fail-open if false)
+    bool              x11_disp_valid;     // cached raw-pixel metrics for at_pointer == false
+    bool              x11_disp_primary;
+    uint8_t           x11_randr_ev;       // RandR first_event (64..=126), 0 when inactive
+    int32_t           x11_disp_frame[4];  // x, y, w, h in pixels
+    int32_t           x11_disp_vis[4];    // x, y, w, h in pixels
 
     pthread_mutex_t mu;
     bool            mu_init;
