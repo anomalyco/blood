@@ -38,6 +38,63 @@ priv struct AnchorPage {
     priv raw: Vec<u8>
 }
 
+/// Dirty memo leaf pages plus the shared `pg_page_of(prefix)` page when a seeded wave dirtied a
+/// prefix row (`<= ordinals.prefix`) on it (distinguishing it from a `> prefix` row that
+/// `canonicalize_cache` may later move off that page).
+priv struct DirtyPages {
+    priv pages: Set<u32> = Set.new()
+    priv seed_boundary: Option<u32> = .None
+}
+
+pub fn DirtyPages.len(d: DirtyPages) -> u64 { d.pages.len() }
+pub fn DirtyPages.is_empty(d: DirtyPages) -> bool {
+    d.pages.is_empty() && d.seed_boundary is .None
+}
+pub fn DirtyPages.contains(d: DirtyPages, page: u32) -> bool { d.pages.contains(page) }
+pub fn DirtyPages.items(d: DirtyPages) -> Vec<u32> { d.pages.items() }
+pub fn DirtyPages.insert(mut d: DirtyPages, page: u32) -> bool { d.pages.insert(page) }
+
+pub fn DirtyPages.mark_seed_boundary(mut d: DirtyPages, page: u32) -> bool {
+    let added = d.pages.insert(page)
+    d.seed_boundary = .Some(page)
+    added
+}
+
+pub fn DirtyPages.remove(mut d: DirtyPages, page: u32) -> bool {
+    if d.seed_boundary == .Some(page) { d.seed_boundary = .None }
+    d.pages.remove(page)
+}
+
+pub fn DirtyPages.clear(mut d: DirtyPages) {
+    d.pages.clear()
+    d.seed_boundary = .None
+}
+
+pub fn DirtyPages.take_seed_boundary(mut d: DirtyPages) -> Option<u32> {
+    std.mem.replace(mut d.seed_boundary, .None)
+}
+
+/// Reusable pack-read and zstd decompression scratch buffers shared by `Cache` and
+/// `OrdinalInterner`, released on idle unmap and close.
+priv struct DecodeScratch {
+    priv raw_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv out_buf: Vec<u8> = []
+    priv zstd: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+}
+
+pub fn DecodeScratch.reset(mut s: DecodeScratch) {
+    s.raw_buf = std.bytes.Bytes.new()
+    s.out_buf = []
+    s.zstd = std.compress.zstd.DecompressScratch.new()
+}
+
+/// One decoded output cached in `Cache.objects` paired with its projection digest.
+@derive(Eq)
+priv struct CachedObject {
+    priv digest: blood_core.ContentDigest
+    priv output: blood_core.Output
+}
+
 /// The directory is admitted only on the first graph read. Opening a seal
 /// needs neither the page table nor any of its compressed payloads.
 pub struct Cache {
@@ -76,17 +133,11 @@ pub struct Cache {
     certified: Set<blood_core.Product> = Set.new()
     rows: Vec<Row> = []
     index: Map<u32, u64> = Map.new()
-    dirty: Set<u32> = Set.new()
-    /// True when a seeded wave called `pg_mark` on an ordinal `<= ordinals.prefix` sharing the
-    /// boundary page `pg_page_of(prefix)` (distinguishes a dirty prefix row from a `> prefix` row
-    /// that `canonicalize_cache` may later move off that page).
-    priv seed_boundary_dirty: bool = false
-    objects: Map<blood_core.OutputKey, blood_core.Output> = Map.new()
+    priv dirty: DirtyPages = DirtyPages {}
+    priv objects: Map<blood_core.OutputKey, CachedObject> = Map.new()
     stats: QueryStats = QueryStats {}
     maps: MemoMaps = MemoMaps {}
-    raw_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    out_buf: Vec<u8> = []
-    zstd_scratch: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    priv scratch: DecodeScratch = DecodeScratch {}
     verified_blocks: Set<u32> = Set.new()
     blocks_lru: Lru<u32> = lru_new<u32>()
     objects_lru: Lru<blood_core.OutputKey> = lru_new<blood_core.OutputKey>()
@@ -143,11 +194,9 @@ pub fn Cache.close(mut cache: Cache) {
     std_proof_lease_release(mut cache.std_proof_lease)
     cache.std_front = .None
     cache_clear_anchor_pages(mut cache)
-    cache.raw_buf = std.bytes.Bytes.new()
-    cache.out_buf = []
-    cache.zstd_scratch = std.compress.zstd.DecompressScratch.new()
+    cache.scratch.reset()
     cache.borrow_base_dir = ""
-    cache.seed_boundary_dirty = false
+    let _ = cache.dirty.take_seed_boundary()
 }
 
 /// The resident index of this ordinal, loading its one leaf first.
@@ -220,7 +269,18 @@ priv fn replace_memo_of(
     let slot: u64 = 0
     while slot < cache.rows[at].memos.len() {
         if cache.rows[at].memos[slot].probe.product != product { slot += 1; continue }
-        let _ = cache.rows[at].memos.remove(slot) ?? fail .Invariant
+        let removed = cache.rows[at].memos.remove(slot) ?? fail .Invariant
+        if !cache.objects.is_empty() {
+            for old_out in removed.outputs {
+                let kept = memo is .Some(m) && memo_presence(m, old_out.facet) is .Present(_)
+                if !kept { cache_object_remove(mut cache, output_key(product, old_out.facet)) }
+            }
+        }
+    }
+    if !cache.objects.is_empty() && memo is .Some(m) {
+        for out in m.outputs {
+            cache_object_remove_unless(mut cache, output_key(product, out.facet), out.blob.digest)
+        }
     }
     // A split or deletion can leave a singleton after the wave's initial SCC pass.
     // `clear_link` changes only a row that holds a group link, and `at` is that row.
@@ -273,13 +333,15 @@ priv fn pg_subject_of(tag: InternSubject) -> (blood_core.Subject, Option<blood_c
 
 priv fn pg_mark(mut cache: Cache, ordinal: u32) {
     let page = pg_page_of(ordinal)
-    if cache.dirty.insert(page) { cache.stats.work.pages_dirtied += 1 }
     let prefix = cache.ordinals.prefix
-    if cache.seed is .Some(_) && prefix != 0u32 && ordinal <= prefix &&
+    let added = if cache.seed is .Some(_) && prefix != 0u32 && ordinal <= prefix &&
         page == pg_page_of(prefix)
     {
-        cache.seed_boundary_dirty = true
+        cache.dirty.mark_seed_boundary(page)
+    } else {
+        cache.dirty.insert(page)
     }
+    if added { cache.stats.work.pages_dirtied += 1 }
 }
 
 priv fn pg_vacant(row: Row) -> bool {
@@ -523,7 +585,7 @@ pub struct DirtyMemberEvidence {
 /// touches its few rewritten pages instead of every workspace product. Returns `.None` on any
 /// cold/dirty cache, missing base root, over-budget dirty pages or malformed memo.
 pub fn dirty_member_evidence_since(mut cache: Cache, base_root: Span, domains: StageDomains, max_pages: u64) -> Option<DirtyMemberEvidence> needs { std.sys.Fs } fails { CacheFault } {
-    if cache.mode is .Cold || cache.dirty.len() != 0 { return .None }
+    if cache.mode is .Cold || !cache.dirty.is_empty() { return .None }
     let .Some(image) = cache.image else { return .None }
     let .Some(seal) = cache.parent else { return .None }
     if seal.image.root != image.root { return .None }
