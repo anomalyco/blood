@@ -1,0 +1,1240 @@
+/// Exhaustive BFS, deadlock, liveness, and mutant model checks for:
+/// - Elastic pool `PaceState` FSM (`Fast`/`Throttled`/`Cooldown`/`Saturated`)
+///   with representative variable delay buckets computed from the exponential
+///   formula, the `min(delay, 50 ms)` queue-age gate, relative countdown
+///   deadlines (no absolute-time saturation collapse), and timed 1 s reprobe.
+/// - Dynamic `env_cap` `pids.max` no-double-count formula and
+///   `reserved_spawning` accounting (with deadlock and liveness checks).
+/// - Leak-free retired-handle ring with `RETIRED_REAPING = 1` skip across
+///   push, take, and scan, splitting handle publication from `count` updates
+///   with explicit in-flight accounting and token-first reservation matching
+///   `pool_reap_one_retired`.
+///
+/// Memory model and abstractions:
+/// - All transitions are sequentially consistent (SC).
+/// - `Pacer` stores `wait_rem_ms` (remaining time until the active deadline)
+///   rather than a clamped monotonic `now_ms`, so later deadlines never
+///   collapse. `q_age_ms` caps at `500` ms, which equals the maximum `delay_ms`
+///   and exceeds the `50` ms age-gate cap, so no comparison is altered.
+///   `live_m` values `3, 4, 5, 6+` map to representative `(live_m - K) / step`
+///   buckets `0, 4, 6, 9`, giving delays `1, 16, 64, 500` ms (spanning both
+///   sides of the `50` ms queue-age cap).
+/// - In `RetiredRing`, `Take` and full-ring `Push` both acquire a `count` token
+///   (`CAS(c, c - 1)` while `c > 0`) before swapping a slot, and `Push`
+///   publishes the new handle before incrementing `count`. The mutant
+///   `SwapBeforeDecCount` swaps `RETIRED_REAPING` first and decrements `count`
+///   afterward, proving that an unconditional `fetch_sub(1)` can transiently
+///   underflow `count` below `0` (wrapping an unsigned `u64` counter) when a
+///   concurrent reaper already holds the last count token.
+namespace stackless_models
+
+// ---------------------------------------------------------------------------
+// PaceState FSM with variable delay buckets and relative countdown timers
+// ---------------------------------------------------------------------------
+
+priv const NS_PER_MS: u64 = 1_000_000
+priv const NS_PER_SEC: u64 = 1_000_000_000
+priv const POOL_SLOT_LIMIT: u64 = 1u64 << 25
+priv const PACER_KNEE: u8 = 2
+priv const PACER_MAX_AGE_MS: u16 = 500
+
+/// Exact exponential throttle delay formula in milliseconds.
+priv fn pacer_delay_ms_for_steps(excess_steps: u64) -> u16 {
+    let shift = min_u64(9, excess_steps)
+    min_u64(500, 1u64 << shift).to_u16()
+}
+
+/// Maps scaled `live_m` above `PACER_KNEE` to representative delay buckets
+/// spanning below, at, and above the 50 ms queue-age cap (1, 16, 64, 500 ms).
+priv fn pacer_bucket_delay_ms(live_m: u8) -> u16 {
+    let steps: u64 = if live_m <= 3 { 0 }
+        else if live_m == 4 { 4 }
+        else if live_m == 5 { 6 }
+        else { 9 }
+    pacer_delay_ms_for_steps(steps)
+}
+
+priv fn pacer_min_u16(a: u16, b: u16) -> u16 {
+    if a < b { a } else { b }
+}
+
+priv fn pacer_sub_u16(a: u16, b: u16) -> u16 {
+    if a > b { a - b } else { 0 }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PaceKind {
+    Fast,
+    Throttled,
+    Cooldown,
+    Saturated,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PaceEvent {
+    Init,
+    SpawnOk,
+    SpawnErr,
+    MemHigh,
+    Tick,
+    RaiseCap,
+    Reap,
+    Reprobe,
+    Fresh,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PacerMode {
+    Full,
+    ReprobeOnly,
+    /// Fixed 16 ms queue age with 16 ms delay (`min(16, 50) == 16`).
+    AgeGateLow,
+    /// Fixed 50 ms queue age with 64 ms delay (`min(64, 50) == 50 < 64`).
+    AgeGateHigh,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PacerBug {
+    None,
+    SaturatedNoTimedReprobe,
+    CooldownOkToFast,
+    SpawnErrNoRollback,
+    ThrottleIgnoresQueueAge,
+    ThrottleIgnoresDeadline,
+    ThrottleUsesFullDelayAsAge,
+    ThrottleHardcodes50MsAge,
+    CooldownIgnoresDeadline,
+    SpawnAboveEnvCap,
+    BackoffUncapped,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PacerAct {
+    TrySpawnOk,
+    TrySpawnErr,
+    MemHigh,
+    TickToAgeGate,
+    TickToDeadline,
+    FreshQueue,
+    RaiseCap,
+    Reap,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PacerPred {
+    Recovered,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum PacerLaw {
+    Tick,
+    Spawn,
+    Raise,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct PacerState {
+    priv st: PaceKind,
+    priv prev_st: PaceKind,
+    priv last_ev: PaceEvent,
+    priv wait_rem_ms: u16,
+    priv delay_ms: u16,
+    priv backoff_ms: u16,
+    priv q_age_ms: u16,
+    priv live_m: u8,
+    priv actual_m: u8,
+    priv env_cap: u8,
+    priv sampled_cap: u8,
+    priv cap_raised: bool,
+    priv spawned_after_rise: bool,
+    priv err_budget: u8,
+    priv reap_budget: u8,
+    priv fresh_budget: u8,
+    // Structural record of the most recent admitted spawn (cleared otherwise).
+    priv last_spawn_rem_ms: u16,
+    priv last_spawn_age_ms: u16,
+    priv last_spawn_req_age_ms: u16,
+}
+
+@derive(Copy)
+priv struct PacerModel {
+    priv bug: PacerBug,
+    priv mode: PacerMode,
+}
+
+priv fn pacer_required_age_ms(bug: PacerBug, delay_ms: u16) -> u16 {
+    if bug is .ThrottleUsesFullDelayAsAge {
+        delay_ms
+    } else if bug is .ThrottleHardcodes50MsAge {
+        50
+    } else {
+        pacer_min_u16(delay_ms, 50)
+    }
+}
+
+priv fn pacer_next_backoff(bug: PacerBug, st: PaceKind, cur: u16) -> u16 {
+    if st is .Cooldown {
+        let doubled = cur * 2
+        if bug is .BackoffUncapped { doubled } else { pacer_min_u16(doubled, 1000) }
+    } else {
+        10
+    }
+}
+
+priv fn pacer_clear_spawn_obs(mut n: PacerState) {
+    n.last_spawn_rem_ms = 0
+    n.last_spawn_age_ms = 0
+    n.last_spawn_req_age_ms = 0
+}
+
+priv fn pacer_step(m: PacerModel, s: PacerState, a: PacerAct) -> Option<PacerState> {
+    let n = s
+    n.prev_st = s.st
+    pacer_clear_spawn_obs(mut n)
+    let fixed_age = m.mode is .AgeGateLow | .AgeGateHigh
+    match a {
+        .RaiseCap => {
+            if s.cap_raised || fixed_age { return .None }
+            n.cap_raised = true
+            n.env_cap = 7
+            n.last_ev = .RaiseCap
+        },
+        .TickToAgeGate => {
+            if fixed_age || !(s.st is .Throttled) { return .None }
+            let req = pacer_min_u16(s.delay_ms, 50)
+            if s.q_age_ms >= req { return .None }
+            let dt = req - s.q_age_ms
+            n.q_age_ms = req
+            n.wait_rem_ms = pacer_sub_u16(s.wait_rem_ms, dt)
+            n.last_ev = .Tick
+        },
+        .TickToDeadline => {
+            if fixed_age || s.wait_rem_ms == 0 { return .None }
+            let dt = s.wait_rem_ms
+            n.wait_rem_ms = 0
+            n.q_age_ms = pacer_min_u16(s.q_age_ms + dt, PACER_MAX_AGE_MS)
+            n.last_ev = .Tick
+        },
+        .FreshQueue => {
+            if !(m.mode is .Full) || s.fresh_budget == 0 || !(s.st is .Throttled)
+                || s.wait_rem_ms != 0 || s.q_age_ms == 0
+            {
+                return .None
+            }
+            n.fresh_budget -= 1
+            n.q_age_ms = 0
+            n.last_ev = .Fresh
+        },
+        .Reap => {
+            if !(m.mode is .Full) || s.reap_budget == 0 || s.actual_m == 0 { return .None }
+            n.reap_budget -= 1
+            n.actual_m -= 1
+            if n.live_m > 0 { n.live_m -= 1 }
+            if n.st is .Saturated && n.live_m < n.env_cap {
+                if n.live_m <= PACER_KNEE {
+                    n.st = .Fast
+                    n.wait_rem_ms = 0
+                    n.delay_ms = 0
+                } else {
+                    n.st = .Throttled
+                    n.delay_ms = pacer_bucket_delay_ms(n.live_m)
+                    n.wait_rem_ms = 0
+                }
+            } else if n.st is .Throttled && n.live_m <= PACER_KNEE {
+                n.st = .Fast
+                n.wait_rem_ms = 0
+                n.delay_ms = 0
+            }
+            n.last_ev = .Reap
+        },
+        .MemHigh => {
+            if !(m.mode is .Full) || s.err_budget == 0 { return .None }
+            n.err_budget -= 1
+            let bo = pacer_next_backoff(m.bug, s.st, s.backoff_ms)
+            n.backoff_ms = bo
+            n.wait_rem_ms = bo
+            n.st = .Cooldown
+            n.last_ev = .MemHigh
+        },
+        .TrySpawnOk | .TrySpawnErr => {
+            let is_err = a is .TrySpawnErr
+            if is_err && (!(m.mode is .Full) || s.err_budget == 0) { return .None }
+            if fixed_age && s.spawned_after_rise { return .None }
+            let obs_rem: u16 = 0
+            let obs_age: u16 = 0
+            let obs_req: u16 = 0
+            match s.st {
+                .Saturated => {
+                    if s.wait_rem_ms > 0 { return .None }
+                    // Timed 1 s reprobe re-samples env_cap.
+                    let cap = if m.bug is .SaturatedNoTimedReprobe {
+                        s.sampled_cap
+                    } else {
+                        s.env_cap
+                    }
+                    n.sampled_cap = cap
+                    if s.live_m >= cap && !(m.bug is .SpawnAboveEnvCap) {
+                        n.wait_rem_ms = 1000
+                        n.last_ev = .Reprobe
+                        return .Some(n)
+                    }
+                },
+                .Cooldown => {
+                    if s.wait_rem_ms > 0 && !(m.bug is .CooldownIgnoresDeadline) {
+                        return .None
+                    }
+                    obs_rem = s.wait_rem_ms
+                    if s.live_m >= s.env_cap && !(m.bug is .SpawnAboveEnvCap) {
+                        n.sampled_cap = s.env_cap
+                        n.st = .Saturated
+                        n.wait_rem_ms = 1000
+                        n.last_ev = .Reprobe
+                        return .Some(n)
+                    }
+                },
+                .Throttled => {
+                    if s.live_m >= s.env_cap && !(m.bug is .SpawnAboveEnvCap) {
+                        n.sampled_cap = s.env_cap
+                        n.st = .Saturated
+                        n.wait_rem_ms = 1000
+                        n.last_ev = .Reprobe
+                        return .Some(n)
+                    }
+                    if s.wait_rem_ms > 0 && !(m.bug is .ThrottleIgnoresDeadline) {
+                        return .None
+                    }
+                    let gate = pacer_required_age_ms(m.bug, s.delay_ms)
+                    if s.q_age_ms < gate && !(m.bug is .ThrottleIgnoresQueueAge) {
+                        return .None
+                    }
+                    obs_rem = s.wait_rem_ms
+                    obs_age = s.q_age_ms
+                    obs_req = pacer_min_u16(s.delay_ms, 50)
+                },
+                .Fast => {
+                    if s.live_m >= s.env_cap && !(m.bug is .SpawnAboveEnvCap) {
+                        n.sampled_cap = s.env_cap
+                        n.st = .Saturated
+                        n.wait_rem_ms = 1000
+                        n.last_ev = .Reprobe
+                        return .Some(n)
+                    }
+                },
+            }
+            if s.live_m >= 8 { return .None }
+            n.last_spawn_rem_ms = obs_rem
+            n.last_spawn_age_ms = obs_age
+            n.last_spawn_req_age_ms = obs_req
+            // Reserve LIVE_M_CNT before pthread_create / CreateThread.
+            n.live_m += 1
+            if is_err {
+                n.err_budget -= 1
+                if !(m.bug is .SpawnErrNoRollback) {
+                    n.live_m -= 1
+                }
+                let bo = pacer_next_backoff(m.bug, s.st, s.backoff_ms)
+                n.backoff_ms = bo
+                n.wait_rem_ms = bo
+                n.st = .Cooldown
+                n.last_ev = .SpawnErr
+            } else {
+                n.actual_m += 1
+                n.q_age_ms = 0
+                if s.cap_raised { n.spawned_after_rise = true }
+                if s.st is .Cooldown {
+                    // SpawnOk from Cooldown enters Throttled, never straight to Fast.
+                    if m.bug is .CooldownOkToFast {
+                        n.st = .Fast
+                        n.delay_ms = 0
+                        n.wait_rem_ms = 0
+                    } else {
+                        let d = pacer_bucket_delay_ms(n.live_m)
+                        n.st = .Throttled
+                        n.delay_ms = d
+                        n.wait_rem_ms = d
+                    }
+                } else if n.live_m >= n.env_cap {
+                    n.sampled_cap = n.env_cap
+                    n.st = .Saturated
+                    n.delay_ms = 0
+                    n.wait_rem_ms = 1000
+                } else if n.live_m > PACER_KNEE {
+                    let d = pacer_bucket_delay_ms(n.live_m)
+                    n.st = .Throttled
+                    n.delay_ms = d
+                    n.wait_rem_ms = d
+                } else {
+                    n.st = .Fast
+                    n.delay_ms = 0
+                    n.wait_rem_ms = 0
+                }
+                n.last_ev = .SpawnOk
+            }
+        },
+        .Idle => {
+            if fixed_age && s.spawned_after_rise {
+                return .Some(s)
+            }
+            return .None
+        },
+    }
+    .Some(n)
+}
+
+impl verify.Model<PacerState, PacerAct> for PacerModel {
+    fn init(m: Self, mut out: Vec<PacerState>) {
+        match m.mode {
+            .ReprobeOnly => out.push(PacerState {
+                st: .Saturated, prev_st: .Saturated, last_ev: .Init,
+                wait_rem_ms: 1000, delay_ms: 0, backoff_ms: 10, q_age_ms: 50,
+                live_m: 6, actual_m: 6, env_cap: 6, sampled_cap: 6,
+                cap_raised: false, spawned_after_rise: false,
+                err_budget: 0, reap_budget: 0, fresh_budget: 0,
+                last_spawn_rem_ms: 0, last_spawn_age_ms: 0, last_spawn_req_age_ms: 0,
+            }),
+            .AgeGateLow => out.push(PacerState {
+                st: .Throttled, prev_st: .Throttled, last_ev: .Init,
+                wait_rem_ms: 0, delay_ms: pacer_bucket_delay_ms(4), backoff_ms: 10,
+                q_age_ms: 16, live_m: 4, actual_m: 4, env_cap: 6, sampled_cap: 6,
+                cap_raised: true, spawned_after_rise: false,
+                err_budget: 0, reap_budget: 0, fresh_budget: 0,
+                last_spawn_rem_ms: 0, last_spawn_age_ms: 0, last_spawn_req_age_ms: 0,
+            }),
+            .AgeGateHigh => out.push(PacerState {
+                st: .Throttled, prev_st: .Throttled, last_ev: .Init,
+                wait_rem_ms: 0, delay_ms: pacer_bucket_delay_ms(5), backoff_ms: 10,
+                q_age_ms: 50, live_m: 5, actual_m: 5, env_cap: 6, sampled_cap: 6,
+                cap_raised: true, spawned_after_rise: false,
+                err_budget: 0, reap_budget: 0, fresh_budget: 0,
+                last_spawn_rem_ms: 0, last_spawn_age_ms: 0, last_spawn_req_age_ms: 0,
+            }),
+            .Full => {
+                out.push(PacerState {
+                    st: .Fast, prev_st: .Fast, last_ev: .Init,
+                    wait_rem_ms: 0, delay_ms: 0, backoff_ms: 10, q_age_ms: 0,
+                    live_m: 1, actual_m: 1, env_cap: 6, sampled_cap: 6,
+                    cap_raised: false, spawned_after_rise: false,
+                    err_budget: 1, reap_budget: 1, fresh_budget: 1,
+                    last_spawn_rem_ms: 0, last_spawn_age_ms: 0, last_spawn_req_age_ms: 0,
+                })
+                // Seed near-max backoff (640 ms) to test doubling clamp at 1000 ms.
+                out.push(PacerState {
+                    st: .Cooldown, prev_st: .Cooldown, last_ev: .Init,
+                    wait_rem_ms: 640, delay_ms: 0, backoff_ms: 640, q_age_ms: 50,
+                    live_m: 1, actual_m: 1, env_cap: 6, sampled_cap: 6,
+                    cap_raised: false, spawned_after_rise: false,
+                    err_budget: 1, reap_budget: 0, fresh_budget: 0,
+                    last_spawn_rem_ms: 0, last_spawn_age_ms: 0, last_spawn_req_age_ms: 0,
+                })
+            },
+        }
+    }
+    fn actions(m: Self, s: PacerState, mut out: Vec<PacerAct>) {
+        let all: [PacerAct; 8] = [
+            .TrySpawnOk, .TrySpawnErr, .MemHigh, .TickToAgeGate,
+            .TickToDeadline, .FreshQueue, .RaiseCap, .Reap,
+        ]
+        for i in 0..8 {
+            if pacer_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && pacer_step(m, s, .Idle) is .Some(_) {
+            out.push(.Idle)
+        }
+    }
+    fn step(m: Self, s: PacerState, a: PacerAct) -> Option<PacerState> {
+        pacer_step(m, s, a)
+    }
+    fn check(_m: Self, s: PacerState, mut broken: Vec<verify.FailureId>) {
+        if s.prev_st is .Cooldown && s.last_ev is .SpawnOk && s.st is .Fast {
+            broken.push(invariant_id("pace", "cooldown-to-fast"))
+        }
+        if s.live_m != s.actual_m {
+            broken.push(invariant_id("pace", "live-m-leak"))
+        }
+        if s.last_spawn_rem_ms > 0 {
+            broken.push(invariant_id("pace", "spawn-before-deadline"))
+        }
+        if s.last_spawn_age_ms < s.last_spawn_req_age_ms {
+            broken.push(invariant_id("pace", "throttle-too-young"))
+        }
+        if s.live_m > s.env_cap || s.actual_m > s.env_cap {
+            broken.push(invariant_id("pace", "over-env-cap"))
+        }
+        if s.backoff_ms > 1000 {
+            broken.push(invariant_id("pace", "backoff-uncapped"))
+        }
+    }
+}
+
+impl verify.Temporal<PacerState, PacerAct, PacerPred, PacerLaw> for PacerModel {
+    fn holds(_m: Self, p: PacerPred, s: PacerState) -> bool {
+        match p { .Recovered => s.spawned_after_rise }
+    }
+    fn law(_m: Self, a: PacerAct) -> Option<PacerLaw> {
+        match a {
+            .TickToAgeGate | .TickToDeadline => .Some(.Tick),
+            .TrySpawnOk => .Some(.Spawn),
+            .RaiseCap => .Some(.Raise),
+            .TrySpawnErr | .MemHigh | .FreshQueue | .Reap | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: PacerLaw) -> u8 {
+        match law { .Tick => 0, .Spawn => 1, .Raise => 2 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<PacerPred>>,
+        mut fair: Vec<verify.Fairness<PacerLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Recovered })
+        fair.push(.Weak { law: .Tick })
+        fair.push(.Weak { law: .Spawn })
+        fair.push(.Weak { law: .Raise })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic env_cap pids.max no-double-count formula + reservations
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum EnvCapBug {
+    None,
+    DoubleCountLiveOurs,
+    IncludeReservedInLiveOurs,
+    HardPolicyCap254,
+}
+
+priv fn env_cap_from_pids(
+    bug: EnvCapBug,
+    pids_max: u64,
+    pids_cur: u64,
+    live_m: u64,
+    reserved: u64,
+) -> u64 {
+    let reserve = max_u64(2, min_u64(32, pids_max / 8))
+    let headroom = sub_saturating(pids_max, pids_cur + reserve)
+    let live_ours = if bug is .IncludeReservedInLiveOurs {
+        live_m
+    } else {
+        sub_saturating(live_m, reserved)
+    }
+    let raw = if bug is .DoubleCountLiveOurs { headroom } else { live_ours + headroom }
+    let limit = if bug is .HardPolicyCap254 { 254 } else { POOL_SLOT_LIMIT }
+    min_u64(raw, limit)
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct EnvCapState {
+    priv pids_max: u64,
+    priv other_pids: u64,
+    priv created_ours: u64,
+    priv reserved: u64,
+    priv last_cap: u64,
+    priv refused: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum EnvCapAct {
+    Reserve,
+    CommitCreate,
+    Probe,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum EnvCapPred {
+    Settled,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum EnvCapLaw {
+    Reserve,
+    Commit,
+    Probe,
+}
+
+@derive(Copy)
+priv struct EnvCapModel { priv bug: EnvCapBug }
+
+priv fn env_cap_settled(s: EnvCapState) -> bool {
+    if s.reserved != 0 { return false }
+    if s.pids_max == 100 {
+        s.created_ours == 68
+    } else {
+        s.last_cap > 0
+    }
+}
+
+impl verify.Model<EnvCapState, EnvCapAct> for EnvCapModel {
+    fn init(_m: Self, mut out: Vec<EnvCapState>) {
+        // pids.max=100, pids.current=60 (20 other + 40 ours), reserve=12 -> cap 68.
+        out.push(EnvCapState {
+            pids_max: 100, other_pids: 20, created_ours: 40, reserved: 0,
+            last_cap: 0, refused: false,
+        })
+        // High-cap case: ensures no arbitrary 254 or 4096 policy ceiling.
+        out.push(EnvCapState {
+            pids_max: 10_000, other_pids: 100, created_ours: 500, reserved: 0,
+            last_cap: 0, refused: false,
+        })
+    }
+    fn actions(_m: Self, s: EnvCapState, mut out: Vec<EnvCapAct>) {
+        if s.pids_max == 100 && !s.refused && s.created_ours + s.reserved < 70 {
+            out.push(.Reserve)
+        }
+        if s.reserved > 0 { out.push(.CommitCreate) }
+        if s.pids_max == 10_000 && s.last_cap == 0 { out.push(.Probe) }
+        if out.len() == 0 && env_cap_settled(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: EnvCapState, a: EnvCapAct) -> Option<EnvCapState> {
+        let n = s
+        let pids_cur = s.other_pids + s.created_ours
+        let live_m = s.created_ours + s.reserved
+        let cap = env_cap_from_pids(m.bug, s.pids_max, pids_cur, live_m, s.reserved)
+        match a {
+            .Reserve => {
+                n.last_cap = cap
+                if live_m < cap {
+                    n.reserved += 1
+                } else {
+                    n.refused = true
+                }
+            },
+            .CommitCreate => {
+                if s.reserved == 0 { return .None }
+                n.reserved -= 1
+                n.created_ours += 1
+            },
+            .Probe => {
+                n.last_cap = cap
+            },
+            .Idle => if env_cap_settled(s) { return .Some(s) } else { return .None },
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: EnvCapState, mut broken: Vec<verify.FailureId>) {
+        let reserve = max_u64(2, min_u64(32, s.pids_max / 8))
+        let total = s.other_pids + s.created_ours + s.reserved
+        if s.refused && total + reserve < s.pids_max {
+            broken.push(invariant_id("cap", "double-counted"))
+        }
+        if total > s.pids_max - reserve {
+            broken.push(invariant_id("cap", "over-reserved"))
+        }
+        if s.pids_max == 10_000 && s.last_cap > 0 && s.last_cap <= 4096 {
+            broken.push(invariant_id("cap", "hard-policy-cap"))
+        }
+    }
+}
+
+impl verify.Temporal<EnvCapState, EnvCapAct, EnvCapPred, EnvCapLaw> for EnvCapModel {
+    fn holds(_m: Self, p: EnvCapPred, s: EnvCapState) -> bool {
+        match p { .Settled => env_cap_settled(s) }
+    }
+    fn law(_m: Self, a: EnvCapAct) -> Option<EnvCapLaw> {
+        match a {
+            .Reserve => .Some(.Reserve),
+            .CommitCreate => .Some(.Commit),
+            .Probe => .Some(.Probe),
+            .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: EnvCapLaw) -> u8 {
+        match law { .Reserve => 0, .Commit => 1, .Probe => 2 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<EnvCapPred>>,
+        mut fair: Vec<verify.Fairness<EnvCapLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Settled })
+        fair.push(.Weak { law: .Reserve })
+        fair.push(.Weak { law: .Commit })
+        fair.push(.Weak { law: .Probe })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Retired-handle ring with split publication/count and RETIRED_REAPING = 1
+// ---------------------------------------------------------------------------
+
+priv const RETIRED_REAPING: u8 = 1
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RetiredRingBug {
+    None,
+    TakeAcceptsReapingSentinel,
+    PushOverwritesReaping,
+    CountIncludesReaping,
+    SkipDecCountOnReserve,
+    SkipIncCountOnPublish,
+    SwapBeforeDecCount,
+    JoinUnderRetiredLock,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RetiredPushPc {
+    Lock,
+    ClaimOrStore,
+    IncCountEmpty,
+    SwapReaping,
+    DecCountLate,
+    JoinOld,
+    PublishNew,
+    IncCountPublish,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RetiredTakePc {
+    TakeToken,
+    Scan,
+    Join,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RetiredRingAct {
+    Push1,
+    Push2,
+    Take,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RetiredRingPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RetiredRingLaw {
+    Push1,
+    Push2,
+    Take,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct RetiredRingState {
+    priv lock: u8,        // 0 = free, 1 = P1, 2 = P2
+    priv slots: [u8; 2],  // 0 = empty, 1 = RETIRED_REAPING, 2..5 = real handles
+    priv count: i8,       // POOL_RETIRED_COUNT (must stay >= 0 for unsigned u64)
+    priv live_m: i8,      // unreaped handles (h2, h3 in ring + h4, h5 retiring)
+    priv joined: [u8; 6],
+    priv p1_pc: RetiredPushPc,
+    priv p1_slot: u8,
+    priv p1_old: u8,
+    priv p2_pc: RetiredPushPc,
+    priv p2_slot: u8,
+    priv p2_old: u8,
+    priv tk_pc: RetiredTakePc,
+    priv tk_h: u8,
+    priv joined_sentinel: bool,
+    priv overwrote_reaping: bool,
+    priv bad_scan_count: bool,
+    priv join_under_lock: bool,
+    priv take_saw_uncounted: bool,
+}
+
+@derive(Copy)
+priv struct RetiredRingModel { priv bug: RetiredRingBug }
+
+priv fn retired_ring_done(s: RetiredRingState) -> bool {
+    s.p1_pc is .Done && s.p2_pc is .Done && s.tk_pc is .Done
+}
+
+priv fn retired_ring_valid_slots(s: RetiredRingState) -> i8 {
+    (if s.slots[0] > RETIRED_REAPING { 1 } else { 0 })
+        + (if s.slots[1] > RETIRED_REAPING { 1 } else { 0 })
+}
+
+priv fn retired_ring_step_push(
+    m: RetiredRingModel,
+    s: RetiredRingState,
+    id: u8,
+) -> Option<RetiredRingState> {
+    let n = s
+    let pc = if id == 1 { s.p1_pc } else { s.p2_pc }
+    let my_slot = if id == 1 { s.p1_slot } else { s.p2_slot }
+    let my_old = if id == 1 { s.p1_old } else { s.p2_old }
+    let new_h: u8 = if id == 1 { 4 } else { 5 }
+    let next: RetiredPushPc = match pc {
+        .Lock => {
+            if s.lock != 0 { return .None }
+            n.lock = id
+            .ClaimOrStore
+        },
+        .ClaimOrStore => {
+            let empty_i: u8 = if s.slots[0] == 0 { 0 }
+                else if s.slots[1] == 0 { 1 }
+                else { 255 }
+            if empty_i != 255 {
+                // Publish handle first; increment count in a separate step.
+                n.slots[empty_i.to_u64()] = new_h
+                .IncCountEmpty
+            } else if m.bug is .SwapBeforeDecCount {
+                // Bug: swaps RETIRED_REAPING before taking a count token.
+                let pick: u8 = if s.slots[0] > RETIRED_REAPING { 0 }
+                    else if s.slots[1] > RETIRED_REAPING { 1 }
+                    else { 255 }
+                if pick == 255 {
+                    n.lock = 0
+                    .Lock
+                } else {
+                    let old_h = s.slots[pick.to_u64()]
+                    n.slots[pick.to_u64()] = RETIRED_REAPING
+                    if id == 1 {
+                        n.p1_slot = pick
+                        n.p1_old = old_h
+                    }
+                    else {
+                        n.p2_slot = pick
+                        n.p2_old = old_h
+                    }
+                    .DecCountLate
+                }
+            } else if s.count <= 0 {
+                // No count token available (reaper holds it or publish in flight).
+                n.lock = 0
+                .Lock
+            } else {
+                if !(m.bug is .SkipDecCountOnReserve) {
+                    n.count -= 1
+                }
+                .SwapReaping
+            }
+        },
+        .IncCountEmpty => {
+            n.count += 1
+            n.lock = 0
+            .Done
+        },
+        .SwapReaping => {
+            let min_ok: u8 = if m.bug is .PushOverwritesReaping { 0 } else { RETIRED_REAPING }
+            let pick: u8 = if s.slots[0] > min_ok { 0 }
+                else if s.slots[1] > min_ok { 1 }
+                else { 255 }
+            if pick == 255 {
+                if !(m.bug is .SkipDecCountOnReserve) { n.count += 1 }
+                n.lock = 0
+                .Lock
+            } else {
+                let old_h = s.slots[pick.to_u64()]
+                if old_h == RETIRED_REAPING { n.overwrote_reaping = true }
+                n.slots[pick.to_u64()] = RETIRED_REAPING
+                if id == 1 {
+                    n.p1_slot = pick
+                    n.p1_old = old_h
+                }
+                else {
+                    n.p2_slot = pick
+                    n.p2_old = old_h
+                }
+                if !(m.bug is .JoinUnderRetiredLock) { n.lock = 0 }
+                .JoinOld
+            }
+        },
+        .DecCountLate => {
+            n.count -= 1
+            n.lock = 0
+            .JoinOld
+        },
+        .JoinOld => {
+            if n.lock == id {
+                n.join_under_lock = true
+                n.lock = 0
+            }
+            if my_old <= RETIRED_REAPING {
+                n.joined_sentinel = true
+            } else {
+                n.joined[my_old.to_u64()] += 1
+                n.live_m -= 1
+            }
+            .PublishNew
+        },
+        .PublishNew => {
+            // Store new_h into owned reserved slot; count increments next step.
+            if n.slots[my_slot.to_u64()] != RETIRED_REAPING {
+                n.overwrote_reaping = true
+            }
+            n.slots[my_slot.to_u64()] = new_h
+            .IncCountPublish
+        },
+        .IncCountPublish => {
+            if !(m.bug is .SkipIncCountOnPublish) {
+                n.count += 1
+            }
+            .Done
+        },
+        .Done => return .None,
+    }
+    if id == 1 { n.p1_pc = next } else { n.p2_pc = next }
+    .Some(n)
+}
+
+priv fn retired_ring_step(
+    m: RetiredRingModel,
+    s: RetiredRingState,
+    a: RetiredRingAct,
+) -> Option<RetiredRingState> {
+    match a {
+        .Push1 => retired_ring_step_push(m, s, 1),
+        .Push2 => retired_ring_step_push(m, s, 2),
+        .Take => {
+            let n = s
+            match s.tk_pc {
+                .TakeToken => {
+                    // Matches pool_reap_one_retired: CAS(count, c, c - 1) if c > 0.
+                    if s.count <= 0 {
+                        n.tk_pc = .Done
+                    } else {
+                        n.count -= 1
+                        n.tk_pc = .Scan
+                    }
+                },
+                .Scan => {
+                    let real_cnt = retired_ring_valid_slots(s)
+                    let scan_cnt: i8 = if m.bug is .CountIncludesReaping {
+                        (if s.slots[0] != 0 { 1 } else { 0 })
+                            + (if s.slots[1] != 0 { 1 } else { 0 })
+                    } else {
+                        real_cnt
+                    }
+                    if scan_cnt != real_cnt { n.bad_scan_count = true }
+                    let min_ok: u8 = if m.bug is .TakeAcceptsReapingSentinel {
+                        0
+                    } else {
+                        RETIRED_REAPING
+                    }
+                    let pick: u8 = if s.slots[0] > min_ok { 0 }
+                        else if s.slots[1] > min_ok { 1 }
+                        else { 255 }
+                    if pick == 255 {
+                        // Refund token if no takeable handle was found.
+                        n.count += 1
+                        n.tk_pc = .Done
+                    } else {
+                        let h = s.slots[pick.to_u64()]
+                        if (h == 4 && s.p1_pc is .IncCountPublish)
+                            || (h == 5 && s.p2_pc is .IncCountPublish)
+                        {
+                            n.take_saw_uncounted = true
+                        }
+                        n.slots[pick.to_u64()] = 0
+                        n.tk_h = h
+                        n.tk_pc = .Join
+                    }
+                },
+                .Join => {
+                    if s.tk_h <= RETIRED_REAPING {
+                        n.joined_sentinel = true
+                    } else {
+                        n.joined[s.tk_h.to_u64()] += 1
+                        n.live_m -= 1
+                    }
+                    n.tk_pc = .Done
+                },
+                .Done => return .None,
+            }
+            .Some(n)
+        },
+        .Idle => if retired_ring_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<RetiredRingState, RetiredRingAct> for RetiredRingModel {
+    fn init(_m: Self, mut out: Vec<RetiredRingState>) {
+        out.push(RetiredRingState {
+            lock: 0, slots: [2, 3], count: 2, live_m: 4,
+            joined: [0, 0, 0, 0, 0, 0],
+            p1_pc: .Lock, p1_slot: 0, p1_old: 0,
+            p2_pc: .Lock, p2_slot: 0, p2_old: 0,
+            tk_pc: .TakeToken, tk_h: 0,
+            joined_sentinel: false, overwrote_reaping: false,
+            bad_scan_count: false, join_under_lock: false,
+            take_saw_uncounted: false,
+        })
+    }
+    fn actions(m: Self, s: RetiredRingState, mut out: Vec<RetiredRingAct>) {
+        let all: [RetiredRingAct; 3] = [.Push1, .Push2, .Take]
+        for i in 0..3 {
+            if retired_ring_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && retired_ring_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: RetiredRingState, a: RetiredRingAct) -> Option<RetiredRingState> {
+        retired_ring_step(m, s, a)
+    }
+    fn check(_m: Self, s: RetiredRingState, mut broken: Vec<verify.FailureId>) {
+        if s.joined_sentinel || (s.tk_pc is .Join && s.tk_h <= RETIRED_REAPING) {
+            broken.push(invariant_id("retired", "joined-reaping-sentinel"))
+        }
+        if s.overwrote_reaping {
+            broken.push(invariant_id("retired", "overwrote-reaping"))
+        }
+        if s.bad_scan_count {
+            broken.push(invariant_id("retired", "count-includes-reaping"))
+        }
+        if s.join_under_lock {
+            broken.push(invariant_id("lock", "join-under-lock"))
+        }
+        if s.count < 0 {
+            broken.push(invariant_id("retired", "count-underflow"))
+        }
+        // Exact accounting with explicit in-flight increments, tokens, and late decs.
+        let valid = retired_ring_valid_slots(s)
+        let pending_inc: i8 =
+            (if s.p1_pc is .IncCountEmpty | .IncCountPublish { 1 } else { 0 })
+            + (if s.p2_pc is .IncCountEmpty | .IncCountPublish { 1 } else { 0 })
+        let held_tokens: i8 =
+            (if s.p1_pc is .SwapReaping { 1 } else { 0 })
+            + (if s.p2_pc is .SwapReaping { 1 } else { 0 })
+            + (if s.tk_pc is .Scan { 1 } else { 0 })
+        let pending_dec: i8 =
+            (if s.p1_pc is .DecCountLate { 1 } else { 0 })
+            + (if s.p2_pc is .DecCountLate { 1 } else { 0 })
+        if s.count + pending_inc + held_tokens - pending_dec != valid {
+            broken.push(invariant_id("retired", "count-mismatch"))
+        }
+        for h in 2..6 {
+            if s.joined[h] > 1 {
+                broken.push(invariant_id("retired", "double-join"))
+            }
+        }
+        if retired_ring_done(s) {
+            if s.lock != 0 || s.live_m != valid || s.count != valid {
+                broken.push(invariant_id("retired", "leak"))
+            }
+            for h in 2..6 {
+                let hu = h.to_u8()
+                let in_ring = s.slots[0] == hu || s.slots[1] == hu
+                if (s.joined[h] == 1) == in_ring {
+                    broken.push(invariant_id("retired", "leak"))
+                }
+            }
+        }
+    }
+}
+
+impl verify.Temporal<RetiredRingState, RetiredRingAct, RetiredRingPred, RetiredRingLaw>
+    for RetiredRingModel
+{
+    fn holds(_m: Self, p: RetiredRingPred, s: RetiredRingState) -> bool {
+        match p { .Done => retired_ring_done(s) }
+    }
+    fn law(_m: Self, a: RetiredRingAct) -> Option<RetiredRingLaw> {
+        match a {
+            .Push1 => .Some(.Push1),
+            .Push2 => .Some(.Push2),
+            .Take => .Some(.Take),
+            .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: RetiredRingLaw) -> u8 {
+        match law { .Push1 => 0, .Push2 => 1, .Take => 2 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<RetiredRingPred>>,
+        mut fair: Vec<verify.Fairness<RetiredRingLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Push1 })
+        fair.push(.Weak { law: .Push2 })
+        fair.push(.Weak { law: .Take })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn pacer_run(bug: PacerBug, mode: PacerMode) -> verify.Proof<PacerAct> {
+    verify.spec<PacerModel, PacerState, PacerAct>(PacerModel { bug, mode })
+        .try_explore(explore_options("pacer", 150_000))
+        .verdict
+}
+
+priv fn pacer_prove(
+    name: str,
+    mode: PacerMode,
+    min_states: u64,
+) -> verify.Space<PacerState, PacerAct, verify.Exact<PacerModel, PacerState>>
+    needs { std.test.Asserts }
+{
+    let spec = verify.spec<PacerModel, PacerState, PacerAct>(PacerModel { bug: .None, mode })
+    let explored = spec.try_explore(explore_options(name, 150_000))
+    let _ = assert_proved_graph(explored.verdict, min_states)
+    spec.try_liveness(explored.space, .{ name: name.clone() }).assert_proved()
+    explored.space
+}
+
+priv fn env_cap_run(bug: EnvCapBug) -> verify.Proof<EnvCapAct> {
+    verify.spec<EnvCapModel, EnvCapState, EnvCapAct>(EnvCapModel { bug })
+        .try_explore(explore_options("env-cap", 20_000))
+        .verdict
+}
+
+priv fn retired_ring_run(bug: RetiredRingBug) -> verify.Proof<RetiredRingAct> {
+    verify.spec<RetiredRingModel, RetiredRingState, RetiredRingAct>(RetiredRingModel { bug })
+        .try_explore(explore_options("retired-ring", 50_000))
+        .verdict
+}
+
+test "pacer proves variable delay buckets, min(delay, 50ms) gate, and timed reprobe" {
+    // Verify the shared delay formula against exact K(P) and step boundaries.
+    let k4 = max_u64(64, 4 * 4)
+    let k32 = max_u64(64, 4 * 32)
+    let step4 = max_u64(32, k4 / 2)
+    assert k4 == 64
+    assert k32 == 128
+    assert step4 == 32
+    assert pacer_delay_ms_for_steps((65 - k4) / step4).to_u64() * NS_PER_MS == NS_PER_MS
+    assert pacer_delay_ms_for_steps((500 - k4) / step4).to_u64() * NS_PER_MS == 500 * NS_PER_MS
+    assert NS_PER_SEC == 1000 * NS_PER_MS
+    assert pacer_bucket_delay_ms(3) == 1
+    assert pacer_bucket_delay_ms(4) == 16
+    assert pacer_bucket_delay_ms(5) == 64
+    assert pacer_bucket_delay_ms(6) == 500
+
+    let full_space = pacer_prove("pacer-full", .Full, 100)
+    let saw_d1 = false
+    let saw_d16 = false
+    let saw_d64 = false
+    let saw_d500 = false
+    let saw_cd_to_throttled = false
+    let saw_bo_1000 = false
+    for i in 0..full_space.states_len() {
+        if full_space.get_cloned(i) is .Some(st) {
+            if st.st is .Throttled && st.delay_ms == 1 { saw_d1 = true }
+            if st.st is .Throttled && st.delay_ms == 16 { saw_d16 = true }
+            if st.st is .Throttled && st.delay_ms == 64 { saw_d64 = true }
+            if st.st is .Throttled && st.delay_ms == 500 { saw_d500 = true }
+            if st.prev_st is .Cooldown && st.last_ev is .SpawnOk && st.st is .Throttled {
+                saw_cd_to_throttled = true
+            }
+            if st.backoff_ms == 1000 { saw_bo_1000 = true }
+        }
+    }
+    assert_witness(saw_d1, "1 ms throttle delay bucket reached")
+    assert_witness(saw_d16, "16 ms throttle delay bucket reached")
+    assert_witness(saw_d64, "64 ms throttle delay bucket reached")
+    assert_witness(saw_d500, "500 ms throttle delay bucket reached")
+    assert_witness(saw_cd_to_throttled, "Cooldown SpawnOk enters Throttled")
+    assert_witness(saw_bo_1000, "backoff clamped at 1000 ms")
+
+    // Exact None baselines (with deadlock + liveness) for the other modes.
+    let _ = pacer_prove("pacer-reprobe", .ReprobeOnly, 5)
+    let _ = pacer_prove("pacer-age-low", .AgeGateLow, 2)
+    let _ = pacer_prove("pacer-age-high", .AgeGateHigh, 2)
+
+    let rp_bad = verify.spec<PacerModel, PacerState, PacerAct>(
+        PacerModel { bug: .SaturatedNoTimedReprobe, mode: .ReprobeOnly },
+    )
+    let rp_bad_exp = rp_bad.try_explore(explore_options("pacer-reprobe-bad", 5_000))
+    let rp_bad_live = rp_bad.try_liveness(rp_bad_exp.space, .{ name: "pacer-reprobe-bad" })
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("saturated_no_timed_reprobe", rp_bad_live, liveness_break()),
+        verify.breaks("cooldown_ok_to_fast",
+            pacer_run(.CooldownOkToFast, .Full), invariant_break("pace", "cooldown-to-fast")),
+        verify.breaks("spawn_err_no_rollback",
+            pacer_run(.SpawnErrNoRollback, .Full), invariant_break("pace", "live-m-leak")),
+        verify.breaks("throttle_ignores_queue_age",
+            pacer_run(.ThrottleIgnoresQueueAge, .Full),
+            invariant_break("pace", "throttle-too-young")),
+        verify.breaks("throttle_ignores_deadline",
+            pacer_run(.ThrottleIgnoresDeadline, .Full),
+            invariant_break("pace", "spawn-before-deadline")),
+        verify.breaks("throttle_uses_full_delay_as_age",
+            pacer_run(.ThrottleUsesFullDelayAsAge, .AgeGateHigh), deadlock_break()),
+        verify.breaks("throttle_hardcodes_50ms_age",
+            pacer_run(.ThrottleHardcodes50MsAge, .AgeGateLow), deadlock_break()),
+        verify.breaks("cooldown_ignores_deadline",
+            pacer_run(.CooldownIgnoresDeadline, .Full),
+            invariant_break("pace", "spawn-before-deadline")),
+        verify.breaks("spawn_above_env_cap",
+            pacer_run(.SpawnAboveEnvCap, .Full), invariant_break("pace", "over-env-cap")),
+        verify.breaks("backoff_uncapped",
+            pacer_run(.BackoffUncapped, .Full), invariant_break("pace", "backoff-uncapped")),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "env cap and retired ring prove accounting, split publish, and liveness" {
+    assert env_cap_from_pids(.None, 100, 60, 40, 0) == 68
+    assert env_cap_from_pids(.None, 100, 60, 68, 28) == 68
+    assert env_cap_from_pids(.DoubleCountLiveOurs, 100, 60, 40, 0) == 28
+    assert env_cap_from_pids(.None, 100, 95, 40, 0) == 40
+
+    let cap_spec = verify.spec<EnvCapModel, EnvCapState, EnvCapAct>(EnvCapModel { bug: .None })
+    let cap_exp = cap_spec.try_explore(explore_options("env-cap", 20_000))
+    let _ = assert_proved_graph(cap_exp.verdict, 50)
+    cap_spec.try_liveness(cap_exp.space, .{ name: "env-cap" }).assert_proved()
+
+    let saw_cap_68 = false
+    let saw_cap_reserved_68 = false
+    let saw_high_cap = false
+    for i in 0..cap_exp.space.states_len() {
+        if cap_exp.space.get_cloned(i) is .Some(st) {
+            if st.pids_max == 100 && st.created_ours == 68 && st.reserved == 0 {
+                saw_cap_68 = true
+            }
+            if st.pids_max == 100 && st.reserved > 0 && st.created_ours + st.reserved == 68 {
+                saw_cap_reserved_68 = true
+            }
+            if st.pids_max == 10_000 && st.last_cap > 4096 { saw_high_cap = true }
+        }
+    }
+    assert_witness(saw_cap_68, "env_cap reaches exact ceiling 68")
+    assert_witness(saw_cap_reserved_68, "in-flight reservations fill ceiling 68")
+    assert_witness(saw_high_cap, "high pids.max exceeds 4096")
+
+    let ret_spec = verify.spec<RetiredRingModel, RetiredRingState, RetiredRingAct>(
+        RetiredRingModel { bug: .None },
+    )
+    let ret_exp = ret_spec.try_explore(explore_options("retired-ring", 50_000))
+    let _ = assert_proved_graph(ret_exp.verdict, 50)
+    ret_spec.try_liveness(ret_exp.space, .{ name: "retired-ring" }).assert_proved()
+
+    let saw_uncounted_take = false
+    let saw_both_reaping = false
+    for i in 0..ret_exp.space.states_len() {
+        if ret_exp.space.get_cloned(i) is .Some(st) {
+            if st.take_saw_uncounted { saw_uncounted_take = true }
+            if st.slots[0] == RETIRED_REAPING && st.slots[1] == RETIRED_REAPING {
+                saw_both_reaping = true
+            }
+        }
+    }
+    assert_witness(saw_uncounted_take, "reaper took published handle before count inc")
+    assert_witness(saw_both_reaping, "both ring slots concurrently RETIRED_REAPING")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("double_count_live_ours",
+            env_cap_run(.DoubleCountLiveOurs), invariant_break("cap", "double-counted")),
+        verify.breaks("include_reserved_in_live_ours",
+            env_cap_run(.IncludeReservedInLiveOurs), invariant_break("cap", "over-reserved")),
+        verify.breaks("hard_policy_cap_254",
+            env_cap_run(.HardPolicyCap254), invariant_break("cap", "hard-policy-cap")),
+        verify.breaks("take_accepts_reaping_sentinel",
+            retired_ring_run(.TakeAcceptsReapingSentinel),
+            invariant_break("retired", "joined-reaping-sentinel")),
+        verify.breaks("push_overwrites_reaping",
+            retired_ring_run(.PushOverwritesReaping),
+            invariant_break("retired", "overwrote-reaping")),
+        verify.breaks("count_includes_reaping",
+            retired_ring_run(.CountIncludesReaping),
+            invariant_break("retired", "count-includes-reaping")),
+        verify.breaks("skip_dec_count_on_reserve",
+            retired_ring_run(.SkipDecCountOnReserve), invariant_break("retired", "count-mismatch")),
+        verify.breaks("skip_inc_count_on_publish",
+            retired_ring_run(.SkipIncCountOnPublish), invariant_break("retired", "count-mismatch")),
+        verify.breaks("swap_before_dec_count",
+            retired_ring_run(.SwapBeforeDecCount), invariant_break("retired", "count-underflow")),
+        verify.breaks("join_under_retired_lock",
+            retired_ring_run(.JoinUnderRetiredLock), invariant_break("lock", "join-under-lock")),
+    ]
+    verify.assert_all_break(checks)
+}

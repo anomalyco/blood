@@ -1,0 +1,1260 @@
+/// Exhaustive BFS, store-buffer, liveness, and mutant model checks for:
+/// - `Netpoll` `K=1` Leader/Follower FSM (`Idle`/`Polling`/`Waking`/`Draining`),
+///   exclusive-ownership `eventfd` draining, delayed earlier-generation wake
+///   writes, post-release `POLL_WAKE_SEQ` recheck, and 0-FD timer wakes.
+/// - Two-leader 40-bit generation-wrap fence splitting the 8-byte `POLL_EPOCH`
+///   slot into `wake_seq` (futex wake word only) and `wrap_waiters` (active
+///   waiter count), with exit predicate strictly `Idle || gen != seen_g`.
+///
+/// Memory model and abstractions:
+/// - `NetpollLeader` uses ONE uniform StoreLoad propagation-buffer model across
+///   `None` and every mutant:
+///   * Producer `Publish` is a `Release` store buffered in `p.sb_publish`. Producer
+///     `BumpSeq` is a `SeqCst` RMW that unconditionally drains the producer's
+///     FIFO buffer (`sb_publish`, then `sb_seq`) and increments `wake_seq`;
+///     `RelaxedProducerPublish` downgrades `BumpSeq` to `MemOrder.Relaxed`
+///     (buffering `sb_seq` behind `sb_publish`).
+///   * Leader `TryLead` is modeled as an `AcqRel` (not `SeqCst`) CAS
+///     `Idle -> Polling` as a deliberate conservative superset of a `SeqCst`
+///     `TryLead` CAS plus `SeqCst` `due` load. Under C++20 / ARMv8.3+
+///     (`LDAPR`), an `AcqRel` store half need not be visible to another core's
+///     `LoadSt` before a subsequent `Acquire` load of a distinct location, so
+///     `poll_vis` starts `false` in BOTH `None` and all mutants (while CAS
+///     operations on `POLL_LEADER_STATE` itself observe `st` via
+///     single-location coherence). `fence(SeqCst)` in `FenceCheck` drains
+///     `poll_vis = true` before checking `work`, `timer_armed`, and `Waking`,
+///     so baseline proofs cover the stronger `SeqCst` contract and also prove
+///     the post-fence `due` re-read holds without a `SeqCst` `TryLead` CAS.
+///     `NoLeaderFence` omits that fence; `ReadDueBeforeLeaderFence` keeps the
+///     fence for `work`/`Waking` but relies solely on the pre-fence `due` load
+///     (ordering hardening that catches the StoreLoad race under `AcqRel`).
+///   * `p2_seq_only` models a non-queue wake-only notification
+///     (`ext_wake_pending`) outside `work`/`timer_armed`, acknowledged in
+///     `Proc` and immediately after sampling `wake_seq` in `LoadSeq`, so
+///     `PostCheck` can catch a post-`LoadSeq` kick only via `seq_diff`.
+///   * No global-state oracle exits `Poll`: an idle leader with no work, no
+///     timer, and `eventfd == 0` stays parked in `Poll` as a valid quiescent
+///     terminal state. `gen` is never silently clamped; reaching
+///     `MAX_LEADER_GEN` fails an explicit bound invariant.
+/// - `WrapFence` is sequentially consistent (SC) with two leaders (`L0` and
+///   successor `L1`) and splits `CAS -> (g+1, Idle)`, `wrap_waiters` load,
+///   `wake_seq` increment, and `wake_all` into four separate atomic steps.
+///   `Poll` reads `l_woken` when no kernel event is ready, so omitting
+///   `netpoll_wake_leader` genuinely deadlocks a blocked leader.
+/// - `FdSlot` leases and snapshot batch delivery live in
+///   `netpoll_lease_tests.blood`.
+namespace stackless_models
+
+// ---------------------------------------------------------------------------
+// Netpoll K=1 Leader/Follower FSM
+// ---------------------------------------------------------------------------
+
+priv const MAX_LEADER_GEN: u8 = 16
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum LeaderPhase {
+    Idle,
+    Polling,
+    Waking,
+    Draining,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NetpollLeaderBug {
+    None,
+    DrainAfterRelease,
+    SkipDrainWhenPolling,
+    NoDrainingState,
+    NoLeaderFence,
+    ReadDueBeforeLeaderFence,
+    RelaxedProducerPublish,
+    SkipWakeOnZeroFds,
+    SkipPostReleaseSeqRecheck,
+    SkipPostReleaseWorkRecheck,
+    TryLeadUnconditionalStore,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NetpollWorkerPc {
+    TryLead,
+    Follower,
+    ReadDue,
+    FenceCheck,
+    Poll,
+    Proc,
+    LoadSeq,
+    RelLoop,
+    Drain,
+    RelIdle,
+    PostCheck,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NetpollProdPc {
+    Publish,
+    BumpSeq,
+    LoadSt,
+    CasWaking,
+    OsWrite,
+    DecInflight,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NetpollLeaderAct {
+    L1,
+    L2,
+    P1,
+    P2,
+    FlushPoll,
+    FlushP1,
+    FlushP2,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NetpollLeaderPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NetpollLeaderLaw {
+    L1,
+    L2,
+    P1,
+    P2,
+    Flush,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct NetpollWorker {
+    priv pc: NetpollWorkerPc,
+    priv my_gen: u8,
+    priv due: bool,
+    priv zero_to: bool,
+    priv saw_wake: bool,
+    priv was_waking: bool,
+    priv seen_seq: u8,
+    priv woken: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct NetpollProd {
+    priv pc: NetpollProdPc,
+    priv seen_g: u8,
+    priv is_timer: bool,
+    priv seq_only: bool,
+    priv sb_publish: bool,
+    priv sb_seq: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct NetpollLeaderState {
+    priv st: LeaderPhase,
+    priv gen: u8,
+    priv poll_vis: bool,
+    priv wake_seq: u8,
+    priv inflight: i8,
+    priv eventfd: u8,
+    priv ev_observed: bool,
+    priv work: u8,
+    priv timer_armed: bool,
+    priv ext_wake_pending: bool,
+    priv active_fds: u8,
+    priv w1: NetpollWorker,
+    priv w2: NetpollWorker,
+    priv p1: NetpollProd,
+    priv p2: NetpollProd,
+    priv drain_race: bool,
+    priv inflight_bad: bool,
+}
+
+@derive(Copy)
+priv struct NetpollLeaderModel {
+    priv bug: NetpollLeaderBug,
+    priv with_l2: bool,
+    priv with_p2: bool,
+    priv p2_seq_only: bool,
+    priv p1_timer: bool,
+    priv zero_fds: bool,
+}
+
+priv fn netpoll_worker_init(active: bool) -> NetpollWorker {
+    NetpollWorker {
+        pc: if active { .TryLead } else { .Done },
+        my_gen: 0, due: false, zero_to: false, saw_wake: false,
+        was_waking: false, seen_seq: 0, woken: false,
+    }
+}
+
+priv fn netpoll_worker_clear_locals(mut w: NetpollWorker) {
+    w.my_gen = 0
+    w.due = false
+    w.zero_to = false
+    w.saw_wake = false
+    w.was_waking = false
+    w.seen_seq = 0
+}
+
+priv fn netpoll_prod_init(active: bool, is_timer: bool, seq_only: bool) -> NetpollProd {
+    NetpollProd {
+        pc: if active { .Publish } else { .Done },
+        seen_g: 0, is_timer, seq_only, sb_publish: false, sb_seq: false,
+    }
+}
+
+priv fn netpoll_prods_done(s: NetpollLeaderState) -> bool {
+    s.p1.pc is .Done && s.p2.pc is .Done
+}
+
+priv fn netpoll_any_buffered(s: NetpollLeaderState) -> bool {
+    s.p1.sb_publish || s.p1.sb_seq || s.p2.sb_publish || s.p2.sb_seq
+        || (s.st is .Polling && !s.poll_vis)
+}
+
+priv fn netpoll_worker_idle(w: NetpollWorker) -> bool {
+    w.pc is .Done || (w.pc is .Follower && !w.woken)
+}
+
+priv fn netpoll_worker_sleeping_poll(w: NetpollWorker) -> bool {
+    w.pc is .Poll && !w.zero_to
+}
+
+priv fn netpoll_leader_done(s: NetpollLeaderState) -> bool {
+    if !netpoll_prods_done(s) || netpoll_any_buffered(s)
+        || s.inflight != 0 || s.work != 0 || s.timer_armed || s.ext_wake_pending
+    {
+        return false
+    }
+    if s.st is .Idle {
+        netpoll_worker_idle(s.w1) && netpoll_worker_idle(s.w2)
+    } else if s.st is .Polling && s.eventfd == 0 {
+        (netpoll_worker_sleeping_poll(s.w1) && netpoll_worker_idle(s.w2))
+            || (netpoll_worker_sleeping_poll(s.w2) && netpoll_worker_idle(s.w1))
+    } else {
+        false
+    }
+}
+
+priv fn netpoll_apply_publish(mut n: NetpollLeaderState, p: NetpollProd) {
+    if p.seq_only {
+        n.ext_wake_pending = true
+    } else if p.is_timer {
+        n.timer_armed = true
+    } else {
+        n.work += 1
+    }
+}
+
+priv fn netpoll_flush_prod_one(mut n: NetpollLeaderState, is_p2: bool) -> bool {
+    let p = if is_p2 { n.p2 } else { n.p1 }
+    if p.sb_publish {
+        netpoll_apply_publish(mut n, p)
+        p.sb_publish = false
+    } else if p.sb_seq {
+        n.wake_seq += 1
+        p.sb_seq = false
+    } else {
+        return false
+    }
+    if is_p2 { n.p2 = p } else { n.p1 = p }
+    true
+}
+
+priv fn netpoll_flush_prod_all(mut n: NetpollLeaderState, mut p: NetpollProd) {
+    if p.sb_publish {
+        netpoll_apply_publish(mut n, p)
+        p.sb_publish = false
+    }
+    if p.sb_seq {
+        n.wake_seq += 1
+        p.sb_seq = false
+    }
+}
+
+priv fn netpoll_bump_gen(mut n: NetpollLeaderState) {
+    if n.gen < MAX_LEADER_GEN {
+        n.gen += 1
+    }
+}
+
+priv fn netpoll_leader_step_worker(
+    m: NetpollLeaderModel,
+    s: NetpollLeaderState,
+    is_w2: bool,
+) -> Option<NetpollLeaderState> {
+    let n = s
+    let w = if is_w2 { s.w2 } else { s.w1 }
+    let o = if is_w2 { s.w1 } else { s.w2 }
+    match w.pc {
+        .TryLead => {
+            if s.st is .Idle || m.bug is .TryLeadUnconditionalStore {
+                // AcqRel CAS: mutually exclusive on POLL_LEADER_STATE, while
+                // its store half propagates before fence(SeqCst) or FlushPoll.
+                n.st = .Polling
+                n.poll_vis = false
+                netpoll_worker_clear_locals(mut w)
+                w.my_gen = s.gen
+                w.woken = false
+                w.pc = .ReadDue
+            } else {
+                w.woken = false
+                w.pc = .Follower
+            }
+        },
+        .Follower => {
+            if !w.woken { return .None }
+            w.woken = false
+            w.pc = .TryLead
+        },
+        .ReadDue => {
+            if n.timer_armed {
+                n.timer_armed = false
+                w.due = true
+            } else {
+                w.due = false
+            }
+            w.pc = .FenceCheck
+        },
+        .FenceCheck => {
+            if !(m.bug is .NoLeaderFence) {
+                n.poll_vis = true
+            }
+            let due_now = if m.bug is .ReadDueBeforeLeaderFence {
+                w.due
+            } else {
+                w.due || n.timer_armed
+            }
+            let saw_waking = n.poll_vis && (n.st is .Waking)
+            w.zero_to = n.work > 0 || due_now || saw_waking || n.ext_wake_pending
+            w.pc = .Poll
+        },
+        .Poll => {
+            if n.eventfd > 0 {
+                w.saw_wake = true
+                n.ev_observed = true
+                w.pc = .Proc
+            } else if w.zero_to {
+                w.saw_wake = false
+                w.pc = .Proc
+            } else {
+                return .None
+            }
+        },
+        .Proc => {
+            if n.work > 0 { n.work -= 1 }
+            if n.timer_armed { n.timer_armed = false }
+            n.ext_wake_pending = false
+            w.due = false
+            w.zero_to = false
+            w.pc = .LoadSeq
+        },
+        .LoadSeq => {
+            n.poll_vis = true
+            w.seen_seq = n.wake_seq
+            // Sample-before-scan acknowledgement of non-queue external kicks.
+            n.ext_wake_pending = false
+            w.pc = .RelLoop
+        },
+        .RelLoop => {
+            let skip_drain = !w.saw_wake || m.bug is .SkipDrainWhenPolling
+            if n.st is .Polling && skip_drain {
+                n.st = .Idle
+                netpoll_bump_gen(mut n)
+                n.poll_vis = false
+                w.saw_wake = false
+                w.was_waking = false
+                w.pc = .PostCheck
+            } else if m.bug is .DrainAfterRelease {
+                w.was_waking = n.st is .Waking
+                n.st = .Idle
+                netpoll_bump_gen(mut n)
+                n.poll_vis = false
+                w.pc = .Drain
+            } else if m.bug is .NoDrainingState {
+                w.was_waking = n.st is .Waking
+                w.pc = .Drain
+            } else {
+                w.was_waking = n.st is .Waking
+                n.st = .Draining
+                w.pc = .Drain
+            }
+        },
+        .Drain => {
+            if n.gen == w.my_gen && !w.was_waking && n.st is .Waking {
+                n.drain_race = true
+            }
+            if w.saw_wake || (w.was_waking && n.inflight == 0) {
+                n.eventfd = 0
+                n.ev_observed = false
+            }
+            w.saw_wake = false
+            w.pc = if m.bug is .DrainAfterRelease { .PostCheck } else { .RelIdle }
+        },
+        .RelIdle => {
+            if n.gen == w.my_gen && !w.was_waking && n.st is .Waking {
+                n.drain_race = true
+            }
+            n.st = .Idle
+            netpoll_bump_gen(mut n)
+            n.poll_vis = false
+            w.saw_wake = false
+            w.was_waking = false
+            w.pc = .PostCheck
+        },
+        .PostCheck => {
+            let seq_diff = !(m.bug is .SkipPostReleaseSeqRecheck)
+                && n.wake_seq != w.seen_seq
+            let more_work = !(m.bug is .SkipPostReleaseWorkRecheck)
+                && (n.work > 0 || n.timer_armed)
+            let woke_other = false
+            if (seq_diff || more_work) && o.pc is .Follower && !o.woken {
+                o.woken = true
+                woke_other = true
+            }
+            netpoll_worker_clear_locals(mut w)
+            if (seq_diff || more_work) && !woke_other {
+                w.pc = .TryLead
+            } else {
+                w.pc = .Follower
+            }
+        },
+        .Done => return .None,
+    }
+    if is_w2 {
+        n.w2 = w
+        n.w1 = o
+    } else {
+        n.w1 = w
+        n.w2 = o
+    }
+    .Some(n)
+}
+
+priv fn netpoll_wake_one_follower(mut n: NetpollLeaderState) {
+    if n.w1.pc is .Follower && !n.w1.woken {
+        n.w1.woken = true
+    } else if n.w2.pc is .Follower && !n.w2.woken {
+        n.w2.woken = true
+    }
+}
+
+priv fn netpoll_leader_step_prod(
+    m: NetpollLeaderModel,
+    s: NetpollLeaderState,
+    is_p2: bool,
+) -> Option<NetpollLeaderState> {
+    let n = s
+    let p = if is_p2 { s.p2 } else { s.p1 }
+    match p.pc {
+        .Publish => {
+            // Release store enters the producer's FIFO store buffer.
+            p.sb_publish = true
+            if p.is_timer && m.bug is .SkipWakeOnZeroFds && s.active_fds == 0 {
+                p.pc = .Done
+            } else {
+                p.pc = .BumpSeq
+            }
+        },
+        .BumpSeq => {
+            let ord: MemOrder = if m.bug is .RelaxedProducerPublish {
+                .Relaxed
+            } else {
+                .SeqCst
+            }
+            match ord {
+                .Relaxed | .Release => { p.sb_seq = true },
+                .SeqCst => {
+                    netpoll_flush_prod_all(mut n, mut p)
+                    n.wake_seq += 1
+                },
+            }
+            p.pc = .LoadSt
+        },
+        .LoadSt => {
+            let eff_st: LeaderPhase = if s.st is .Polling && !s.poll_vis { .Idle } else { s.st }
+            match eff_st {
+                .Idle => {
+                    netpoll_wake_one_follower(mut n)
+                    p.pc = .Done
+                },
+                .Waking | .Draining => {
+                    p.pc = .Done
+                },
+                .Polling => {
+                    n.inflight += 1
+                    p.seen_g = s.gen
+                    p.pc = .CasWaking
+                },
+            }
+        },
+        .CasWaking => {
+            let sg = p.seen_g
+            p.seen_g = 0
+            // SeqCst CAS observes POLL_LEADER_STATE directly.
+            if s.st is .Polling && s.gen == sg {
+                n.st = .Waking
+                n.poll_vis = true
+                p.pc = .OsWrite
+            } else {
+                n.inflight -= 1
+                if n.inflight < 0 { n.inflight_bad = true }
+                p.pc = .LoadSt
+            }
+        },
+        .OsWrite => {
+            n.eventfd += 1
+            n.ev_observed = false
+            p.pc = .DecInflight
+        },
+        .DecInflight => {
+            n.inflight -= 1
+            if n.inflight < 0 { n.inflight_bad = true }
+            p.pc = .Done
+        },
+        .Done => return .None,
+    }
+    if is_p2 { n.p2 = p } else { n.p1 = p }
+    .Some(n)
+}
+
+priv fn netpoll_leader_step(
+    m: NetpollLeaderModel,
+    s: NetpollLeaderState,
+    a: NetpollLeaderAct,
+) -> Option<NetpollLeaderState> {
+    let n = s
+    match a {
+        .L1 => netpoll_leader_step_worker(m, s, false),
+        .L2 => netpoll_leader_step_worker(m, s, true),
+        .P1 => netpoll_leader_step_prod(m, s, false),
+        .P2 => netpoll_leader_step_prod(m, s, true),
+        .FlushPoll => if s.st is .Polling && !s.poll_vis {
+            n.poll_vis = true
+            .Some(n)
+        } else {
+            .None
+        },
+        .FlushP1 => if netpoll_flush_prod_one(mut n, false) { .Some(n) } else { .None },
+        .FlushP2 => if netpoll_flush_prod_one(mut n, true) { .Some(n) } else { .None },
+        .Idle => if netpoll_leader_done(s) { .Some(s) } else { .None },
+    }
+}
+
+priv fn netpoll_is_leader_pc(pc: NetpollWorkerPc) -> bool {
+    pc is .ReadDue | .FenceCheck | .Poll | .Proc | .LoadSeq | .RelLoop | .RelIdle
+}
+
+impl verify.Model<NetpollLeaderState, NetpollLeaderAct> for NetpollLeaderModel {
+    fn init(m: Self, mut out: Vec<NetpollLeaderState>) {
+        out.push(NetpollLeaderState {
+            st: .Idle, gen: 0, poll_vis: false, wake_seq: 0, inflight: 0,
+            eventfd: 0, ev_observed: false, work: 0, timer_armed: false,
+            ext_wake_pending: false,
+            active_fds: if m.zero_fds { 0 } else { 1 },
+            w1: netpoll_worker_init(true),
+            w2: netpoll_worker_init(m.with_l2),
+            p1: netpoll_prod_init(true, m.p1_timer, false),
+            p2: netpoll_prod_init(m.with_p2, false, m.p2_seq_only),
+            drain_race: false, inflight_bad: false,
+        })
+    }
+    fn actions(m: Self, s: NetpollLeaderState, mut out: Vec<NetpollLeaderAct>) {
+        let all: [NetpollLeaderAct; 7] = [.L1, .L2, .P1, .P2, .FlushPoll, .FlushP1, .FlushP2]
+        for i in 0..7 {
+            if netpoll_leader_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && netpoll_leader_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: NetpollLeaderState, a: NetpollLeaderAct) -> Option<NetpollLeaderState> {
+        netpoll_leader_step(m, s, a)
+    }
+    fn check(_m: Self, s: NetpollLeaderState, mut broken: Vec<verify.FailureId>) {
+        if s.gen >= MAX_LEADER_GEN {
+            broken.push(invariant_id("bound", "gen-saturated"))
+        }
+        if netpoll_is_leader_pc(s.w1.pc) && netpoll_is_leader_pc(s.w2.pc) {
+            broken.push(invariant_id("leader", "dual-leader"))
+        }
+        if s.inflight_bad || s.inflight < 0 {
+            broken.push(invariant_id("inflight", "underflow"))
+        }
+        if s.drain_race {
+            broken.push(invariant_id("drain", "race-with-waker"))
+        }
+        if netpoll_leader_done(s) && s.eventfd > 0 && s.ev_observed {
+            broken.push(invariant_id("eventfd", "permanently-readable"))
+        }
+    }
+}
+
+impl verify.Temporal<NetpollLeaderState, NetpollLeaderAct, NetpollLeaderPred, NetpollLeaderLaw>
+    for NetpollLeaderModel
+{
+    fn holds(_m: Self, p: NetpollLeaderPred, s: NetpollLeaderState) -> bool {
+        match p { .Done => netpoll_leader_done(s) }
+    }
+    fn law(_m: Self, a: NetpollLeaderAct) -> Option<NetpollLeaderLaw> {
+        match a {
+            .L1 => .Some(.L1),
+            .L2 => .Some(.L2),
+            .P1 => .Some(.P1),
+            .P2 => .Some(.P2),
+            .FlushPoll | .FlushP1 | .FlushP2 => .Some(.Flush),
+            .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: NetpollLeaderLaw) -> u8 {
+        match law { .L1 => 0, .L2 => 1, .P1 => 2, .P2 => 3, .Flush => 4 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<NetpollLeaderPred>>,
+        mut fair: Vec<verify.Fairness<NetpollLeaderLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .L1 })
+        fair.push(.Weak { law: .L2 })
+        fair.push(.Weak { law: .P1 })
+        fair.push(.Weak { law: .P2 })
+        fair.push(.Weak { law: .Flush })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two-leader 40-bit generation-wrap fence (wake_seq + wrap_waiters split)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WrapFenceBug {
+    None,
+    ExitOnWakeSeqChange,
+    SkipWrapWaitersBump,
+    BumpWaitersAfterRecheck,
+    SkipPostIdleWake,
+    SkipWakeLeader,
+    HoldSlotLockDuringFence,
+    WaitOnIdlePoller,
+    SkipWrapFence,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WrapCloserPc {
+    Lock,
+    MarkWrap,
+    LoadLeader,
+    IncWaiters,
+    LoadWakeSeq,
+    RecheckLeader,
+    IncWaitersLate,
+    WakeLeader,
+    Park,
+    AfterPark,
+    DecWaiters,
+    FinishClose,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WrapLeaderPc {
+    TryLead,
+    Poll,
+    LockSlot,
+    Deliver,
+    CasIdle,
+    LoadWaiters,
+    BumpWakeSeq,
+    WakeAll,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WrapFenceAct {
+    Closer,
+    L0,
+    L1,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WrapFencePred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WrapFenceLaw {
+    Closer,
+    L0,
+    L1,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct WrapFenceState {
+    priv slot_lock: u8, // 0 = free, 1 = closer, 2 = L0, 3 = L1
+    priv closing: bool,
+    priv epoll_deleted: bool,
+    priv gen_low40: u8, // wraps back to 1 (skipping 0 and max)
+    priv reopened: bool,
+    priv l_active: bool,
+    priv l_gen: u8,
+    priv l_woken: bool,
+    // Split 8-byte POLL_EPOCH slot: wake_seq (futex word) + wrap_waiters.
+    priv wake_seq: u8,
+    priv wrap_waiters: i8,
+    priv cl_pc: WrapCloserPc,
+    priv cl_seen_g: u8,
+    priv cl_seen_w: u8,
+    priv cl_bumped: bool,
+    priv cl_sleeping: bool,
+    priv cl_l0_woke_sleep: bool,
+    priv l0_pc: WrapLeaderPc,
+    priv l0_has_stale: bool,
+    priv l1_pc: WrapLeaderPc,
+    priv l1_has_stale: bool,
+    priv stale_delivered: bool,
+}
+
+@derive(Copy)
+priv struct WrapFenceModel {
+    priv bug: WrapFenceBug,
+    priv start_idle: bool,
+    priv with_l1: bool,
+    priv blocked_poll: bool,
+}
+
+priv fn wrap_fence_done(s: WrapFenceState) -> bool {
+    s.cl_pc is .Done && s.l0_pc is .Done && s.l1_pc is .Done
+}
+
+priv fn wrap_fence_step_closer(m: WrapFenceModel, s: WrapFenceState) -> Option<WrapFenceState> {
+    let n = s
+    match s.cl_pc {
+        .Lock => {
+            if s.slot_lock != 0 { return .None }
+            n.slot_lock = 1
+            n.cl_pc = .MarkWrap
+        },
+        .MarkWrap => {
+            n.closing = true
+            n.epoll_deleted = true
+            n.gen_low40 = 1
+            if !(m.bug is .HoldSlotLockDuringFence) {
+                n.slot_lock = 0
+            }
+            n.cl_pc = if m.bug is .SkipWrapFence { .FinishClose } else { .LoadLeader }
+        },
+        .LoadLeader => {
+            if !s.l_active && !(m.bug is .WaitOnIdlePoller) {
+                n.cl_pc = .FinishClose
+            } else {
+                n.cl_seen_g = s.l_gen
+                n.cl_pc = if m.bug is .SkipWrapWaitersBump | .BumpWaitersAfterRecheck {
+                    .LoadWakeSeq
+                } else {
+                    .IncWaiters
+                }
+            }
+        },
+        .IncWaiters => {
+            n.wrap_waiters += 1
+            n.cl_bumped = true
+            n.cl_pc = .LoadWakeSeq
+        },
+        .LoadWakeSeq => {
+            n.cl_seen_w = s.wake_seq
+            n.cl_pc = .RecheckLeader
+        },
+        .RecheckLeader => {
+            // Exit predicate is strictly Idle || (s >> 2) != seen_g.
+            let idle_done = !s.l_active && !(m.bug is .WaitOnIdlePoller)
+            let gen_done = idle_done || s.l_gen != s.cl_seen_g
+            let seq_done = m.bug is .ExitOnWakeSeqChange && s.wake_seq != s.cl_seen_w
+            if gen_done || seq_done {
+                n.cl_pc = .DecWaiters
+            } else if m.bug is .BumpWaitersAfterRecheck && !s.cl_bumped {
+                n.cl_pc = .IncWaitersLate
+            } else {
+                n.cl_pc = .WakeLeader
+            }
+        },
+        .IncWaitersLate => {
+            n.wrap_waiters += 1
+            n.cl_bumped = true
+            n.cl_pc = .WakeLeader
+        },
+        .WakeLeader => {
+            if !(m.bug is .SkipWakeLeader) && s.l_active {
+                n.l_woken = true
+            }
+            n.cl_pc = .Park
+        },
+        .Park => {
+            if s.cl_sleeping { return .None }
+            // Kernel park_u32_raw(&wake_seq, cl_seen_w).
+            if s.wake_seq != s.cl_seen_w {
+                n.cl_pc = .AfterPark
+            } else {
+                n.cl_sleeping = true
+            }
+        },
+        .AfterPark => {
+            if m.bug is .ExitOnWakeSeqChange && s.wake_seq != s.cl_seen_w {
+                n.cl_pc = .DecWaiters
+            } else {
+                n.cl_pc = .LoadWakeSeq
+            }
+        },
+        .DecWaiters => {
+            if s.cl_bumped {
+                n.wrap_waiters -= 1
+                n.cl_bumped = false
+            }
+            n.cl_pc = .FinishClose
+        },
+        .FinishClose => {
+            if n.slot_lock == 1 { n.slot_lock = 0 }
+            n.closing = false
+            n.reopened = true
+            n.cl_pc = .Done
+        },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn wrap_fence_step_leader(
+    m: WrapFenceModel,
+    s: WrapFenceState,
+    is_l1: bool,
+) -> Option<WrapFenceState> {
+    let n = s
+    let pc = if is_l1 { s.l1_pc } else { s.l0_pc }
+    let has_stale = if is_l1 { s.l1_has_stale } else { s.l0_has_stale }
+    let lock_id: u8 = if is_l1 { 3 } else { 2 }
+    let next_stale = has_stale
+    let next_pc: WrapLeaderPc = match pc {
+        .TryLead => {
+            if s.l_active { return .None }
+            n.l_active = true
+            n.l_woken = false
+            .Poll
+        },
+        .Poll => {
+            // When blocked_poll is true, no kernel event is readable, so the
+            // leader can exit Poll only after netpoll_wake_leader sets l_woken.
+            if m.blocked_poll && !s.l_woken {
+                return .None
+            }
+            next_stale = !s.epoll_deleted
+            if next_stale { .LockSlot } else { .CasIdle }
+        },
+        .LockSlot => {
+            if s.slot_lock != 0 { return .None }
+            n.slot_lock = lock_id
+            .Deliver
+        },
+        .Deliver => {
+            if has_stale && !s.closing && s.gen_low40 == 1 && s.reopened {
+                n.stale_delivered = true
+            }
+            next_stale = false
+            n.slot_lock = 0
+            .CasIdle
+        },
+        .CasIdle => {
+            // Step 1 of 4: SeqCst CAS (g, Polling/Draining) -> (g + 1, Idle).
+            n.l_active = false
+            n.l_gen += 1
+            n.l_woken = false
+            .LoadWaiters
+        },
+        .LoadWaiters => {
+            // Step 2 of 4: SeqCst load of wrap_waiters.
+            if s.wrap_waiters != 0 && !(m.bug is .SkipPostIdleWake) {
+                .BumpWakeSeq
+            } else {
+                .Done
+            }
+        },
+        .BumpWakeSeq => {
+            // Step 3 of 4: SeqCst fetch_add(1) on wake_seq.
+            n.wake_seq += 1
+            .WakeAll
+        },
+        .WakeAll => {
+            // Step 4 of 4: wake_all_u32_raw(&wake_seq).
+            if n.cl_sleeping {
+                if !is_l1 && n.cl_seen_g == 2 {
+                    n.cl_l0_woke_sleep = true
+                }
+                n.cl_sleeping = false
+                n.cl_pc = .AfterPark
+            }
+            .Done
+        },
+        .Done => return .None,
+    }
+    if is_l1 {
+        n.l1_pc = next_pc
+        n.l1_has_stale = next_stale
+    } else {
+        n.l0_pc = next_pc
+        n.l0_has_stale = next_stale
+    }
+    .Some(n)
+}
+
+priv fn wrap_fence_step(
+    m: WrapFenceModel,
+    s: WrapFenceState,
+    a: WrapFenceAct,
+) -> Option<WrapFenceState> {
+    match a {
+        .Closer => wrap_fence_step_closer(m, s),
+        .L0 => wrap_fence_step_leader(m, s, false),
+        .L1 => wrap_fence_step_leader(m, s, true),
+        .Idle => if wrap_fence_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<WrapFenceState, WrapFenceAct> for WrapFenceModel {
+    fn init(m: Self, mut out: Vec<WrapFenceState>) {
+        out.push(WrapFenceState {
+            slot_lock: 0, closing: false, epoll_deleted: false,
+            gen_low40: 1, reopened: false,
+            l_active: !m.start_idle, l_gen: 1, l_woken: false,
+            wake_seq: 0, wrap_waiters: 0,
+            cl_pc: .Lock, cl_seen_g: 0, cl_seen_w: 0,
+            cl_bumped: false, cl_sleeping: false, cl_l0_woke_sleep: false,
+            l0_pc: if m.start_idle { .Done } else { .Poll }, l0_has_stale: false,
+            l1_pc: if m.with_l1 { .TryLead } else { .Done }, l1_has_stale: false,
+            stale_delivered: false,
+        })
+    }
+    fn actions(m: Self, s: WrapFenceState, mut out: Vec<WrapFenceAct>) {
+        let all: [WrapFenceAct; 3] = [.Closer, .L0, .L1]
+        for i in 0..3 {
+            if wrap_fence_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && wrap_fence_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: WrapFenceState, a: WrapFenceAct) -> Option<WrapFenceState> {
+        wrap_fence_step(m, s, a)
+    }
+    fn check(_m: Self, s: WrapFenceState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_delivered {
+            broken.push(invariant_id("epoch", "stale-wrapped-event"))
+        }
+        if s.wrap_waiters < 0 {
+            broken.push(invariant_id("epoch", "waiters-underflow"))
+        }
+        if wrap_fence_done(s) && (s.slot_lock != 0 || s.wrap_waiters != 0) {
+            broken.push(invariant_id("lock", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<WrapFenceState, WrapFenceAct, WrapFencePred, WrapFenceLaw>
+    for WrapFenceModel
+{
+    fn holds(_m: Self, p: WrapFencePred, s: WrapFenceState) -> bool {
+        match p { .Done => wrap_fence_done(s) }
+    }
+    fn law(_m: Self, a: WrapFenceAct) -> Option<WrapFenceLaw> {
+        match a {
+            .Closer => .Some(.Closer),
+            .L0 => .Some(.L0),
+            .L1 => .Some(.L1),
+            .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: WrapFenceLaw) -> u8 {
+        match law { .Closer => 0, .L0 => 1, .L1 => 2 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<WrapFencePred>>,
+        mut fair: Vec<verify.Fairness<WrapFenceLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Closer })
+        fair.push(.Weak { law: .L0 })
+        fair.push(.Weak { law: .L1 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn netpoll_leader_run(m: NetpollLeaderModel) -> verify.Proof<NetpollLeaderAct> {
+    verify.spec<NetpollLeaderModel, NetpollLeaderState, NetpollLeaderAct>(m)
+        .try_explore(explore_options("netpoll-leader", 300_000))
+        .verdict
+}
+
+priv fn netpoll_leader_prove(
+    name: str,
+    m: NetpollLeaderModel,
+    cap: u64,
+) -> verify.Space<NetpollLeaderState, NetpollLeaderAct,
+    verify.Exact<NetpollLeaderModel, NetpollLeaderState>>
+    needs { std.test.Asserts }
+{
+    let spec = verify.spec<NetpollLeaderModel, NetpollLeaderState, NetpollLeaderAct>(m)
+    let explored = spec.try_explore(explore_options(name, cap))
+    let _ = assert_proved_graph(explored.verdict, 15)
+    spec.try_liveness(explored.space, .{ name: name.clone() }).assert_proved()
+    explored.space
+}
+
+priv fn wrap_fence_run(m: WrapFenceModel) -> verify.Proof<WrapFenceAct> {
+    verify.spec<WrapFenceModel, WrapFenceState, WrapFenceAct>(m)
+        .try_explore(explore_options("wrap-fence", 100_000))
+        .verdict
+}
+
+priv fn wrap_fence_prove(
+    name: str,
+    m: WrapFenceModel,
+    min_states: u64,
+) -> verify.Space<WrapFenceState, WrapFenceAct,
+    verify.Exact<WrapFenceModel, WrapFenceState>>
+    needs { std.test.Asserts }
+{
+    let spec = verify.spec<WrapFenceModel, WrapFenceState, WrapFenceAct>(m)
+    let explored = spec.try_explore(explore_options(name, 100_000))
+    let _ = assert_proved_graph(explored.verdict, min_states)
+    spec.try_liveness(explored.space, .{ name: name.clone() }).assert_proved()
+    explored.space
+}
+
+test "netpoll leader proves Draining FSM, uniform store buffers, and 0-FD timers" {
+    let space_2x2 = netpoll_leader_prove("netpoll-2x2", NetpollLeaderModel {
+        bug: .None, with_l2: true, with_p2: true, p2_seq_only: false,
+        p1_timer: false, zero_fds: false,
+    }, 400_000)
+    let saw_delayed_poll_wake = false
+    let saw_unvis_poll = false
+    let saw_prod_buffered = false
+    let max_gen: u8 = 0
+    for i in 0..space_2x2.states_len() {
+        if space_2x2.get_cloned(i) is .Some(st) {
+            if st.gen > max_gen { max_gen = st.gen }
+            if st.st is .Polling && !st.poll_vis && st.p1.pc is .LoadSt {
+                saw_unvis_poll = true
+            }
+            if st.p1.sb_publish && st.w1.pc is .FenceCheck {
+                saw_prod_buffered = true
+            }
+            if st.st is .Polling
+                && ((st.w1.pc is .RelLoop && st.w1.saw_wake)
+                    || (st.w2.pc is .RelLoop && st.w2.saw_wake))
+            {
+                saw_delayed_poll_wake = true
+            }
+        }
+    }
+    assert max_gen < MAX_LEADER_GEN
+    assert_witness(saw_delayed_poll_wake, "delayed eventfd observed while Polling")
+    assert_witness(saw_unvis_poll, "producer LoadSt overlaps unpropagated AcqRel Polling")
+    assert_witness(saw_prod_buffered, "leader FenceCheck overlaps buffered producer publish")
+
+    // Exact None baselines for every remaining mutant configuration.
+    let _ = netpoll_leader_prove("netpoll-2x1", NetpollLeaderModel {
+        bug: .None, with_l2: true, with_p2: false, p2_seq_only: false,
+        p1_timer: false, zero_fds: false,
+    }, 100_000)
+    let _ = netpoll_leader_prove("netpoll-1x1", NetpollLeaderModel {
+        bug: .None, with_l2: false, with_p2: false, p2_seq_only: false,
+        p1_timer: false, zero_fds: false,
+    }, 50_000)
+    let _ = netpoll_leader_prove("netpoll-1x2", NetpollLeaderModel {
+        bug: .None, with_l2: false, with_p2: true, p2_seq_only: false,
+        p1_timer: false, zero_fds: false,
+    }, 100_000)
+    let space_seq = netpoll_leader_prove("netpoll-1x2-seq", NetpollLeaderModel {
+        bug: .None, with_l2: false, with_p2: true, p2_seq_only: true,
+        p1_timer: false, zero_fds: false,
+    }, 100_000)
+    let saw_seq_only_post = false
+    for i in 0..space_seq.states_len() {
+        if space_seq.get_cloned(i) is .Some(st)
+            && st.w1.pc is .PostCheck && st.ext_wake_pending
+            && st.work == 0 && !st.timer_armed && st.wake_seq != st.w1.seen_seq
+        {
+            saw_seq_only_post = true
+        }
+    }
+    assert_witness(saw_seq_only_post, "post-release seq_diff catches non-queue wake kick")
+    let space_0fd = netpoll_leader_prove("netpoll-0fd", NetpollLeaderModel {
+        bug: .None, with_l2: false, with_p2: false, p2_seq_only: false,
+        p1_timer: true, zero_fds: true,
+    }, 50_000)
+    let saw_timer_post_fence = false
+    for i in 0..space_0fd.states_len() {
+        if space_0fd.get_cloned(i) is .Some(st)
+            && st.w1.pc is .FenceCheck && !st.w1.due && st.timer_armed && st.p1.pc is .Done
+        {
+            saw_timer_post_fence = true
+        }
+    }
+    assert_witness(saw_timer_post_fence, "post-fence timer re-read catches AcqRel race")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("drain_after_release",
+            netpoll_leader_run(NetpollLeaderModel {
+            bug: .DrainAfterRelease, with_l2: true, with_p2: true, p2_seq_only: false,
+            p1_timer: false, zero_fds: false,
+        }),
+            deadlock_break()),
+        verify.breaks("skip_drain_when_polling",
+            netpoll_leader_run(NetpollLeaderModel {
+            bug: .SkipDrainWhenPolling, with_l2: true, with_p2: false, p2_seq_only: false,
+            p1_timer: false, zero_fds: false,
+        }),
+            invariant_break("eventfd", "permanently-readable")),
+        verify.breaks("no_draining_state",
+            netpoll_leader_run(NetpollLeaderModel {
+            bug: .NoDrainingState, with_l2: true, with_p2: true, p2_seq_only: false,
+            p1_timer: false, zero_fds: false,
+        }),
+            invariant_break("drain", "race-with-waker")),
+        verify.breaks("no_leader_fence",
+            netpoll_leader_run(NetpollLeaderModel {
+            bug: .NoLeaderFence, with_l2: false, with_p2: false, p2_seq_only: false,
+            p1_timer: false, zero_fds: false,
+        }),
+            deadlock_break()),
+        verify.breaks("read_due_before_leader_fence",
+            netpoll_leader_run(NetpollLeaderModel {
+            bug: .ReadDueBeforeLeaderFence, with_l2: false, with_p2: false, p2_seq_only: false,
+            p1_timer: true, zero_fds: true,
+        }),
+            deadlock_break()),
+        verify.breaks("relaxed_producer_publish",
+            netpoll_leader_run(NetpollLeaderModel {
+            bug: .RelaxedProducerPublish, with_l2: false, with_p2: false, p2_seq_only: false,
+            p1_timer: false, zero_fds: false,
+        }),
+            deadlock_break()),
+        verify.breaks("skip_wake_on_zero_fds",
+            netpoll_leader_run(NetpollLeaderModel {
+            bug: .SkipWakeOnZeroFds, with_l2: false, with_p2: false, p2_seq_only: false,
+            p1_timer: true, zero_fds: true,
+        }),
+            deadlock_break()),
+        verify.breaks("skip_post_release_seq_recheck",
+            netpoll_leader_run(NetpollLeaderModel {
+            bug: .SkipPostReleaseSeqRecheck, with_l2: false, with_p2: true, p2_seq_only: true,
+            p1_timer: false, zero_fds: false,
+        }),
+            deadlock_break()),
+        verify.breaks("skip_post_release_work_recheck",
+            netpoll_leader_run(NetpollLeaderModel {
+            bug: .SkipPostReleaseWorkRecheck, with_l2: false, with_p2: true, p2_seq_only: false,
+            p1_timer: false, zero_fds: false,
+        }),
+            deadlock_break()),
+        verify.breaks("try_lead_unconditional_store",
+            netpoll_leader_run(NetpollLeaderModel {
+            bug: .TryLeadUnconditionalStore, with_l2: true, with_p2: false, p2_seq_only: false,
+            p1_timer: false, zero_fds: false,
+        }),
+            invariant_break("leader", "dual-leader")),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "wrap fence proves two-leader generation-bound acknowledgement and blocked wake" {
+    let two_space = wrap_fence_prove("wrap-two-leader", WrapFenceModel {
+        bug: .None, start_idle: false, with_l1: true, blocked_poll: false,
+    }, 100)
+    let saw_l0_delayed_repark = false
+    let saw_l0_delayed_bump = false
+    for i in 0..two_space.states_len() {
+        if two_space.get_cloned(i) is .Some(st) {
+            if st.cl_seen_g == 2 && st.l_active && st.l_gen == 2
+                && st.l1_has_stale && st.l0_pc is .WakeAll && st.wake_seq == 1
+            {
+                saw_l0_delayed_bump = true
+            }
+            if st.cl_pc is .Park && st.cl_sleeping && st.cl_l0_woke_sleep
+                && st.cl_seen_g == 2 && st.cl_seen_w == 1 && st.l_active
+                && st.l_gen == 2 && st.l1_has_stale && st.l0_pc is .Done
+            {
+                saw_l0_delayed_repark = true
+            }
+        }
+    }
+    assert_witness(saw_l0_delayed_bump, "L0 delayed wake_seq bump while closer waits on L1")
+    assert_witness(saw_l0_delayed_repark, "closer stays blocked on L1 after L0 delayed bump")
+
+    let blk_space = wrap_fence_prove("wrap-blocked-leader", WrapFenceModel {
+        bug: .None, start_idle: false, with_l1: false, blocked_poll: true,
+    }, 20)
+    let saw_leader_woken = false
+    for i in 0..blk_space.states_len() {
+        if blk_space.get_cloned(i) is .Some(st) && st.l0_pc is .Poll && st.l_woken {
+            saw_leader_woken = true
+        }
+    }
+    assert_witness(saw_leader_woken, "closer wakes blocked leader in Poll")
+
+    let idle_space = wrap_fence_prove("wrap-idle", WrapFenceModel {
+        bug: .None, start_idle: true, with_l1: false, blocked_poll: false,
+    }, 4)
+    let saw_idle_done = false
+    for i in 0..idle_space.states_len() {
+        if idle_space.get_cloned(i) is .Some(st) {
+            assert st.wrap_waiters == 0
+            if st.cl_pc is .Done && st.reopened { saw_idle_done = true }
+        }
+    }
+    assert_witness(saw_idle_done, "idle poller completes wrap fence immediately")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("exit_on_wake_seq_change",
+            wrap_fence_run(WrapFenceModel {
+            bug: .ExitOnWakeSeqChange, start_idle: false, with_l1: true, blocked_poll: false,
+        }),
+            invariant_break("epoch", "stale-wrapped-event")),
+        verify.breaks("skip_wrap_waiters_bump",
+            wrap_fence_run(WrapFenceModel {
+            bug: .SkipWrapWaitersBump, start_idle: false, with_l1: true, blocked_poll: false,
+        }),
+            deadlock_break()),
+        verify.breaks("bump_waiters_after_recheck",
+            wrap_fence_run(WrapFenceModel {
+            bug: .BumpWaitersAfterRecheck, start_idle: false, with_l1: true, blocked_poll: false,
+        }),
+            deadlock_break()),
+        verify.breaks("skip_post_idle_wake",
+            wrap_fence_run(WrapFenceModel {
+            bug: .SkipPostIdleWake, start_idle: false, with_l1: true, blocked_poll: false,
+        }),
+            deadlock_break()),
+        verify.breaks("skip_wake_leader",
+            wrap_fence_run(WrapFenceModel {
+            bug: .SkipWakeLeader, start_idle: false, with_l1: false, blocked_poll: true,
+        }),
+            deadlock_break()),
+        verify.breaks("hold_slot_lock_during_fence",
+            wrap_fence_run(WrapFenceModel {
+            bug: .HoldSlotLockDuringFence, start_idle: false, with_l1: true, blocked_poll: false,
+        }),
+            deadlock_break()),
+        verify.breaks("wait_on_idle_poller",
+            wrap_fence_run(WrapFenceModel {
+            bug: .WaitOnIdlePoller, start_idle: true, with_l1: false, blocked_poll: false,
+        }),
+            deadlock_break()),
+        verify.breaks("skip_wrap_fence",
+            wrap_fence_run(WrapFenceModel {
+            bug: .SkipWrapFence, start_idle: false, with_l1: true, blocked_poll: false,
+        }),
+            invariant_break("epoch", "stale-wrapped-event")),
+    ]
+    verify.assert_all_break(checks)
+}

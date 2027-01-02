@@ -1,0 +1,1298 @@
+/// Exhaustive BFS, liveness, and mutant model checks for:
+/// - `DQ_LIFE` slot lifecycle (`Free -> Booting -> Active -> Retiring ->
+///   Quiescent -> Free`), reader quiescence before `madvise`, zero-stamp
+///   rejection, and monotonic `top`/`bottom` against a real thief
+///   `CAS(top)` ABA across slot reuse.
+/// - `P`-before-claim admission at `width = 1` for slot 0, worker 1, and
+///   off-pool `EXT_ACTIVE` callers, `DQ_CLAIMING` revocation guard (with
+///   revocation enabled in the `None` baseline), `exit_blocking` non-eviction,
+///   and real `InjReserve` token ownership/consumption for requeued `Fresh`
+///   jobs.
+/// - Width-1 nested parent waiting on a dependent child, `pool_root_pump_one`
+///   when zero detached workers can start on an eligible root, and explicit
+///   `ForkSubmit.Failed` rollback on an ineligible zero-worker caller.
+///
+/// Memory model and abstractions:
+/// - All transitions are sequentially consistent (SC).
+/// - Every violation is derived from structural state (actual `CAS(top)` epoch
+///   mismatch, concurrent `P` holders, job-count conservation, active claimer
+///   ownership, and deadlock), never from a flag set inside a mutant branch.
+/// - `POOL_RESUME_FALLBACK` and rotating `InjCursor` fairness live in
+///   `fallback_queue_tests.blood`.
+namespace stackless_models
+
+// ---------------------------------------------------------------------------
+// DQ_LIFE slot lifecycle, quiescence, and thief CAS(top) ABA
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SlotLifePhase {
+    Free,
+    Booting,
+    Active,
+    Retiring,
+    Quiescent,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SlotLifeBug {
+    None,
+    MadviseWithoutQuiescence,
+    ThiefSkipsReaderEnter,
+    ThiefClaimsZeroStamp,
+    LeaveSkipsRetiringWake,
+    ResetSeqOnReuse,
+    ReuseFromRetiring,
+    EnterAllowsRetiring,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SlotLifeOwnerPc {
+    Retire,
+    WaitReaders,
+    Madvise,
+    ToFree,
+    ClaimBoot,
+    ToActive,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SlotLifeThiefPc {
+    PeekHdr,
+    Enter,
+    ReadRing,
+    CasTop,
+    Leave,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SlotLifeAct {
+    Owner,
+    Thief,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SlotLifePred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SlotLifeLaw {
+    Owner,
+    Thief,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SlotLifeState {
+    priv life: SlotLifePhase,
+    priv readers: i8,
+    priv life_gen: u8,
+    priv blk_gen: u8, // odd = active token, even = invalidated
+    priv top: u8,
+    priv bottom: u8,
+    priv stamp: u8,      // 0 = empty/zeroed, 1 = epoch-1, 2 = epoch-2
+    priv slot_epoch: u8, // epoch of the job currently stored at top
+    priv ring_discarding: bool,
+    priv own_pc: SlotLifeOwnerPc,
+    priv own_parked: bool,
+    priv th_pc: SlotLifeThiefPc,
+    priv th_entered: bool,
+    priv th_enter_gen: u8,
+    priv th_seen_top: u8,
+    priv th_peek_epoch: u8,
+    priv th_seen_stamp: u8,
+    priv th_attempted_claim: bool,
+    priv th_claimed_stamp: u8,
+    priv th_stole: bool,
+    priv th_stole_epoch: u8,
+    priv th_cas_rejected_reuse: bool,
+    priv ring_race: bool,
+    priv bad_reuse: bool,
+    priv entered_retiring: bool,
+}
+
+@derive(Copy)
+priv struct SlotLifeModel { priv bug: SlotLifeBug }
+
+priv fn slot_life_done(s: SlotLifeState) -> bool {
+    s.own_pc is .Done && s.th_pc is .Done
+}
+
+priv fn slot_life_ring_invalid(s: SlotLifeState) -> bool {
+    s.ring_discarding
+        || s.life is .Quiescent | .Free | .Booting
+        || s.life_gen != s.th_enter_gen
+}
+
+priv fn slot_life_step(
+    m: SlotLifeModel,
+    s: SlotLifeState,
+    a: SlotLifeAct,
+) -> Option<SlotLifeState> {
+    let n = s
+    match a {
+        .Owner => match s.own_pc {
+            .Retire => {
+                // Drain remaining local entry (top == bottom), CAS Active -> Retiring.
+                n.top = n.bottom
+                n.stamp = 0
+                n.life = .Retiring
+                if (n.blk_gen & 1) == 1 { n.blk_gen += 1 }
+                n.own_pc = if m.bug is .ReuseFromRetiring { .ClaimBoot } else { .WaitReaders }
+            },
+            .WaitReaders => {
+                if !(m.bug is .MadviseWithoutQuiescence) && s.readers > 0 {
+                    if s.own_parked { return .None }
+                    n.own_parked = true
+                    return .Some(n)
+                }
+                if s.own_parked { return .None }
+                n.life = .Quiescent
+                n.own_pc = .Madvise
+            },
+            .Madvise => {
+                if (s.th_pc is .ReadRing | .CasTop) || s.readers > 0 {
+                    n.ring_race = true
+                }
+                n.ring_discarding = true
+                n.stamp = 0
+                n.own_pc = .ToFree
+            },
+            .ToFree => {
+                n.ring_discarding = false
+                n.life_gen += 1
+                n.life = .Free
+                n.own_pc = .ClaimBoot
+            },
+            .ClaimBoot => {
+                if !(s.life is .Free) || s.readers > 0 {
+                    n.bad_reuse = true
+                }
+                n.life = .Booting
+                if m.bug is .ResetSeqOnReuse {
+                    // Bug: resets monotonic indices instead of preserving them.
+                    n.top = 0
+                    n.bottom = 0
+                }
+                n.own_pc = .ToActive
+            },
+            .ToActive => {
+                n.life = .Active
+                n.bottom += 1
+                n.stamp = 2
+                n.slot_epoch = 2
+                n.own_pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Thief => match s.th_pc {
+            .PeekHdr => {
+                // Header is never freed; snapshot top and its epoch before Enter.
+                if s.top >= s.bottom {
+                    n.th_pc = .Done
+                } else {
+                    n.th_seen_top = s.top
+                    n.th_peek_epoch = s.life_gen
+                    n.th_pc = .Enter
+                }
+            },
+            .Enter => {
+                if m.bug is .ThiefSkipsReaderEnter {
+                    n.th_entered = false
+                    n.th_enter_gen = s.life_gen
+                    n.th_pc = .ReadRing
+                } else {
+                    let ok = s.life is .Active
+                        || (m.bug is .EnterAllowsRetiring && s.life is .Retiring)
+                    if ok {
+                        if s.life is .Retiring { n.entered_retiring = true }
+                        n.readers += 1
+                        n.th_entered = true
+                        n.th_enter_gen = s.life_gen
+                        n.th_pc = .ReadRing
+                    } else {
+                        n.th_pc = .Done
+                    }
+                }
+            },
+            .ReadRing => {
+                if slot_life_ring_invalid(s) {
+                    n.ring_race = true
+                }
+                n.th_seen_stamp = s.stamp
+                if s.stamp == 0 && !(m.bug is .ThiefClaimsZeroStamp) {
+                    n.th_pc = if s.th_entered { .Leave } else { .Done }
+                } else {
+                    n.th_pc = .CasTop
+                }
+            },
+            .CasTop => {
+                if slot_life_ring_invalid(s) {
+                    n.ring_race = true
+                }
+                n.th_attempted_claim = true
+                n.th_claimed_stamp = s.th_seen_stamp
+                // Real CAS(&DQ_TOP, th_seen_top, th_seen_top + 1).
+                if s.th_seen_stamp != 0 && s.top == s.th_seen_top && s.top < s.bottom {
+                    n.top += 1
+                    n.th_stole = true
+                    n.th_stole_epoch = s.slot_epoch
+                } else if s.life_gen == 2 && s.th_peek_epoch == 1 && s.top != s.th_seen_top {
+                    n.th_cas_rejected_reuse = true
+                }
+                n.th_pc = if s.th_entered { .Leave } else { .Done }
+            },
+            .Leave => {
+                n.readers -= 1
+                n.th_entered = false
+                if n.life is .Retiring && n.readers == 0 && !(m.bug is .LeaveSkipsRetiringWake) {
+                    n.own_parked = false
+                }
+                n.th_pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Idle => if slot_life_done(s) { return .Some(s) } else { return .None },
+    }
+    .Some(n)
+}
+
+impl verify.Model<SlotLifeState, SlotLifeAct> for SlotLifeModel {
+    fn init(_m: Self, mut out: Vec<SlotLifeState>) {
+        out.push(SlotLifeState {
+            life: .Active, readers: 0, life_gen: 1, blk_gen: 1,
+            top: 0, bottom: 1, stamp: 1, slot_epoch: 1,
+            ring_discarding: false,
+            own_pc: .Retire, own_parked: false,
+            th_pc: .PeekHdr, th_entered: false, th_enter_gen: 0,
+            th_seen_top: 0, th_peek_epoch: 0, th_seen_stamp: 0,
+            th_attempted_claim: false, th_claimed_stamp: 0,
+            th_stole: false, th_stole_epoch: 0, th_cas_rejected_reuse: false,
+            ring_race: false, bad_reuse: false, entered_retiring: false,
+        })
+    }
+    fn actions(m: Self, s: SlotLifeState, mut out: Vec<SlotLifeAct>) {
+        let all: [SlotLifeAct; 2] = [.Owner, .Thief]
+        for i in 0..2 {
+            if slot_life_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && slot_life_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: SlotLifeState, a: SlotLifeAct) -> Option<SlotLifeState> {
+        slot_life_step(m, s, a)
+    }
+    fn check(_m: Self, s: SlotLifeState, mut broken: Vec<verify.FailureId>) {
+        if s.ring_race {
+            broken.push(invariant_id("dq", "ring-uaf-or-race"))
+        }
+        if s.th_attempted_claim && s.th_claimed_stamp == 0 {
+            broken.push(invariant_id("dq", "zero-stamp-claim"))
+        }
+        if s.th_stole && s.th_stole_epoch != s.th_peek_epoch {
+            broken.push(invariant_id("dq", "top-aba-steal"))
+        }
+        if s.bad_reuse {
+            broken.push(invariant_id("dq", "reuse-before-free"))
+        }
+        if s.entered_retiring {
+            broken.push(invariant_id("dq", "enter-while-retiring"))
+        }
+        if (s.life is .Retiring | .Quiescent | .Free && (s.blk_gen & 1) != 0) || s.readers < 0 {
+            broken.push(invariant_id("dq", "bad-state"))
+        }
+        if slot_life_done(s) && (s.readers != 0 || !(s.life is .Active) || s.life_gen != 2) {
+            broken.push(invariant_id("dq", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<SlotLifeState, SlotLifeAct, SlotLifePred, SlotLifeLaw> for SlotLifeModel {
+    fn holds(_m: Self, p: SlotLifePred, s: SlotLifeState) -> bool {
+        match p { .Done => slot_life_done(s) }
+    }
+    fn law(_m: Self, a: SlotLifeAct) -> Option<SlotLifeLaw> {
+        match a { .Owner => .Some(.Owner), .Thief => .Some(.Thief), .Idle => .None }
+    }
+    fn law_bit(_m: Self, law: SlotLifeLaw) -> u8 {
+        match law { .Owner => 0, .Thief => 1 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<SlotLifePred>>,
+        mut fair: Vec<verify.Fairness<SlotLifeLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Owner })
+        fair.push(.Weak { law: .Thief })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P-before-claim admission, revocation guard, exit_blocking, and InjReserve
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AdmissionBug {
+    None,
+    Slot0BypassP,
+    ExtActiveBypassP,
+    RevokeDuringClaiming,
+    ExitBlockingClaimsWithoutP,
+    ExitBlockingEvictsPeer,
+    RequeueFreshWithoutReserve,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AdmissionActorPc {
+    Idle,
+    EnterClaim,
+    Claim,
+    Requeue,
+    Exec,
+    Leave,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AdmissionBlockPc {
+    InSyscall,
+    ExitTryP,
+    FinishSlice,
+    TryFresh,
+    ClaimFresh,
+    ExecFresh,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AdmissionAct {
+    S0,
+    W1,
+    Ext,
+    Blk,
+    Revoke,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AdmissionPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AdmissionLaw {
+    S0,
+    W1,
+    Ext,
+    Blk,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct AdmissionState {
+    priv target_p: i8,
+    priv p_owner: u8, // 0 = free, 1 = S0, 2 = W1, 3 = Ext, 4 = Blk
+    priv p_held: i8,
+    priv has_p: [bool; 5], // each actor's owned-P token (indices 1..4)
+    priv ext_active: i8,
+    priv jobs: i8,
+    priv done_jobs: i8,
+    priv total_jobs: i8,
+    priv inj_free_slots: i8,
+    priv s0: AdmissionActorPc,
+    priv s0_has_job: bool,
+    priv w1: AdmissionActorPc,
+    priv w1_claiming: bool,
+    priv w1_has_job: bool,
+    priv w1_has_reserve: bool,
+    priv w1_requeued_once: bool,
+    priv w1_reserve_denied: bool,
+    priv ext: AdmissionActorPc,
+    priv ext_has_job: bool,
+    priv blk: AdmissionBlockPc,
+    priv blk_has_job: bool,
+    priv revoke_used: bool,
+}
+
+@derive(Copy)
+priv struct AdmissionModel {
+    priv bug: AdmissionBug,
+    priv with_blk: bool,
+    priv requeue_path: bool,
+    priv inj_cap: i8,
+}
+
+priv fn admission_done(s: AdmissionState) -> bool {
+    s.jobs == 0
+        && s.done_jobs == s.total_jobs
+        && s.s0 is .Idle | .Done
+        && s.w1 is .Idle | .Done
+        && s.ext is .Idle | .Done
+        && s.blk is .Done
+        && s.p_owner == 0
+}
+
+priv fn admission_try_take_p(mut n: AdmissionState, who: u8) -> bool {
+    if n.p_owner == who {
+        n.has_p[who.to_u64()] = true
+        return true
+    }
+    if n.p_owner == 0 && n.p_held < n.target_p {
+        n.p_owner = who
+        n.p_held += 1
+        n.has_p[who.to_u64()] = true
+        true
+    } else {
+        false
+    }
+}
+
+priv fn admission_release_p(mut n: AdmissionState, who: u8) {
+    n.has_p[who.to_u64()] = false
+    if n.p_owner == who {
+        n.p_owner = 0
+        n.p_held -= 1
+    }
+}
+
+priv fn admission_step_actor(
+    m: AdmissionModel,
+    s: AdmissionState,
+    who: u8,
+) -> Option<AdmissionState> {
+    let n = s
+    let pc = if who == 1 { s.s0 } else if who == 2 { s.w1 } else { s.ext }
+    let next: AdmissionActorPc = match pc {
+        .Idle => {
+            if s.jobs <= 0 {
+                if s.p_owner == who {
+                    admission_release_p(mut n, who)
+                    .Idle
+                } else {
+                    return .None
+                }
+            } else {
+                .EnterClaim
+            }
+        },
+        .EnterClaim => {
+            if s.jobs <= 0 {
+                admission_release_p(mut n, who)
+                .Idle
+            } else if who == 1 && m.bug is .Slot0BypassP {
+                .Claim
+            } else if who == 3 && m.bug is .ExtActiveBypassP {
+                n.ext_active += 1
+                .Claim
+            } else if admission_try_take_p(mut n, who) {
+                if who == 2 { n.w1_claiming = true }
+                if who == 3 { n.ext_active += 1 }
+                .Claim
+            } else {
+                return .None
+            }
+        },
+        .Claim => {
+            if s.jobs <= 0 {
+                if who == 2 { n.w1_claiming = false }
+                if who == 3 { n.ext_active -= 1 }
+                admission_release_p(mut n, who)
+                .Idle
+            } else if who == 2 && m.requeue_path && !s.w1_requeued_once {
+                // Requeue-capable Fresh claim must hold a real InjReserve first.
+                if m.bug is .RequeueFreshWithoutReserve {
+                    n.jobs -= 1
+                    n.w1_claiming = false
+                    n.w1_has_job = true
+                    .Requeue
+                } else if s.inj_free_slots > 0 {
+                    n.inj_free_slots -= 1
+                    n.w1_has_reserve = true
+                    n.jobs -= 1
+                    n.w1_claiming = false
+                    n.w1_has_job = true
+                    .Requeue
+                } else {
+                    // OOM: do NOT claim and do NOT mark a reservation owned.
+                    n.w1_claiming = false
+                    n.w1_reserve_denied = true
+                    admission_release_p(mut n, 2)
+                    .Done
+                }
+            } else {
+                n.jobs -= 1
+                if who == 1 { n.s0_has_job = true }
+                if who == 2 {
+                    n.w1_claiming = false
+                    n.w1_has_job = true
+                }
+                if who == 3 { n.ext_has_job = true }
+                .Exec
+            }
+        },
+        .Requeue => {
+            if who != 2 { return .None }
+            if s.w1_has_reserve {
+                // Consume the pre-reserved InjReserve slot.
+                n.w1_has_reserve = false
+                n.w1_has_job = false
+                n.jobs += 1
+            } else if s.inj_free_slots > 0 {
+                n.inj_free_slots -= 1
+                n.w1_has_job = false
+                n.jobs += 1
+            } else {
+                // Unreserved requeue fails on OOM after irreversible claim.
+                n.w1_has_job = false
+            }
+            n.w1_requeued_once = true
+            .Leave
+        },
+        .Exec => {
+            if who == 1 && n.s0_has_job {
+                n.s0_has_job = false
+                n.done_jobs += 1
+            }
+            if who == 2 && n.w1_has_job {
+                n.w1_has_job = false
+                n.done_jobs += 1
+            }
+            if who == 3 && n.ext_has_job {
+                n.ext_has_job = false
+                n.done_jobs += 1
+            }
+            .Leave
+        },
+        .Leave => {
+            if who == 3 { n.ext_active -= 1 }
+            admission_release_p(mut n, who)
+            .Idle
+        },
+        .Done => return .None,
+    }
+    if who == 1 { n.s0 = next } else if who == 2 { n.w1 = next } else { n.ext = next }
+    .Some(n)
+}
+
+priv fn admission_step(
+    m: AdmissionModel,
+    s: AdmissionState,
+    a: AdmissionAct,
+) -> Option<AdmissionState> {
+    match a {
+        .S0 => admission_step_actor(m, s, 1),
+        .W1 => admission_step_actor(m, s, 2),
+        .Ext => admission_step_actor(m, s, 3),
+        .Blk => {
+            let n = s
+            match s.blk {
+                .InSyscall => { n.blk = .ExitTryP },
+                .ExitTryP => {
+                    if !admission_try_take_p(mut n, 4) && m.bug is .ExitBlockingEvictsPeer {
+                        // Bug: steals P from a live peer without release.
+                        n.p_owner = 4
+                        n.has_p[4] = true
+                    }
+                    n.blk = .FinishSlice
+                },
+                .FinishSlice => {
+                    // Already-in-flight slice finishes without evicting a peer.
+                    n.blk = .TryFresh
+                },
+                .TryFresh => {
+                    let can_claim = s.p_owner == 4 || m.bug is .ExitBlockingClaimsWithoutP
+                    if s.jobs > 0 && can_claim {
+                        n.blk = .ClaimFresh
+                    } else {
+                        admission_release_p(mut n, 4)
+                        n.blk = .Done
+                    }
+                },
+                .ClaimFresh => {
+                    if s.jobs > 0 {
+                        n.jobs -= 1
+                        n.blk_has_job = true
+                        n.blk = .ExecFresh
+                    } else {
+                        admission_release_p(mut n, 4)
+                        n.blk = .Done
+                    }
+                },
+                .ExecFresh => {
+                    if n.blk_has_job {
+                        n.blk_has_job = false
+                        n.done_jobs += 1
+                    }
+                    admission_release_p(mut n, 4)
+                    n.blk = .Done
+                },
+                .Done => return .None,
+            }
+            .Some(n)
+        },
+        .Revoke => {
+            // Enabled in None as well: skips DQ_CLAIMING and executing slots.
+            if s.revoke_used || s.p_owner != 2 { return .None }
+            if s.w1 is .Exec | .Requeue { return .None }
+            if s.w1_claiming && !(m.bug is .RevokeDuringClaiming) { return .None }
+            let n = s
+            n.revoke_used = true
+            admission_release_p(mut n, 2)
+            .Some(n)
+        },
+        .Idle => if admission_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<AdmissionState, AdmissionAct> for AdmissionModel {
+    fn init(m: Self, mut out: Vec<AdmissionState>) {
+        out.push(AdmissionState {
+            target_p: 1, p_owner: 2, p_held: 1,
+            has_p: [false, false, true, false, false],
+            ext_active: 0, jobs: 2, done_jobs: 0, total_jobs: 2,
+            inj_free_slots: m.inj_cap,
+            s0: .Idle, s0_has_job: false,
+            w1: .EnterClaim, w1_claiming: false, w1_has_job: false,
+            w1_has_reserve: false, w1_requeued_once: false, w1_reserve_denied: false,
+            ext: .Idle, ext_has_job: false,
+            blk: if m.with_blk { .InSyscall } else { .Done }, blk_has_job: false,
+            revoke_used: false,
+        })
+    }
+    fn actions(m: Self, s: AdmissionState, mut out: Vec<AdmissionAct>) {
+        let all: [AdmissionAct; 5] = [.S0, .W1, .Ext, .Blk, .Revoke]
+        for i in 0..5 {
+            if admission_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && admission_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: AdmissionState, a: AdmissionAct) -> Option<AdmissionState> {
+        admission_step(m, s, a)
+    }
+    fn check(_m: Self, s: AdmissionState, mut broken: Vec<verify.FailureId>) {
+        let holders: i8 = (if s.has_p[1] { 1 } else { 0 })
+            + (if s.has_p[2] { 1 } else { 0 })
+            + (if s.has_p[3] { 1 } else { 0 })
+            + (if s.has_p[4] { 1 } else { 0 })
+        if holders > s.target_p {
+            broken.push(invariant_id("p", "evicted-peer"))
+        }
+        if s.w1_claiming && s.p_owner == 0 {
+            broken.push(invariant_id("p", "revoked-claiming"))
+        }
+        if s.ext_active > 0 && s.p_owner != 3 {
+            broken.push(invariant_id("p", "ext-bypass"))
+        }
+        if (s.s0 is .Claim && s.p_owner != 1)
+            || (s.w1 is .Claim && s.p_owner != 2)
+            || (s.blk is .ClaimFresh | .ExecFresh && s.p_owner != 4)
+        {
+            broken.push(invariant_id("p", "claim-without-p"))
+        }
+        let held_jobs: i8 = (if s.s0_has_job { 1 } else { 0 })
+            + (if s.w1_has_job { 1 } else { 0 })
+            + (if s.ext_has_job { 1 } else { 0 })
+            + (if s.blk_has_job { 1 } else { 0 })
+        if s.jobs + held_jobs + s.done_jobs != s.total_jobs {
+            broken.push(invariant_id("queue", "dropped-fresh-job"))
+        }
+        if s.inj_free_slots < 0 {
+            broken.push(invariant_id("queue", "reserve-underflow"))
+        }
+        let exec_cnt: i8 = (if s.s0 is .Exec { 1 } else { 0 })
+            + (if s.w1 is .Exec { 1 } else { 0 })
+            + (if s.ext is .Exec { 1 } else { 0 })
+            + (if s.blk is .ExecFresh { 1 } else { 0 })
+        if s.p_held < 0 || s.p_held > s.target_p || s.ext_active < 0 || exec_cnt > s.target_p {
+            broken.push(invariant_id("p", "overcommit"))
+        }
+        if admission_done(s) && (s.p_held != 0 || s.ext_active != 0 || s.w1_has_reserve) {
+            broken.push(invariant_id("p", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<AdmissionState, AdmissionAct, AdmissionPred, AdmissionLaw>
+    for AdmissionModel
+{
+    fn holds(_m: Self, p: AdmissionPred, s: AdmissionState) -> bool {
+        match p { .Done => admission_done(s) }
+    }
+    fn law(_m: Self, a: AdmissionAct) -> Option<AdmissionLaw> {
+        match a {
+            .S0 => .Some(.S0),
+            .W1 => .Some(.W1),
+            .Ext => .Some(.Ext),
+            .Blk => .Some(.Blk),
+            .Revoke | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: AdmissionLaw) -> u8 {
+        match law { .S0 => 0, .W1 => 1, .Ext => 2, .Blk => 3 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<AdmissionPred>>,
+        mut fair: Vec<verify.Fairness<AdmissionLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .S0 })
+        fair.push(.Weak { law: .W1 })
+        fair.push(.Weak { law: .Ext })
+        fair.push(.Weak { law: .Blk })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Width-1 nested parent/child dependency, root pump, and 0-worker failure
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NestedHelpScenario {
+    Width1Worker,
+    ZeroWorkerRootPump,
+    ZeroWorkerIneligible,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ForkOutcome {
+    Pending,
+    Queued,
+    InlineSafe,
+    FailedNoWorker,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NestedChildPhase {
+    Unborn,
+    Queued,
+    Running,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NestedParentPc {
+    Fork,
+    JoinEntry,
+    HelpExec,
+    PumpExec,
+    WaitSleep,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NestedWorkerPc {
+    SiblingExec,
+    Idle,
+    ExecChild,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NestedHelpBug {
+    None,
+    ParentHoldsPWhileWaiting,
+    ParentHelpsWithoutP,
+    RootSkipsPump,
+    InlineOnStacklessZeroWorker,
+    AcceptForkWithoutWorkerOrRoot,
+    FailedForkSkipsRollback,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NestedHelpAct {
+    Parent,
+    ParentHelp,
+    Worker,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NestedHelpPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum NestedHelpLaw {
+    Parent,
+    Worker,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct NestedHelpState {
+    priv p_owner: u8, // 0 = free, 1 = parent, 2 = worker (width = 1)
+    priv stackless_active: bool,
+    priv live_workers: u8,
+    priv is_root_step: bool,
+    priv parent_pc: NestedParentPc,
+    priv worker_pc: NestedWorkerPc,
+    priv child: NestedChildPhase,
+    priv live_cnt: i8,
+    priv box_alloc: bool,
+    priv gate_signaled: bool,
+    priv submit: ForkOutcome,
+    priv parent_helped: bool,
+    priv worker_ran_child: bool,
+    priv root_pumped: bool,
+}
+
+@derive(Copy)
+priv struct NestedHelpModel {
+    priv bug: NestedHelpBug,
+    priv scen: NestedHelpScenario,
+}
+
+priv fn nested_help_done(s: NestedHelpState) -> bool {
+    s.parent_pc is .Done && s.worker_pc is .Done
+}
+
+priv fn nested_help_step(
+    m: NestedHelpModel,
+    s: NestedHelpState,
+    a: NestedHelpAct,
+) -> Option<NestedHelpState> {
+    let n = s
+    match a {
+        .ParentHelp => {
+            if !(s.parent_pc is .JoinEntry) || s.live_workers == 0 || !(s.child is .Queued) {
+                return .None
+            }
+            let has_or_free = s.p_owner == 1 || s.p_owner == 0
+            if !has_or_free && !(m.bug is .ParentHelpsWithoutP) {
+                return .None
+            }
+            if s.p_owner == 0 { n.p_owner = 1 }
+            n.child = .Running
+            n.parent_helped = true
+            n.parent_pc = .HelpExec
+        },
+        .Parent => match s.parent_pc {
+            .Fork => {
+                n.live_cnt = 1
+                n.box_alloc = true
+                if s.live_workers == 0 {
+                    if !s.stackless_active || m.bug is .InlineOnStacklessZeroWorker {
+                        n.submit = .InlineSafe
+                        n.child = .Done
+                        n.gate_signaled = true
+                        n.live_cnt = 0
+                        n.box_alloc = false
+                        if n.p_owner == 1 { n.p_owner = 0 }
+                        n.parent_pc = .Done
+                    } else if !s.is_root_step && !(m.bug is .AcceptForkWithoutWorkerOrRoot) {
+                        n.submit = .FailedNoWorker
+                        if !(m.bug is .FailedForkSkipsRollback) {
+                            n.live_cnt = 0
+                            n.box_alloc = false
+                        }
+                        if n.p_owner == 1 { n.p_owner = 0 }
+                        n.parent_pc = .Done
+                    } else {
+                        n.submit = .Queued
+                        n.child = .Queued
+                        n.parent_pc = .JoinEntry
+                    }
+                } else {
+                    n.submit = .Queued
+                    n.child = .Queued
+                    n.parent_pc = .JoinEntry
+                }
+            },
+            .JoinEntry => {
+                if s.gate_signaled {
+                    if n.p_owner == 1 { n.p_owner = 0 }
+                    n.parent_pc = .Done
+                } else if s.live_workers == 0 {
+                    if s.is_root_step && s.child is .Queued && !(m.bug is .RootSkipsPump) {
+                        if s.p_owner == 0 || s.p_owner == 1 {
+                            n.p_owner = 1
+                            n.child = .Running
+                            n.root_pumped = true
+                            n.parent_pc = .PumpExec
+                        } else {
+                            return .None
+                        }
+                    } else {
+                        if n.p_owner == 1 { n.p_owner = 0 }
+                        n.parent_pc = .WaitSleep
+                    }
+                } else {
+                    if n.p_owner == 1 && !(m.bug is .ParentHoldsPWhileWaiting) {
+                        n.p_owner = 0
+                    }
+                    n.parent_pc = .WaitSleep
+                }
+            },
+            .HelpExec | .PumpExec => {
+                n.child = .Done
+                n.gate_signaled = true
+                n.live_cnt -= 1
+                n.box_alloc = false
+                if n.p_owner == 1 { n.p_owner = 0 }
+                n.parent_pc = .Done
+            },
+            .WaitSleep => {
+                if !s.gate_signaled { return .None }
+                if n.p_owner == 1 { n.p_owner = 0 }
+                n.parent_pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Worker => match s.worker_pc {
+            .SiblingExec => {
+                if n.p_owner == 2 { n.p_owner = 0 }
+                n.worker_pc = .Idle
+            },
+            .Idle => {
+                if s.child is .Queued && s.p_owner == 0 {
+                    n.p_owner = 2
+                    n.child = .Running
+                    n.worker_ran_child = true
+                    n.worker_pc = .ExecChild
+                } else if s.parent_pc is .Done && s.child is .Done {
+                    n.worker_pc = .Done
+                } else {
+                    return .None
+                }
+            },
+            .ExecChild => {
+                n.child = .Done
+                n.gate_signaled = true
+                n.live_cnt -= 1
+                n.box_alloc = false
+                if n.p_owner == 2 { n.p_owner = 0 }
+                n.worker_pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Idle => if nested_help_done(s) { return .Some(s) } else { return .None },
+    }
+    .Some(n)
+}
+
+priv fn nested_help_init(
+    p_owner: u8,
+    stackless_active: bool,
+    live_workers: u8,
+    is_root_step: bool,
+    worker_pc: NestedWorkerPc,
+) -> NestedHelpState {
+    NestedHelpState {
+        p_owner, stackless_active, live_workers, is_root_step,
+        parent_pc: .Fork, worker_pc, child: .Unborn,
+        live_cnt: 0, box_alloc: false, gate_signaled: false, submit: .Pending,
+        parent_helped: false, worker_ran_child: false, root_pumped: false,
+    }
+}
+
+impl verify.Model<NestedHelpState, NestedHelpAct> for NestedHelpModel {
+    fn init(m: Self, mut out: Vec<NestedHelpState>) {
+        match m.scen {
+            .Width1Worker => {
+                // (a) Parent holds the sole P; (b) worker holds P on a sibling slice.
+                out.push(nested_help_init(1, true, 1, true, .Idle))
+                out.push(nested_help_init(2, true, 1, true, .SiblingExec))
+            },
+            .ZeroWorkerRootPump => {
+                out.push(nested_help_init(0, true, 0, true, .Done))
+                out.push(nested_help_init(0, false, 0, true, .Done))
+            },
+            .ZeroWorkerIneligible => {
+                out.push(nested_help_init(0, true, 0, false, .Done))
+            },
+        }
+    }
+    fn actions(m: Self, s: NestedHelpState, mut out: Vec<NestedHelpAct>) {
+        let all: [NestedHelpAct; 3] = [.Parent, .ParentHelp, .Worker]
+        for i in 0..3 {
+            if nested_help_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && nested_help_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: NestedHelpState, a: NestedHelpAct) -> Option<NestedHelpState> {
+        nested_help_step(m, s, a)
+    }
+    fn check(_m: Self, s: NestedHelpState, mut broken: Vec<verify.FailureId>) {
+        let active_exec: u8 = (if s.parent_pc is .HelpExec | .PumpExec { 1 } else { 0 })
+            + (if s.worker_pc is .SiblingExec | .ExecChild { 1 } else { 0 })
+        if active_exec > 1 {
+            broken.push(invariant_id("p", "overcommit"))
+        }
+        if s.submit is .InlineSafe && s.stackless_active {
+            broken.push(invariant_id("fork", "inline-while-stackless"))
+        }
+        if s.parent_pc is .Done && s.submit is .FailedNoWorker
+            && (s.live_cnt != 0 || s.box_alloc)
+        {
+            broken.push(invariant_id("fork", "rollback-leak"))
+        }
+        if s.parent_pc is .Done && s.submit is .Queued && !(s.child is .Done) {
+            broken.push(invariant_id("join", "premature-return"))
+        }
+        if nested_help_done(s) && (s.p_owner != 0 || s.live_cnt != 0 || s.box_alloc) {
+            broken.push(invariant_id("fork", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<NestedHelpState, NestedHelpAct, NestedHelpPred, NestedHelpLaw>
+    for NestedHelpModel
+{
+    fn holds(_m: Self, p: NestedHelpPred, s: NestedHelpState) -> bool {
+        match p { .Done => nested_help_done(s) }
+    }
+    fn law(_m: Self, a: NestedHelpAct) -> Option<NestedHelpLaw> {
+        match a {
+            .Parent => .Some(.Parent),
+            .Worker => .Some(.Worker),
+            .ParentHelp | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: NestedHelpLaw) -> u8 {
+        match law { .Parent => 0, .Worker => 1 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<NestedHelpPred>>,
+        mut fair: Vec<verify.Fairness<NestedHelpLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Parent })
+        fair.push(.Weak { law: .Worker })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn slot_life_run(bug: SlotLifeBug) -> verify.Proof<SlotLifeAct> {
+    verify.spec<SlotLifeModel, SlotLifeState, SlotLifeAct>(SlotLifeModel { bug })
+        .try_explore(explore_options("slot-life", 20_000))
+        .verdict
+}
+
+priv fn admission_run(m: AdmissionModel) -> verify.Proof<AdmissionAct> {
+    verify.spec<AdmissionModel, AdmissionState, AdmissionAct>(m)
+        .try_explore(explore_options("admission", 100_000))
+        .verdict
+}
+
+priv fn admission_prove(
+    name: str,
+    m: AdmissionModel,
+) -> verify.Space<AdmissionState, AdmissionAct, verify.Exact<AdmissionModel, AdmissionState>>
+    needs { std.test.Asserts }
+{
+    let spec = verify.spec<AdmissionModel, AdmissionState, AdmissionAct>(m)
+    let explored = spec.try_explore(explore_options(name, 100_000))
+    let _ = assert_proved_graph(explored.verdict, 20)
+    spec.try_liveness(explored.space, .{ name: name.clone() }).assert_proved()
+    explored.space
+}
+
+priv fn nested_help_run(
+    bug: NestedHelpBug,
+    scen: NestedHelpScenario,
+) -> verify.Proof<NestedHelpAct> {
+    verify.spec<NestedHelpModel, NestedHelpState, NestedHelpAct>(NestedHelpModel { bug, scen })
+        .try_explore(explore_options("nested-help", 5_000))
+        .verdict
+}
+
+priv fn nested_help_prove(
+    name: str,
+    scen: NestedHelpScenario,
+    min_states: u64,
+) -> verify.Space<NestedHelpState, NestedHelpAct, verify.Exact<NestedHelpModel, NestedHelpState>>
+    needs { std.test.Asserts }
+{
+    let spec = verify.spec<NestedHelpModel, NestedHelpState, NestedHelpAct>(
+        NestedHelpModel { bug: .None, scen },
+    )
+    let explored = spec.try_explore(explore_options(name, 5_000))
+    let _ = assert_proved_graph(explored.verdict, min_states)
+    spec.try_liveness(explored.space, .{ name: name.clone() }).assert_proved()
+    explored.space
+}
+
+test "slot life proves DQ_LIFE quiescence and monotonic top against thief ABA" {
+    let spec = verify.spec<SlotLifeModel, SlotLifeState, SlotLifeAct>(SlotLifeModel { bug: .None })
+    let explored = spec.try_explore(explore_options("slot-life", 20_000))
+    let _ = assert_proved_graph(explored.verdict, 20)
+    spec.try_liveness(explored.space, .{ name: "slot-life" }).assert_proved()
+
+    let saw_steal_ep1 = false
+    let saw_owner_parked = false
+    let saw_cas_rejected = false
+    for i in 0..explored.space.states_len() {
+        if explored.space.get_cloned(i) is .Some(st) {
+            if st.th_stole && st.th_stole_epoch == 1 { saw_steal_ep1 = true }
+            if st.own_parked { saw_owner_parked = true }
+            if st.th_cas_rejected_reuse { saw_cas_rejected = true }
+        }
+    }
+    assert_witness(saw_steal_ep1, "thief steals epoch-1 entry before retire")
+    assert_witness(saw_owner_parked, "retiring owner waits for active reader")
+    assert_witness(saw_cas_rejected, "monotonic top rejects stale thief CAS in epoch 2")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("madvise_without_quiescence",
+            slot_life_run(.MadviseWithoutQuiescence), invariant_break("dq", "ring-uaf-or-race")),
+        verify.breaks("thief_skips_reader_enter",
+            slot_life_run(.ThiefSkipsReaderEnter), invariant_break("dq", "ring-uaf-or-race")),
+        verify.breaks("thief_claims_zero_stamp",
+            slot_life_run(.ThiefClaimsZeroStamp), invariant_break("dq", "zero-stamp-claim")),
+        verify.breaks("leave_skips_retiring_wake",
+            slot_life_run(.LeaveSkipsRetiringWake), deadlock_break()),
+        verify.breaks("reset_seq_on_reuse",
+            slot_life_run(.ResetSeqOnReuse), invariant_break("dq", "top-aba-steal")),
+        verify.breaks("reuse_from_retiring",
+            slot_life_run(.ReuseFromRetiring), invariant_break("dq", "reuse-before-free")),
+        verify.breaks("enter_allows_retiring",
+            slot_life_run(.EnterAllowsRetiring), invariant_break("dq", "enter-while-retiring")),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "admission proves P-before-claim, revocation guard, exit_blocking, and InjReserve" {
+    let full_space = admission_prove("admission-full-res1", AdmissionModel {
+        bug: .None, with_blk: true, requeue_path: true, inj_cap: 1,
+    })
+    let saw_s0 = false
+    let saw_w1 = false
+    let saw_ext = false
+    let saw_blk_fresh = false
+    let saw_revoked = false
+    let saw_requeued = false
+    for i in 0..full_space.states_len() {
+        if full_space.get_cloned(i) is .Some(st) {
+            if st.s0 is .Exec { saw_s0 = true }
+            if st.w1 is .Exec { saw_w1 = true }
+            if st.ext is .Exec { saw_ext = true }
+            if st.blk is .ExecFresh { saw_blk_fresh = true }
+            if st.revoke_used { saw_revoked = true }
+            if st.w1_requeued_once && !st.w1_has_reserve { saw_requeued = true }
+        }
+    }
+    assert_witness(saw_s0, "slot 0 executed a job holding P")
+    assert_witness(saw_w1, "worker 1 executed a job holding P")
+    assert_witness(saw_ext, "off-pool EXT_ACTIVE executed a job holding P")
+    assert_witness(saw_blk_fresh, "exit_blocking claimed fresh job after taking P")
+    assert_witness(saw_revoked, "P revocation executed in None outside DQ_CLAIMING")
+    assert_witness(saw_requeued, "InjReserve token acquired and consumed on requeue")
+
+    // Exact None baselines for every mutant configuration.
+    let _ = admission_prove("admission-base", AdmissionModel {
+        bug: .None, with_blk: false, requeue_path: false, inj_cap: 0,
+    })
+    let _ = admission_prove("admission-blk", AdmissionModel {
+        bug: .None, with_blk: true, requeue_path: false, inj_cap: 0,
+    })
+    let oom_space = admission_prove("admission-oom", AdmissionModel {
+        bug: .None, with_blk: false, requeue_path: true, inj_cap: 0,
+    })
+    let saw_denied = false
+    for i in 0..oom_space.states_len() {
+        if oom_space.get_cloned(i) is .Some(st) {
+            assert !st.w1_has_reserve
+            if st.w1_reserve_denied { saw_denied = true }
+        }
+    }
+    assert_witness(saw_denied, "OOM reservation denial leaves w1_has_reserve false")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("slot0_bypass_p",
+            admission_run(AdmissionModel {
+            bug: .Slot0BypassP, with_blk: false, requeue_path: false, inj_cap: 0,
+        }),
+            invariant_break("p", "claim-without-p")),
+        verify.breaks("ext_active_bypass_p",
+            admission_run(AdmissionModel {
+            bug: .ExtActiveBypassP, with_blk: false, requeue_path: false, inj_cap: 0,
+        }),
+            invariant_break("p", "ext-bypass")),
+        verify.breaks("revoke_during_claiming",
+            admission_run(AdmissionModel {
+            bug: .RevokeDuringClaiming, with_blk: false, requeue_path: false, inj_cap: 0,
+        }),
+            invariant_break("p", "revoked-claiming")),
+        verify.breaks("exit_blocking_claims_without_p",
+            admission_run(AdmissionModel {
+            bug: .ExitBlockingClaimsWithoutP, with_blk: true, requeue_path: false, inj_cap: 0,
+        }),
+            invariant_break("p", "claim-without-p")),
+        verify.breaks("exit_blocking_evicts_peer",
+            admission_run(AdmissionModel {
+            bug: .ExitBlockingEvictsPeer, with_blk: true, requeue_path: false, inj_cap: 0,
+        }),
+            invariant_break("p", "evicted-peer")),
+        verify.breaks("requeue_fresh_without_reserve",
+            admission_run(AdmissionModel {
+            bug: .RequeueFreshWithoutReserve, with_blk: false, requeue_path: true, inj_cap: 0,
+        }),
+            invariant_break("queue", "dropped-fresh-job")),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "nested help proves width-1 parent-child join, root pump, and 0-worker failure" {
+    let w1_space = nested_help_prove("nested-w1", .Width1Worker, 10)
+    let saw_helped = false
+    let saw_worker = false
+    for i in 0..w1_space.states_len() {
+        if w1_space.get_cloned(i) is .Some(st) {
+            if st.parent_helped && nested_help_done(st) { saw_helped = true }
+            if st.worker_ran_child && nested_help_done(st) { saw_worker = true }
+        }
+    }
+    assert_witness(saw_helped, "parent helped dependent child while holding P")
+    assert_witness(saw_worker, "worker ran dependent child after parent released P")
+
+    let rp_space = nested_help_prove("nested-root-pump", .ZeroWorkerRootPump, 4)
+    let saw_pumped = false
+    let saw_inline_non_stackless = false
+    for i in 0..rp_space.states_len() {
+        if rp_space.get_cloned(i) is .Some(st) && nested_help_done(st) {
+            if st.root_pumped && st.stackless_active { saw_pumped = true }
+            if st.submit is .InlineSafe && !st.stackless_active {
+                saw_inline_non_stackless = true
+            }
+        }
+    }
+    assert_witness(saw_pumped, "eligible root pumped queued child with 0 workers")
+    assert_witness(saw_inline_non_stackless, "non-stackless 0-worker fork allows InlineSafe")
+
+    let inelig_space = nested_help_prove("nested-inelig", .ZeroWorkerIneligible, 2)
+    let saw_failed = false
+    for i in 0..inelig_space.states_len() {
+        if inelig_space.get_cloned(i) is .Some(st)
+            && st.submit is .FailedNoWorker && nested_help_done(st)
+        {
+            saw_failed = true
+        }
+    }
+    assert_witness(saw_failed, "ineligible 0-worker fork failed cleanly and rolled back")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("parent_holds_p_while_waiting",
+            nested_help_run(.ParentHoldsPWhileWaiting, .Width1Worker), deadlock_break()),
+        verify.breaks("parent_helps_without_p",
+            nested_help_run(.ParentHelpsWithoutP, .Width1Worker),
+            invariant_break("p", "overcommit")),
+        verify.breaks("root_skips_pump",
+            nested_help_run(.RootSkipsPump, .ZeroWorkerRootPump), deadlock_break()),
+        verify.breaks("inline_on_stackless_zero_worker",
+            nested_help_run(.InlineOnStacklessZeroWorker, .ZeroWorkerRootPump),
+            invariant_break("fork", "inline-while-stackless")),
+        verify.breaks("accept_fork_without_worker_or_root",
+            nested_help_run(.AcceptForkWithoutWorkerOrRoot, .ZeroWorkerIneligible),
+            deadlock_break()),
+        verify.breaks("failed_fork_skips_rollback",
+            nested_help_run(.FailedForkSkipsRollback, .ZeroWorkerIneligible),
+            invariant_break("fork", "rollback-leak")),
+    ]
+    verify.assert_all_break(checks)
+}

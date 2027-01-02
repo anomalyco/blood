@@ -1,0 +1,879 @@
+/// Exhaustive BFS, liveness, and mutant model checks for the continuation
+/// unwind, resume, repark, and abort frame-chain protocol, including persistent
+/// per-frame `init_mask` tracking across partial initialization and consumption.
+///
+/// Memory model and abstractions:
+/// - Single-actor sequential protocol (SC) with nondeterministic trap injection
+///   between separate allocation, field-init, link, resume, consume, and drop
+///   steps, plus stranded-parked-chain abort while parked.
+/// - Concurrent parent/child suspended-task unwinding (`SCOPE_TRACKED`,
+///   `SCOPE_ABORTING`, registry refcount, and parent capture reclamation) is
+///   modeled separately in `scope_unwind_fsm_tests.blood`.
+/// - Each frame carries 2 owned fields (bits 0 and 1). `init_mask` is the
+///   runtime-maintained cleanup bitmask; `live_mask` and `consumed_mask` are
+///   independent ground-truth ownership sets used to detect dropping
+///   uninitialized, already-consumed, or already-dropped fields, as well as
+///   leaking still-live fields.
+/// - An in-progress lazy frame between `Alloc` and `Link` is tracked in
+///   `pending_frame` (modeling the caller's local cleanup before linking into
+///   `LEAF..CHILD`); `LEAF..CHILD` and `FRAME..0` remain intact throughout.
+namespace stackless_models
+
+// Frame IDs: 0 = null, 1 = A (outer Lazy), 2 = B (mid Eager),
+// 3 = C (inner Lazy), 4 = D (repark child Lazy called from resumed B).
+// ret_slot: 0 = none, 1..4 = inside frame ID, 9 = OS-stack local_ret.
+priv const CONT_RET_STACK: u8 = 9
+priv const CONT_STATE_RUN: i8 = 0
+priv const CONT_STATE_IRQ: i8 = -1
+priv const CONT_STATE_PARK: i8 = -2
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ContinuationBug {
+    None,
+    AbortOnlyFrame,
+    AbortNoStopAtFrame,
+    AbortSkipCleanup,
+    AbortSkipUnreg,
+    EagerKeepStackRet,
+    ReparkClobberParent,
+    ReturnOkClobberIrq,
+    RestoreBeforeCapture,
+    TailElideSuspendLeaf,
+    LinkLazyParentZero,
+    AbortNoInstallTlsFrame,
+    AbortClearMaskAfterDrop,
+    AbortNoRetryOnDropTrap,
+    AbortAssumesAllInit,
+    AbortUsesStaleStateMask,
+    ConsumeSkipsMaskClear,
+    InitSkipsMaskSet,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ContinuationPc {
+    // Scenario 0: A(Lazy) -> B(Eager) -> C(Lazy) -> suspend, resume, consume
+    // field 0 of B, optionally repark D(Lazy), and return (Ok or Irq).
+    AllocB,
+    InitB0,
+    InitB1,
+    BeginParkC,
+    AllocC,
+    InitC0,
+    InitC1,
+    LinkC,
+    ReparkB,
+    EagerFirstB,
+    AllocOrElideA,
+    InitA0,
+    LinkA,
+    BoundaryCapture,
+    BoundaryRestore,
+    Commit1,
+    Resume1,
+    ConsumeC0,
+    StepC,
+    ConsumeB0,
+    StepB,
+    BeginParkD,
+    AllocD,
+    InitD0,
+    LinkD,
+    ReparkB2,
+    Commit2,
+    Resume2,
+    StepD,
+    StepBFinish,
+    StepA,
+    TakeIrqA,
+    // Scenario 1: root A(Lazy) tail-calling the suspend leaf directly.
+    TailRootBegin,
+    TailRootExit,
+    TailRootCommit,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ContinuationAct {
+    Step,
+    StepIrq,
+    StepRepark,
+    StepTailElide,
+    Trap,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ContinuationPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ContinuationLaw {
+    Progress,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ContinuationState {
+    priv pc: ContinuationPc,
+    priv cs: i8,
+    priv saved_cs: i8,
+    priv cap_cs: i8,
+    priv leaf: u8,
+    priv child: u8,
+    priv frame: u8,
+    priv task_leaf: u8,
+    priv pending_frame: u8,
+    priv b_prev: u8,
+    priv reg_linked: bool,
+    priv irq_pending: bool,
+    priv has_saved_mask: u8, // bitmask over frames 0..3 with a suspend snapshot
+    priv alloc: [u8; 4],
+    priv freed: [u8; 4],
+    priv parent: [u8; 4],
+    priv ret_slot: [u8; 4],
+    priv init_mask: [u8; 4],
+    priv saved_mask: [u8; 4],
+    priv live_mask: [u8; 4],
+    priv consumed_mask: [u8; 4],
+    priv dropped_mask: [u8; 4],
+    priv lost_parking: bool,
+    priv lost_irq: bool,
+    priv empty_commit: bool,
+    priv stack_ret_leaked: bool,
+    priv broken_chain: bool,
+    priv wrong_tls_frame: bool,
+    priv double_drop: bool,
+    priv dropped_uninit: bool,
+    priv dropped_consumed: bool,
+    priv aborted_parked: bool,
+    priv aborted_partial: bool,
+    priv aborted_after_consume: bool,
+}
+
+@derive(Copy)
+priv struct ContinuationModel {
+    priv bug: ContinuationBug,
+}
+
+priv fn continuation_init(tail_scenario: bool) -> ContinuationState {
+    ContinuationState {
+        pc: if tail_scenario { .TailRootBegin } else { .AllocB },
+        cs: CONT_STATE_RUN, saved_cs: CONT_STATE_RUN, cap_cs: CONT_STATE_RUN,
+        leaf: 0, child: 0, frame: 0, task_leaf: 0, pending_frame: 0, b_prev: 0,
+        reg_linked: false, irq_pending: false, has_saved_mask: 0,
+        alloc: [0, 0, 0, 0], freed: [0, 0, 0, 0],
+        parent: [0, 0, 0, 0], ret_slot: [0, 0, 0, 0],
+        init_mask: [0, 0, 0, 0], saved_mask: [0, 0, 0, 0],
+        live_mask: [0, 0, 0, 0], consumed_mask: [0, 0, 0, 0],
+        dropped_mask: [0, 0, 0, 0],
+        lost_parking: false, lost_irq: false, empty_commit: false,
+        stack_ret_leaked: false, broken_chain: false, wrong_tls_frame: false,
+        double_drop: false, dropped_uninit: false, dropped_consumed: false,
+        aborted_parked: false, aborted_partial: false, aborted_after_consume: false,
+    }
+}
+
+priv fn continuation_init_field(
+    m: ContinuationModel,
+    mut n: ContinuationState,
+    id: u8,
+    bit: u8,
+) {
+    let idx = (id - 1).to_u64()
+    n.live_mask[idx] = n.live_mask[idx] | bit
+    if !(m.bug is .InitSkipsMaskSet && bit == 2) {
+        n.init_mask[idx] = n.init_mask[idx] | bit
+    }
+}
+
+priv fn continuation_consume_field(
+    m: ContinuationModel,
+    mut n: ContinuationState,
+    id: u8,
+    bit: u8,
+) {
+    let idx = (id - 1).to_u64()
+    let keep = 3u8 ^ bit
+    n.live_mask[idx] = n.live_mask[idx] & keep
+    n.consumed_mask[idx] = n.consumed_mask[idx] | bit
+    if !(m.bug is .ConsumeSkipsMaskClear) {
+        n.init_mask[idx] = n.init_mask[idx] & keep
+    }
+}
+
+/// Executes one field drop against the ground-truth ownership masks.
+priv fn continuation_drop_field(mut n: ContinuationState, idx: u64, bit: u8) {
+    let keep = 3u8 ^ bit
+    if (n.consumed_mask[idx] & bit) != 0 {
+        n.dropped_consumed = true
+    } else if (n.live_mask[idx] & bit) == 0 {
+        if (n.dropped_mask[idx] & bit) != 0 {
+            n.double_drop = true
+        } else {
+            n.dropped_uninit = true
+        }
+    } else {
+        n.live_mask[idx] = n.live_mask[idx] & keep
+        n.dropped_mask[idx] = n.dropped_mask[idx] | bit
+    }
+}
+
+priv fn continuation_snapshot_masks(mut n: ContinuationState) {
+    for i in 0..4 {
+        if n.alloc[i] == 1 && n.freed[i] == 0 {
+            n.saved_mask[i] = n.init_mask[i]
+            n.has_saved_mask = n.has_saved_mask | (1u8 << i.to_u8())
+        }
+    }
+}
+
+priv fn continuation_return_drop_frame(mut n: ContinuationState, id: u8) -> u8 {
+    let idx = (id - 1).to_u64()
+    let mask = n.init_mask[idx]
+    if (mask & 1) != 0 {
+        n.init_mask[idx] = n.init_mask[idx] & 2
+        continuation_drop_field(mut n, idx, 1)
+    }
+    if (n.init_mask[idx] & 2) != 0 {
+        n.init_mask[idx] = n.init_mask[idx] & 1
+        continuation_drop_field(mut n, idx, 2)
+    }
+    let p = n.parent[idx]
+    n.freed[idx] += 1
+    p
+}
+
+priv fn continuation_abort_one(m: ContinuationModel, mut n: ContinuationState, id: u8) {
+    let idx = (id - 1).to_u64()
+    if !(m.bug is .AbortSkipCleanup) {
+        let prev_frame = n.frame
+        if !(m.bug is .AbortNoInstallTlsFrame) {
+            n.frame = id
+            n.cs = CONT_STATE_RUN
+        }
+        let target = n.frame
+        if target == 0 || target != id {
+            n.wrong_tls_frame = true
+        } else {
+            let saved_bit = 1u8 << idx.to_u8()
+            let mask: u8 = if m.bug is .AbortAssumesAllInit {
+                3
+            } else if m.bug is .AbortUsesStaleStateMask
+                && (n.has_saved_mask & saved_bit) != 0
+            {
+                n.saved_mask[idx]
+            } else {
+                n.init_mask[idx]
+            }
+            // Inject one recoverable trap during field 0's drop to verify
+            // clear-before-drop and retry-until-drained.
+            let trap_once = true
+            let tries: u8 = 0
+            while tries < 3 {
+                tries += 1
+                let trapped = false
+                if (mask & 1) != 0 {
+                    if !(m.bug is .AbortClearMaskAfterDrop) {
+                        mask = mask & 2
+                    }
+                    continuation_drop_field(mut n, idx, 1)
+                    if trap_once {
+                        trap_once = false
+                        trapped = true
+                    } else if m.bug is .AbortClearMaskAfterDrop {
+                        mask = mask & 2
+                    }
+                }
+                if !trapped && (mask & 2) != 0 {
+                    mask = mask & 1
+                    continuation_drop_field(mut n, idx, 2)
+                }
+                if !trapped || m.bug is .AbortNoRetryOnDropTrap { break }
+            }
+            n.init_mask[idx] = mask
+        }
+        n.frame = prev_frame
+    }
+    n.freed[idx] += 1
+}
+
+priv fn continuation_run_abort(m: ContinuationModel, mut n: ContinuationState) {
+    if !(m.bug is .AbortSkipUnreg) {
+        n.reg_linked = false
+    }
+    if n.task_leaf != 0 {
+        n.aborted_parked = true
+    }
+    if n.alloc[1] == 1
+        && n.freed[1] == 0
+        && (n.live_mask[1] == 1 || n.live_mask[1] == 2)
+        && n.consumed_mask[1] == 0
+    {
+        n.aborted_partial = true
+    }
+    if n.consumed_mask[1] != 0 || n.consumed_mask[2] != 0 {
+        n.aborted_after_consume = true
+    }
+    if n.pending_frame != 0 {
+        let pf = n.pending_frame
+        n.pending_frame = 0
+        continuation_abort_one(m, mut n, pf)
+    }
+    let lf = if n.task_leaf != 0 { n.task_leaf } else { n.leaf }
+    let fr = n.frame
+    if !(m.bug is .AbortOnlyFrame) {
+        let cur = lf
+        let steps: u8 = 0
+        while cur != 0 && (m.bug is .AbortNoStopAtFrame || cur != fr) && steps < 6 {
+            let nxt = n.parent[(cur - 1).to_u64()]
+            continuation_abort_one(m, mut n, cur)
+            cur = nxt
+            steps += 1
+        }
+    }
+    let cur2 = fr
+    let steps2: u8 = 0
+    while cur2 != 0 && steps2 < 6 {
+        let nxt = n.parent[(cur2 - 1).to_u64()]
+        continuation_abort_one(m, mut n, cur2)
+        cur2 = nxt
+        steps2 += 1
+    }
+    n.leaf = 0
+    n.child = 0
+    n.frame = 0
+    n.task_leaf = 0
+    n.cs = CONT_STATE_RUN
+    n.irq_pending = false
+    n.pc = .Done
+}
+
+priv fn continuation_alloc_pending(mut n: ContinuationState, id: u8) {
+    let idx = (id - 1).to_u64()
+    n.alloc[idx] = 1
+    n.init_mask[idx] = 0
+    n.live_mask[idx] = 0
+    n.pending_frame = id
+}
+
+priv fn continuation_link_lazy(m: ContinuationModel, mut n: ContinuationState, id: u8) {
+    let idx = (id - 1).to_u64()
+    n.pending_frame = 0
+    n.parent[idx] = if m.bug is .LinkLazyParentZero { 0 } else { n.frame }
+    n.ret_slot[idx] = 0
+    if n.child == 0 {
+        n.leaf = id
+    } else {
+        let cidx = (n.child - 1).to_u64()
+        n.parent[cidx] = id
+        n.ret_slot[cidx] = id
+    }
+    n.child = id
+}
+
+priv fn continuation_link_repark(m: ContinuationModel, mut n: ContinuationState, id: u8) {
+    let idx = (id - 1).to_u64()
+    if m.bug is .ReparkClobberParent {
+        n.parent[idx] = 0
+        n.ret_slot[idx] = 0
+    }
+    if n.child == 0 {
+        n.leaf = id
+    } else {
+        let cidx = (n.child - 1).to_u64()
+        n.parent[cidx] = id
+        n.ret_slot[cidx] = id
+    }
+    n.child = id
+}
+
+priv fn continuation_chain_valid(s: ContinuationState) -> bool {
+    if s.leaf != 0 {
+        let cur = s.leaf
+        let saw_child = false
+        let saw_frame = false
+        let steps: u8 = 0
+        while steps < 6 {
+            if cur == s.child { saw_child = true }
+            if cur == s.frame {
+                saw_frame = true
+                break
+            }
+            if cur == 0 { break }
+            cur = s.parent[(cur - 1).to_u64()]
+            steps += 1
+        }
+        if !saw_child || !saw_frame { return false }
+        if s.child != s.frame {
+            if s.child == 0 { return false }
+            if s.parent[(s.child - 1).to_u64()] != s.frame { return false }
+        }
+    }
+    let cur2 = s.frame
+    let steps2: u8 = 0
+    while cur2 != 0 && steps2 < 6 {
+        cur2 = s.parent[(cur2 - 1).to_u64()]
+        steps2 += 1
+    }
+    cur2 == 0
+}
+
+priv fn continuation_can_trap(pc: ContinuationPc) -> bool {
+    !(pc is .BoundaryRestore | .Commit1 | .Commit2
+        | .TailRootBegin | .TailRootExit | .TailRootCommit | .Done)
+}
+
+priv fn continuation_step(
+    m: ContinuationModel,
+    s: ContinuationState,
+    a: ContinuationAct,
+) -> Option<ContinuationState> {
+    let n = s
+    if a is .Idle {
+        return if s.pc is .Done { .Some(s) } else { .None }
+    }
+    if a is .Trap {
+        if !continuation_can_trap(s.pc) { return .None }
+        continuation_run_abort(m, mut n)
+        return .Some(n)
+    }
+    match s.pc {
+        .AllocB => {
+            if !(a is .Step) { return .None }
+            n.alloc[1] = 1
+            n.b_prev = n.frame
+            n.parent[1] = n.frame
+            n.ret_slot[1] = CONT_RET_STACK
+            n.frame = 2
+            n.pc = .InitB0
+        },
+        .InitB0 => {
+            if !(a is .Step) { return .None }
+            continuation_init_field(m, mut n, 2, 1)
+            n.pc = .InitB1
+        },
+        .InitB1 => {
+            if !(a is .Step) { return .None }
+            continuation_init_field(m, mut n, 2, 2)
+            n.pc = .BeginParkC
+        },
+        .BeginParkC => {
+            if !(a is .Step) { return .None }
+            n.reg_linked = true
+            n.cs = CONT_STATE_PARK
+            n.pc = .AllocC
+        },
+        .AllocC => {
+            if !(a is .Step) { return .None }
+            continuation_alloc_pending(mut n, 3)
+            n.pc = .InitC0
+        },
+        .InitC0 => {
+            if !(a is .Step) { return .None }
+            continuation_init_field(m, mut n, 3, 1)
+            n.pc = .InitC1
+        },
+        .InitC1 => {
+            if !(a is .Step) { return .None }
+            continuation_init_field(m, mut n, 3, 2)
+            n.pc = .LinkC
+        },
+        .LinkC => {
+            if !(a is .Step) { return .None }
+            continuation_link_lazy(m, mut n, 3)
+            if !continuation_chain_valid(n) { n.broken_chain = true }
+            n.pc = .ReparkB
+        },
+        .ReparkB => {
+            if !(a is .Step) { return .None }
+            continuation_link_repark(m, mut n, 2)
+            if !continuation_chain_valid(n) { n.broken_chain = true }
+            n.pc = .EagerFirstB
+        },
+        .EagerFirstB => {
+            if !(a is .Step) { return .None }
+            if !(m.bug is .EagerKeepStackRet) {
+                n.ret_slot[1] = 0
+            }
+            n.frame = n.b_prev
+            if n.ret_slot[1] == CONT_RET_STACK {
+                n.stack_ret_leaked = true
+            }
+            if !continuation_chain_valid(n) { n.broken_chain = true }
+            n.pc = .AllocOrElideA
+        },
+        .AllocOrElideA => {
+            if a is .Step {
+                continuation_alloc_pending(mut n, 1)
+                n.pc = .InitA0
+            } else if a is .StepTailElide {
+                // Valid tail-park elision: B stays on LEAF..CHILD, A allocates nothing.
+                n.pc = .BoundaryCapture
+            } else {
+                return .None
+            }
+        },
+        .InitA0 => {
+            if !(a is .Step) { return .None }
+            continuation_init_field(m, mut n, 1, 1)
+            n.pc = .LinkA
+        },
+        .LinkA => {
+            if !(a is .Step) { return .None }
+            continuation_link_lazy(m, mut n, 1)
+            if !continuation_chain_valid(n) { n.broken_chain = true }
+            n.pc = .BoundaryCapture
+        },
+        .BoundaryCapture => {
+            if !(a is .Step) { return .None }
+            if m.bug is .RestoreBeforeCapture {
+                n.cs = n.saved_cs
+                n.cap_cs = n.cs
+            } else {
+                n.cap_cs = n.cs
+            }
+            n.pc = .BoundaryRestore
+        },
+        .BoundaryRestore => {
+            if !(a is .Step) { return .None }
+            n.cs = n.saved_cs
+            if n.cap_cs != CONT_STATE_PARK {
+                n.lost_parking = true
+                n.pc = .Done
+            } else {
+                n.pc = .Commit1
+            }
+        },
+        .Commit1 => {
+            if !(a is .Step) { return .None }
+            if n.leaf == 0 {
+                n.empty_commit = true
+                n.pc = .Done
+            } else {
+                continuation_snapshot_masks(mut n)
+                n.task_leaf = n.leaf
+                n.leaf = 0
+                n.child = 0
+                n.frame = 0
+                n.cs = CONT_STATE_RUN
+                n.pc = .Resume1
+            }
+        },
+        .Resume1 => {
+            if !(a is .Step) { return .None }
+            n.reg_linked = false
+            n.frame = n.task_leaf
+            n.task_leaf = 0
+            n.cs = CONT_STATE_RUN
+            n.pc = .ConsumeC0
+        },
+        .ConsumeC0 => {
+            if !(a is .Step) { return .None }
+            continuation_consume_field(m, mut n, 3, 1)
+            n.pc = .StepC
+        },
+        .StepC => {
+            if !(a is .Step | .StepIrq) { return .None }
+            n.frame = continuation_return_drop_frame(mut n, 3)
+            if a is .StepIrq {
+                n.cs = CONT_STATE_IRQ
+                n.irq_pending = true
+            }
+            n.pc = .ConsumeB0
+        },
+        .ConsumeB0 => {
+            if !(a is .Step) { return .None }
+            continuation_consume_field(m, mut n, 2, 1)
+            n.pc = .StepB
+        },
+        .StepB => {
+            if a is .StepRepark && !s.irq_pending {
+                n.pc = .BeginParkD
+            } else if a is .Step {
+                let p = continuation_return_drop_frame(mut n, 2)
+                n.frame = p
+                if m.bug is .ReturnOkClobberIrq {
+                    n.cs = CONT_STATE_RUN
+                }
+                if p == 0 {
+                    if n.irq_pending && n.cs != CONT_STATE_IRQ {
+                        n.lost_irq = true
+                    }
+                    n.irq_pending = false
+                    n.cs = CONT_STATE_RUN
+                    n.pc = .Done
+                } else {
+                    n.pc = .StepA
+                }
+            } else {
+                return .None
+            }
+        },
+        .BeginParkD => {
+            if !(a is .Step) { return .None }
+            n.reg_linked = true
+            n.cs = CONT_STATE_PARK
+            n.pc = .AllocD
+        },
+        .AllocD => {
+            if !(a is .Step) { return .None }
+            continuation_alloc_pending(mut n, 4)
+            n.pc = .InitD0
+        },
+        .InitD0 => {
+            if !(a is .Step) { return .None }
+            continuation_init_field(m, mut n, 4, 1)
+            n.pc = .LinkD
+        },
+        .LinkD => {
+            if !(a is .Step) { return .None }
+            continuation_link_lazy(m, mut n, 4)
+            if !continuation_chain_valid(n) { n.broken_chain = true }
+            n.pc = .ReparkB2
+        },
+        .ReparkB2 => {
+            if !(a is .Step) { return .None }
+            continuation_link_repark(m, mut n, 2)
+            if !continuation_chain_valid(n) { n.broken_chain = true }
+            n.pc = .Commit2
+        },
+        .Commit2 => {
+            if !(a is .Step) { return .None }
+            continuation_snapshot_masks(mut n)
+            n.task_leaf = n.leaf
+            n.leaf = 0
+            n.child = 0
+            n.frame = 0
+            n.cs = CONT_STATE_RUN
+            n.pc = .Resume2
+        },
+        .Resume2 => {
+            if !(a is .Step) { return .None }
+            n.reg_linked = false
+            n.frame = n.task_leaf
+            n.task_leaf = 0
+            n.pc = .StepD
+        },
+        .StepD => {
+            if !(a is .Step) { return .None }
+            n.frame = continuation_return_drop_frame(mut n, 4)
+            n.pc = .StepBFinish
+        },
+        .StepBFinish => {
+            if !(a is .Step) { return .None }
+            let p = continuation_return_drop_frame(mut n, 2)
+            n.frame = p
+            n.pc = if p == 0 { .Done } else { .StepA }
+        },
+        .StepA => {
+            if !(a is .Step) { return .None }
+            n.pc = .TakeIrqA
+        },
+        .TakeIrqA => {
+            if !(a is .Step) { return .None }
+            if n.irq_pending && n.cs != CONT_STATE_IRQ {
+                n.lost_irq = true
+            }
+            n.cs = CONT_STATE_RUN
+            n.irq_pending = false
+            n.frame = continuation_return_drop_frame(mut n, 1)
+            n.pc = .Done
+        },
+        .TailRootBegin => {
+            if !(a is .Step) { return .None }
+            n.cs = CONT_STATE_PARK
+            n.pc = .TailRootExit
+        },
+        .TailRootExit => {
+            if !(a is .Step) { return .None }
+            // Never tail-elide the suspend leaf itself, which allocates no frame.
+            if !(m.bug is .TailElideSuspendLeaf) {
+                continuation_alloc_pending(mut n, 1)
+                continuation_link_lazy(m, mut n, 1)
+            }
+            n.pc = .TailRootCommit
+        },
+        .TailRootCommit => {
+            if !(a is .Step) { return .None }
+            if n.leaf == 0 {
+                n.empty_commit = true
+            } else {
+                let _ = continuation_return_drop_frame(mut n, 1)
+                n.leaf = 0
+                n.child = 0
+                n.frame = 0
+            }
+            n.cs = CONT_STATE_RUN
+            n.pc = .Done
+        },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+impl verify.Model<ContinuationState, ContinuationAct> for ContinuationModel {
+    fn init(_m: Self, mut out: Vec<ContinuationState>) {
+        out.push(continuation_init(false))
+        out.push(continuation_init(true))
+    }
+    fn actions(m: Self, s: ContinuationState, mut out: Vec<ContinuationAct>) {
+        let all: [ContinuationAct; 5] = [.Step, .StepIrq, .StepRepark, .StepTailElide, .Trap]
+        for i in 0..5 {
+            if continuation_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && s.pc is .Done { out.push(.Idle) }
+    }
+    fn step(m: Self, s: ContinuationState, a: ContinuationAct) -> Option<ContinuationState> {
+        continuation_step(m, s, a)
+    }
+    fn check(_m: Self, s: ContinuationState, mut broken: Vec<verify.FailureId>) {
+        if s.broken_chain {
+            broken.push(invariant_id("frame", "broken-chain"))
+        }
+        if s.stack_ret_leaked {
+            broken.push(invariant_id("frame", "stack-ret-slot"))
+        }
+        if s.lost_parking {
+            broken.push(invariant_id("handshake", "lost-parking"))
+        }
+        if s.lost_irq {
+            broken.push(invariant_id("irq", "lost-interrupt"))
+        }
+        if s.empty_commit {
+            broken.push(invariant_id("frame", "empty-commit"))
+        }
+        if s.wrong_tls_frame {
+            broken.push(invariant_id("frame", "wrong-tls-frame"))
+        }
+        if s.dropped_uninit {
+            broken.push(invariant_id("frame", "dropped-uninit"))
+        }
+        if s.dropped_consumed {
+            broken.push(invariant_id("frame", "dropped-consumed"))
+        }
+        if s.double_drop {
+            broken.push(invariant_id("frame", "double-drop"))
+        }
+        if s.task_leaf != 0 {
+            for i in 0..4 {
+                if s.alloc[i] == 1 && s.freed[i] == 0 && s.ret_slot[i] == CONT_RET_STACK {
+                    broken.push(invariant_id("frame", "stack-ret-slot"))
+                }
+            }
+        }
+        if s.pc is .Done {
+            if s.reg_linked {
+                broken.push(invariant_id("reg", "dangling"))
+            }
+            for i in 0..4 {
+                if s.freed[i] > 1 {
+                    broken.push(invariant_id("frame", "double-free"))
+                } else if s.alloc[i] == 1 && s.freed[i] == 0 {
+                    broken.push(invariant_id("frame", "leak"))
+                } else if s.live_mask[i] != 0 {
+                    broken.push(invariant_id("frame", "cleanup-leak"))
+                }
+            }
+        }
+    }
+}
+
+impl verify.Temporal<ContinuationState, ContinuationAct, ContinuationPred, ContinuationLaw>
+    for ContinuationModel
+{
+    fn holds(_m: Self, p: ContinuationPred, s: ContinuationState) -> bool {
+        match p { .Done => s.pc is .Done }
+    }
+    fn law(_m: Self, a: ContinuationAct) -> Option<ContinuationLaw> {
+        match a {
+            .Step => .Some(.Progress),
+            .StepIrq | .StepRepark | .StepTailElide | .Trap | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, _law: ContinuationLaw) -> u8 { 0 }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<ContinuationPred>>,
+        mut fair: Vec<verify.Fairness<ContinuationLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Progress })
+    }
+}
+
+priv fn continuation_run(bug: ContinuationBug) -> verify.Proof<ContinuationAct> {
+    verify.spec<ContinuationModel, ContinuationState, ContinuationAct>(ContinuationModel { bug })
+        .try_explore(explore_options("continuation", 20_000))
+        .verdict
+}
+
+test "continuation chain proves partial init, consumption, repark, and abort" {
+    let spec = verify.spec<ContinuationModel, ContinuationState, ContinuationAct>(
+        ContinuationModel { bug: .None },
+    )
+    let explored = spec.try_explore(explore_options("continuation", 20_000))
+    let _ = assert_proved_graph(explored.verdict, 30)
+    spec.try_liveness(explored.space, .{ name: "continuation" }).assert_proved()
+
+    let saw_partial = false
+    let saw_consumed = false
+    let saw_parked_abort = false
+    let saw_repark = false
+    let saw_tail_elide = false
+    let saw_irq = false
+    for i in 0..explored.space.states_len() {
+        if explored.space.get_cloned(i) is .Some(st) {
+            if st.aborted_partial { saw_partial = true }
+            if st.aborted_after_consume { saw_consumed = true }
+            if st.aborted_parked { saw_parked_abort = true }
+            if st.pc is .Resume2 { saw_repark = true }
+            if st.pc is .Commit1 && st.alloc[0] == 0 { saw_tail_elide = true }
+            if st.irq_pending { saw_irq = true }
+        }
+    }
+    assert_witness(saw_partial, "abort of partially initialized frame")
+    assert_witness(saw_consumed, "abort after consuming owned field")
+    assert_witness(saw_parked_abort, "abort of parked continuation chain")
+    assert_witness(saw_repark, "repark with child frame D")
+    assert_witness(saw_tail_elide, "valid tail-park elision of frame A")
+    assert_witness(saw_irq, "interrupt return propagation")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("abort_only_frame",
+            continuation_run(.AbortOnlyFrame), invariant_break("frame", "leak")),
+        verify.breaks("abort_no_stop_at_frame",
+            continuation_run(.AbortNoStopAtFrame), invariant_break("frame", "double-free")),
+        verify.breaks("abort_skip_cleanup",
+            continuation_run(.AbortSkipCleanup), invariant_break("frame", "cleanup-leak")),
+        verify.breaks("abort_skip_unreg",
+            continuation_run(.AbortSkipUnreg), invariant_break("reg", "dangling")),
+        verify.breaks("eager_keep_stack_ret",
+            continuation_run(.EagerKeepStackRet), invariant_break("frame", "stack-ret-slot")),
+        verify.breaks("repark_clobber_parent",
+            continuation_run(.ReparkClobberParent), invariant_break("frame", "leak")),
+        verify.breaks("return_ok_clobber_irq",
+            continuation_run(.ReturnOkClobberIrq), invariant_break("irq", "lost-interrupt")),
+        verify.breaks("restore_before_capture",
+            continuation_run(.RestoreBeforeCapture), invariant_break("handshake", "lost-parking")),
+        verify.breaks("tail_elide_suspend_leaf",
+            continuation_run(.TailElideSuspendLeaf), invariant_break("frame", "empty-commit")),
+        verify.breaks("link_lazy_parent_zero",
+            continuation_run(.LinkLazyParentZero), invariant_break("frame", "broken-chain")),
+        verify.breaks("abort_no_install_tls_frame",
+            continuation_run(.AbortNoInstallTlsFrame), invariant_break("frame", "wrong-tls-frame")),
+        verify.breaks("abort_clear_mask_after_drop",
+            continuation_run(.AbortClearMaskAfterDrop), invariant_break("frame", "double-drop")),
+        verify.breaks("abort_no_retry_on_drop_trap",
+            continuation_run(.AbortNoRetryOnDropTrap), invariant_break("frame", "cleanup-leak")),
+        verify.breaks("abort_assumes_all_init",
+            continuation_run(.AbortAssumesAllInit), invariant_break("frame", "dropped-uninit")),
+        verify.breaks("abort_uses_stale_state_mask",
+            continuation_run(.AbortUsesStaleStateMask),
+            invariant_break("frame", "dropped-consumed")),
+        verify.breaks("consume_skips_mask_clear",
+            continuation_run(.ConsumeSkipsMaskClear), invariant_break("frame", "dropped-consumed")),
+        verify.breaks("init_skips_mask_set",
+            continuation_run(.InitSkipsMaskSet), invariant_break("frame", "cleanup-leak")),
+    ]
+    verify.assert_all_break(checks)
+}

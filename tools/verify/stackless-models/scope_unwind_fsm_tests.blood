@@ -1,0 +1,751 @@
+/// Exhaustive BFS, liveness, and mutant model checks for suspended-child scope
+/// unwind in library-export mode (`SCOPE_TRACKED`, registry refcount,
+/// `SCOPE_ABORTING`, `POOL_SCOPE_TASKS_HEAD` snapshot batch ref, queue and
+/// `POOL_RESUME_FALLBACK` draining, and parent `ScopeFrame` reclamation).
+///
+/// Memory model and abstractions:
+/// - All transitions are sequentially consistent (SC) interleavings of three
+///   actors: a carrier executing or claiming the child task, an optional
+///   external waker (which is NOT forced by fairness to fire, modeling a child
+///   parked on an event that never arrives), and the parent scope unwinder.
+/// - `task_wake` is modeled as an atomic single-winner step on `(wait_tag,
+///   task_phase)`; its 3-phase `Notifying` micro-steps are proved separately in
+///   `stackless_task_fsm_tests.blood`.
+/// - The child holds a borrow of parent `ScopeFrame` storage and touches it on
+///   resume and during frame-chain drop/abort. Reclaiming parent storage while
+///   the child is still parked lets a subsequent wake and resume hit a real
+///   use-after-free of parent storage.
+/// - To test that the registry owns its own `Task.refs` count, task teardown
+///   drops the scheduler ref before acquiring the registry lock to unlink (with
+///   the registry ref keeping `Task` alive until unlink finishes).
+/// - The unwinder's retry loop uses `saw_change` (cleared when starting a drain
+///   pass, set on any carrier or waker progress step) to pause cleanly between
+///   no-op passes instead of spinning, so a genuinely stranded child manifests
+///   as a deadlock.
+namespace stackless_models
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ScopeTaskPhase {
+    Runnable,
+    Running,
+    RunningNotified,
+    Parked,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ScopeWaitTag {
+    Idle,
+    Armed,
+    WonSignal,
+    WonAbort,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ScopeUnwindBug {
+    None,
+    EmptyQueueQuiescence,
+    TreatResumeAsFresh,
+    SkipFallbackDrain,
+    MissingRegistryRef,
+    MissingBatchRef,
+    SkipScopeTracked,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ScopeCarrierPc {
+    RegLock,
+    RegLink,
+    ArmWait,
+    AfterArm,
+    CheckAbort,
+    CommitPark,
+    Idle,
+    ResumeReadCapture,
+    TeardownFrames,
+    TeardownDropSched,
+    TeardownUnlinkReg,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ScopeWakerPc {
+    Inactive,
+    Armed,
+    Enqueue,
+    DropRef,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ScopeUnwinderPc {
+    DrainQueues,
+    CheckLive,
+    SnapLock,
+    SnapRead,
+    SetAborting,
+    WakeChild,
+    DropBatchRef,
+    AbortFrames,
+    AbortDropSched,
+    AbortUnlinkReg,
+    WaitChange,
+    Reclaim,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ScopeUnwindAct {
+    Carrier,
+    CarrierEarlyFinish,
+    WakerFire,
+    WakerFinish,
+    Unwinder,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ScopeUnwindPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ScopeUnwindLaw {
+    Carrier,
+    WakerFinish,
+    Unwinder,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ScopeUnwindState {
+    priv phase: ScopeTaskPhase,
+    priv wait_tag: ScopeWaitTag,
+    priv refs: i8,
+    priv task_freed: bool,
+    priv reg_lock: u8, // 0 = free, 1 = carrier, 2 = unwinder
+    priv scope_tracked: bool,
+    priv reg_linked: bool,
+    priv scope_aborting: bool,
+    priv in_seg_queue: bool,
+    priv in_fallback_queue: bool,
+    priv live_cnt: i8,
+    priv child_frame_dropped: bool,
+    priv parent_freed: bool,
+    priv carrier_pc: ScopeCarrierPc,
+    priv waker_pc: ScopeWakerPc,
+    priv unwinder_pc: ScopeUnwinderPc,
+    priv u_has_batch_ref: bool,
+    priv u_saw_change: bool,
+    priv task_uaf: bool,
+    priv capture_uaf: bool,
+    priv double_abort: bool,
+    priv aborted_by_unwinder: bool,
+    priv aborted_by_carrier: bool,
+    priv drained_from_fallback: bool,
+}
+
+@derive(Copy)
+priv struct ScopeUnwindModel {
+    priv bug: ScopeUnwindBug,
+    priv waker_enabled: bool,
+    priv use_fallback: bool,
+    priv peer_carrier_claims: bool,
+    priv allow_early_finish: bool,
+}
+
+priv fn scope_unwind_carrier_busy(s: ScopeUnwindState) -> bool {
+    !(s.carrier_pc is .Idle)
+}
+
+priv fn scope_unwind_done(s: ScopeUnwindState) -> bool {
+    s.unwinder_pc is .Done
+        && s.carrier_pc is .Idle
+        && (s.waker_pc is .Inactive | .Done)
+        && !s.in_seg_queue
+        && !s.in_fallback_queue
+        && s.live_cnt == 0
+}
+
+priv fn scope_unwind_drop_ref(mut n: ScopeUnwindState) {
+    if n.task_freed || n.refs <= 0 {
+        n.task_uaf = true
+        return
+    }
+    n.refs -= 1
+    if n.refs == 0 {
+        n.task_freed = true
+    }
+}
+
+priv fn scope_unwind_enqueue(m: ScopeUnwindModel, mut n: ScopeUnwindState) {
+    if n.task_freed {
+        n.task_uaf = true
+        return
+    }
+    if m.use_fallback {
+        n.in_fallback_queue = true
+    } else {
+        n.in_seg_queue = true
+    }
+    n.u_saw_change = true
+}
+
+priv fn scope_unwind_drop_child_frame(mut n: ScopeUnwindState) {
+    if n.task_freed {
+        n.task_uaf = true
+        return
+    }
+    if n.parent_freed {
+        n.capture_uaf = true
+    }
+    if n.child_frame_dropped {
+        n.double_abort = true
+    }
+    n.child_frame_dropped = true
+    if n.waker_pc is .Armed {
+        n.waker_pc = .Done
+        scope_unwind_drop_ref(mut n)
+    }
+    if n.wait_tag is .Armed {
+        n.wait_tag = .WonAbort
+    }
+    n.phase = .Done
+}
+
+priv fn scope_unwind_step_carrier(
+    m: ScopeUnwindModel,
+    s: ScopeUnwindState,
+    early_finish: bool,
+) -> Option<ScopeUnwindState> {
+    let n = s
+    if early_finish {
+        if !m.allow_early_finish || !(s.carrier_pc is .AfterArm) { return .None }
+        n.carrier_pc = .TeardownFrames
+        return .Some(n)
+    }
+    match s.carrier_pc {
+        .RegLock => {
+            if m.bug is .SkipScopeTracked {
+                n.carrier_pc = .ArmWait
+            } else {
+                if s.reg_lock != 0 { return .None }
+                n.reg_lock = 1
+                n.carrier_pc = .RegLink
+            }
+        },
+        .RegLink => {
+            if !(m.bug is .MissingRegistryRef) {
+                n.refs += 1
+            }
+            n.scope_tracked = true
+            n.reg_linked = true
+            n.reg_lock = 0
+            n.u_saw_change = true
+            n.carrier_pc = .ArmWait
+        },
+        .ArmWait => {
+            n.wait_tag = .Armed
+            if m.waker_enabled {
+                n.refs += 1
+                n.waker_pc = .Armed
+            }
+            n.u_saw_change = true
+            n.carrier_pc = .AfterArm
+        },
+        .AfterArm => {
+            n.carrier_pc = .CheckAbort
+        },
+        .CheckAbort => {
+            if s.scope_aborting {
+                n.aborted_by_carrier = true
+                n.carrier_pc = .TeardownFrames
+            } else {
+                n.carrier_pc = .CommitPark
+            }
+        },
+        .CommitPark => {
+            match s.phase {
+                .Running => {
+                    n.phase = .Parked
+                    n.u_saw_change = true
+                    n.carrier_pc = .Idle
+                },
+                .RunningNotified => {
+                    n.phase = .Runnable
+                    scope_unwind_enqueue(m, mut n)
+                    n.carrier_pc = .Idle
+                },
+                .Runnable | .Parked | .Done => return .None,
+            }
+        },
+        .Idle => {
+            if !m.peer_carrier_claims { return .None }
+            if s.in_seg_queue {
+                n.in_seg_queue = false
+            } else if s.in_fallback_queue {
+                n.in_fallback_queue = false
+            } else {
+                return .None
+            }
+            if n.task_freed {
+                n.task_uaf = true
+                return .Some(n)
+            }
+            n.phase = .Running
+            if s.scope_aborting {
+                n.aborted_by_carrier = true
+                n.carrier_pc = .TeardownFrames
+            } else {
+                n.carrier_pc = .ResumeReadCapture
+            }
+        },
+        .ResumeReadCapture => {
+            if s.parent_freed {
+                n.capture_uaf = true
+            }
+            n.carrier_pc = .TeardownFrames
+        },
+        .TeardownFrames => {
+            scope_unwind_drop_child_frame(mut n)
+            n.carrier_pc = .TeardownDropSched
+        },
+        .TeardownDropSched => {
+            scope_unwind_drop_ref(mut n)
+            n.carrier_pc = .TeardownUnlinkReg
+        },
+        .TeardownUnlinkReg => {
+            if s.scope_tracked {
+                if s.reg_lock != 0 { return .None }
+                if n.task_freed {
+                    n.task_uaf = true
+                }
+                n.reg_linked = false
+                n.scope_tracked = false
+                if !(m.bug is .MissingRegistryRef) {
+                    scope_unwind_drop_ref(mut n)
+                }
+            }
+            n.live_cnt -= 1
+            n.u_saw_change = true
+            n.carrier_pc = .Idle
+        },
+    }
+    .Some(n)
+}
+
+priv fn scope_unwind_step_waker(
+    m: ScopeUnwindModel,
+    s: ScopeUnwindState,
+    is_fire: bool,
+) -> Option<ScopeUnwindState> {
+    let n = s
+    if is_fire {
+        if !(s.waker_pc is .Armed) { return .None }
+        if n.task_freed {
+            n.task_uaf = true
+            n.waker_pc = .Done
+            return .Some(n)
+        }
+        if n.wait_tag is .Armed {
+            n.wait_tag = .WonSignal
+            match n.phase {
+                .Running => {
+                    n.phase = .RunningNotified
+                    n.waker_pc = .DropRef
+                },
+                .Parked => {
+                    n.phase = .Runnable
+                    n.waker_pc = .Enqueue
+                },
+                .Runnable | .RunningNotified | .Done => {
+                    n.waker_pc = .DropRef
+                },
+            }
+        } else {
+            n.waker_pc = .DropRef
+        }
+        return .Some(n)
+    }
+    match s.waker_pc {
+        .Enqueue => {
+            scope_unwind_enqueue(m, mut n)
+            n.waker_pc = .DropRef
+        },
+        .DropRef => {
+            scope_unwind_drop_ref(mut n)
+            n.waker_pc = .Done
+        },
+        .Inactive | .Armed | .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn scope_unwind_step_unwinder(
+    m: ScopeUnwindModel,
+    s: ScopeUnwindState,
+) -> Option<ScopeUnwindState> {
+    let n = s
+    match s.unwinder_pc {
+        .DrainQueues => {
+            n.u_saw_change = false
+            let popped = false
+            if s.in_seg_queue {
+                n.in_seg_queue = false
+                popped = true
+            } else if s.in_fallback_queue && !(m.bug is .SkipFallbackDrain) {
+                n.in_fallback_queue = false
+                n.drained_from_fallback = true
+                popped = true
+            }
+            if popped {
+                if m.bug is .TreatResumeAsFresh {
+                    // Bug: discards a queued ResumeTask like an unstarted Fresh
+                    // job without calling task_abort_stranded.
+                    n.live_cnt -= 1
+                    n.unwinder_pc = .CheckLive
+                } else {
+                    n.aborted_by_unwinder = true
+                    n.unwinder_pc = .AbortFrames
+                }
+            } else {
+                n.unwinder_pc = .CheckLive
+            }
+        },
+        .CheckLive => {
+            let queues_empty = !s.in_seg_queue
+                && !s.in_fallback_queue
+                && !scope_unwind_carrier_busy(s)
+            if s.live_cnt == 0 || (m.bug is .EmptyQueueQuiescence && queues_empty) {
+                n.unwinder_pc = .Reclaim
+            } else {
+                n.unwinder_pc = .SnapLock
+            }
+        },
+        .SnapLock => {
+            if s.reg_lock != 0 { return .None }
+            n.reg_lock = 2
+            n.unwinder_pc = .SnapRead
+        },
+        .SnapRead => {
+            if s.reg_linked {
+                if n.task_freed || n.refs <= 0 {
+                    n.task_uaf = true
+                    n.reg_lock = 0
+                    n.unwinder_pc = .WaitChange
+                } else {
+                    if !(m.bug is .MissingBatchRef) {
+                        n.refs += 1
+                        n.u_has_batch_ref = true
+                    }
+                    n.reg_lock = 0
+                    n.unwinder_pc = .SetAborting
+                }
+            } else {
+                n.reg_lock = 0
+                n.unwinder_pc = .WaitChange
+            }
+        },
+        .SetAborting => {
+            if n.task_freed || n.refs <= 0 {
+                n.task_uaf = true
+                n.unwinder_pc = .DropBatchRef
+            } else {
+                n.scope_aborting = true
+                n.unwinder_pc = .WakeChild
+            }
+        },
+        .WakeChild => {
+            if n.task_freed || n.refs <= 0 {
+                n.task_uaf = true
+                n.unwinder_pc = .DropBatchRef
+            } else if n.wait_tag is .Armed {
+                n.wait_tag = .WonAbort
+                match n.phase {
+                    .Parked => {
+                        // WonEnqueue: unwinder exclusively owns T; do not enqueue.
+                        n.phase = .Runnable
+                        n.aborted_by_unwinder = true
+                        n.unwinder_pc = .AbortFrames
+                    },
+                    .Running => {
+                        n.phase = .RunningNotified
+                        n.unwinder_pc = .DropBatchRef
+                    },
+                    .Runnable | .RunningNotified | .Done => {
+                        n.unwinder_pc = .DropBatchRef
+                    },
+                }
+            } else {
+                n.unwinder_pc = .DropBatchRef
+            }
+        },
+        .DropBatchRef => {
+            if n.u_has_batch_ref {
+                n.u_has_batch_ref = false
+                scope_unwind_drop_ref(mut n)
+            }
+            n.unwinder_pc = .WaitChange
+        },
+        .AbortFrames => {
+            scope_unwind_drop_child_frame(mut n)
+            n.unwinder_pc = .AbortDropSched
+        },
+        .AbortDropSched => {
+            scope_unwind_drop_ref(mut n)
+            n.unwinder_pc = .AbortUnlinkReg
+        },
+        .AbortUnlinkReg => {
+            if s.scope_tracked {
+                if s.reg_lock != 0 { return .None }
+                if n.task_freed {
+                    n.task_uaf = true
+                }
+                n.reg_linked = false
+                n.scope_tracked = false
+                if !(m.bug is .MissingRegistryRef) {
+                    scope_unwind_drop_ref(mut n)
+                }
+            }
+            if n.u_has_batch_ref {
+                n.u_has_batch_ref = false
+                scope_unwind_drop_ref(mut n)
+            }
+            n.live_cnt -= 1
+            n.unwinder_pc = .CheckLive
+        },
+        .WaitChange => {
+            if s.live_cnt == 0 {
+                n.unwinder_pc = .Reclaim
+            } else if s.u_saw_change {
+                n.unwinder_pc = .DrainQueues
+            } else {
+                return .None
+            }
+        },
+        .Reclaim => {
+            n.parent_freed = true
+            n.unwinder_pc = .Done
+        },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn scope_unwind_step(
+    m: ScopeUnwindModel,
+    s: ScopeUnwindState,
+    a: ScopeUnwindAct,
+) -> Option<ScopeUnwindState> {
+    match a {
+        .Carrier => scope_unwind_step_carrier(m, s, false),
+        .CarrierEarlyFinish => scope_unwind_step_carrier(m, s, true),
+        .WakerFire => scope_unwind_step_waker(m, s, true),
+        .WakerFinish => scope_unwind_step_waker(m, s, false),
+        .Unwinder => scope_unwind_step_unwinder(m, s),
+        .Idle => if scope_unwind_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<ScopeUnwindState, ScopeUnwindAct> for ScopeUnwindModel {
+    fn init(_m: Self, mut out: Vec<ScopeUnwindState>) {
+        out.push(ScopeUnwindState {
+            phase: .Running, wait_tag: .Idle, refs: 1, task_freed: false,
+            reg_lock: 0, scope_tracked: false, reg_linked: false, scope_aborting: false,
+            in_seg_queue: false, in_fallback_queue: false, live_cnt: 1,
+            child_frame_dropped: false, parent_freed: false,
+            carrier_pc: .RegLock, waker_pc: .Inactive, unwinder_pc: .DrainQueues,
+            u_has_batch_ref: false, u_saw_change: false,
+            task_uaf: false, capture_uaf: false, double_abort: false,
+            aborted_by_unwinder: false, aborted_by_carrier: false,
+            drained_from_fallback: false,
+        })
+    }
+    fn actions(m: Self, s: ScopeUnwindState, mut out: Vec<ScopeUnwindAct>) {
+        let all: [ScopeUnwindAct; 5] = [
+            .Carrier, .CarrierEarlyFinish, .WakerFire, .WakerFinish, .Unwinder,
+        ]
+        for i in 0..5 {
+            if scope_unwind_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && scope_unwind_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: ScopeUnwindState, a: ScopeUnwindAct) -> Option<ScopeUnwindState> {
+        scope_unwind_step(m, s, a)
+    }
+    fn check(_m: Self, s: ScopeUnwindState, mut broken: Vec<verify.FailureId>) {
+        if s.task_uaf || s.refs < 0 || (s.task_freed && s.refs != 0) {
+            broken.push(invariant_id("refs", "uaf"))
+        }
+        if s.capture_uaf {
+            broken.push(invariant_id("scope", "capture-uaf"))
+        }
+        if s.double_abort {
+            broken.push(invariant_id("scope", "double-abort"))
+        }
+        if s.live_cnt < 0 {
+            broken.push(invariant_id("scope", "live-underflow"))
+        }
+        if s.parent_freed && s.live_cnt == 0
+            && (!s.child_frame_dropped || !(s.phase is .Done))
+        {
+            broken.push(invariant_id("scope", "unaborted-child"))
+        }
+        if scope_unwind_done(s)
+            && (s.refs != 0 || !s.task_freed || s.reg_linked || s.scope_tracked
+                || s.reg_lock != 0 || !s.child_frame_dropped || !s.parent_freed
+                || s.u_has_batch_ref)
+        {
+            broken.push(invariant_id("refs", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<ScopeUnwindState, ScopeUnwindAct, ScopeUnwindPred, ScopeUnwindLaw>
+    for ScopeUnwindModel
+{
+    fn holds(_m: Self, p: ScopeUnwindPred, s: ScopeUnwindState) -> bool {
+        match p { .Done => scope_unwind_done(s) }
+    }
+    fn law(_m: Self, a: ScopeUnwindAct) -> Option<ScopeUnwindLaw> {
+        match a {
+            .Carrier => .Some(.Carrier),
+            .WakerFinish => .Some(.WakerFinish),
+            .Unwinder => .Some(.Unwinder),
+            // WakerFire is intentionally unfair so a parked child whose event
+            // never arrives must still be aborted by the unwinder.
+            .CarrierEarlyFinish | .WakerFire | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: ScopeUnwindLaw) -> u8 {
+        match law { .Carrier => 0, .WakerFinish => 1, .Unwinder => 2 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<ScopeUnwindPred>>,
+        mut fair: Vec<verify.Fairness<ScopeUnwindLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Carrier })
+        fair.push(.Weak { law: .WakerFinish })
+        fair.push(.Weak { law: .Unwinder })
+    }
+}
+
+priv fn scope_unwind_run(m: ScopeUnwindModel) -> verify.Proof<ScopeUnwindAct> {
+    verify.spec<ScopeUnwindModel, ScopeUnwindState, ScopeUnwindAct>(m)
+        .try_explore(explore_options("scope-unwind", 100_000))
+        .verdict
+}
+
+priv fn scope_unwind_prove(
+    name: str,
+    m: ScopeUnwindModel,
+) -> verify.Space<ScopeUnwindState, ScopeUnwindAct,
+    verify.Exact<ScopeUnwindModel, ScopeUnwindState>>
+    needs { std.test.Asserts }
+{
+    let spec = verify.spec<ScopeUnwindModel, ScopeUnwindState, ScopeUnwindAct>(m)
+    let explored = spec.try_explore(explore_options(name, 100_000))
+    let _ = assert_proved_graph(explored.verdict, 20)
+    spec.try_liveness(explored.space, .{ name: name.clone() }).assert_proved()
+    explored.space
+}
+
+test "scope unwind proves suspended child quiescence across wake, claim, and fallback" {
+    let full_seg = ScopeUnwindModel {
+        bug: .None, waker_enabled: true, use_fallback: false,
+        peer_carrier_claims: true, allow_early_finish: true,
+    }
+    let seg_space = scope_unwind_prove("scope-unwind-seg", full_seg)
+    let saw_parked = false
+    let saw_unwinder_abort = false
+    let saw_carrier_abort = false
+    let saw_inflight_wake = false
+    let saw_resume_read = false
+    for i in 0..seg_space.states_len() {
+        if seg_space.get_cloned(i) is .Some(st) {
+            if st.phase is .Parked { saw_parked = true }
+            if st.aborted_by_unwinder { saw_unwinder_abort = true }
+            if st.aborted_by_carrier { saw_carrier_abort = true }
+            if st.waker_pc is .Enqueue { saw_inflight_wake = true }
+            if st.carrier_pc is .ResumeReadCapture { saw_resume_read = true }
+        }
+    }
+    assert_witness(saw_parked, "child actually parked")
+    assert_witness(saw_unwinder_abort, "unwinder directly aborted child")
+    assert_witness(saw_carrier_abort, "carrier observed SCOPE_ABORTING and aborted")
+    assert_witness(saw_inflight_wake, "waker held Runnable child before enqueue")
+    assert_witness(saw_resume_read, "child resumed and read parent capture safely")
+
+    let full_fb = ScopeUnwindModel {
+        bug: .None, waker_enabled: true, use_fallback: true,
+        peer_carrier_claims: true, allow_early_finish: true,
+    }
+    let fb_space = scope_unwind_prove("scope-unwind-fb-peer", full_fb)
+    let saw_fb_drain = false
+    for i in 0..fb_space.states_len() {
+        if fb_space.get_cloned(i) is .Some(st) && st.drained_from_fallback {
+            saw_fb_drain = true
+        }
+    }
+    assert_witness(saw_fb_drain, "unwinder drained fallback queue")
+
+    // Exact baselines for the no-peer-carrier and no-waker mutant configs.
+    let fb_no_peer = ScopeUnwindModel {
+        bug: .None, waker_enabled: true, use_fallback: true,
+        peer_carrier_claims: false, allow_early_finish: false,
+    }
+    let _ = scope_unwind_prove("scope-unwind-fb-nopeer", fb_no_peer)
+
+    let no_waker = ScopeUnwindModel {
+        bug: .None, waker_enabled: false, use_fallback: false,
+        peer_carrier_claims: false, allow_early_finish: false,
+    }
+    let nw_space = scope_unwind_prove("scope-unwind-nowaker", no_waker)
+    let saw_nw_parked = false
+    for i in 0..nw_space.states_len() {
+        if nw_space.get_cloned(i) is .Some(st) && st.phase is .Parked {
+            saw_nw_parked = true
+        }
+    }
+    assert_witness(saw_nw_parked, "never-woken child parked and was aborted")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("empty_queue_quiescence",
+            scope_unwind_run(ScopeUnwindModel {
+                bug: .EmptyQueueQuiescence, waker_enabled: true, use_fallback: false,
+                peer_carrier_claims: true, allow_early_finish: true,
+            }),
+            invariant_break("scope", "capture-uaf")),
+        verify.breaks("treat_resume_as_fresh",
+            scope_unwind_run(ScopeUnwindModel {
+                bug: .TreatResumeAsFresh, waker_enabled: true, use_fallback: false,
+                peer_carrier_claims: true, allow_early_finish: true,
+            }),
+            invariant_break("scope", "unaborted-child")),
+        verify.breaks("skip_fallback_drain",
+            scope_unwind_run(ScopeUnwindModel {
+                bug: .SkipFallbackDrain, waker_enabled: true, use_fallback: true,
+                peer_carrier_claims: false, allow_early_finish: false,
+            }),
+            deadlock_break()),
+        verify.breaks("missing_registry_ref",
+            scope_unwind_run(ScopeUnwindModel {
+                bug: .MissingRegistryRef, waker_enabled: true, use_fallback: false,
+                peer_carrier_claims: true, allow_early_finish: true,
+            }),
+            invariant_break("refs", "uaf")),
+        verify.breaks("missing_batch_ref",
+            scope_unwind_run(ScopeUnwindModel {
+                bug: .MissingBatchRef, waker_enabled: true, use_fallback: false,
+                peer_carrier_claims: true, allow_early_finish: true,
+            }),
+            invariant_break("refs", "uaf")),
+        verify.breaks("skip_scope_tracked",
+            scope_unwind_run(ScopeUnwindModel {
+                bug: .SkipScopeTracked, waker_enabled: false, use_fallback: false,
+                peer_carrier_claims: false, allow_early_finish: false,
+            }),
+            deadlock_break()),
+    ]
+    verify.assert_all_break(checks)
+}

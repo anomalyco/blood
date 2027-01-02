@@ -1,0 +1,622 @@
+/// Exhaustive BFS, liveness, and mutant model checks for:
+/// - Infallible `POOL_RESUME_FALLBACK` intrusive MPSC Treiber stack linked via
+///   `Task.sched_next` (strictly disjoint from `Task.w_next`), with three
+///   concurrent producers and consumer drain split into `Swap`, `Reverse`,
+///   `RunOne`, `RepubLoadHead`, and `RepubCasHead` (with retry on a competing
+///   push) interleaving with producers and scope unwind.
+/// - `seg_queue` rotating `InjCursor` fairness under a bounded `max_scan`.
+///
+/// Memory model, abstractions, and FIFO scope:
+/// - All transitions are sequentially consistent (SC).
+/// - Task loss and duplication are derived from exact ownership conservation
+///   across all disjoint locations (producer, `head` stack, consumer in-flight
+///   `c_raw`/`c_fifo`/`c_rem`, detached `c_repub`, and `t_done`), never from a
+///   flag set inside a mutant branch.
+/// - Ordering is **per-drained-batch FIFO**, NOT global FIFO across a
+///   concurrent push during republish. Without a competing push between `Swap`
+///   and the first `RepubCasHead`, `[a, b, c]` runs as `[a, b, c]`. When a
+///   third push `c` lands on `head` before remainder `b` is republished,
+///   pushing `b` onto the LIFO stack yields `b -> c`, so the next `Reverse`
+///   yields `c -> b` and `c` overtakes `b` (`[a, c, b]`). Both exact orders are
+///   checked in `check`, and the overtake is witnessed without weakening
+///   ownership conservation, no-loss, or no-double-run.
+/// - `InjectCursor` is a single-actor bounded-scan fairness model (4 slots,
+///   `max_scan = 2`).
+namespace stackless_models
+
+// ---------------------------------------------------------------------------
+// POOL_RESUME_FALLBACK MPSC stack (split swap / reverse / run-one / republish)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FallbackQueueBug {
+    None,
+    DropOnSegInjOom,
+    ReuseWNextInsteadOfSchedNext,
+    HasWorkIgnoresFallback,
+    UnwindSkipsFallback,
+    DropRemainderOnRepublish,
+    SkipReverseOnDrain,
+    RepublishIncludesRanTask,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FallbackProdPc {
+    TrySeg,
+    LoadHead,
+    CasPush,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FallbackConsPc {
+    Idle,
+    Reverse,
+    RunOne,
+    RepubLoadHead,
+    RepubCasHead,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FallbackQueueAct {
+    W1,
+    W2,
+    W3,
+    Consumer,
+    Unwind,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FallbackQueuePred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FallbackQueueLaw {
+    W1,
+    W2,
+    W3,
+    Consumer,
+    Unwind,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct FallbackQueueState {
+    priv head: u8, // 0 = empty, 1 = T1, 2 = T2, 3 = T3
+    priv sched_next: [u8; 4],
+    priv w_next: [u8; 4], // T1.w_next = 2 (still linked in FutexBucket)
+    priv w_pc: [FallbackProdPc; 4],
+    priv w_seen: [u8; 4],
+    priv c_pc: FallbackConsPc,
+    priv c_raw: u8,
+    priv c_fifo: u8,
+    priv c_rem: u8,
+    priv c_repub: u8, // single detached remainder task during LoadHead/CasHead
+    priv c_seen: u8,
+    priv c_repub_pushed: bool,
+    priv t_done: [u8; 4], // 0 = pending, 1 = ran, 2 = aborted
+    priv push_order: [u8; 3],
+    priv push_cnt: u8,
+    priv run_order: [u8; 3],
+    priv run_cnt: u8,
+    priv republished_once: bool,
+    priv repub_competing_head: bool,
+    priv repub_cas_retried: bool,
+    priv double_run: bool,
+}
+
+@derive(Copy)
+priv struct FallbackQueueModel {
+    priv bug: FallbackQueueBug,
+    priv with_consumer: bool,
+    priv with_unwind: bool,
+}
+
+priv fn fallback_queue_done(s: FallbackQueueState) -> bool {
+    s.w_pc[1] is .Done
+        && s.w_pc[2] is .Done
+        && s.w_pc[3] is .Done
+        && s.c_pc is .Idle
+        && s.head == 0
+        && s.c_raw == 0
+        && s.c_fifo == 0
+        && s.c_rem == 0
+        && s.c_repub == 0
+        && s.t_done[1] != 0
+        && s.t_done[2] != 0
+        && s.t_done[3] != 0
+}
+
+priv fn fallback_chain_count(start: u8, nexts: [u8; 4], mut seen: [u8; 4]) {
+    let cur = start
+    let steps: u8 = 0
+    while cur != 0 && steps < 5 {
+        if cur >= 1 && cur <= 3 {
+            seen[cur.to_u64()] += 1
+            cur = nexts[cur.to_u64()]
+        } else {
+            break
+        }
+        steps += 1
+    }
+}
+
+priv fn fallback_step_prod(
+    m: FallbackQueueModel,
+    s: FallbackQueueState,
+    tid: u8,
+) -> Option<FallbackQueueState> {
+    let n = s
+    let idx = tid.to_u64()
+    let pc = s.w_pc[idx]
+    let seen = s.w_seen[idx]
+    let next: FallbackProdPc = match pc {
+        .TrySeg => {
+            // seg_inj_push returns .None (OOM) after T became Runnable.
+            if m.bug is .DropOnSegInjOom { .Done } else { .LoadHead }
+        },
+        .LoadHead => {
+            n.w_seen[idx] = s.head
+            if m.bug is .ReuseWNextInsteadOfSchedNext {
+                n.w_next[idx] = s.head
+            } else {
+                n.sched_next[idx] = s.head
+            }
+            .CasPush
+        },
+        .CasPush => {
+            n.w_seen[idx] = 0
+            if s.head == seen {
+                n.head = tid
+                if n.push_cnt < 3 {
+                    n.push_order[n.push_cnt.to_u64()] = tid
+                    n.push_cnt += 1
+                }
+                .Done
+            } else {
+                .LoadHead
+            }
+        },
+        .Done => return .None,
+    }
+    n.w_pc[idx] = next
+    .Some(n)
+}
+
+priv fn fallback_step_consumer(
+    m: FallbackQueueModel,
+    s: FallbackQueueState,
+) -> Option<FallbackQueueState> {
+    if !m.with_consumer { return .None }
+    let n = s
+    match s.c_pc {
+        .Idle => {
+            if m.bug is .HasWorkIgnoresFallback || s.head == 0 { return .None }
+            // Step 1: ABA-free swap(&POOL_RESUME_FALLBACK, 0, Acquire).
+            n.c_raw = s.head
+            n.head = 0
+            n.c_pc = .Reverse
+        },
+        .Reverse => {
+            // Step 2: reverse popped LIFO chain into FIFO order.
+            if m.bug is .SkipReverseOnDrain {
+                n.c_fifo = n.c_raw
+                n.c_raw = 0
+            } else {
+                let cur = n.c_raw
+                n.c_raw = 0
+                let rev: u8 = 0
+                let steps: u8 = 0
+                while cur != 0 && steps < 5 {
+                    let ci = cur.to_u64()
+                    let nxt = n.sched_next[ci]
+                    n.sched_next[ci] = rev
+                    rev = cur
+                    cur = nxt
+                    steps += 1
+                }
+                n.c_fifo = rev
+            }
+            n.c_pc = .RunOne
+        },
+        .RunOne => {
+            // Step 3: run the single oldest task; keep the remainder in c_rem.
+            let first = n.c_fifo
+            if first == 0 {
+                n.c_pc = .Idle
+            } else {
+                let fi = first.to_u64()
+                let rest = if m.bug is .RepublishIncludesRanTask {
+                    first
+                } else {
+                    let nxt = n.sched_next[fi]
+                    n.sched_next[fi] = 0
+                    nxt
+                }
+                n.c_fifo = 0
+                if n.t_done[fi] != 0 { n.double_run = true }
+                n.t_done[fi] = 1
+                if n.run_cnt < 3 {
+                    n.run_order[n.run_cnt.to_u64()] = first
+                    n.run_cnt += 1
+                }
+                if rest != 0 {
+                    n.c_rem = rest
+                    n.c_repub = 0
+                    n.c_repub_pushed = false
+                    n.c_pc = .RepubLoadHead
+                } else {
+                    n.c_pc = .Idle
+                }
+            }
+        },
+        .RepubLoadHead => {
+            // Step 4a: detach one remainder task and link it onto loaded head.
+            let item = if s.c_repub != 0 {
+                s.c_repub
+            } else if s.c_rem == 0 {
+                0
+            } else if m.bug is .DropRemainderOnRepublish {
+                n.c_rem = 0
+                0
+            } else {
+                let hd = s.c_rem
+                n.c_rem = s.sched_next[hd.to_u64()]
+                n.c_repub = hd
+                hd
+            }
+            if item == 0 {
+                n.c_repub_pushed = false
+                n.c_pc = .Idle
+            } else {
+                n.c_seen = s.head
+                n.sched_next[item.to_u64()] = s.head
+                n.c_pc = .RepubCasHead
+            }
+        },
+        .RepubCasHead => {
+            // Step 4b: CAS head from c_seen to c_repub; retry on contention.
+            let item = s.c_repub
+            n.c_seen = 0
+            if s.head == s.c_seen {
+                if !s.c_repub_pushed && s.head != 0 {
+                    n.repub_competing_head = true
+                }
+                n.head = item
+                n.c_repub = 0
+                n.republished_once = true
+                if s.c_rem != 0 {
+                    n.c_repub_pushed = true
+                    n.c_pc = .RepubLoadHead
+                } else {
+                    n.c_repub_pushed = false
+                    n.c_pc = .Idle
+                }
+            } else {
+                n.repub_cas_retried = true
+                n.c_pc = .RepubLoadHead
+            }
+        },
+    }
+    .Some(n)
+}
+
+priv fn fallback_queue_step(
+    m: FallbackQueueModel,
+    s: FallbackQueueState,
+    a: FallbackQueueAct,
+) -> Option<FallbackQueueState> {
+    match a {
+        .W1 => fallback_step_prod(m, s, 1),
+        .W2 => fallback_step_prod(m, s, 2),
+        .W3 => fallback_step_prod(m, s, 3),
+        .Consumer => fallback_step_consumer(m, s),
+        .Unwind => {
+            // Concurrent unwind_drain_inj swaps and aborts any queued entries.
+            if !m.with_unwind || m.bug is .UnwindSkipsFallback || s.head == 0 {
+                return .None
+            }
+            let n = s
+            let cur = n.head
+            n.head = 0
+            let steps: u8 = 0
+            while cur != 0 && steps < 5 {
+                let ci = cur.to_u64()
+                let nxt = n.sched_next[ci]
+                n.sched_next[ci] = 0
+                if n.t_done[ci] != 0 { n.double_run = true }
+                n.t_done[ci] = 2
+                cur = nxt
+                steps += 1
+            }
+            .Some(n)
+        },
+        .Idle => if fallback_queue_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<FallbackQueueState, FallbackQueueAct> for FallbackQueueModel {
+    fn init(_m: Self, mut out: Vec<FallbackQueueState>) {
+        out.push(FallbackQueueState {
+            head: 0, sched_next: [0, 0, 0, 0], w_next: [0, 2, 0, 0],
+            w_pc: [.Done, .TrySeg, .TrySeg, .TrySeg], w_seen: [0, 0, 0, 0],
+            c_pc: .Idle, c_raw: 0, c_fifo: 0, c_rem: 0,
+            c_repub: 0, c_seen: 0, c_repub_pushed: false,
+            t_done: [0, 0, 0, 0], push_order: [0, 0, 0], push_cnt: 0,
+            run_order: [0, 0, 0], run_cnt: 0,
+            republished_once: false, repub_competing_head: false,
+            repub_cas_retried: false, double_run: false,
+        })
+    }
+    fn actions(m: Self, s: FallbackQueueState, mut out: Vec<FallbackQueueAct>) {
+        let all: [FallbackQueueAct; 5] = [.W1, .W2, .W3, .Consumer, .Unwind]
+        for i in 0..5 {
+            if fallback_queue_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && fallback_queue_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: FallbackQueueState, a: FallbackQueueAct) -> Option<FallbackQueueState> {
+        fallback_queue_step(m, s, a)
+    }
+    fn check(m: Self, s: FallbackQueueState, mut broken: Vec<verify.FailureId>) {
+        if s.w_next[1] != 2 || s.w_next[2] != 0 || s.w_next[3] != 0 {
+            broken.push(invariant_id("fallback", "w-next-corrupt"))
+        }
+        if s.double_run {
+            broken.push(invariant_id("fallback", "double-run"))
+        }
+        // Exact ownership conservation across all disjoint locations.
+        let seen: [u8; 4] = [0, 0, 0, 0]
+        for tid in 1..4 {
+            if !(s.w_pc[tid] is .Done) { seen[tid] += 1 }
+            if s.t_done[tid] != 0 { seen[tid] += 1 }
+        }
+        if s.c_repub >= 1 && s.c_repub <= 3 {
+            seen[s.c_repub.to_u64()] += 1
+        }
+        fallback_chain_count(s.head, s.sched_next, mut seen)
+        fallback_chain_count(s.c_raw, s.sched_next, mut seen)
+        fallback_chain_count(s.c_fifo, s.sched_next, mut seen)
+        fallback_chain_count(s.c_rem, s.sched_next, mut seen)
+        if seen[1] == 0 || seen[2] == 0 || seen[3] == 0 {
+            broken.push(invariant_id("fallback", "dropped-wake"))
+        } else if seen[1] > 1 || seen[2] > 1 || seen[3] > 1 {
+            broken.push(invariant_id("fallback", "double-run"))
+        }
+        // Per-drained-batch FIFO: exact [a, b, c] without a competing push
+        // during republish, and [a, c, b] when c lands before b is republished.
+        if !m.with_unwind && s.run_cnt == 3 && s.push_cnt == 3 {
+            let want_second = if s.repub_competing_head {
+                s.push_order[2]
+            } else {
+                s.push_order[1]
+            }
+            let want_third = if s.repub_competing_head {
+                s.push_order[1]
+            } else {
+                s.push_order[2]
+            }
+            if s.run_order[0] != s.push_order[0]
+                || s.run_order[1] != want_second
+                || s.run_order[2] != want_third
+            {
+                broken.push(invariant_id("fallback", "not-fifo"))
+            }
+        }
+    }
+}
+
+impl verify.Temporal<FallbackQueueState, FallbackQueueAct, FallbackQueuePred, FallbackQueueLaw>
+    for FallbackQueueModel
+{
+    fn holds(_m: Self, p: FallbackQueuePred, s: FallbackQueueState) -> bool {
+        match p { .Done => fallback_queue_done(s) }
+    }
+    fn law(_m: Self, a: FallbackQueueAct) -> Option<FallbackQueueLaw> {
+        match a {
+            .W1 => .Some(.W1),
+            .W2 => .Some(.W2),
+            .W3 => .Some(.W3),
+            .Consumer => .Some(.Consumer),
+            .Unwind => .Some(.Unwind),
+            .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: FallbackQueueLaw) -> u8 {
+        match law { .W1 => 0, .W2 => 1, .W3 => 2, .Consumer => 3, .Unwind => 4 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<FallbackQueuePred>>,
+        mut fair: Vec<verify.Fairness<FallbackQueueLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .W1 })
+        fair.push(.Weak { law: .W2 })
+        fair.push(.Weak { law: .W3 })
+        fair.push(.Weak { law: .Consumer })
+        fair.push(.Weak { law: .Unwind })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// seg_queue rotating InjCursor fairness
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct InjectCursorState {
+    priv cursor: u8, // 0..3; slots 0..2 are non-matching, slot 3 matches
+    priv found: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum InjectCursorAct {
+    Scan,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum InjectCursorPred {
+    Found,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum InjectCursorLaw {
+    Scan,
+}
+
+@derive(Copy)
+priv struct InjectCursorModel { priv reset_to_head: bool }
+
+impl verify.Model<InjectCursorState, InjectCursorAct> for InjectCursorModel {
+    fn init(_m: Self, mut out: Vec<InjectCursorState>) {
+        out.push(InjectCursorState { cursor: 0, found: false })
+    }
+    fn actions(_m: Self, _s: InjectCursorState, mut out: Vec<InjectCursorAct>) {
+        out.push(.Scan)
+    }
+    fn step(m: Self, s: InjectCursorState, _a: InjectCursorAct) -> Option<InjectCursorState> {
+        let n = s
+        let idx: u8 = if m.reset_to_head { 0 } else { s.cursor }
+        for _i in 0..2 {
+            if idx == 3 { n.found = true }
+            idx = (idx + 1) % 4
+        }
+        n.cursor = if m.reset_to_head { 0 } else { idx }
+        .Some(n)
+    }
+}
+
+impl verify.Temporal<InjectCursorState, InjectCursorAct, InjectCursorPred, InjectCursorLaw>
+    for InjectCursorModel
+{
+    fn holds(_m: Self, p: InjectCursorPred, s: InjectCursorState) -> bool {
+        match p { .Found => s.found }
+    }
+    fn law(_m: Self, _a: InjectCursorAct) -> Option<InjectCursorLaw> { .Some(.Scan) }
+    fn law_bit(_m: Self, _law: InjectCursorLaw) -> u8 { 0 }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<InjectCursorPred>>,
+        mut fair: Vec<verify.Fairness<InjectCursorLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Found })
+        fair.push(.Weak { law: .Scan })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn fallback_queue_run(
+    bug: FallbackQueueBug,
+    with_consumer: bool,
+    with_unwind: bool,
+) -> verify.Proof<FallbackQueueAct> {
+    verify.spec<FallbackQueueModel, FallbackQueueState, FallbackQueueAct>(
+        FallbackQueueModel { bug, with_consumer, with_unwind },
+    )
+        .try_explore(explore_options("fallback-queue", 400_000))
+        .verdict
+}
+
+priv fn fallback_queue_prove(
+    name: str,
+    with_consumer: bool,
+    with_unwind: bool,
+) -> verify.Space<FallbackQueueState, FallbackQueueAct,
+    verify.Exact<FallbackQueueModel, FallbackQueueState>>
+    needs { std.test.Asserts }
+{
+    let spec = verify.spec<FallbackQueueModel, FallbackQueueState, FallbackQueueAct>(
+        FallbackQueueModel { bug: .None, with_consumer, with_unwind },
+    )
+    let explored = spec.try_explore(explore_options(name, 400_000))
+    let _ = assert_proved_graph(explored.verdict, 15)
+    spec.try_liveness(explored.space, .{ name: name.clone() }).assert_proved()
+    explored.space
+}
+
+test "fallback queue proves split swap-reverse-run-republish and cursor fairness" {
+    let cons_space = fallback_queue_prove("fallback-cons", true, false)
+    let saw_republished = false
+    let saw_competing_head = false
+    let saw_cas_retry = false
+    let saw_overtake = false
+    for i in 0..cons_space.states_len() {
+        if cons_space.get_cloned(i) is .Some(st) && fallback_queue_done(st) {
+            if st.republished_once { saw_republished = true }
+            if st.repub_competing_head { saw_competing_head = true }
+            if st.repub_cas_retried { saw_cas_retry = true }
+            if st.repub_competing_head
+                && st.run_order[0] == st.push_order[0]
+                && st.run_order[1] == st.push_order[2]
+                && st.run_order[2] == st.push_order[1]
+            {
+                saw_overtake = true
+            }
+        }
+    }
+    assert_witness(saw_republished, "consumer ran one task and republished remainder")
+    assert_witness(saw_competing_head, "republish merged onto non-empty competing head")
+    assert_witness(saw_cas_retry, "republish CAS retried after competing push")
+    assert_witness(saw_overtake, "competing push during republish overtakes remainder on reverse")
+
+    let _ = fallback_queue_prove("fallback-unwind-only", false, true)
+
+    let both_space = fallback_queue_prove("fallback-cons-unwind", true, true)
+    let saw_mixed = false
+    for i in 0..both_space.states_len() {
+        if both_space.get_cloned(i) is .Some(st)
+            && fallback_queue_done(st)
+            && ((st.t_done[1] == 1 && st.t_done[2] == 2)
+                || (st.t_done[1] == 2 && st.t_done[2] == 1))
+        {
+            saw_mixed = true
+        }
+    }
+    assert_witness(saw_mixed, "concurrent consumer and unwinder split ownership cleanly")
+
+    let cur_ok = verify.spec<InjectCursorModel, InjectCursorState, InjectCursorAct>(
+        InjectCursorModel { reset_to_head: false },
+    )
+    let cur_exp = cur_ok.try_explore(explore_options("inject-cursor", 100))
+    let _ = assert_proved_graph(cur_exp.verdict, 3)
+    cur_ok.try_liveness(cur_exp.space, .{ name: "inject-cursor" }).assert_proved()
+    let saw_found = false
+    for i in 0..cur_exp.space.states_len() {
+        if cur_exp.space.get_cloned(i) is .Some(st) && st.found { saw_found = true }
+    }
+    assert_witness(saw_found, "rotating cursor reaches slot 3")
+
+    let cur_bad = verify.spec<InjectCursorModel, InjectCursorState, InjectCursorAct>(
+        InjectCursorModel { reset_to_head: true },
+    )
+    let cur_bad_exp = cur_bad.try_explore(explore_options("inject-cursor-bad", 100))
+    let cur_bad_live = cur_bad.try_liveness(cur_bad_exp.space, .{ name: "inject-cursor-bad" })
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("drop_on_seg_inj_oom",
+            fallback_queue_run(.DropOnSegInjOom, true, false),
+            invariant_break("fallback", "dropped-wake")),
+        verify.breaks("reuse_w_next_instead_of_sched_next",
+            fallback_queue_run(.ReuseWNextInsteadOfSchedNext, true, false),
+            invariant_break("fallback", "w-next-corrupt")),
+        verify.breaks("has_work_ignores_fallback",
+            fallback_queue_run(.HasWorkIgnoresFallback, true, false), deadlock_break()),
+        verify.breaks("unwind_skips_fallback",
+            fallback_queue_run(.UnwindSkipsFallback, false, true), deadlock_break()),
+        verify.breaks("drop_remainder_on_republish",
+            fallback_queue_run(.DropRemainderOnRepublish, true, false),
+            invariant_break("fallback", "dropped-wake")),
+        verify.breaks("skip_reverse_on_drain",
+            fallback_queue_run(.SkipReverseOnDrain, true, false),
+            invariant_break("fallback", "not-fifo")),
+        verify.breaks("republish_includes_ran_task",
+            fallback_queue_run(.RepublishIncludesRanTask, true, false),
+            invariant_break("fallback", "double-run")),
+        verify.breaks("cursor_reset_to_head", cur_bad_live, liveness_break()),
+    ]
+    verify.assert_all_break(checks)
+}

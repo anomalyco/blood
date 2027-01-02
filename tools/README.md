@@ -24,6 +24,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | [`tls-bogo/`](tls-bogo/) | BoringSSL BoGo TLS 1.3 protocol conformance shim for `pkg/tls` |
 | [`tls-limbo/`](tls-limbo/) | Pure-Blood verifier for pinned C2SP `x509-limbo` vectors |
 | [`ui-preview/`](ui-preview/) | Stages a single-file `ui.App` preview in the browser |
+| [`verify/stackless-models/`](verify/stackless-models/) | Stackless runtime BFS protocol models |
 | [`verify/windows-abi/`](verify/windows-abi/) | Native Windows x64 zero-shim EXE and CDylib ABI verification harness |
 | [`verify/windows-cred/`](verify/windows-cred/) | Standalone live Windows Credential Manager round-trip verifier for `pkg/ui/desktop` |
 | [`wycheproof/`](wycheproof/) | Pure-Blood verifier for pinned C2SP `wycheproof` vectors |

@@ -1,0 +1,608 @@
+/// Exhaustive BFS, store-buffer, liveness, and mutant model checks for
+/// cooperative `Task.join`, `scope_exit`, and `pool_wait_place`:
+/// - Dual-predicate `pool_waited` (`cell || trap`, or `live_cnt < cap || trap`)
+/// - Sticky `LIVE_TASK_WAIT_BIT` set under `b.lock`
+/// - `sole_join_cell` fast-skip cleared before `count += 1` and `Recheck`
+/// - Opaque-key wake (never dereferencing `live` after decrement)
+/// - Advisory/spurious wake handling: every resumed waiter rechecks
+///   `pool_waited` and re-registers when false (`Done => predicate`).
+///
+/// Memory model and abstractions:
+/// - Uniform per-thread FIFO store buffer for waker `cell` publication in both
+///   `None` and all mutants: `Publish` performs a `Release` store into
+///   `sb_wa_cell`/`sb_wb_cell`; `DecOrTrap` (`SeqCst` RMW on `live`) and
+///   `Fence` (`fence(SeqCst)`) unconditionally drain that waker's buffer.
+///   `RelaxedDecOrTrap` downgrades `DecOrTrap` to `MemOrder.Relaxed` through
+///   the same helper. No flush is ever suppressed for a mutant.
+/// - Because `b.count.fetch_add(1, SeqCst)` sits between `sole_join_cell` and
+///   `Recheck` (and synchronizes-with a waker reading the incremented count),
+///   the `sole_join_cell` ordering mutant `SoleCellAfterRecheck` moves the
+///   clear after `Recheck` rather than suppressing `IncCount`'s drain.
+/// - `task_wake` is modeled as atomic; its 3-phase micro-steps are proved in
+///   `stackless_task_fsm_tests.blood`.
+namespace stackless_models
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum JoinParkBug {
+    None,
+    WaitOnCellOnly,
+    SoleCellNotCleared,
+    SoleCellAfterRecheck,
+    RelaxedDecOrTrap,
+    FastSkipOnTrap,
+    DerefLiveAfterDec,
+    WaitBitOutsideLockAndCleared,
+    SkipResumeRecheck,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum JoinParkWaiterPc {
+    SetBitPre,
+    Lock,
+    SetBitIn,
+    SetSole,
+    IncCount,
+    Recheck,
+    Rollback,
+    Link,
+    Unlock,
+    Parked,
+    ResumeLock,
+    ResumeClear,
+    ResumeRecheck,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum JoinParkWakerPc {
+    Publish,
+    DecOrTrap,
+    Fence,
+    CheckCount,
+    CheckSole,
+    Lock,
+    Wake,
+    Unlock,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum JoinParkAct {
+    T1,
+    T2,
+    WA,
+    WB,
+    FlushA,
+    FlushB,
+    SpuriousT1,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum JoinParkPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum JoinParkLaw {
+    T1,
+    T2,
+    WA,
+    WB,
+    Flush,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct JoinParkState {
+    priv scen: u8, // 0 = sibling trap, 1 = two joiners A & B, 2 = join A + cap(2)
+    priv cell_a: bool,
+    priv cell_b: bool,
+    priv sb_wa_cell: bool,
+    priv sb_wb_cell: bool,
+    priv live_cnt: u8,
+    priv live_trap: bool,
+    priv live_bit: bool,
+    priv live_freed: bool,
+    priv b_lock: u8,
+    priv b_count: i8,
+    priv sole_cell: u8, // 0 = none, 1 = A, 2 = B
+    priv spurious_left: u8,
+    priv t1_pc: JoinParkWaiterPc,
+    priv t1_linked: bool,
+    priv t1_woken: bool,
+    priv t1_reregistered: bool,
+    priv t2_pc: JoinParkWaiterPc,
+    priv t2_cell: u8, // 2 = B, 0 = cap(2)
+    priv t2_linked: bool,
+    priv t2_woken: bool,
+    priv wa_pc: JoinParkWakerPc,
+    priv wa_rem: u8,
+    priv wa_saw_bit: bool,
+    priv wb_pc: JoinParkWakerPc,
+    priv wb_rem: u8,
+    priv wb_saw_bit: bool,
+    priv wb_is_trap: bool,
+    priv live_uaf: bool,
+}
+
+@derive(Copy)
+priv struct JoinParkModel {
+    priv bug: JoinParkBug,
+    priv spurious_budget: u8,
+    priv only_scen: u8, // 255 = all three scenarios, else 0..2
+}
+
+priv fn join_park_done(s: JoinParkState) -> bool {
+    s.t1_pc is .Done && s.t2_pc is .Done
+        && s.wa_pc is .Done && s.wb_pc is .Done
+        && !s.sb_wa_cell && !s.sb_wb_cell
+}
+
+priv fn join_park_pred(s: JoinParkState, cell: u8) -> bool {
+    if cell == 1 { s.cell_a || s.live_trap }
+    else if cell == 2 { s.cell_b || s.live_trap }
+    else { s.live_cnt < 2 || s.live_trap }
+}
+
+priv fn join_park_flush_waker(mut n: JoinParkState, is_b: bool) {
+    if is_b {
+        if n.sb_wb_cell {
+            n.cell_b = true
+            n.sb_wb_cell = false
+        }
+    } else if n.sb_wa_cell {
+        n.cell_a = true
+        n.sb_wa_cell = false
+    }
+}
+
+priv fn join_park_read_live_trap(mut n: JoinParkState) -> bool {
+    if n.live_freed {
+        n.live_uaf = true
+        return false
+    }
+    n.live_trap
+}
+
+priv fn join_park_maybe_free_live(mut n: JoinParkState, id: u8) {
+    let other_done = if id == 1 { n.t2_pc is .Done } else { n.t1_pc is .Done }
+    if n.live_cnt == 0 && other_done {
+        n.live_freed = true
+    }
+}
+
+priv fn join_park_apply_sole(m: JoinParkModel, mut n: JoinParkState, cell: u8, count_before: i8) {
+    if count_before == 0 && cell != 0 {
+        n.sole_cell = cell
+    } else if !(m.bug is .SoleCellNotCleared) {
+        n.sole_cell = 0
+    }
+}
+
+priv fn join_park_step_waiter(
+    m: JoinParkModel,
+    s: JoinParkState,
+    id: u8,
+) -> Option<JoinParkState> {
+    let n = s
+    let pc = if id == 1 { s.t1_pc } else { s.t2_pc }
+    let cell: u8 = if id == 1 { 1 } else { s.t2_cell }
+    let linked = if id == 1 { s.t1_linked } else { s.t2_linked }
+    let woken = if id == 1 { s.t1_woken } else { s.t2_woken }
+    let next_pc: JoinParkWaiterPc = match pc {
+        .SetBitPre => {
+            if m.bug is .WaitBitOutsideLockAndCleared {
+                n.live_bit = true
+            }
+            .Lock
+        },
+        .Lock => {
+            if s.b_lock != 0 { return .None }
+            n.b_lock = id
+            if m.bug is .WaitBitOutsideLockAndCleared { .SetSole } else { .SetBitIn }
+        },
+        .SetBitIn => {
+            n.live_bit = true
+            .SetSole
+        },
+        .SetSole => {
+            if !(m.bug is .SoleCellAfterRecheck) {
+                join_park_apply_sole(m, mut n, cell, s.b_count)
+            }
+            .IncCount
+        },
+        .IncCount => {
+            n.b_count += 1
+            .Recheck
+        },
+        .Recheck => {
+            let ok = if m.bug is .WaitOnCellOnly && cell == 1 {
+                s.cell_a
+            } else {
+                join_park_pred(s, cell)
+            }
+            if ok { .Rollback } else { .Link }
+        },
+        .Rollback => {
+            n.b_count -= 1
+            n.sole_cell = 0
+            n.b_lock = 0
+            join_park_maybe_free_live(mut n, id)
+            .Done
+        },
+        .Link => {
+            if m.bug is .SoleCellAfterRecheck {
+                join_park_apply_sole(m, mut n, cell, s.b_count - 1)
+            }
+            if id == 1 { n.t1_linked = true } else { n.t2_linked = true }
+            .Unlock
+        },
+        .Unlock => {
+            n.b_lock = 0
+            .Parked
+        },
+        .Parked => {
+            if !woken { return .None }
+            .ResumeLock
+        },
+        .ResumeLock => {
+            if s.b_lock != 0 { return .None }
+            n.b_lock = id
+            .ResumeClear
+        },
+        .ResumeClear => {
+            if linked {
+                if id == 1 { n.t1_linked = false } else { n.t2_linked = false }
+                n.b_count -= 1
+            }
+            if id == 1 { n.t1_woken = false } else { n.t2_woken = false }
+            n.sole_cell = 0
+            // LIVE_TASK_WAIT_BIT is sticky until ScopeFrame retirement.
+            if m.bug is .WaitBitOutsideLockAndCleared && !n.t1_linked && !n.t2_linked {
+                n.live_bit = false
+            }
+            n.b_lock = 0
+            .ResumeRecheck
+        },
+        .ResumeRecheck => {
+            // All wakes are advisory: recheck pool_waited before returning.
+            let ok = if m.bug is .SkipResumeRecheck {
+                true
+            } else if m.bug is .WaitOnCellOnly && cell == 1 {
+                s.cell_a
+            } else {
+                join_park_pred(s, cell)
+            }
+            if ok {
+                join_park_maybe_free_live(mut n, id)
+                .Done
+            } else {
+                if id == 1 { n.t1_reregistered = true }
+                .SetBitPre
+            }
+        },
+        .Done => return .None,
+    }
+    if id == 1 { n.t1_pc = next_pc } else { n.t2_pc = next_pc }
+    .Some(n)
+}
+
+priv fn join_park_step_waker(
+    m: JoinParkModel,
+    s: JoinParkState,
+    is_b: bool,
+) -> Option<JoinParkState> {
+    let n = s
+    let pc = if is_b { s.wb_pc } else { s.wa_pc }
+    let job_cell: u8 = if is_b { 2 } else { 1 }
+    let is_trap = is_b && s.wb_is_trap
+    let rem = if is_b { s.wb_rem } else { s.wa_rem }
+    let saw_bit = if is_b { s.wb_saw_bit } else { s.wa_saw_bit }
+    let lock_id: u8 = if is_b { 4 } else { 3 }
+    let next_pc: JoinParkWakerPc = match pc {
+        .Publish => {
+            if !is_trap {
+                // Release store enters the waker's FIFO store buffer.
+                if is_b { n.sb_wb_cell = true } else { n.sb_wa_cell = true }
+            }
+            .DecOrTrap
+        },
+        .DecOrTrap => {
+            let ord: MemOrder = if m.bug is .RelaxedDecOrTrap { .Relaxed } else { .SeqCst }
+            if ord is .SeqCst {
+                join_park_flush_waker(mut n, is_b)
+            }
+            let prev_bit = s.live_bit
+            if is_trap {
+                n.live_trap = true
+            } else {
+                n.live_cnt -= 1
+            }
+            let r = n.live_cnt
+            if is_b {
+                n.wb_saw_bit = prev_bit
+                n.wb_rem = r
+            }
+            else {
+                n.wa_saw_bit = prev_bit
+                n.wa_rem = r
+            }
+            .Fence
+        },
+        .Fence => {
+            if !saw_bit {
+                .Done
+            } else {
+                join_park_flush_waker(mut n, is_b)
+                .CheckCount
+            }
+        },
+        .CheckCount => {
+            let eff_trap = if m.bug is .DerefLiveAfterDec {
+                join_park_read_live_trap(mut n)
+            } else {
+                is_trap
+            }
+            let can_sole_skip = (m.bug is .FastSkipOnTrap || !eff_trap) && rem > 0
+            if s.b_count == 0 {
+                .Done
+            } else if can_sole_skip {
+                .CheckSole
+            } else {
+                .Lock
+            }
+        },
+        .CheckSole => {
+            if s.sole_cell != 0 && s.sole_cell != job_cell { .Done } else { .Lock }
+        },
+        .Lock => {
+            if s.b_lock != 0 { return .None }
+            n.b_lock = lock_id
+            .Wake
+        },
+        .Wake => {
+            let eff_trap = if m.bug is .DerefLiveAfterDec {
+                join_park_read_live_trap(mut n)
+            } else {
+                is_trap
+            }
+            let trap_match = eff_trap && !(m.bug is .WaitOnCellOnly)
+            if n.t1_linked && (trap_match || job_cell == 1) {
+                n.t1_linked = false
+                n.b_count -= 1
+                n.t1_woken = true
+            }
+            if n.t2_linked {
+                let match2 = trap_match
+                    || (s.t2_cell != 0 && s.t2_cell == job_cell)
+                    || (s.t2_cell == 0 && rem < 2)
+                if match2 {
+                    n.t2_linked = false
+                    n.b_count -= 1
+                    n.t2_woken = true
+                }
+            }
+            if n.b_count == 0 { n.sole_cell = 0 }
+            .Unlock
+        },
+        .Unlock => {
+            n.b_lock = 0
+            .Done
+        },
+        .Done => return .None,
+    }
+    if is_b { n.wb_pc = next_pc } else { n.wa_pc = next_pc }
+    .Some(n)
+}
+
+priv fn join_park_step(
+    m: JoinParkModel,
+    s: JoinParkState,
+    a: JoinParkAct,
+) -> Option<JoinParkState> {
+    let n = s
+    match a {
+        .T1 => join_park_step_waiter(m, s, 1),
+        .T2 => join_park_step_waiter(m, s, 2),
+        .WA => join_park_step_waker(m, s, false),
+        .WB => join_park_step_waker(m, s, true),
+        .FlushA => if s.sb_wa_cell {
+            join_park_flush_waker(mut n, false)
+            .Some(n)
+        } else {
+            .None
+        },
+        .FlushB => if s.sb_wb_cell {
+            join_park_flush_waker(mut n, true)
+            .Some(n)
+        } else {
+            .None
+        },
+        .SpuriousT1 => {
+            if s.spurious_left == 0 || !(s.t1_pc is .Parked) || s.t1_woken {
+                return .None
+            }
+            n.spurious_left -= 1
+            n.t1_woken = true
+            .Some(n)
+        },
+        .Idle => if join_park_done(s) { .Some(s) } else { .None },
+    }
+}
+
+priv fn join_park_init(scen: u8, spurious_budget: u8) -> JoinParkState {
+    JoinParkState {
+        scen, cell_a: false, cell_b: false, sb_wa_cell: false, sb_wb_cell: false,
+        live_cnt: 2, live_trap: false, live_bit: false, live_freed: false,
+        b_lock: 0, b_count: 0, sole_cell: 0, spurious_left: spurious_budget,
+        t1_pc: .SetBitPre, t1_linked: false, t1_woken: false, t1_reregistered: false,
+        t2_pc: if scen == 0 { .Done } else { .SetBitPre },
+        t2_cell: if scen == 2 { 0 } else { 2 },
+        t2_linked: false, t2_woken: false,
+        // In scenario 0, child A stays blocked forever while sibling B traps.
+        wa_pc: if scen == 0 { .Done } else { .Publish },
+        wa_rem: 2, wa_saw_bit: false,
+        wb_pc: .Publish, wb_rem: 2, wb_saw_bit: false,
+        wb_is_trap: scen == 0,
+        live_uaf: false,
+    }
+}
+
+impl verify.Model<JoinParkState, JoinParkAct> for JoinParkModel {
+    fn init(m: Self, mut out: Vec<JoinParkState>) {
+        if m.only_scen == 255 {
+            out.push(join_park_init(0, m.spurious_budget))
+            out.push(join_park_init(1, m.spurious_budget))
+            out.push(join_park_init(2, m.spurious_budget))
+        } else {
+            out.push(join_park_init(m.only_scen, m.spurious_budget))
+        }
+    }
+    fn actions(m: Self, s: JoinParkState, mut out: Vec<JoinParkAct>) {
+        let all: [JoinParkAct; 7] = [.T1, .T2, .WA, .WB, .FlushA, .FlushB, .SpuriousT1]
+        for i in 0..7 {
+            if join_park_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && join_park_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: JoinParkState, a: JoinParkAct) -> Option<JoinParkState> {
+        join_park_step(m, s, a)
+    }
+    fn check(_m: Self, s: JoinParkState, mut broken: Vec<verify.FailureId>) {
+        if s.live_uaf {
+            broken.push(invariant_id("live", "uaf"))
+        }
+        if s.t1_pc is .Done && !join_park_pred(s, 1) {
+            broken.push(invariant_id("join", "premature-return"))
+        }
+        if s.scen != 0 && s.t2_pc is .Done && !join_park_pred(s, s.t2_cell) {
+            broken.push(invariant_id("join", "premature-return"))
+        }
+        if s.b_count < 0 {
+            broken.push(invariant_id("count", "negative"))
+        }
+        if join_park_done(s) && (s.b_count != 0 || s.b_lock != 0) {
+            broken.push(invariant_id("count", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<JoinParkState, JoinParkAct, JoinParkPred, JoinParkLaw> for JoinParkModel {
+    fn holds(_m: Self, p: JoinParkPred, s: JoinParkState) -> bool {
+        match p { .Done => join_park_done(s) }
+    }
+    fn law(_m: Self, a: JoinParkAct) -> Option<JoinParkLaw> {
+        match a {
+            .T1 => .Some(.T1),
+            .T2 => .Some(.T2),
+            .WA => .Some(.WA),
+            .WB => .Some(.WB),
+            .FlushA | .FlushB => .Some(.Flush),
+            .SpuriousT1 | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: JoinParkLaw) -> u8 {
+        match law { .T1 => 0, .T2 => 1, .WA => 2, .WB => 3, .Flush => 4 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<JoinParkPred>>,
+        mut fair: Vec<verify.Fairness<JoinParkLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .T1 })
+        fair.push(.Weak { law: .T2 })
+        fair.push(.Weak { law: .WA })
+        fair.push(.Weak { law: .WB })
+        fair.push(.Weak { law: .Flush })
+    }
+}
+
+priv fn join_park_run(
+    bug: JoinParkBug,
+    spurious_budget: u8,
+    only_scen: u8,
+) -> verify.Proof<JoinParkAct> {
+    verify.spec<JoinParkModel, JoinParkState, JoinParkAct>(
+        JoinParkModel { bug, spurious_budget, only_scen },
+    )
+        .try_explore(explore_options("join-park", 400_000))
+        .verdict
+}
+
+test "join park proves dual predicate, sole_join_cell, and advisory wake recheck" {
+    let all_spec = verify.spec<JoinParkModel, JoinParkState, JoinParkAct>(
+        JoinParkModel { bug: .None, spurious_budget: 0, only_scen: 255 },
+    )
+    let all_exp = all_spec.try_explore(explore_options("join-park-all", 400_000))
+    let _ = assert_proved_graph(all_exp.verdict, 100)
+    all_spec.try_liveness(all_exp.space, .{ name: "join-park-all" }).assert_proved()
+
+    let saw_buffered_cell = false
+    let saw_sole_skip = false
+    let saw_trap_wake = false
+    let saw_live_freed_before_waker_done = false
+    for i in 0..all_exp.space.states_len() {
+        if all_exp.space.get_cloned(i) is .Some(st) {
+            if st.sb_wa_cell && st.t1_pc is .Recheck { saw_buffered_cell = true }
+            if st.wb_pc is .CheckSole && st.sole_cell == 1 && !st.wb_is_trap {
+                saw_sole_skip = true
+            }
+            if st.scen == 0 && st.t1_pc is .Done && st.live_trap && !st.cell_a {
+                saw_trap_wake = true
+            }
+            if st.live_freed && !(st.wa_pc is .Done && st.wb_pc is .Done) {
+                saw_live_freed_before_waker_done = true
+            }
+        }
+    }
+    assert_witness(saw_buffered_cell, "joiner rechecks while cell publish is buffered")
+    assert_witness(saw_sole_skip, "unrelated sibling takes sole_join_cell fast skip")
+    assert_witness(saw_trap_wake, "sibling trap wakes joiner while cell A stays pending")
+    assert_witness(saw_live_freed_before_waker_done, "live freed while waker still exiting")
+
+    // Advisory/spurious wake baselines on scenario 0 (sibling trap) and scenario 1 (two joiners).
+    let spur0_spec = verify.spec<JoinParkModel, JoinParkState, JoinParkAct>(
+        JoinParkModel { bug: .None, spurious_budget: 1, only_scen: 0 },
+    )
+    let spur0_exp = spur0_spec.try_explore(explore_options("join-park-spur0", 100_000))
+    let _ = assert_proved_graph(spur0_exp.verdict, 30)
+    spur0_spec.try_liveness(spur0_exp.space, .{ name: "join-park-spur0" }).assert_proved()
+
+    let saw_rereg_done = false
+    for i in 0..spur0_exp.space.states_len() {
+        if spur0_exp.space.get_cloned(i) is .Some(st)
+            && st.t1_reregistered && st.t1_pc is .Done && join_park_pred(st, 1)
+        {
+            saw_rereg_done = true
+        }
+    }
+    assert_witness(saw_rereg_done, "spurious wake rechecked predicate and re-registered")
+
+    let spur1_spec = verify.spec<JoinParkModel, JoinParkState, JoinParkAct>(
+        JoinParkModel { bug: .None, spurious_budget: 1, only_scen: 1 },
+    )
+    let spur1_exp = spur1_spec.try_explore(explore_options("join-park-spur1", 100_000))
+    let _ = assert_proved_graph(spur1_exp.verdict, 100)
+    spur1_spec.try_liveness(spur1_exp.space, .{ name: "join-park-spur1" }).assert_proved()
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("wait_on_cell_only",
+            join_park_run(.WaitOnCellOnly, 0, 255), deadlock_break()),
+        verify.breaks("sole_cell_not_cleared",
+            join_park_run(.SoleCellNotCleared, 0, 255), deadlock_break()),
+        verify.breaks("sole_cell_after_recheck",
+            join_park_run(.SoleCellAfterRecheck, 0, 255), deadlock_break()),
+        verify.breaks("relaxed_dec_or_trap",
+            join_park_run(.RelaxedDecOrTrap, 0, 255), deadlock_break()),
+        verify.breaks("fast_skip_on_trap",
+            join_park_run(.FastSkipOnTrap, 0, 255), deadlock_break()),
+        verify.breaks("deref_live_after_dec",
+            join_park_run(.DerefLiveAfterDec, 0, 255), invariant_break("live", "uaf")),
+        verify.breaks("wait_bit_outside_lock_and_cleared",
+            join_park_run(.WaitBitOutsideLockAndCleared, 0, 255), deadlock_break()),
+        verify.breaks("skip_resume_recheck",
+            join_park_run(.SkipResumeRecheck, 1, 0), invariant_break("join", "premature-return")),
+    ]
+    verify.assert_all_break(checks)
+}

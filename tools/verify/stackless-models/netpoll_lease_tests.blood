@@ -1,0 +1,1202 @@
+/// Exhaustive BFS, liveness, and mutant model checks for:
+/// - `FdSlot` generation-bearing `NetpollLease`, `CLOSING`, `MODE_CHANGING`,
+///   `IO_UNSUPPORTED` fallback lease retention, `SHARED_OFD` vs `MANAGED_NB`,
+///   `wake_all_u32_raw` strictly outside `slot.lock` on all three
+///   `netpoll_wait` drop branches, and `Closed` return when `fcntl` is skipped.
+/// - Bounded snapshot-under-lock batch delivery against concurrent cancel/reuse,
+///   independent owner reference release, and inter-batch close/reopen.
+///
+/// Memory model and abstractions:
+/// - All transitions are sequentially consistent (SC).
+/// - `task_wake` is modeled as atomic; its 3-phase micro-steps are proved in
+///   `stackless_task_fsm_tests.blood`.
+/// - In `FdLease`, `in_flight += 1`, `slot.gen` load, and `slot.seq` load are
+///   three separate steps (and `reacquire` splits `in_flight += 1` from its
+///   `slot.gen` check). Under `UnleasedFirstSyscall`, the first syscall's
+///   `EAGAIN` and the subsequent lazy lease acquisition are separate steps so
+///   `close` + `reopen` interleaves directly between them.
+/// - In `SnapshotBatch`, `SNAPSHOT_BATCH_CAP = 2` with 3 queued waiters
+///   (`T0`, `T1`, `T2`) abstracts the 64-entry stack snapshot array, forcing a
+///   full multi-entry batch, `more == true`, unlock, per-entry delivery, relock
+///   with generation recheck, and a trailing partial batch. Use-after-free is
+///   derived strictly from accessing a task whose `refs == 0` (`freed`), and
+///   lock-order violations inspect the actual `lock` field at delivery/wake.
+namespace stackless_models
+
+// ---------------------------------------------------------------------------
+// FdSlot lease + CLOSING + MODE_CHANGING + SHARED_OFD + IO_UNSUPPORTED
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ModeOp {
+    /// `dup`: clears `MANAGED_NB` and sets `SHARED_OFD`.
+    Dup,
+    /// `netpoll_set_managed_nb`: sets `MANAGED_NB` only when `!SHARED_OFD`.
+    SetManagedNb,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ModeResult {
+    Pending,
+    Applied,
+    Closed,
+    SkippedShared,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FdLeaseBug {
+    None,
+    UnleasedFirstSyscall,
+    WaitSkipsClosingCheck,
+    DropLeaseOnUnsupported,
+    CloseIgnoresInFlight,
+    HoldLeaseWhileParked,
+    ReacquireSkipsGenCheck,
+    ModeChangeIgnoresInFlight,
+    WaitDropSkipsModeWake,
+    WaitWakeUnderSlotLock,
+    ModeSkipsRelockGenCheck,
+    ModeSkipReturnsOk,
+    DupKeepsManagedNb,
+    SetManagedNbIgnoresShared,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FdLeaseIoNext {
+    Done,
+    Reacquire,
+    Parked,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FdLeaseIoPc {
+    Begin,
+    LoadGen,
+    LoadSeq,
+    Syscall1,
+    LateLeaseBegin,
+    WaitLock,
+    WaitCheck,
+    WaitWake,
+    Fallback,
+    Parked,
+    Reacquire,
+    ReacquireCheckGen,
+    Syscall2,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FdLeaseClosePc {
+    Lock,
+    MarkClosing,
+    WaitDrain,
+    OsClose,
+    Reopen,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FdLeaseModePc {
+    Lock1,
+    SetFlag,
+    WaitDrain,
+    Lock2,
+    Fcntl,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FdLeaseAct {
+    Io,
+    Close,
+    Mode,
+    Ready,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FdLeasePred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FdLeaseLaw {
+    Io,
+    Close,
+    Mode,
+    Ready,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct FdLeaseState {
+    priv np_init: bool,
+    priv lock: u8, // 0 = free, 1 = io, 2 = close, 3 = mode
+    priv closing: bool,
+    priv mode_chg: bool,
+    priv shared_ofd: bool,
+    priv managed_nb: bool,
+    priv in_flight: i8,
+    priv gen: u8,
+    priv os_fd_gen: u8,
+    priv seq: u8,
+    priv fd_closed: bool,
+    priv data_ready: bool,
+    priv ready_avail: bool,
+    priv io_pc: FdLeaseIoPc,
+    priv io_entry_fd: u8, // OS fd identity observed when operation began
+    priv io_gen: u8,
+    priv io_seq: u8,
+    priv io_has_lease: bool,
+    priv io_late_lease: bool,
+    priv io_need_wake: bool,
+    priv io_after_wake: FdLeaseIoNext,
+    priv io_linked: bool,
+    priv io_woken: u8, // 0 = none, 1 = ready, 2 = closed
+    priv cl_pc: FdLeaseClosePc,
+    priv cl_parked: bool,
+    priv md_pc: FdLeaseModePc,
+    priv md_gen: u8,
+    priv md_parked: bool,
+    priv md_ran_fcntl: bool,
+    priv md_result: ModeResult,
+    priv fd_aba: bool,
+    priv close_while_inflight: bool,
+    priv mode_race: bool,
+    priv mode_after_close: bool,
+    priv wake_under_lock: bool,
+    priv bad_inflight: bool,
+}
+
+@derive(Copy)
+priv struct FdLeaseModel {
+    priv bug: FdLeaseBug,
+    priv unsupported: bool,
+    priv with_close: bool,
+    priv with_mode: bool,
+    priv mode_op: ModeOp,
+}
+
+priv fn fd_lease_done(s: FdLeaseState) -> bool {
+    s.io_pc is .Done && s.cl_pc is .Done && s.md_pc is .Done
+}
+
+/// Decrements `in_flight` and returns whether `wake_all_u32_raw(&slot.state)`
+/// is required (caller executes the wake outside `slot.lock`).
+priv fn fd_lease_dec_in_flight(m: FdLeaseModel, mut n: FdLeaseState, from_wait: bool) -> bool {
+    if !n.io_has_lease { return false }
+    n.io_has_lease = false
+    n.in_flight -= 1
+    if n.in_flight < 0 { n.bad_inflight = true }
+    if n.in_flight != 0 { return false }
+    let mode_wake = n.mode_chg && !(from_wait && m.bug is .WaitDropSkipsModeWake)
+    n.closing || mode_wake
+}
+
+priv fn fd_lease_wake_state(mut n: FdLeaseState) {
+    if n.lock == 1 {
+        n.wake_under_lock = true
+    }
+    n.cl_parked = false
+    n.md_parked = false
+}
+
+priv fn fd_lease_end_unlocked(m: FdLeaseModel, mut n: FdLeaseState) {
+    if fd_lease_dec_in_flight(m, mut n, false) {
+        fd_lease_wake_state(mut n)
+    }
+}
+
+priv fn fd_lease_finish_wait_branch(
+    m: FdLeaseModel,
+    mut n: FdLeaseState,
+    need_wake: bool,
+    next: FdLeaseIoNext,
+) {
+    n.io_need_wake = need_wake
+    n.io_after_wake = next
+    if !(m.bug is .WaitWakeUnderSlotLock) {
+        n.lock = 0
+    }
+    n.io_pc = .WaitWake
+}
+
+priv fn fd_lease_step_io(m: FdLeaseModel, s: FdLeaseState) -> Option<FdLeaseState> {
+    let n = s
+    match s.io_pc {
+        .Begin => {
+            if m.bug is .UnleasedFirstSyscall && !s.np_init {
+                // Bug: issues the first syscall before netpoll_ensure and lease.
+                n.io_has_lease = false
+                n.io_pc = .Syscall1
+            } else {
+                n.np_init = true
+                if s.closing {
+                    n.io_pc = .Done
+                } else if s.mode_chg {
+                    return .None
+                } else {
+                    n.in_flight += 1
+                    n.io_has_lease = true
+                    n.io_entry_fd = s.os_fd_gen
+                    n.io_pc = .LoadGen
+                }
+            }
+        },
+        .LoadGen => {
+            n.io_gen = s.gen
+            n.io_pc = .LoadSeq
+        },
+        .LoadSeq => {
+            n.io_seq = s.seq
+            n.io_pc = if s.io_late_lease { .WaitLock } else { .Syscall1 }
+        },
+        .Syscall1 => {
+            if !s.io_has_lease {
+                // Unleased first syscall: separate step from LateLeaseBegin so
+                // close + reopen can interleave after EAGAIN.
+                if s.fd_closed || s.data_ready {
+                    n.io_pc = .Done
+                } else {
+                    n.io_entry_fd = s.os_fd_gen
+                    n.io_pc = .LateLeaseBegin
+                }
+            } else if s.fd_closed || s.os_fd_gen != s.io_entry_fd {
+                n.fd_aba = true
+                fd_lease_end_unlocked(m, mut n)
+                n.io_pc = .Done
+            } else if s.data_ready {
+                fd_lease_end_unlocked(m, mut n)
+                n.io_pc = .Done
+            } else {
+                n.io_pc = .WaitLock
+            }
+        },
+        .LateLeaseBegin => {
+            n.np_init = true
+            if s.closing {
+                n.io_pc = .Done
+            } else if s.mode_chg {
+                return .None
+            } else {
+                n.in_flight += 1
+                n.io_has_lease = true
+                n.io_late_lease = true
+                n.io_pc = .LoadGen
+            }
+        },
+        .WaitLock => {
+            if s.lock != 0 { return .None }
+            n.lock = 1
+            n.io_pc = .WaitCheck
+        },
+        .WaitCheck => {
+            let is_closed = s.gen != s.io_gen
+                || (s.closing && !(m.bug is .WaitSkipsClosingCheck))
+            if is_closed {
+                let nw = fd_lease_dec_in_flight(m, mut n, true)
+                fd_lease_finish_wait_branch(m, mut n, nw, .Done)
+            } else {
+                // Accepting the lease for epoll_ctl/wait must target the same
+                // OS fd identity that returned EAGAIN in Syscall1.
+                if s.fd_closed || s.os_fd_gen != s.io_entry_fd {
+                    n.fd_aba = true
+                }
+                if m.unsupported {
+                    // IO_UNSUPPORTED keeps in_flight held across the blocking fallback.
+                    let nw = if m.bug is .DropLeaseOnUnsupported {
+                        fd_lease_dec_in_flight(m, mut n, true)
+                    } else {
+                        false
+                    }
+                    n.lock = 0
+                    if nw { fd_lease_wake_state(mut n) }
+                    n.io_pc = .Fallback
+                } else if s.seq != s.io_seq {
+                    let nw = fd_lease_dec_in_flight(m, mut n, true)
+                    fd_lease_finish_wait_branch(m, mut n, nw, .Reacquire)
+                } else {
+                    let nw = if m.bug is .HoldLeaseWhileParked {
+                        false
+                    } else {
+                        fd_lease_dec_in_flight(m, mut n, true)
+                    }
+                    n.io_linked = true
+                    fd_lease_finish_wait_branch(m, mut n, nw, .Parked)
+                }
+            }
+        },
+        .WaitWake => {
+            if s.io_need_wake {
+                fd_lease_wake_state(mut n)
+                n.io_need_wake = false
+            }
+            if n.lock == 1 {
+                n.lock = 0
+            }
+            n.io_pc = match s.io_after_wake {
+                .Done => .Done,
+                .Reacquire => .Reacquire,
+                .Parked => .Parked,
+            }
+        },
+        .Fallback => {
+            if s.fd_closed || s.os_fd_gen != s.io_entry_fd {
+                n.fd_aba = true
+            }
+            fd_lease_end_unlocked(m, mut n)
+            n.io_pc = .Done
+        },
+        .Parked => {
+            if s.io_woken == 0 { return .None }
+            n.io_linked = false
+            let was_closed = s.io_woken == 2
+            n.io_woken = 0
+            fd_lease_end_unlocked(m, mut n)
+            n.io_pc = if was_closed { .Done } else { .Reacquire }
+        },
+        .Reacquire => {
+            if s.closing {
+                n.io_pc = .Done
+            } else if s.mode_chg {
+                return .None
+            } else {
+                n.in_flight += 1
+                n.io_has_lease = true
+                n.io_pc = .ReacquireCheckGen
+            }
+        },
+        .ReacquireCheckGen => {
+            if !(m.bug is .ReacquireSkipsGenCheck) && s.gen != s.io_gen {
+                fd_lease_end_unlocked(m, mut n)
+                n.io_pc = .Done
+            } else {
+                n.io_seq = s.seq
+                n.io_pc = .Syscall2
+            }
+        },
+        .Syscall2 => {
+            if s.fd_closed || s.os_fd_gen != s.io_entry_fd {
+                n.fd_aba = true
+            }
+            fd_lease_end_unlocked(m, mut n)
+            n.io_pc = .Done
+        },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn fd_lease_step(m: FdLeaseModel, s: FdLeaseState, a: FdLeaseAct) -> Option<FdLeaseState> {
+    let n = s
+    match a {
+        .Io => return fd_lease_step_io(m, s),
+        .Close => match s.cl_pc {
+            .Lock => {
+                if s.lock != 0 { return .None }
+                n.lock = 2
+                n.cl_pc = .MarkClosing
+            },
+            .MarkClosing => {
+                n.closing = true
+                n.gen += 1
+                n.managed_nb = false
+                n.shared_ofd = false
+                if n.io_linked {
+                    n.io_linked = false
+                    n.io_woken = 2
+                }
+                n.lock = 0
+                n.cl_pc = .WaitDrain
+            },
+            .WaitDrain => {
+                if !(m.bug is .CloseIgnoresInFlight) && s.in_flight > 0 {
+                    if s.cl_parked { return .None }
+                    n.cl_parked = true
+                    return .Some(n)
+                }
+                if s.cl_parked { return .None }
+                n.cl_pc = .OsClose
+            },
+            .OsClose => {
+                if s.in_flight > 0 { n.close_while_inflight = true }
+                n.fd_closed = true
+                n.cl_pc = .Reopen
+            },
+            .Reopen => {
+                n.os_fd_gen = n.gen
+                n.closing = false
+                n.fd_closed = false
+                n.data_ready = false
+                n.ready_avail = true
+                n.cl_pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Mode => match s.md_pc {
+            .Lock1 => {
+                if s.lock != 0 { return .None }
+                n.lock = 3
+                n.md_pc = .SetFlag
+            },
+            .SetFlag => {
+                if s.closing {
+                    n.md_result = .Closed
+                    n.lock = 0
+                    n.md_pc = .Done
+                } else {
+                    n.mode_chg = true
+                    n.md_gen = s.gen
+                    n.lock = 0
+                    n.md_pc = .WaitDrain
+                }
+            },
+            .WaitDrain => {
+                if !(m.bug is .ModeChangeIgnoresInFlight) && s.in_flight > 0 {
+                    if s.md_parked { return .None }
+                    n.md_parked = true
+                    return .Some(n)
+                }
+                if s.md_parked { return .None }
+                n.md_pc = .Lock2
+            },
+            .Lock2 => {
+                if s.lock != 0 { return .None }
+                n.lock = 3
+                n.md_pc = .Fcntl
+            },
+            .Fcntl => {
+                if s.in_flight > 0 { n.mode_race = true }
+                let stale = s.closing || s.gen != s.md_gen
+                if stale && !(m.bug is .ModeSkipsRelockGenCheck) {
+                    // Skip fcntl on closed/rotated slot and return Closed (EBADF).
+                    n.md_result = if m.bug is .ModeSkipReturnsOk { .Applied } else { .Closed }
+                } else {
+                    if s.fd_closed || s.os_fd_gen != s.md_gen {
+                        n.mode_after_close = true
+                    }
+                    match m.mode_op {
+                        .Dup => {
+                            n.md_ran_fcntl = true
+                            if !(m.bug is .DupKeepsManagedNb) {
+                                n.managed_nb = false
+                            }
+                            n.shared_ofd = true
+                            n.md_result = .Applied
+                        },
+                        .SetManagedNb => {
+                            if s.shared_ofd && !(m.bug is .SetManagedNbIgnoresShared) {
+                                n.md_result = .SkippedShared
+                            } else {
+                                n.md_ran_fcntl = true
+                                n.managed_nb = true
+                                n.md_result = .Applied
+                            }
+                        },
+                    }
+                }
+                n.mode_chg = false
+                n.lock = 0
+                n.md_pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Ready => {
+            if !s.ready_avail || s.lock != 0 || s.closing || s.io_pc is .Begin {
+                return .None
+            }
+            n.ready_avail = false
+            n.data_ready = true
+            n.seq += 1
+            if n.io_linked {
+                n.io_linked = false
+                n.io_woken = 1
+            }
+        },
+        .Idle => if fd_lease_done(s) { return .Some(s) } else { return .None },
+    }
+    .Some(n)
+}
+
+priv fn fd_lease_init(m: FdLeaseModel, shared_ofd: bool, managed_nb: bool) -> FdLeaseState {
+    FdLeaseState {
+        np_init: false, lock: 0, closing: false, mode_chg: false,
+        shared_ofd, managed_nb, in_flight: 0, gen: 1, os_fd_gen: 1, seq: 0,
+        fd_closed: false, data_ready: false, ready_avail: true,
+        io_pc: .Begin, io_entry_fd: 0, io_gen: 0, io_seq: 0,
+        io_has_lease: false, io_late_lease: false, io_need_wake: false,
+        io_after_wake: .Done, io_linked: false, io_woken: 0,
+        cl_pc: if m.with_close { .Lock } else { .Done }, cl_parked: false,
+        md_pc: if m.with_mode { .Lock1 } else { .Done }, md_gen: 0,
+        md_parked: false, md_ran_fcntl: false, md_result: .Pending,
+        fd_aba: false, close_while_inflight: false, mode_race: false,
+        mode_after_close: false, wake_under_lock: false, bad_inflight: false,
+    }
+}
+
+impl verify.Model<FdLeaseState, FdLeaseAct> for FdLeaseModel {
+    fn init(m: Self, mut out: Vec<FdLeaseState>) {
+        match m.mode_op {
+            .Dup => out.push(fd_lease_init(m, false, true)),
+            .SetManagedNb => {
+                out.push(fd_lease_init(m, true, false))
+                out.push(fd_lease_init(m, false, false))
+            },
+        }
+    }
+    fn actions(m: Self, s: FdLeaseState, mut out: Vec<FdLeaseAct>) {
+        let all: [FdLeaseAct; 4] = [.Io, .Close, .Mode, .Ready]
+        for i in 0..4 {
+            if fd_lease_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && fd_lease_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: FdLeaseState, a: FdLeaseAct) -> Option<FdLeaseState> {
+        fd_lease_step(m, s, a)
+    }
+    fn check(_m: Self, s: FdLeaseState, mut broken: Vec<verify.FailureId>) {
+        if s.fd_aba {
+            broken.push(invariant_id("fd", "reuse-aba"))
+        }
+        if s.close_while_inflight {
+            broken.push(invariant_id("fd", "close-while-inflight"))
+        }
+        if s.mode_race {
+            broken.push(invariant_id("fd", "mode-race"))
+        }
+        if s.mode_after_close {
+            broken.push(invariant_id("fd", "mode-after-close"))
+        }
+        if s.md_pc is .Done && s.md_result is .Applied && !s.md_ran_fcntl {
+            broken.push(invariant_id("fd", "mode-false-ok"))
+        }
+        if s.wake_under_lock {
+            broken.push(invariant_id("lock", "wake-under-lock"))
+        }
+        if s.bad_inflight || s.in_flight < 0 {
+            broken.push(invariant_id("lease", "underflow"))
+        }
+        if s.shared_ofd && s.managed_nb {
+            broken.push(invariant_id("fd", "managed-nb-on-shared"))
+        }
+        if s.io_pc is .Parked && s.io_has_lease {
+            broken.push(invariant_id("lease", "held-while-parked"))
+        }
+        if fd_lease_done(s) && (s.in_flight != 0 || s.lock != 0 || s.mode_chg) {
+            broken.push(invariant_id("lease", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<FdLeaseState, FdLeaseAct, FdLeasePred, FdLeaseLaw> for FdLeaseModel {
+    fn holds(_m: Self, p: FdLeasePred, s: FdLeaseState) -> bool {
+        match p { .Done => fd_lease_done(s) }
+    }
+    fn law(_m: Self, a: FdLeaseAct) -> Option<FdLeaseLaw> {
+        match a {
+            .Io => .Some(.Io),
+            .Close => .Some(.Close),
+            .Mode => .Some(.Mode),
+            .Ready => .Some(.Ready),
+            .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: FdLeaseLaw) -> u8 {
+        match law { .Io => 0, .Close => 1, .Mode => 2, .Ready => 3 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<FdLeasePred>>,
+        mut fair: Vec<verify.Fairness<FdLeaseLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Io })
+        fair.push(.Weak { law: .Close })
+        fair.push(.Weak { law: .Mode })
+        fair.push(.Weak { law: .Ready })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded snapshot-under-lock batch delivery (batch_cap = 2, 3 waiters)
+// ---------------------------------------------------------------------------
+
+/// Abstracts the 64-entry stack snapshot batch with capacity 2 over 3 waiters.
+priv const SNAPSHOT_BATCH_CAP: u8 = 2
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SnapshotBatchBug {
+    None,
+    TraverseUnlockedList,
+    WakeUnderSlotLock,
+    SkipRelockGenRecheck,
+    NoBatchRefTransfer,
+    SkipMoreLoop,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SnapshotBatchPc {
+    Lock,
+    PopBatch,
+    Unlock,
+    Deliver,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SnapshotBatchAct {
+    Poller,
+    CancelReuseT0,
+    OwnerReleaseT0,
+    CloseReopen,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SnapshotBatchPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SnapshotBatchLaw {
+    Poller,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct SnapshotBatchState {
+    priv lock: bool,
+    priv slot_gen: u8,
+    priv head: u8, // 0 = empty, 1 = T0, 2 = T1, 3 = T2, 4 = T3 (new gen)
+    priv w_next: [u8; 3],
+    priv extra_gen: [u8; 3],
+    priv cur_gen: [u8; 3],
+    priv linked: [bool; 3],
+    priv owner_alive: [bool; 3],
+    priv refs: [i8; 3],
+    priv freed: [bool; 3],
+    priv woken: [bool; 3],
+    priv t0_reused: bool,
+    priv t3_linked: bool,
+    priv t3_woken_stale: bool,
+    priv pc: SnapshotBatchPc,
+    priv batch_task: [u8; 2],
+    priv batch_gen: [u8; 2],
+    priv batch_len: u8,
+    priv batch_idx: u8,
+    priv more: bool,
+    priv unlocked_cur: u8,
+    priv first_pass: bool,
+    priv reused_link_read: bool,
+    priv wake_under_lock: bool,
+    priv uaf: bool,
+    priv stale_t0_wake: bool,
+}
+
+@derive(Copy)
+priv struct SnapshotBatchModel {
+    priv bug: SnapshotBatchBug,
+    priv allow_reopen: bool,
+}
+
+priv fn snapshot_batch_done(s: SnapshotBatchState) -> bool { s.pc is .Done }
+
+priv fn snapshot_batch_drop_ref(mut n: SnapshotBatchState, idx: u64) {
+    if n.freed[idx] || n.refs[idx] <= 0 {
+        n.uaf = true
+        return
+    }
+    n.refs[idx] -= 1
+    if n.refs[idx] == 0 {
+        n.freed[idx] = true
+    }
+}
+
+priv fn snapshot_batch_step(
+    m: SnapshotBatchModel,
+    s: SnapshotBatchState,
+    a: SnapshotBatchAct,
+) -> Option<SnapshotBatchState> {
+    let n = s
+    match a {
+        .CancelReuseT0 => {
+            if s.t0_reused || !s.owner_alive[0] || s.lock { return .None }
+            if s.linked[0] {
+                n.linked[0] = false
+                if n.head == 1 { n.head = n.w_next[0] }
+                snapshot_batch_drop_ref(mut n, 0)
+            }
+            n.t0_reused = true
+            n.cur_gen[0] = 2
+            n.extra_gen[0] = 2
+            n.w_next[0] = 99 // relinked into an unrelated FutexBucket
+        },
+        .OwnerReleaseT0 => {
+            // T0 completes after a concurrent timeout/cancel and drops its own
+            // Task ref once it is no longer linked in the FdSlot.
+            if !s.owner_alive[0] || s.linked[0] { return .None }
+            n.owner_alive[0] = false
+            snapshot_batch_drop_ref(mut n, 0)
+        },
+        .CloseReopen => {
+            if !m.allow_reopen || s.lock || s.slot_gen != 1 || s.first_pass { return .None }
+            n.slot_gen = 2
+            for i in 0..3 {
+                if n.linked[i] {
+                    n.linked[i] = false
+                    n.woken[i] = true
+                    snapshot_batch_drop_ref(mut n, i)
+                }
+            }
+            n.head = 4
+            n.t3_linked = true
+        },
+        .Poller => match s.pc {
+            .Lock => {
+                if s.lock { return .None }
+                n.lock = true
+                n.pc = .PopBatch
+            },
+            .PopBatch => {
+                let gen_ok = (m.bug is .SkipRelockGenRecheck && !s.first_pass) || s.slot_gen == 1
+                if !gen_ok {
+                    n.batch_len = 0
+                    n.batch_idx = 0
+                    n.more = false
+                    n.pc = .Unlock
+                } else if m.bug is .TraverseUnlockedList {
+                    n.unlocked_cur = s.head
+                    n.head = 0
+                    for i in 0..3 {
+                        if n.linked[i] { n.linked[i] = false }
+                    }
+                    n.more = false
+                    n.first_pass = false
+                    n.pc = .Unlock
+                } else {
+                    let cnt: u8 = 0
+                    while cnt < SNAPSHOT_BATCH_CAP && n.head != 0 {
+                        let tid = n.head
+                        let ci = cnt.to_u64()
+                        if tid >= 1 && tid <= 3 {
+                            let ti = (tid - 1).to_u64()
+                            n.batch_task[ci] = tid
+                            n.batch_gen[ci] = n.extra_gen[ti]
+                            n.head = n.w_next[ti]
+                            n.linked[ti] = false
+                            if m.bug is .NoBatchRefTransfer {
+                                // Bug: drops the slot ref instead of transferring it to batch.
+                                snapshot_batch_drop_ref(mut n, ti)
+                            }
+                        } else {
+                            n.batch_task[ci] = 4
+                            n.batch_gen[ci] = 1
+                            n.head = 0
+                            n.t3_linked = false
+                        }
+                        cnt += 1
+                    }
+                    n.batch_len = cnt
+                    n.batch_idx = 0
+                    n.more = n.head != 0 && !(m.bug is .SkipMoreLoop)
+                    n.first_pass = false
+                    n.pc = if m.bug is .WakeUnderSlotLock && cnt > 0 {
+                        .Deliver
+                    } else {
+                        .Unlock
+                    }
+                }
+            },
+            .Unlock => {
+                n.lock = false
+                if m.bug is .TraverseUnlockedList {
+                    n.pc = if n.unlocked_cur != 0 { .Deliver } else { .Done }
+                } else {
+                    n.pc = if n.batch_len > 0 { .Deliver } else { .Done }
+                }
+            },
+            .Deliver => {
+                if s.lock {
+                    n.wake_under_lock = true
+                }
+                if m.bug is .TraverseUnlockedList {
+                    let tid = s.unlocked_cur
+                    if tid >= 1 && tid <= 3 {
+                        let ti = (tid - 1).to_u64()
+                        if s.freed[ti] || s.refs[ti] <= 0 {
+                            n.uaf = true
+                            n.unlocked_cur = 0
+                        } else {
+                            let nxt = s.w_next[ti]
+                            if nxt == 99 || s.extra_gen[ti] != 1 {
+                                n.reused_link_read = true
+                            }
+                            n.woken[ti] = true
+                            snapshot_batch_drop_ref(mut n, ti)
+                            n.unlocked_cur = if nxt >= 1 && nxt <= 3 { nxt } else { 0 }
+                        }
+                    } else {
+                        n.unlocked_cur = 0
+                    }
+                    if n.unlocked_cur == 0 { n.pc = .Done }
+                } else {
+                    let bi = s.batch_idx.to_u64()
+                    let tid = s.batch_task[bi]
+                    let bgen = s.batch_gen[bi]
+                    if tid >= 1 && tid <= 3 {
+                        let ti = (tid - 1).to_u64()
+                        if s.freed[ti] || s.refs[ti] <= 0 {
+                            n.uaf = true
+                        } else {
+                            if bgen == s.cur_gen[ti] {
+                                if ti == 0 && s.t0_reused {
+                                    n.stale_t0_wake = true
+                                }
+                                n.woken[ti] = true
+                            }
+                            if !(m.bug is .NoBatchRefTransfer) {
+                                snapshot_batch_drop_ref(mut n, ti)
+                            }
+                        }
+                    } else if tid == 4 {
+                        n.t3_woken_stale = true
+                    }
+                    n.batch_task[bi] = 0
+                    n.batch_gen[bi] = 0
+                    n.batch_idx += 1
+                    if n.batch_idx >= s.batch_len {
+                        n.batch_len = 0
+                        n.batch_idx = 0
+                        if n.lock { n.lock = false }
+                        n.pc = if s.more { .Lock } else { .Done }
+                    }
+                }
+            },
+            .Done => return .None,
+        },
+        .Idle => if snapshot_batch_done(s) { return .Some(s) } else { return .None },
+    }
+    .Some(n)
+}
+
+impl verify.Model<SnapshotBatchState, SnapshotBatchAct> for SnapshotBatchModel {
+    fn init(_m: Self, mut out: Vec<SnapshotBatchState>) {
+        // Three waiters (T0 -> T1 -> T2), each with refs = 2 (owner + FdSlot).
+        out.push(SnapshotBatchState {
+            lock: false, slot_gen: 1, head: 1,
+            w_next: [2, 3, 0], extra_gen: [1, 1, 1], cur_gen: [1, 1, 1],
+            linked: [true, true, true], owner_alive: [true, true, true],
+            refs: [2, 2, 2], freed: [false, false, false], woken: [false, false, false],
+            t0_reused: false, t3_linked: false, t3_woken_stale: false,
+            pc: .Lock, batch_task: [0, 0], batch_gen: [0, 0],
+            batch_len: 0, batch_idx: 0, more: false,
+            unlocked_cur: 0, first_pass: true,
+            reused_link_read: false, wake_under_lock: false,
+            uaf: false, stale_t0_wake: false,
+        })
+    }
+    fn actions(m: Self, s: SnapshotBatchState, mut out: Vec<SnapshotBatchAct>) {
+        let all: [SnapshotBatchAct; 4] = [.Poller, .CancelReuseT0, .OwnerReleaseT0, .CloseReopen]
+        for i in 0..4 {
+            if snapshot_batch_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && snapshot_batch_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: SnapshotBatchState, a: SnapshotBatchAct) -> Option<SnapshotBatchState> {
+        snapshot_batch_step(m, s, a)
+    }
+    fn check(_m: Self, s: SnapshotBatchState, mut broken: Vec<verify.FailureId>) {
+        if s.reused_link_read || s.stale_t0_wake {
+            broken.push(invariant_id("batch", "reused-intrusive-link"))
+        }
+        if s.wake_under_lock {
+            broken.push(invariant_id("lock", "wake-under-lock"))
+        }
+        if s.t3_woken_stale {
+            broken.push(invariant_id("batch", "stale-gen-delivery"))
+        }
+        if s.uaf || s.refs[0] < 0 || s.refs[1] < 0 || s.refs[2] < 0 {
+            broken.push(invariant_id("refs", "uaf"))
+        }
+        if snapshot_batch_done(s) {
+            let bad = !s.woken[1] || !s.woken[2] || s.lock
+            for i in 0..3 {
+                let want: i8 = if s.owner_alive[i] { 1 } else { 0 }
+                if s.refs[i] != want || s.freed[i] != (want == 0) {
+                    bad = true
+                }
+            }
+            if bad {
+                broken.push(invariant_id("batch", "incomplete-or-leak"))
+            }
+        }
+    }
+}
+
+impl verify.Temporal<SnapshotBatchState, SnapshotBatchAct, SnapshotBatchPred, SnapshotBatchLaw>
+    for SnapshotBatchModel
+{
+    fn holds(_m: Self, p: SnapshotBatchPred, s: SnapshotBatchState) -> bool {
+        match p { .Done => snapshot_batch_done(s) }
+    }
+    fn law(_m: Self, a: SnapshotBatchAct) -> Option<SnapshotBatchLaw> {
+        match a {
+            .Poller => .Some(.Poller),
+            .CancelReuseT0 | .OwnerReleaseT0 | .CloseReopen | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, _law: SnapshotBatchLaw) -> u8 { 0 }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<SnapshotBatchPred>>,
+        mut fair: Vec<verify.Fairness<SnapshotBatchLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Poller })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn fd_lease_run(m: FdLeaseModel) -> verify.Proof<FdLeaseAct> {
+    verify.spec<FdLeaseModel, FdLeaseState, FdLeaseAct>(m)
+        .try_explore(explore_options("fd-lease", 100_000))
+        .verdict
+}
+
+priv fn fd_lease_prove(
+    name: str,
+    m: FdLeaseModel,
+) -> verify.Space<FdLeaseState, FdLeaseAct, verify.Exact<FdLeaseModel, FdLeaseState>>
+    needs { std.test.Asserts }
+{
+    let spec = verify.spec<FdLeaseModel, FdLeaseState, FdLeaseAct>(m)
+    let explored = spec.try_explore(explore_options(name, 100_000))
+    let _ = assert_proved_graph(explored.verdict, 15)
+    spec.try_liveness(explored.space, .{ name: name.clone() }).assert_proved()
+    explored.space
+}
+
+priv fn snapshot_batch_run(
+    bug: SnapshotBatchBug,
+    allow_reopen: bool,
+) -> verify.Proof<SnapshotBatchAct> {
+    verify.spec<SnapshotBatchModel, SnapshotBatchState, SnapshotBatchAct>(
+        SnapshotBatchModel { bug, allow_reopen },
+    )
+        .try_explore(explore_options("snapshot-batch", 50_000))
+        .verdict
+}
+
+test "fd lease proves split begin, unlocked wake, MODE_CHANGING, and SHARED_OFD" {
+    let full_space = fd_lease_prove("fd-lease-full", FdLeaseModel {
+        bug: .None, unsupported: false, with_close: true, with_mode: true, mode_op: .Dup,
+    })
+    let saw_split_gen_race = false
+    let saw_mode_closed_skip = false
+    let saw_wait_wake_closed = false
+    let saw_wait_wake_ready = false
+    let saw_wait_wake_park = false
+    for i in 0..full_space.states_len() {
+        if full_space.get_cloned(i) is .Some(st) {
+            if st.io_entry_fd == 1 && st.io_gen == 2 && st.closing {
+                saw_split_gen_race = true
+            }
+            if st.md_pc is .Done && st.md_gen == 1 && !st.md_ran_fcntl
+                && st.md_result is .Closed
+            {
+                saw_mode_closed_skip = true
+            }
+            if st.io_pc is .WaitWake && st.io_need_wake && st.lock == 0 {
+                match st.io_after_wake {
+                    .Done => { saw_wait_wake_closed = true },
+                    .Reacquire => { saw_wait_wake_ready = true },
+                    .Parked => { saw_wait_wake_park = true },
+                }
+            }
+        }
+    }
+    assert_witness(saw_split_gen_race, "close bumped gen between in_flight inc and LoadGen")
+    assert_witness(saw_mode_closed_skip, "mode change skipped fcntl and returned Closed")
+    assert_witness(saw_wait_wake_closed, "unlocked wake on closed wait branch")
+    assert_witness(saw_wait_wake_ready, "unlocked wake on ready-seq wait branch")
+    assert_witness(saw_wait_wake_park, "unlocked wake on park wait branch")
+
+    // Exact None baselines for every remaining mutant configuration.
+    let _ = fd_lease_prove("fd-lease-plain", FdLeaseModel {
+        bug: .None, unsupported: false, with_close: false, with_mode: false, mode_op: .Dup,
+    })
+    let _ = fd_lease_prove("fd-lease-close", FdLeaseModel {
+        bug: .None, unsupported: false, with_close: true, with_mode: false, mode_op: .Dup,
+    })
+    let _ = fd_lease_prove("fd-lease-unsup", FdLeaseModel {
+        bug: .None, unsupported: true, with_close: true, with_mode: false, mode_op: .Dup,
+    })
+    let _ = fd_lease_prove("fd-lease-mode-dup", FdLeaseModel {
+        bug: .None, unsupported: false, with_close: false, with_mode: true, mode_op: .Dup,
+    })
+    let nb_space = fd_lease_prove("fd-lease-mode-nb", FdLeaseModel {
+        bug: .None, unsupported: false, with_close: false, with_mode: true, mode_op: .SetManagedNb,
+    })
+    let saw_nb_applied = false
+    let saw_nb_skipped = false
+    for i in 0..nb_space.states_len() {
+        if nb_space.get_cloned(i) is .Some(st) && st.md_pc is .Done {
+            if st.md_result is .Applied && st.managed_nb && !st.shared_ofd {
+                saw_nb_applied = true
+            }
+            if st.md_result is .SkippedShared && !st.managed_nb && st.shared_ofd {
+                saw_nb_skipped = true
+            }
+        }
+    }
+    assert_witness(saw_nb_applied, "set_managed_nb applies on exclusive OFD")
+    assert_witness(saw_nb_skipped, "set_managed_nb skips on SHARED_OFD")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("unleased_first_syscall",
+            fd_lease_run(FdLeaseModel {
+            bug: .UnleasedFirstSyscall, unsupported: false, with_close: true,
+            with_mode: false, mode_op: .Dup,
+        }),
+            invariant_break("fd", "reuse-aba")),
+        verify.breaks("unleased_first_syscall_lost_edge",
+            fd_lease_run(FdLeaseModel {
+            bug: .UnleasedFirstSyscall, unsupported: false, with_close: false,
+            with_mode: false, mode_op: .Dup,
+        }),
+            deadlock_break()),
+        verify.breaks("wait_skips_closing_check",
+            fd_lease_run(FdLeaseModel {
+            bug: .WaitSkipsClosingCheck, unsupported: false, with_close: true,
+            with_mode: false, mode_op: .Dup,
+        }),
+            invariant_break("fd", "reuse-aba")),
+        verify.breaks("drop_lease_on_unsupported",
+            fd_lease_run(FdLeaseModel {
+            bug: .DropLeaseOnUnsupported, unsupported: true, with_close: true,
+            with_mode: false, mode_op: .Dup,
+        }),
+            invariant_break("fd", "reuse-aba")),
+        verify.breaks("close_ignores_in_flight",
+            fd_lease_run(FdLeaseModel {
+            bug: .CloseIgnoresInFlight, unsupported: false, with_close: true,
+            with_mode: false, mode_op: .Dup,
+        }),
+            invariant_break("fd", "close-while-inflight")),
+        verify.breaks("hold_lease_while_parked",
+            fd_lease_run(FdLeaseModel {
+            bug: .HoldLeaseWhileParked, unsupported: false, with_close: true,
+            with_mode: false, mode_op: .Dup,
+        }),
+            invariant_break("lease", "held-while-parked")),
+        verify.breaks("reacquire_skips_gen_check",
+            fd_lease_run(FdLeaseModel {
+            bug: .ReacquireSkipsGenCheck, unsupported: false, with_close: true,
+            with_mode: false, mode_op: .Dup,
+        }),
+            invariant_break("fd", "reuse-aba")),
+        verify.breaks("mode_change_ignores_in_flight",
+            fd_lease_run(FdLeaseModel {
+            bug: .ModeChangeIgnoresInFlight, unsupported: false, with_close: false,
+            with_mode: true, mode_op: .Dup,
+        }),
+            invariant_break("fd", "mode-race")),
+        verify.breaks("wait_drop_skips_mode_wake",
+            fd_lease_run(FdLeaseModel {
+            bug: .WaitDropSkipsModeWake, unsupported: false, with_close: false,
+            with_mode: true, mode_op: .Dup,
+        }),
+            deadlock_break()),
+        verify.breaks("wait_wake_under_slot_lock",
+            fd_lease_run(FdLeaseModel {
+            bug: .WaitWakeUnderSlotLock, unsupported: false, with_close: false,
+            with_mode: true, mode_op: .Dup,
+        }),
+            invariant_break("lock", "wake-under-lock")),
+        verify.breaks("mode_skips_relock_gen_check",
+            fd_lease_run(FdLeaseModel {
+            bug: .ModeSkipsRelockGenCheck, unsupported: false, with_close: true,
+            with_mode: true, mode_op: .Dup,
+        }),
+            invariant_break("fd", "mode-after-close")),
+        verify.breaks("mode_skip_returns_ok",
+            fd_lease_run(FdLeaseModel {
+            bug: .ModeSkipReturnsOk, unsupported: false, with_close: true,
+            with_mode: true, mode_op: .Dup,
+        }),
+            invariant_break("fd", "mode-false-ok")),
+        verify.breaks("dup_keeps_managed_nb",
+            fd_lease_run(FdLeaseModel {
+            bug: .DupKeepsManagedNb, unsupported: false, with_close: false,
+            with_mode: true, mode_op: .Dup,
+        }),
+            invariant_break("fd", "managed-nb-on-shared")),
+        verify.breaks("set_managed_nb_ignores_shared",
+            fd_lease_run(FdLeaseModel {
+            bug: .SetManagedNbIgnoresShared, unsupported: false, with_close: false,
+            with_mode: true, mode_op: .SetManagedNb,
+        }),
+            invariant_break("fd", "managed-nb-on-shared")),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "snapshot batch proves multi-entry batching and real ref-transfer ownership" {
+    let reopen_spec = verify.spec<SnapshotBatchModel, SnapshotBatchState, SnapshotBatchAct>(
+        SnapshotBatchModel { bug: .None, allow_reopen: true },
+    )
+    let reopen_exp = reopen_spec.try_explore(explore_options("snapshot-reopen", 50_000))
+    let _ = assert_proved_graph(reopen_exp.verdict, 20)
+    reopen_spec.try_liveness(reopen_exp.space, .{ name: "snapshot-reopen" }).assert_proved()
+
+    let saw_full_batch_more = false
+    let saw_trailing_batch = false
+    let saw_owner_released_in_batch = false
+    let saw_reopen = false
+    for i in 0..reopen_exp.space.states_len() {
+        if reopen_exp.space.get_cloned(i) is .Some(st) {
+            if st.batch_len == 2 && st.more { saw_full_batch_more = true }
+            if st.batch_len == 1 && !st.more && st.batch_task[0] == 3 {
+                saw_trailing_batch = true
+            }
+            if !st.owner_alive[0] && st.refs[0] == 1 && !st.freed[0] && st.batch_task[0] == 1 {
+                saw_owner_released_in_batch = true
+            }
+            if st.slot_gen == 2 && st.t3_linked && st.more && st.pc is .Deliver | .Lock {
+                saw_reopen = true
+            }
+        }
+    }
+    assert_witness(saw_full_batch_more, "full batch of 2 with more == true")
+    assert_witness(saw_trailing_batch, "trailing batch of T2 after relock")
+    assert_witness(saw_owner_released_in_batch, "batch ref keeps T0 alive after owner release")
+    assert_witness(saw_reopen, "close and reopen interleaved between batches")
+
+    // Exact None baseline for allow_reopen = false mutants.
+    let noreopen_spec = verify.spec<SnapshotBatchModel, SnapshotBatchState, SnapshotBatchAct>(
+        SnapshotBatchModel { bug: .None, allow_reopen: false },
+    )
+    let noreopen_exp = noreopen_spec.try_explore(explore_options("snapshot-noreopen", 50_000))
+    let _ = assert_proved_graph(noreopen_exp.verdict, 15)
+    noreopen_spec.try_liveness(noreopen_exp.space, .{ name: "snapshot-noreopen" }).assert_proved()
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("traverse_unlocked_list",
+            snapshot_batch_run(.TraverseUnlockedList, false),
+            invariant_break("batch", "reused-intrusive-link")),
+        verify.breaks("wake_under_slot_lock",
+            snapshot_batch_run(.WakeUnderSlotLock, false),
+            invariant_break("lock", "wake-under-lock")),
+        verify.breaks("skip_relock_gen_recheck",
+            snapshot_batch_run(.SkipRelockGenRecheck, true),
+            invariant_break("batch", "stale-gen-delivery")),
+        verify.breaks("no_batch_ref_transfer",
+            snapshot_batch_run(.NoBatchRefTransfer, false), invariant_break("refs", "uaf")),
+        verify.breaks("skip_more_loop",
+            snapshot_batch_run(.SkipMoreLoop, false),
+            invariant_break("batch", "incomplete-or-leak")),
+    ]
+    verify.assert_all_break(checks)
+}

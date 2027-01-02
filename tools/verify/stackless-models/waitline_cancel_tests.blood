@@ -1,0 +1,869 @@
+/// Exhaustive BFS, liveness, and mutant model checks for:
+/// - `WaitLine` cooperative park (`begin_park_coop` / `commit_park_coop`),
+///   commit-before-park ordering, single-owner round `Task.refs`, `ResumeToken`
+///   `firing_ref` drain on retire, and tagged `WAIT_ROUND_TARGET` encoding and
+///   decoding across both heap-owned and stack-owned rounds.
+/// - `CancelHub` lock-safe detach-then-fire with `C_LINKED`, `C_FIRING`,
+///   `C_DRAIN_WAIT`, and sticky `fired` recheck.
+///
+/// Memory model and abstractions:
+/// - All transitions are sequentially consistent (SC).
+/// - `task_wake` is modeled as atomic; its 3-phase `Notifying` micro-steps are
+///   proved in `stackless_task_fsm_tests.blood`. In `WaitLine`, when
+///   `commit_park_coop` returns `false`, `task_wake` (`Running ->
+///   RunningNotified`) and the subsequent `Task.state` CAS (`RunningNotified ->
+///   Runnable` + enqueue) are separate steps.
+/// - Lock-ordering invariants inspect the actual lock field (`src_lock` or
+///   `hub_lock == 2`) at the wake/enqueue transition rather than setting a flag
+///   inside a mutant branch.
+namespace stackless_models
+
+// ---------------------------------------------------------------------------
+// WaitLine cooperative commit + ResumeToken + tagged target pointer
+// ---------------------------------------------------------------------------
+
+priv const WAIT_TARGET_BACKEND_MASK: u16 = 3
+priv const WAIT_TARGET_HEAP_OWNED: u16 = 4
+priv const WAIT_TARGET_ADDR_MASK: u16 = 0xFFF8
+priv const WAIT_BACKEND_CONT: u16 = 2
+priv const WAIT_RAW_TASK_PTR: u16 = 0x1040
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitLineBug {
+    None,
+    ParkBeforeCommit,
+    AmbiguousRoundRef,
+    FireUnderSourceLock,
+    RetireSkipFiringRef,
+    SkipCommitFalseWake,
+    ClobberHeapOwnedBit,
+    DecodeLeavesHeapBit,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitRoundPhase {
+    Arming,
+    Parking,
+    Parked,
+    Ready,
+    Retiring,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitLineCarrierPc {
+    Begin,
+    Suspend,
+    Step1,
+    Step2,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitLineTaskPc {
+    Waiting,
+    Retire,
+    WaitDrain,
+    FreeFrame,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitLineNotifPc {
+    Lock,
+    Transition,
+    Unlock,
+    Wake,
+    Consume,
+    DropRef,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitLineAct {
+    Carrier,
+    Task,
+    Notif,
+    Timer,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitLinePred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitLineLaw {
+    Carrier,
+    Task,
+    Notif,
+    Timer,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct WaitLineState {
+    priv round_phase: WaitRoundPhase,
+    priv round_is_heap: bool,
+    priv round_freed: bool,
+    priv heap_freed: bool,
+    priv target_word: u16,
+    priv decoded_ptr: u16,
+    priv firing_ref: i8,
+    priv src_lock: bool,
+    priv t_phase: u8, // 0=Runnable, 1=Running, 2=RunningNotified, 3=Parked, 4=Done
+    priv t_won: bool,
+    priv t_refs: i8,
+    priv t_freed: bool,
+    priv t_enq: bool,
+    priv round_ref_unclaimed: bool,
+    priv carrier_pc: WaitLineCarrierPc,
+    priv task_pc: WaitLineTaskPc,
+    priv notif_pc: WaitLineNotifPc,
+    priv notif_has_tok: bool,
+    priv timer_armed: bool,
+    priv commit_saw_ready: bool,
+    priv round_uaf: bool,
+    priv enq_under_lock: bool,
+}
+
+@derive(Copy)
+priv struct WaitLineModel {
+    priv bug: WaitLineBug,
+    priv with_timer: bool,
+}
+
+priv fn wait_line_done(s: WaitLineState) -> bool {
+    s.carrier_pc is .Done && s.task_pc is .Done && s.notif_pc is .Done && !s.timer_armed
+}
+
+priv fn wait_line_drop(mut n: WaitLineState) {
+    if n.t_freed || n.t_refs <= 0 {
+        n.round_uaf = true
+        return
+    }
+    n.t_refs -= 1
+    if n.t_refs == 0 { n.t_freed = true }
+}
+
+priv fn wait_line_wake(mut n: WaitLineState) -> bool {
+    if n.t_freed {
+        n.round_uaf = true
+        return false
+    }
+    if n.t_won { return false }
+    n.t_won = true
+    if n.t_phase == 1 {
+        n.t_phase = 2
+        false
+    }
+    else if n.t_phase == 3 {
+        n.t_phase = 0
+        true
+    }
+    else { false }
+}
+
+priv fn wait_line_step(
+    m: WaitLineModel,
+    s: WaitLineState,
+    a: WaitLineAct,
+) -> Option<WaitLineState> {
+    let n = s
+    match a {
+        .Carrier => match s.carrier_pc {
+            .Begin => {
+                // Preserve WAIT_TARGET_HEAP_OWNED (bit 2) when writing target_word.
+                let heap_bit = if m.bug is .ClobberHeapOwnedBit {
+                    0u16
+                } else {
+                    s.target_word & WAIT_TARGET_HEAP_OWNED
+                }
+                n.target_word = (WAIT_RAW_TASK_PTR & WAIT_TARGET_ADDR_MASK)
+                    | heap_bit
+                    | WAIT_BACKEND_CONT
+                if s.round_phase is .Arming {
+                    n.round_phase = .Parking
+                    // Single-owner round ref held until wait_round_retire finishes.
+                    n.t_refs += 1
+                    n.round_ref_unclaimed = true
+                    n.carrier_pc = .Suspend
+                } else {
+                    n.carrier_pc = .Done
+                    n.task_pc = .Retire
+                }
+            },
+            .Suspend => {
+                n.carrier_pc = .Step1
+            },
+            .Step1 => {
+                if m.bug is .ParkBeforeCommit {
+                    // Bug: CAS(Running -> Parked) before commit_park_coop.
+                    if s.t_phase == 1 {
+                        n.t_phase = 3
+                        n.carrier_pc = .Step2
+                    } else if s.t_phase == 2 {
+                        n.t_phase = 0
+                        n.t_enq = true
+                        n.carrier_pc = .Done
+                    } else {
+                        return .None
+                    }
+                } else if s.round_phase is .Parking {
+                    // Correct: commit_park_coop FIRST while carrier owns T.
+                    n.round_phase = .Parked
+                    n.carrier_pc = .Step2
+                } else {
+                    // Notifier raced PARKING -> READY with no ResumeToken.
+                    n.commit_saw_ready = true
+                    if !(m.bug is .SkipCommitFalseWake) {
+                        let _ = wait_line_wake(mut n)
+                    }
+                    n.carrier_pc = .Step2
+                }
+            },
+            .Step2 => {
+                if m.bug is .ParkBeforeCommit {
+                    if s.round_freed {
+                        n.round_uaf = true
+                    } else if s.round_phase is .Parking {
+                        n.round_phase = .Parked
+                    } else if !(m.bug is .SkipCommitFalseWake) {
+                        if wait_line_wake(mut n) { n.t_enq = true }
+                    }
+                    n.carrier_pc = .Done
+                } else {
+                    if s.t_phase == 1 {
+                        n.t_phase = 3
+                    } else if s.t_phase == 2 {
+                        n.t_phase = 0
+                        n.t_enq = true
+                    } else {
+                        return .None
+                    }
+                    n.carrier_pc = .Done
+                }
+            },
+            .Done => return .None,
+        },
+        .Task => match s.task_pc {
+            .Waiting => {
+                if !s.t_enq || s.t_phase != 0 { return .None }
+                n.t_enq = false
+                n.t_phase = 1
+                n.task_pc = .Retire
+            },
+            .Retire => {
+                if n.timer_armed {
+                    n.timer_armed = false
+                    wait_line_drop(mut n)
+                }
+                let prev = n.round_phase
+                n.round_phase = .Retiring
+                if m.bug is .AmbiguousRoundRef {
+                    // Bug: assumes Ready always emitted a ResumeToken.
+                    if !(prev is .Ready) && n.round_ref_unclaimed {
+                        n.round_ref_unclaimed = false
+                        wait_line_drop(mut n)
+                    }
+                }
+                n.task_pc = .WaitDrain
+            },
+            .WaitDrain => {
+                if !(m.bug is .RetireSkipFiringRef) && s.firing_ref > 0 { return .None }
+                if !(m.bug is .AmbiguousRoundRef) && n.round_ref_unclaimed {
+                    n.round_ref_unclaimed = false
+                    wait_line_drop(mut n)
+                }
+                n.round_phase = .Idle
+                n.task_pc = .FreeFrame
+            },
+            .FreeFrame => {
+                n.heap_freed = (s.target_word & WAIT_TARGET_HEAP_OWNED) != 0
+                n.round_freed = true
+                n.t_phase = 4
+                wait_line_drop(mut n)
+                n.task_pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Notif => match s.notif_pc {
+            .Lock => {
+                if s.round_freed || s.round_phase is .Retiring | .Idle {
+                    n.notif_pc = .Done
+                } else {
+                    n.src_lock = true
+                    n.firing_ref += 1
+                    n.notif_pc = .Transition
+                }
+            },
+            .Transition => {
+                if s.round_freed {
+                    n.round_uaf = true
+                    n.src_lock = false
+                    n.notif_pc = .Done
+                } else if s.round_phase is .Parked {
+                    n.round_phase = .Ready
+                    n.notif_has_tok = true
+                    if m.bug is .AmbiguousRoundRef {
+                        n.round_ref_unclaimed = false
+                    }
+                    n.notif_pc = if m.bug is .FireUnderSourceLock { .Wake } else { .Unlock }
+                } else if s.round_phase is .Arming | .Parking {
+                    n.round_phase = .Ready
+                    n.notif_pc = .Unlock
+                } else {
+                    n.notif_pc = .Unlock
+                }
+            },
+            .Unlock => {
+                n.src_lock = false
+                n.notif_pc = if s.notif_has_tok { .Wake } else { .Consume }
+            },
+            .Wake => {
+                if s.src_lock {
+                    n.enq_under_lock = true
+                }
+                if s.round_freed {
+                    n.round_uaf = true
+                }
+                let decode_mask = if m.bug is .DecodeLeavesHeapBit {
+                    0xFFFFu16 ^ WAIT_TARGET_BACKEND_MASK
+                } else {
+                    WAIT_TARGET_ADDR_MASK
+                }
+                n.decoded_ptr = s.target_word & decode_mask
+                if wait_line_wake(mut n) { n.t_enq = true }
+                if n.src_lock { n.src_lock = false }
+                n.notif_pc = .Consume
+            },
+            .Consume => {
+                if s.round_freed { n.round_uaf = true }
+                n.firing_ref -= 1
+                n.notif_pc = if m.bug is .AmbiguousRoundRef && s.notif_has_tok {
+                    .DropRef
+                } else {
+                    .Done
+                }
+            },
+            .DropRef => {
+                wait_line_drop(mut n)
+                n.notif_pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Timer => {
+            if !s.timer_armed || s.carrier_pc is .Begin { return .None }
+            n.timer_armed = false
+            if wait_line_wake(mut n) { n.t_enq = true }
+            wait_line_drop(mut n)
+        },
+        .Idle => if wait_line_done(s) { return .Some(s) } else { return .None },
+    }
+    .Some(n)
+}
+
+priv fn wait_line_init(with_timer: bool, is_heap: bool) -> WaitLineState {
+    WaitLineState {
+        round_phase: .Arming, round_is_heap: is_heap, round_freed: false, heap_freed: false,
+        target_word: if is_heap { WAIT_TARGET_HEAP_OWNED } else { 0 },
+        decoded_ptr: 0, firing_ref: 0, src_lock: false,
+        t_phase: 1, t_won: false, t_refs: if with_timer { 2 } else { 1 },
+        t_freed: false, t_enq: false, round_ref_unclaimed: false,
+        carrier_pc: .Begin, task_pc: .Waiting, notif_pc: .Lock, notif_has_tok: false,
+        timer_armed: with_timer, commit_saw_ready: false,
+        round_uaf: false, enq_under_lock: false,
+    }
+}
+
+impl verify.Model<WaitLineState, WaitLineAct> for WaitLineModel {
+    fn init(m: Self, mut out: Vec<WaitLineState>) {
+        out.push(wait_line_init(m.with_timer, true))
+        out.push(wait_line_init(m.with_timer, false))
+    }
+    fn actions(m: Self, s: WaitLineState, mut out: Vec<WaitLineAct>) {
+        let all: [WaitLineAct; 4] = [.Carrier, .Task, .Notif, .Timer]
+        for i in 0..4 {
+            if wait_line_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && wait_line_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: WaitLineState, a: WaitLineAct) -> Option<WaitLineState> {
+        wait_line_step(m, s, a)
+    }
+    fn check(_m: Self, s: WaitLineState, mut broken: Vec<verify.FailureId>) {
+        if s.round_uaf || s.t_refs < 0 || s.firing_ref < 0 {
+            broken.push(invariant_id("round", "uaf"))
+        }
+        if s.enq_under_lock {
+            broken.push(invariant_id("lock", "enqueue-under-lock"))
+        }
+        if s.decoded_ptr != 0 && s.decoded_ptr != WAIT_RAW_TASK_PTR {
+            broken.push(invariant_id("target", "bad-decoded-ptr"))
+        }
+        if s.round_freed && s.heap_freed != s.round_is_heap {
+            broken.push(invariant_id("target", "heap-bit-corrupt"))
+        }
+        if wait_line_done(s)
+            && (s.t_refs != 0 || !s.t_freed || s.firing_ref != 0 || s.src_lock)
+        {
+            broken.push(invariant_id("refs", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<WaitLineState, WaitLineAct, WaitLinePred, WaitLineLaw> for WaitLineModel {
+    fn holds(_m: Self, p: WaitLinePred, s: WaitLineState) -> bool {
+        match p { .Done => wait_line_done(s) }
+    }
+    fn law(_m: Self, a: WaitLineAct) -> Option<WaitLineLaw> {
+        match a {
+            .Carrier => .Some(.Carrier),
+            .Task => .Some(.Task),
+            .Notif => .Some(.Notif),
+            .Timer => .Some(.Timer),
+            .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: WaitLineLaw) -> u8 {
+        match law { .Carrier => 0, .Task => 1, .Notif => 2, .Timer => 3 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<WaitLinePred>>,
+        mut fair: Vec<verify.Fairness<WaitLineLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Carrier })
+        fair.push(.Weak { law: .Task })
+        fair.push(.Weak { law: .Notif })
+        fair.push(.Weak { law: .Timer })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CancelHub C_LINKED / C_FIRING / C_DRAIN_WAIT lock-safe firing
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum CancelHubBug {
+    None,
+    EnqueueUnderHubLock,
+    ClearFiringBeforeRead,
+    UnregSkipDrainWhenUnlinked,
+    SkipDrainWake,
+    SkipStickyFiredCheck,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum CancelHubTaskPc {
+    ArmLock,
+    ArmCheck,
+    Parked,
+    UnregEntry,
+    UnregLock,
+    UnregCheck,
+    DrainSet,
+    DrainPark,
+    Rearm,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum CancelHubFirerPc {
+    Lock,
+    Detach,
+    Unlock,
+    ReadFields,
+    ClearFiring,
+    Wake,
+    DropRef,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum CancelHubAct {
+    Task,
+    Firer,
+    SignalWake,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum CancelHubPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum CancelHubLaw {
+    Task,
+    Firer,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct CancelHubState {
+    priv hub_lock: u8, // 0 = free, 1 = task, 2 = firer
+    priv fired: bool,
+    priv c_linked: bool,
+    priv c_firing: bool,
+    priv c_drain_wait: bool,
+    priv drain_woken: bool,
+    priv w_extra_gen: u8,
+    priv t_gen: u8,
+    priv t_woken: bool,
+    priv t_refs: i8,
+    priv t_pc: CancelHubTaskPc,
+    priv c_pc: CancelHubFirerPc,
+    priv c_has_t: bool,
+    priv c_read_gen: u8,
+    priv sig_avail: bool,
+    priv sticky_aborted: bool,
+    priv data_race: bool,
+    priv enq_under_lock: bool,
+}
+
+@derive(Copy)
+priv struct CancelHubModel { priv bug: CancelHubBug }
+
+priv fn cancel_hub_done(s: CancelHubState) -> bool {
+    s.t_pc is .Done && s.c_pc is .Done
+}
+
+priv fn cancel_hub_step(
+    m: CancelHubModel,
+    s: CancelHubState,
+    a: CancelHubAct,
+) -> Option<CancelHubState> {
+    let n = s
+    match a {
+        .SignalWake => {
+            if !s.sig_avail || !(s.t_pc is .Parked) { return .None }
+            n.sig_avail = false
+            n.t_woken = true
+        },
+        .Task => match s.t_pc {
+            .ArmLock => {
+                if s.hub_lock != 0 { return .None }
+                n.hub_lock = 1
+                n.t_pc = .ArmCheck
+            },
+            .ArmCheck => {
+                if s.fired && !(m.bug is .SkipStickyFiredCheck) {
+                    n.hub_lock = 0
+                    n.t_refs -= 1
+                    n.sticky_aborted = true
+                    n.t_pc = .Done
+                } else {
+                    n.t_refs += 1
+                    n.c_linked = true
+                    n.w_extra_gen = 1
+                    n.hub_lock = 0
+                    n.t_pc = .Parked
+                }
+            },
+            .Parked => {
+                if !s.t_woken { return .None }
+                n.t_pc = .UnregEntry
+            },
+            .UnregEntry => {
+                if s.c_linked {
+                    n.t_pc = .UnregLock
+                } else if m.bug is .UnregSkipDrainWhenUnlinked {
+                    n.t_pc = .Rearm
+                } else {
+                    n.t_pc = .DrainSet
+                }
+            },
+            .UnregLock => {
+                if s.hub_lock != 0 { return .None }
+                n.hub_lock = 1
+                n.t_pc = .UnregCheck
+            },
+            .UnregCheck => {
+                if s.c_linked {
+                    n.c_linked = false
+                    n.hub_lock = 0
+                    n.t_refs -= 1
+                    n.t_pc = .Rearm
+                } else {
+                    n.hub_lock = 0
+                    n.t_pc = .DrainSet
+                }
+            },
+            .DrainSet => {
+                if !s.c_firing {
+                    n.t_pc = .Rearm
+                } else {
+                    n.c_drain_wait = true
+                    n.t_pc = .DrainPark
+                }
+            },
+            .DrainPark => {
+                if !s.c_firing && (s.drain_woken || !s.c_drain_wait) {
+                    n.c_drain_wait = false
+                    n.t_pc = .Rearm
+                } else {
+                    return .None
+                }
+            },
+            .Rearm => {
+                if s.c_firing || s.c_linked {
+                    n.data_race = true
+                }
+                n.t_gen = 2
+                n.w_extra_gen = 2
+                n.t_refs -= 1
+                n.t_pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Firer => match s.c_pc {
+            .Lock => {
+                if s.hub_lock != 0 { return .None }
+                n.hub_lock = 2
+                n.c_pc = .Detach
+            },
+            .Detach => {
+                n.fired = true
+                if s.c_linked {
+                    n.c_linked = false
+                    n.c_firing = true
+                    n.c_has_t = true
+                }
+                n.c_pc = if m.bug is .EnqueueUnderHubLock && n.c_has_t {
+                    .ReadFields
+                } else {
+                    .Unlock
+                }
+            },
+            .Unlock => {
+                n.hub_lock = 0
+                if !s.c_has_t {
+                    n.c_pc = .Done
+                } else if m.bug is .ClearFiringBeforeRead {
+                    n.c_pc = .ClearFiring
+                } else {
+                    n.c_pc = .ReadFields
+                }
+            },
+            .ReadFields => {
+                if s.w_extra_gen != 1 {
+                    n.data_race = true
+                }
+                n.c_read_gen = s.w_extra_gen
+                n.c_pc = .Wake
+            },
+            .ClearFiring => {
+                n.c_firing = false
+                if s.c_drain_wait && !(m.bug is .SkipDrainWake) {
+                    n.drain_woken = true
+                }
+                n.c_pc = if m.bug is .ClearFiringBeforeRead { .ReadFields } else { .DropRef }
+            },
+            .Wake => {
+                if s.hub_lock == 2 {
+                    n.enq_under_lock = true
+                }
+                if s.c_read_gen == s.t_gen {
+                    n.t_woken = true
+                }
+                if n.hub_lock == 2 {
+                    n.hub_lock = 0
+                }
+                n.c_pc = if m.bug is .ClearFiringBeforeRead { .DropRef } else { .ClearFiring }
+            },
+            .DropRef => {
+                n.t_refs -= 1
+                n.c_pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Idle => if cancel_hub_done(s) { return .Some(s) } else { return .None },
+    }
+    .Some(n)
+}
+
+impl verify.Model<CancelHubState, CancelHubAct> for CancelHubModel {
+    fn init(_m: Self, mut out: Vec<CancelHubState>) {
+        for sig in 0..2 {
+            out.push(CancelHubState {
+                hub_lock: 0, fired: false, c_linked: false, c_firing: false,
+                c_drain_wait: false, drain_woken: false, w_extra_gen: 0,
+                t_gen: 1, t_woken: false, t_refs: 1,
+                t_pc: .ArmLock, c_pc: .Lock, c_has_t: false, c_read_gen: 0,
+                sig_avail: sig == 1, sticky_aborted: false,
+                data_race: false, enq_under_lock: false,
+            })
+        }
+    }
+    fn actions(m: Self, s: CancelHubState, mut out: Vec<CancelHubAct>) {
+        let all: [CancelHubAct; 3] = [.Task, .Firer, .SignalWake]
+        for i in 0..3 {
+            if cancel_hub_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && cancel_hub_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: CancelHubState, a: CancelHubAct) -> Option<CancelHubState> {
+        cancel_hub_step(m, s, a)
+    }
+    fn check(_m: Self, s: CancelHubState, mut broken: Vec<verify.FailureId>) {
+        if s.enq_under_lock {
+            broken.push(invariant_id("lock", "enqueue-under-lock"))
+        }
+        if s.data_race {
+            broken.push(invariant_id("cancel", "data-race"))
+        }
+        if s.t_refs < 0 {
+            broken.push(invariant_id("refs", "uaf"))
+        }
+        if cancel_hub_done(s) && (s.t_refs != 0 || s.hub_lock != 0 || s.c_firing || s.c_linked) {
+            broken.push(invariant_id("refs", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<CancelHubState, CancelHubAct, CancelHubPred, CancelHubLaw>
+    for CancelHubModel
+{
+    fn holds(_m: Self, p: CancelHubPred, s: CancelHubState) -> bool {
+        match p { .Done => cancel_hub_done(s) }
+    }
+    fn law(_m: Self, a: CancelHubAct) -> Option<CancelHubLaw> {
+        match a {
+            .Task => .Some(.Task),
+            .Firer => .Some(.Firer),
+            .SignalWake | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: CancelHubLaw) -> u8 {
+        match law { .Task => 0, .Firer => 1 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<CancelHubPred>>,
+        mut fair: Vec<verify.Fairness<CancelHubLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Task })
+        fair.push(.Weak { law: .Firer })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn wait_line_run(bug: WaitLineBug, with_timer: bool) -> verify.Proof<WaitLineAct> {
+    verify.spec<WaitLineModel, WaitLineState, WaitLineAct>(WaitLineModel { bug, with_timer })
+        .try_explore(explore_options("wait-line", 80_000))
+        .verdict
+}
+
+priv fn cancel_hub_run(bug: CancelHubBug) -> verify.Proof<CancelHubAct> {
+    verify.spec<CancelHubModel, CancelHubState, CancelHubAct>(CancelHubModel { bug })
+        .try_explore(explore_options("cancel-hub", 20_000))
+        .verdict
+}
+
+test "wait line proves commit-before-park, tagged target, and single-owner ref" {
+    let wt_spec = verify.spec<WaitLineModel, WaitLineState, WaitLineAct>(
+        WaitLineModel { bug: .None, with_timer: true },
+    )
+    let wt_exp = wt_spec.try_explore(explore_options("wait-line-timer", 80_000))
+    let _ = assert_proved_graph(wt_exp.verdict, 50)
+    wt_spec.try_liveness(wt_exp.space, .{ name: "wait-line-timer" }).assert_proved()
+
+    let saw_heap_decoded = false
+    let saw_stack_decoded = false
+    let saw_commit_ready = false
+    for i in 0..wt_exp.space.states_len() {
+        if wt_exp.space.get_cloned(i) is .Some(st) {
+            if st.round_freed && st.round_is_heap && st.heap_freed
+                && st.decoded_ptr == WAIT_RAW_TASK_PTR
+            {
+                saw_heap_decoded = true
+            }
+            if st.round_freed && !st.round_is_heap && !st.heap_freed
+                && st.decoded_ptr == WAIT_RAW_TASK_PTR
+            {
+                saw_stack_decoded = true
+            }
+            if st.commit_saw_ready { saw_commit_ready = true }
+        }
+    }
+    assert_witness(saw_heap_decoded, "heap-owned round decoded and heap-freed")
+    assert_witness(saw_stack_decoded, "stack-owned round decoded without heap free")
+    assert_witness(saw_commit_ready, "commit_park_coop raced PARKING -> READY")
+
+    // Exact None baseline for the with_timer = false mutant configuration.
+    let nt_spec = verify.spec<WaitLineModel, WaitLineState, WaitLineAct>(
+        WaitLineModel { bug: .None, with_timer: false },
+    )
+    let nt_exp = nt_spec.try_explore(explore_options("wait-line-notimer", 80_000))
+    let _ = assert_proved_graph(nt_exp.verdict, 30)
+    nt_spec.try_liveness(nt_exp.space, .{ name: "wait-line-notimer" }).assert_proved()
+
+    // Without a second waker, park-before-commit does not hit the round UAF.
+    let pbc_nt = verify.spec<WaitLineModel, WaitLineState, WaitLineAct>(
+        WaitLineModel { bug: .ParkBeforeCommit, with_timer: false },
+    )
+    let pbc_exp = pbc_nt.try_explore(explore_options("wait-line-pbc-notimer", 80_000))
+    let _ = assert_proved_graph(pbc_exp.verdict, 30)
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("park_before_commit_timer",
+            wait_line_run(.ParkBeforeCommit, true), invariant_break("round", "uaf")),
+        verify.breaks("ambiguous_round_ref",
+            wait_line_run(.AmbiguousRoundRef, false), invariant_break("refs", "leak")),
+        verify.breaks("fire_under_source_lock",
+            wait_line_run(.FireUnderSourceLock, false),
+            invariant_break("lock", "enqueue-under-lock")),
+        verify.breaks("retire_skip_firing_ref",
+            wait_line_run(.RetireSkipFiringRef, false), invariant_break("round", "uaf")),
+        verify.breaks("skip_commit_false_wake",
+            wait_line_run(.SkipCommitFalseWake, false), deadlock_break()),
+        verify.breaks("clobber_heap_owned_bit",
+            wait_line_run(.ClobberHeapOwnedBit, false),
+            invariant_break("target", "heap-bit-corrupt")),
+        verify.breaks("decode_leaves_heap_bit",
+            wait_line_run(.DecodeLeavesHeapBit, false),
+            invariant_break("target", "bad-decoded-ptr")),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "cancel hub proves lock-safe firing and C_FIRING drain wait" {
+    let spec = verify.spec<CancelHubModel, CancelHubState, CancelHubAct>(
+        CancelHubModel { bug: .None },
+    )
+    let explored = spec.try_explore(explore_options("cancel-hub", 20_000))
+    let _ = assert_proved_graph(explored.verdict, 30)
+    spec.try_liveness(explored.space, .{ name: "cancel-hub" }).assert_proved()
+
+    let saw_drain_wake = false
+    let saw_sticky = false
+    let saw_unreg_unlink = false
+    for i in 0..explored.space.states_len() {
+        if explored.space.get_cloned(i) is .Some(st) {
+            if st.drain_woken { saw_drain_wake = true }
+            if st.sticky_aborted { saw_sticky = true }
+            if st.t_pc is .UnregCheck && st.c_linked { saw_unreg_unlink = true }
+        }
+    }
+    assert_witness(saw_drain_wake, "C_DRAIN_WAIT waiter woken when C_FIRING clears")
+    assert_witness(saw_sticky, "sticky fired flag rejects late registration")
+    assert_witness(saw_unreg_unlink, "task unlinks itself after signal wake")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("enqueue_under_hub_lock",
+            cancel_hub_run(.EnqueueUnderHubLock), invariant_break("lock", "enqueue-under-lock")),
+        verify.breaks("clear_firing_before_read",
+            cancel_hub_run(.ClearFiringBeforeRead), invariant_break("cancel", "data-race")),
+        verify.breaks("unreg_skip_drain_when_unlinked",
+            cancel_hub_run(.UnregSkipDrainWhenUnlinked), invariant_break("cancel", "data-race")),
+        verify.breaks("skip_drain_wake", cancel_hub_run(.SkipDrainWake), deadlock_break()),
+        verify.breaks("skip_sticky_fired_check",
+            cancel_hub_run(.SkipStickyFiredCheck), deadlock_break()),
+    ]
+    verify.assert_all_break(checks)
+}

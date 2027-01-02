@@ -1,0 +1,1126 @@
+/// Exhaustive BFS, store-buffer, liveness, and mutant model checks for:
+/// - `FutexTable` Dekker park/wake with lazy table init, pre-init OS waiter
+///   tracking, decoupled `park_epoch` (`u32` wake word vs `u64` epoch wrap),
+///   and raw-mutex (`park_u32_raw` / `wake_all_u32_raw`) pairing.
+/// - `wake_one` re-offer against concurrent timeout, cancel, and trap (with
+///   split `wait_state` CAS and `Task.state` CAS) plus OS waiter fairness.
+///
+/// Memory model and abstractions:
+/// - `FutexDekker` uses ONE uniform per-thread FIFO store-buffer model across
+///   `None` and every mutant: `MemOrder.Relaxed` and `MemOrder.Release` writes
+///   enter the executing thread's store buffer; `MemOrder.SeqCst` writes/RMWs,
+///   `fence(SeqCst)`, `Release` lock unlocks, and kernel futex-wake entry
+///   unconditionally drain that thread's entire buffer; `SeqCst` loads do not
+///   drain the caller's buffer (TSO-style StoreLoad visibility). No flush is
+///   ever suppressed for a mutant, and `EnsureTab`'s `SeqCst` CAS is never
+///   buffered. (`RelaxedCountInc` and `RelaxedOsInc` downgrade a single
+///   `fetch_add` from `SeqCst` to `Relaxed` through the same helper; because a
+///   subsequent `SeqCst` `b.count.fetch_add` drains a FIFO buffer, the
+///   lazy-init ordering mutant `PublishTabAfterRecheck` moves table publication
+///   after `Recheck` rather than disabling `IncCount`'s drain.)
+/// - `WakeOne` and `WakeFair` are sequentially consistent (SC). `FutexDekker`
+///   abstracts `task_wake` as atomic; `WakeOne` splits `wait_state` CAS
+///   (`Armed -> Notifying`) from `Task.state` CAS so a trap can land
+///   mid-`Notifying` and return `Done`. Full 3-phase `task_wake` micro-steps
+///   live in `stackless_task_fsm_tests.blood`.
+/// - Known boundary for `WakeOne`: if `task_wake` already returned `WonPending`
+///   (`Running -> RunningNotified`) and the winning task traps afterward before
+///   consuming the wake, `wake_one` has already returned; preserving a
+///   single-waiter token in that case requires the caller's unwind path (for
+///   example mutex/semaphore unwind) to issue a follow-up wake.
+/// - `Task.join` lives in `join_park_tests.blood`; `WaitLine` and `CancelHub`
+///   live in `waitline_cancel_tests.blood`.
+namespace stackless_models
+
+// ---------------------------------------------------------------------------
+// FutexTable Dekker + uniform FIFO store buffers + park_epoch + raw mutex
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeChange {
+    /// Waker advances the `u32` wake address (`0 -> 1`).
+    Addr,
+    /// `u32` wake word wrapped back to `0` while `u64` epoch moved `0 -> 1`.
+    EpochWrap,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FutexDekkerBug {
+    None,
+    RecheckBeforeCount,
+    NoWakerFence,
+    RelaxedCountInc,
+    PublishTabAfterRecheck,
+    NoPreinitCounter,
+    RelaxedOsInc,
+    SwitchOsCounter,
+    EnqueueUnderLock,
+    HashOnEpochNotWake,
+    SkipEpochRecheck,
+    RawWaitGeneralWake,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FutexDekkerWaiterPc {
+    EnsureTab,
+    Arm,
+    Lock,
+    ClearSole,
+    IncCount,
+    Recheck,
+    RollbackDec,
+    RollbackUnlock,
+    Link,
+    Unlock,
+    CommitPark,
+    Parked,
+    Resume,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FutexDekkerOsPc {
+    LoadTab,
+    IncOs,
+    KernPark,
+    Sleeping,
+    DecOs,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FutexDekkerWakerPc {
+    Store,
+    Fence,
+    LoadTab,
+    LoadOs,
+    LoadCount,
+    Lock,
+    ScanWake,
+    Unlock,
+    Enqueue,
+    OsWake,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FutexDekkerAct {
+    Waiter,
+    OsWaiter,
+    Waker,
+    FlushW,
+    FlushP,
+    FlushO,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FutexDekkerPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FutexDekkerLaw {
+    Waiter,
+    OsWaiter,
+    Waker,
+    Flush,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct FutexDekkerState {
+    // Globally visible shared memory.
+    priv addr: u8,
+    priv epoch: u8,
+    priv tab: u8,
+    priv b_lock: u8, // 0 = free, 1 = waiter, 2 = waker
+    priv b_count: i8,
+    priv b_linked: bool,
+    priv b_os: i8,
+    priv preinit_os: i8,
+    // Uniform per-thread FIFO store buffers (non-SeqCst writes).
+    priv sb_w_addr: bool,
+    priv sb_w_epoch: bool,
+    priv sb_p_cnt: bool,
+    priv sb_o_inc: u8, // 0 = none, 1 = preinit_os, 2 = b_os
+    // Stackless waiter.
+    priv p_pc: FutexDekkerWaiterPc,
+    priv p_notif: bool,
+    priv p_enq: bool,
+    priv p_key_epoch: bool,
+    priv p_rolled_back_epoch: bool,
+    // Pinned OS waiter (or bare raw-mutex waiter when raw_mutex is true).
+    priv o_pc: FutexDekkerOsPc,
+    priv o_tok: u8, // 0 = preinit_os, 1 = b_os
+    priv o_woken: bool,
+    // Waker.
+    priv w_pc: FutexDekkerWakerPc,
+    priv w_saw_tab: bool,
+    priv w_need_os: bool,
+    priv w_won_enq: bool,
+    // Structural observation flags (never set conditionally on mutant id).
+    priv enq_under_lock: bool,
+    priv os_underflow: bool,
+}
+
+@derive(Copy)
+priv struct FutexDekkerModel {
+    priv bug: FutexDekkerBug,
+    priv with_os: bool,
+    priv epoch_mode: bool,
+    priv change: WakeChange,
+    priv raw_mutex: bool,
+}
+
+priv fn futex_dekker_done(s: FutexDekkerState) -> bool {
+    s.p_pc is .Done && s.o_pc is .Done && s.w_pc is .Done
+        && !s.sb_w_addr && !s.sb_w_epoch && !s.sb_p_cnt && s.sb_o_inc == 0
+}
+
+priv fn futex_dekker_flush_w(mut n: FutexDekkerState) {
+    if n.sb_w_addr {
+        n.addr = 1
+        n.sb_w_addr = false
+    }
+    if n.sb_w_epoch {
+        n.epoch = 1
+        n.sb_w_epoch = false
+    }
+}
+
+priv fn futex_dekker_flush_p(mut n: FutexDekkerState) {
+    if n.sb_p_cnt {
+        n.b_count += 1
+        n.sb_p_cnt = false
+    }
+}
+
+priv fn futex_dekker_flush_o(mut n: FutexDekkerState) {
+    if n.sb_o_inc == 1 {
+        n.preinit_os += 1
+        n.sb_o_inc = 0
+    }
+    else if n.sb_o_inc == 2 {
+        n.b_os += 1
+        n.sb_o_inc = 0
+    }
+}
+
+priv fn futex_dekker_w_store(mut n: FutexDekkerState, change: WakeChange, order: MemOrder) {
+    match order {
+        .Relaxed | .Release => match change {
+            .Addr => { n.sb_w_addr = true },
+            .EpochWrap => { n.sb_w_epoch = true },
+        },
+        .SeqCst => {
+            futex_dekker_flush_w(mut n)
+            match change {
+                .Addr => { n.addr = 1 },
+                .EpochWrap => { n.epoch = 1 },
+            }
+        },
+    }
+}
+
+priv fn futex_dekker_p_inc_count(mut n: FutexDekkerState, order: MemOrder) {
+    match order {
+        .Relaxed | .Release => { n.sb_p_cnt = true },
+        .SeqCst => {
+            futex_dekker_flush_p(mut n)
+            n.b_count += 1
+        },
+    }
+}
+
+priv fn futex_dekker_o_inc(mut n: FutexDekkerState, tok: u8, order: MemOrder) {
+    match order {
+        .Relaxed | .Release => { n.sb_o_inc = if tok == 0 { 1 } else { 2 } },
+        .SeqCst => {
+            futex_dekker_flush_o(mut n)
+            if tok == 0 { n.preinit_os += 1 } else { n.b_os += 1 }
+        },
+    }
+}
+
+priv fn futex_dekker_step_waiter(
+    m: FutexDekkerModel,
+    s: FutexDekkerState,
+) -> Option<FutexDekkerState> {
+    let n = s
+    match s.p_pc {
+        .EnsureTab => {
+            if s.tab == 0 && !(m.bug is .PublishTabAfterRecheck) {
+                // SeqCst CAS(ROOT_FUTEX_TAB, 0, tab).
+                futex_dekker_flush_p(mut n)
+                n.tab = 1
+            }
+            n.p_pc = .Arm
+        },
+        .Arm => {
+            n.p_notif = false
+            n.p_key_epoch = m.epoch_mode && m.bug is .HashOnEpochNotWake
+            n.p_pc = .Lock
+        },
+        .Lock => {
+            if s.b_lock != 0 { return .None }
+            n.b_lock = 1
+            n.p_pc = .ClearSole
+        },
+        .ClearSole => {
+            n.p_pc = if m.bug is .RecheckBeforeCount { .Recheck } else { .IncCount }
+        },
+        .IncCount => {
+            let ord: MemOrder = if m.bug is .RelaxedCountInc { .Relaxed } else { .SeqCst }
+            futex_dekker_p_inc_count(mut n, ord)
+            n.p_pc = if m.bug is .RecheckBeforeCount { .Link } else { .Recheck }
+        },
+        .Recheck => {
+            let epoch_changed = m.epoch_mode && !(m.bug is .SkipEpochRecheck) && s.epoch != 0
+            let changed = s.addr != 0 || epoch_changed
+            if changed {
+                if s.addr == 0 && epoch_changed {
+                    n.p_rolled_back_epoch = true
+                }
+                n.p_pc = if m.bug is .RecheckBeforeCount {
+                    .RollbackUnlock
+                } else {
+                    .RollbackDec
+                }
+            } else {
+                n.p_pc = if m.bug is .RecheckBeforeCount { .IncCount } else { .Link }
+            }
+        },
+        .RollbackDec => {
+            futex_dekker_flush_p(mut n)
+            n.b_count -= 1
+            n.p_pc = .RollbackUnlock
+        },
+        .RollbackUnlock => {
+            futex_dekker_flush_p(mut n)
+            n.b_lock = 0
+            n.p_pc = .Done
+        },
+        .Link => {
+            if m.bug is .PublishTabAfterRecheck && n.tab == 0 {
+                futex_dekker_flush_p(mut n)
+                n.tab = 1
+            }
+            n.b_linked = true
+            n.p_pc = .Unlock
+        },
+        .Unlock => {
+            futex_dekker_flush_p(mut n)
+            n.b_lock = 0
+            n.p_pc = .CommitPark
+        },
+        .CommitPark => {
+            if s.p_notif {
+                n.p_enq = true
+                n.p_pc = .Resume
+            } else {
+                n.p_pc = .Parked
+            }
+        },
+        .Parked => {
+            if !s.p_enq { return .None }
+            n.p_pc = .Resume
+        },
+        .Resume => {
+            n.p_pc = .Done
+        },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn futex_dekker_step_os(
+    m: FutexDekkerModel,
+    s: FutexDekkerState,
+) -> Option<FutexDekkerState> {
+    let n = s
+    match s.o_pc {
+        .LoadTab => {
+            n.o_tok = if s.tab == 0 { 0 } else { 1 }
+            n.o_pc = .IncOs
+        },
+        .IncOs => {
+            let ord: MemOrder = if m.bug is .RelaxedOsInc { .Relaxed } else { .SeqCst }
+            futex_dekker_o_inc(mut n, s.o_tok, ord)
+            n.o_pc = .KernPark
+        },
+        .KernPark => {
+            // Kernel futex atomically compares *addr == 0 and sleeps.
+            n.o_pc = if s.addr != 0 { .DecOs } else { .Sleeping }
+        },
+        .Sleeping => {
+            if !s.o_woken { return .None }
+            n.o_pc = .DecOs
+        },
+        .DecOs => {
+            futex_dekker_flush_o(mut n)
+            if m.raw_mutex {
+                n.o_pc = .Done
+                return .Some(n)
+            }
+            let use_tok = if m.bug is .SwitchOsCounter {
+                if s.tab == 0 { 0u8 } else { 1u8 }
+            } else {
+                s.o_tok
+            }
+            if use_tok == 0 {
+                n.preinit_os -= 1
+                if n.preinit_os < 0 { n.os_underflow = true }
+            } else {
+                n.b_os -= 1
+                if n.b_os < 0 { n.os_underflow = true }
+            }
+            n.o_pc = .Done
+        },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn futex_dekker_step_waker(
+    m: FutexDekkerModel,
+    s: FutexDekkerState,
+) -> Option<FutexDekkerState> {
+    let n = s
+    match s.w_pc {
+        .Store => {
+            futex_dekker_w_store(mut n, m.change, .Release)
+            if m.raw_mutex && !(m.bug is .RawWaitGeneralWake) {
+                // Raw runtime mutex unlock calls wake_*_u32_raw unconditionally.
+                n.w_need_os = true
+                n.w_pc = .OsWake
+            } else {
+                n.w_pc = .Fence
+            }
+        },
+        .Fence => {
+            if !(m.bug is .NoWakerFence) {
+                futex_dekker_flush_w(mut n)
+            }
+            n.w_pc = .LoadTab
+        },
+        .LoadTab => {
+            n.w_saw_tab = s.tab != 0
+            n.w_pc = .LoadOs
+        },
+        .LoadOs => {
+            if !s.w_saw_tab {
+                n.w_need_os = true
+            } else {
+                let pre = if m.bug is .NoPreinitCounter { false } else { s.preinit_os > 0 }
+                n.w_need_os = s.b_os > 0 || pre
+            }
+            n.w_pc = .LoadCount
+        },
+        .LoadCount => {
+            n.w_pc = if s.w_saw_tab && s.b_count > 0 { .Lock } else { .OsWake }
+        },
+        .Lock => {
+            if s.b_lock != 0 { return .None }
+            n.b_lock = 2
+            n.w_pc = .ScanWake
+        },
+        .ScanWake => {
+            // Waker always hashes wake_u32_addr, never epoch_u64_addr.
+            if s.b_linked && !s.p_key_epoch {
+                n.b_linked = false
+                n.b_count -= 1
+                if s.p_pc is .Parked {
+                    n.w_won_enq = true
+                } else {
+                    n.p_notif = true
+                }
+            }
+            n.w_pc = if m.bug is .EnqueueUnderLock && n.w_won_enq {
+                .Enqueue
+            } else {
+                .Unlock
+            }
+        },
+        .Unlock => {
+            futex_dekker_flush_w(mut n)
+            n.b_lock = 0
+            n.w_pc = .Enqueue
+        },
+        .Enqueue => {
+            if s.w_won_enq {
+                if s.b_lock == 2 {
+                    n.enq_under_lock = true
+                }
+                n.p_enq = true
+            }
+            if n.b_lock == 2 {
+                futex_dekker_flush_w(mut n)
+                n.b_lock = 0
+            }
+            n.w_pc = .OsWake
+        },
+        .OsWake => {
+            futex_dekker_flush_w(mut n)
+            if s.w_need_os && s.o_pc is .Sleeping {
+                n.o_woken = true
+            }
+            n.w_pc = .Done
+        },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn futex_dekker_step(
+    m: FutexDekkerModel,
+    s: FutexDekkerState,
+    a: FutexDekkerAct,
+) -> Option<FutexDekkerState> {
+    let n = s
+    match a {
+        .Waiter => futex_dekker_step_waiter(m, s),
+        .OsWaiter => futex_dekker_step_os(m, s),
+        .Waker => futex_dekker_step_waker(m, s),
+        .FlushW => if s.sb_w_addr || s.sb_w_epoch {
+            futex_dekker_flush_w(mut n)
+            .Some(n)
+        } else {
+            .None
+        },
+        .FlushP => if s.sb_p_cnt {
+            futex_dekker_flush_p(mut n)
+            .Some(n)
+        } else { .None },
+        .FlushO => if s.sb_o_inc != 0 {
+            futex_dekker_flush_o(mut n)
+            .Some(n)
+        } else { .None },
+        .Idle => if futex_dekker_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<FutexDekkerState, FutexDekkerAct> for FutexDekkerModel {
+    fn init(m: Self, mut out: Vec<FutexDekkerState>) {
+        out.push(FutexDekkerState {
+            addr: 0, epoch: 0, tab: if m.raw_mutex { 1 } else { 0 },
+            b_lock: 0, b_count: 0, b_linked: false, b_os: 0, preinit_os: 0,
+            sb_w_addr: false, sb_w_epoch: false, sb_p_cnt: false, sb_o_inc: 0,
+            p_pc: if m.raw_mutex { .Done } else { .EnsureTab },
+            p_notif: false, p_enq: false, p_key_epoch: false, p_rolled_back_epoch: false,
+            o_pc: if !m.with_os { .Done } else if m.raw_mutex { .KernPark } else { .LoadTab },
+            o_tok: 0, o_woken: false,
+            w_pc: .Store, w_saw_tab: false, w_need_os: false, w_won_enq: false,
+            enq_under_lock: false, os_underflow: false,
+        })
+    }
+    fn actions(m: Self, s: FutexDekkerState, mut out: Vec<FutexDekkerAct>) {
+        let all: [FutexDekkerAct; 6] = [.Waiter, .OsWaiter, .Waker, .FlushW, .FlushP, .FlushO]
+        for i in 0..6 {
+            if futex_dekker_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && futex_dekker_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: FutexDekkerState, a: FutexDekkerAct) -> Option<FutexDekkerState> {
+        futex_dekker_step(m, s, a)
+    }
+    fn check(_m: Self, s: FutexDekkerState, mut broken: Vec<verify.FailureId>) {
+        if s.enq_under_lock {
+            broken.push(invariant_id("lock", "enqueue-under-lock"))
+        }
+        if s.os_underflow || s.b_os < 0 || s.preinit_os < 0 {
+            broken.push(invariant_id("os", "counter-underflow"))
+        }
+        if s.b_count < 0 {
+            broken.push(invariant_id("count", "negative"))
+        }
+        if futex_dekker_done(s)
+            && (s.b_count != 0 || s.b_os != 0 || s.preinit_os != 0 || s.b_lock != 0)
+        {
+            broken.push(invariant_id("count", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<FutexDekkerState, FutexDekkerAct, FutexDekkerPred, FutexDekkerLaw>
+    for FutexDekkerModel
+{
+    fn holds(_m: Self, p: FutexDekkerPred, s: FutexDekkerState) -> bool {
+        match p { .Done => futex_dekker_done(s) }
+    }
+    fn law(_m: Self, a: FutexDekkerAct) -> Option<FutexDekkerLaw> {
+        match a {
+            .Waiter => .Some(.Waiter),
+            .OsWaiter => .Some(.OsWaiter),
+            .Waker => .Some(.Waker),
+            .FlushW | .FlushP | .FlushO => .Some(.Flush),
+            .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: FutexDekkerLaw) -> u8 {
+        match law { .Waiter => 0, .OsWaiter => 1, .Waker => 2, .Flush => 3 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<FutexDekkerPred>>,
+        mut fair: Vec<verify.Fairness<FutexDekkerLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Waiter })
+        fair.push(.Weak { law: .OsWaiter })
+        fair.push(.Weak { law: .Waker })
+        fair.push(.Weak { law: .Flush })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wake_one re-offer vs timeout/cancel/trap (split CAS) + OS waiter fairness
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeOneBug {
+    None,
+    NoReofferOnLoss,
+    NoOsFallbackAfterLoss,
+    IgnoreDoneResult,
+    DropRefUnderLock,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeOneT0 {
+    Armed,
+    Notifying,
+    TimedOut,
+    Cancelled,
+    TrappedDone,
+    WonSignal,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeOnePc {
+    Lock,
+    PopT0,
+    WakeT0Cas,
+    WakeT0State,
+    PopT1,
+    Unlock,
+    DrainDrops,
+    OsWake,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeOneAct {
+    Waker,
+    Timeout0,
+    Cancel0,
+    Trap0,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeOnePred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeOneLaw {
+    Waker,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct WakeOneState {
+    priv pc: WakeOnePc,
+    priv locked: bool,
+    priv t0: WakeOneT0,
+    priv t0_linked: bool,
+    priv t0_refs: i8,
+    priv t1_present: bool,
+    priv t1_linked: bool,
+    priv t1_won: bool,
+    priv t1_refs: i8,
+    priv os_present: bool,
+    priv os_woken: bool,
+    priv drop_t0: bool,
+    priv drop_t1: bool,
+    priv woke: bool,
+    priv saw_entry: bool,
+    priv drop_under_lock: bool,
+    priv mid_notif_trap: bool,
+}
+
+@derive(Copy)
+priv struct WakeOneModel { priv bug: WakeOneBug }
+
+priv fn wake_one_drop_ref(mut n: WakeOneState, is_t1: bool) {
+    if n.locked {
+        n.drop_under_lock = true
+    }
+    if is_t1 { n.t1_refs -= 1 } else { n.t0_refs -= 1 }
+}
+
+priv fn wake_one_release_t0(m: WakeOneModel, mut n: WakeOneState) {
+    if m.bug is .DropRefUnderLock {
+        wake_one_drop_ref(mut n, false)
+    } else {
+        n.drop_t0 = true
+    }
+}
+
+priv fn wake_one_next_after_loss(s: WakeOneState) -> WakeOnePc {
+    if s.t1_present && s.t1_linked { .PopT1 } else { .Unlock }
+}
+
+priv fn wake_one_step(m: WakeOneModel, s: WakeOneState, a: WakeOneAct) -> Option<WakeOneState> {
+    let n = s
+    match a {
+        .Timeout0 => {
+            if !(s.t0 is .Armed) || s.pc is .Done { return .None }
+            n.t0 = .TimedOut
+        },
+        .Cancel0 => {
+            if !(s.t0 is .Armed) || s.pc is .Done { return .None }
+            n.t0 = .Cancelled
+        },
+        .Trap0 => {
+            // T0 may trap anywhere before the waker's Task.state CAS completes,
+            // including before Lock (self-unlinking), while locked, after
+            // unlink, and mid-Notifying between the two CAS steps.
+            if !(s.t0 is .Armed | .Notifying) || s.pc is .Done { return .None }
+            if s.t0 is .Notifying {
+                n.mid_notif_trap = true
+            }
+            if s.t0_linked && !s.locked {
+                n.t0_linked = false
+                wake_one_drop_ref(mut n, false)
+            }
+            n.t0 = .TrappedDone
+        },
+        .Waker => match s.pc {
+            .Lock => {
+                n.locked = true
+                n.pc = .PopT0
+            },
+            .PopT0 => {
+                if !s.t0_linked {
+                    n.pc = wake_one_next_after_loss(s)
+                } else {
+                    n.t0_linked = false
+                    n.saw_entry = true
+                    n.pc = .WakeT0Cas
+                }
+            },
+            .WakeT0Cas => match s.t0 {
+                .Armed => {
+                    n.t0 = .Notifying
+                    n.pc = .WakeT0State
+                },
+                .TimedOut | .Cancelled => {
+                    wake_one_release_t0(m, mut n)
+                    n.pc = if m.bug is .NoReofferOnLoss {
+                        .Unlock
+                    } else {
+                        wake_one_next_after_loss(s)
+                    }
+                },
+                .TrappedDone => {
+                    if m.bug is .IgnoreDoneResult {
+                        n.pc = .Unlock
+                    } else {
+                        wake_one_release_t0(m, mut n)
+                        n.pc = wake_one_next_after_loss(s)
+                    }
+                },
+                .Notifying | .WonSignal => return .None,
+            },
+            .WakeT0State => match s.t0 {
+                .Notifying => {
+                    n.t0 = .WonSignal
+                    n.woke = true
+                    n.drop_t0 = true
+                    n.pc = .Unlock
+                },
+                .TrappedDone => {
+                    if m.bug is .IgnoreDoneResult {
+                        n.pc = .Unlock
+                    } else {
+                        wake_one_release_t0(m, mut n)
+                        n.pc = wake_one_next_after_loss(s)
+                    }
+                },
+                .Armed | .TimedOut | .Cancelled | .WonSignal => return .None,
+            },
+            .PopT1 => {
+                n.t1_linked = false
+                n.t1_won = true
+                n.woke = true
+                n.drop_t1 = true
+                n.pc = .Unlock
+            },
+            .Unlock => {
+                n.locked = false
+                n.pc = .DrainDrops
+            },
+            .DrainDrops => {
+                if n.drop_t0 {
+                    wake_one_drop_ref(mut n, false)
+                    n.drop_t0 = false
+                }
+                if n.drop_t1 {
+                    wake_one_drop_ref(mut n, true)
+                    n.drop_t1 = false
+                }
+                n.pc = .OsWake
+            },
+            .OsWake => {
+                let miss = if m.bug is .NoOsFallbackAfterLoss { !s.saw_entry } else { !s.woke }
+                if s.os_present && miss {
+                    n.os_woken = true
+                }
+                n.pc = .Done
+            },
+            .Done => return .None,
+        },
+        .Idle => if s.pc is .Done { return .Some(s) } else { return .None },
+    }
+    .Some(n)
+}
+
+impl verify.Model<WakeOneState, WakeOneAct> for WakeOneModel {
+    fn init(_m: Self, mut out: Vec<WakeOneState>) {
+        // Case 1: T0 + T1 (no OS waiter).
+        out.push(WakeOneState {
+            pc: .Lock, locked: false, t0: .Armed, t0_linked: true, t0_refs: 1,
+            t1_present: true, t1_linked: true, t1_won: false, t1_refs: 1,
+            os_present: false, os_woken: false, drop_t0: false, drop_t1: false,
+            woke: false, saw_entry: false, drop_under_lock: false, mid_notif_trap: false,
+        })
+        // Case 2: T0 + pinned OS waiter (no T1).
+        out.push(WakeOneState {
+            pc: .Lock, locked: false, t0: .Armed, t0_linked: true, t0_refs: 1,
+            t1_present: false, t1_linked: false, t1_won: false, t1_refs: 0,
+            os_present: true, os_woken: false, drop_t0: false, drop_t1: false,
+            woke: false, saw_entry: false, drop_under_lock: false, mid_notif_trap: false,
+        })
+    }
+    fn actions(m: Self, s: WakeOneState, mut out: Vec<WakeOneAct>) {
+        let all: [WakeOneAct; 4] = [.Waker, .Timeout0, .Cancel0, .Trap0]
+        for i in 0..4 {
+            if wake_one_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && s.pc is .Done { out.push(.Idle) }
+    }
+    fn step(m: Self, s: WakeOneState, a: WakeOneAct) -> Option<WakeOneState> {
+        wake_one_step(m, s, a)
+    }
+    fn check(_m: Self, s: WakeOneState, mut broken: Vec<verify.FailureId>) {
+        if s.drop_under_lock {
+            broken.push(invariant_id("lock", "drop-under-lock"))
+        }
+        if s.t0_refs < 0 || s.t1_refs < 0 {
+            broken.push(invariant_id("refs", "underflow"))
+        }
+        if s.pc is .Done {
+            let delivered = s.t0 is .WonSignal || s.t1_won || s.os_woken
+            if !delivered {
+                broken.push(invariant_id("wake", "lost-wake-one"))
+            }
+            if s.t0_refs != 0 || (s.t1_present && !s.t1_linked && s.t1_refs != 0) || s.locked {
+                broken.push(invariant_id("refs", "leak"))
+            }
+        }
+    }
+}
+
+impl verify.Temporal<WakeOneState, WakeOneAct, WakeOnePred, WakeOneLaw> for WakeOneModel {
+    fn holds(_m: Self, p: WakeOnePred, s: WakeOneState) -> bool {
+        match p { .Done => s.pc is .Done }
+    }
+    fn law(_m: Self, a: WakeOneAct) -> Option<WakeOneLaw> {
+        match a {
+            .Waker => .Some(.Waker),
+            .Timeout0 | .Cancel0 | .Trap0 | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, _law: WakeOneLaw) -> u8 { 0 }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<WakeOnePred>>,
+        mut fair: Vec<verify.Fairness<WakeOneLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Waker })
+    }
+}
+
+// Repeated wake_one fairness: a stackless waiter always re-parks; a pinned OS
+// waiter must still be woken via the alternating fair_toggle bit.
+@derive(Eq, Ord, Hash, Copy)
+priv struct WakeFairState {
+    priv toggle: u8,
+    priv os_woken: bool,
+}
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeFairAct {
+    WakeOne,
+}
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeFairPred {
+    OsWoken,
+}
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeFairLaw {
+    Wake,
+}
+@derive(Copy)
+priv struct WakeFairModel { priv no_toggle: bool }
+
+impl verify.Model<WakeFairState, WakeFairAct> for WakeFairModel {
+    fn init(_m: Self, mut out: Vec<WakeFairState>) {
+        out.push(WakeFairState { toggle: 1, os_woken: false })
+    }
+    fn actions(_m: Self, _s: WakeFairState, mut out: Vec<WakeFairAct>) { out.push(.WakeOne) }
+    fn step(m: Self, s: WakeFairState, _a: WakeFairAct) -> Option<WakeFairState> {
+        let n = s
+        if (s.toggle & 1) == 0 {
+            n.os_woken = true
+        }
+        if !m.no_toggle {
+            n.toggle = (s.toggle + 1) & 1
+        }
+        .Some(n)
+    }
+}
+
+impl verify.Temporal<WakeFairState, WakeFairAct, WakeFairPred, WakeFairLaw> for WakeFairModel {
+    fn holds(_m: Self, p: WakeFairPred, s: WakeFairState) -> bool {
+        match p { .OsWoken => s.os_woken }
+    }
+    fn law(_m: Self, _a: WakeFairAct) -> Option<WakeFairLaw> { .Some(.Wake) }
+    fn law_bit(_m: Self, _law: WakeFairLaw) -> u8 { 0 }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<WakeFairPred>>,
+        mut fair: Vec<verify.Fairness<WakeFairLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .OsWoken })
+        fair.push(.Weak { law: .Wake })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn futex_dekker_run(m: FutexDekkerModel) -> verify.Proof<FutexDekkerAct> {
+    verify.spec<FutexDekkerModel, FutexDekkerState, FutexDekkerAct>(m)
+        .try_explore(explore_options("futex-dekker", 150_000))
+        .verdict
+}
+
+priv fn futex_dekker_prove(
+    name: str,
+    m: FutexDekkerModel,
+    min_states: u64,
+) -> verify.Space<FutexDekkerState, FutexDekkerAct,
+    verify.Exact<FutexDekkerModel, FutexDekkerState>>
+    needs { std.test.Asserts }
+{
+    let spec = verify.spec<FutexDekkerModel, FutexDekkerState, FutexDekkerAct>(m)
+    let explored = spec.try_explore(explore_options(name, 150_000))
+    let _ = assert_proved_graph(explored.verdict, min_states)
+    spec.try_liveness(explored.space, .{ name: name.clone() }).assert_proved()
+    explored.space
+}
+
+priv fn wake_one_run(bug: WakeOneBug) -> verify.Proof<WakeOneAct> {
+    verify.spec<WakeOneModel, WakeOneState, WakeOneAct>(WakeOneModel { bug })
+        .try_explore(explore_options("wake-one", 20_000))
+        .verdict
+}
+
+test "futex dekker proves uniform store-buffer, epoch wrap, and raw-mutex pairing" {
+    // Prove the exact None baseline for every configuration used by mutants.
+    let full_space = futex_dekker_prove("dekker-full", FutexDekkerModel {
+        bug: .None, with_os: true, epoch_mode: true, change: .Addr, raw_mutex: false,
+    }, 50)
+    let saw_buffered_recheck = false
+    let saw_preinit_sleep = false
+    let saw_postinit_sleep = false
+    let saw_parked_wake = false
+    for i in 0..full_space.states_len() {
+        if full_space.get_cloned(i) is .Some(st) {
+            if st.sb_w_addr && st.p_pc is .Recheck { saw_buffered_recheck = true }
+            if st.o_pc is .Sleeping && st.o_tok == 0 && st.tab == 1 { saw_preinit_sleep = true }
+            if st.o_pc is .Sleeping && st.o_tok == 1 { saw_postinit_sleep = true }
+            if st.p_pc is .Parked && st.p_enq { saw_parked_wake = true }
+        }
+    }
+    assert_witness(saw_buffered_recheck, "waiter rechecks while waker store is buffered")
+    assert_witness(saw_preinit_sleep, "pre-init OS waiter sleeps across lazy table init")
+    assert_witness(saw_postinit_sleep, "post-init OS waiter sleeps on bucket counter")
+    assert_witness(saw_parked_wake, "parked stackless waiter woken and enqueued")
+
+    let _ = futex_dekker_prove("dekker-task-only", FutexDekkerModel {
+        bug: .None, with_os: false, epoch_mode: false, change: .Addr, raw_mutex: false,
+    }, 20)
+    let _ = futex_dekker_prove("dekker-with-os", FutexDekkerModel {
+        bug: .None, with_os: true, epoch_mode: false, change: .Addr, raw_mutex: false,
+    }, 50)
+    let _ = futex_dekker_prove("dekker-epoch-addr", FutexDekkerModel {
+        bug: .None, with_os: false, epoch_mode: true, change: .Addr, raw_mutex: false,
+    }, 20)
+
+    let wrap_space = futex_dekker_prove("dekker-epoch-wrap", FutexDekkerModel {
+        bug: .None, with_os: false, epoch_mode: true, change: .EpochWrap, raw_mutex: false,
+    }, 20)
+    let saw_epoch_rollback = false
+    for i in 0..wrap_space.states_len() {
+        if wrap_space.get_cloned(i) is .Some(st) && st.p_rolled_back_epoch && st.addr == 0 {
+            saw_epoch_rollback = true
+        }
+    }
+    assert_witness(saw_epoch_rollback, "epoch recheck catches wrap while addr stays 0")
+
+    // Positive raw-wait / raw-wake baseline with FutexTable already initialized.
+    let raw_space = futex_dekker_prove("dekker-raw-mutex", FutexDekkerModel {
+        bug: .None, with_os: true, epoch_mode: false, change: .Addr, raw_mutex: true,
+    }, 5)
+    let saw_raw_wake = false
+    for i in 0..raw_space.states_len() {
+        if raw_space.get_cloned(i) is .Some(st)
+            && st.o_pc is .Sleeping && st.o_woken && st.tab == 1
+            && st.b_os == 0 && st.preinit_os == 0
+        {
+            saw_raw_wake = true
+        }
+    }
+    assert_witness(saw_raw_wake, "raw waiter woken unconditionally by raw wake")
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("recheck_before_count",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .RecheckBeforeCount, with_os: false, epoch_mode: false,
+            change: .Addr, raw_mutex: false,
+        }),
+            deadlock_break()),
+        verify.breaks("no_waker_fence",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .NoWakerFence, with_os: false, epoch_mode: false,
+            change: .Addr, raw_mutex: false,
+        }),
+            deadlock_break()),
+        verify.breaks("relaxed_count_inc",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .RelaxedCountInc, with_os: false, epoch_mode: false,
+            change: .Addr, raw_mutex: false,
+        }),
+            deadlock_break()),
+        verify.breaks("publish_tab_after_recheck",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .PublishTabAfterRecheck, with_os: false, epoch_mode: false,
+            change: .Addr, raw_mutex: false,
+        }),
+            deadlock_break()),
+        verify.breaks("no_preinit_counter",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .NoPreinitCounter, with_os: true, epoch_mode: false,
+            change: .Addr, raw_mutex: false,
+        }),
+            deadlock_break()),
+        verify.breaks("relaxed_os_inc",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .RelaxedOsInc, with_os: true, epoch_mode: false,
+            change: .Addr, raw_mutex: false,
+        }),
+            deadlock_break()),
+        verify.breaks("switch_os_counter",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .SwitchOsCounter, with_os: true, epoch_mode: false,
+            change: .Addr, raw_mutex: false,
+        }),
+            invariant_break("os", "counter-underflow")),
+        verify.breaks("enqueue_under_lock",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .EnqueueUnderLock, with_os: false, epoch_mode: false,
+            change: .Addr, raw_mutex: false,
+        }),
+            invariant_break("lock", "enqueue-under-lock")),
+        verify.breaks("hash_on_epoch_not_wake",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .HashOnEpochNotWake, with_os: false, epoch_mode: true,
+            change: .Addr, raw_mutex: false,
+        }),
+            deadlock_break()),
+        verify.breaks("skip_epoch_recheck",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .SkipEpochRecheck, with_os: false, epoch_mode: true,
+            change: .EpochWrap, raw_mutex: false,
+        }),
+            deadlock_break()),
+        verify.breaks("raw_wait_general_wake",
+            futex_dekker_run(FutexDekkerModel {
+            bug: .RawWaitGeneralWake, with_os: true, epoch_mode: false,
+            change: .Addr, raw_mutex: true,
+        }),
+            deadlock_break()),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "wake_one proves re-offer, liveness, and OS waiter fairness" {
+    let spec = verify.spec<WakeOneModel, WakeOneState, WakeOneAct>(WakeOneModel { bug: .None })
+    let explored = spec.try_explore(explore_options("wake-one", 20_000))
+    let _ = assert_proved_graph(explored.verdict, 20)
+    spec.try_liveness(explored.space, .{ name: "wake-one" }).assert_proved()
+
+    let saw_t0_win = false
+    let saw_mid_trap_t1 = false
+    let saw_mid_trap_os = false
+    let saw_early_trap = false
+    let saw_timeout_reoffer = false
+    for i in 0..explored.space.states_len() {
+        if explored.space.get_cloned(i) is .Some(st) {
+            if st.pc is .Done && st.t0 is .WonSignal { saw_t0_win = true }
+            if st.pc is .Done && st.mid_notif_trap && st.t1_won { saw_mid_trap_t1 = true }
+            if st.pc is .Done && st.mid_notif_trap && st.os_woken { saw_mid_trap_os = true }
+            if st.pc is .Lock && st.t0 is .TrappedDone && !st.t0_linked { saw_early_trap = true }
+            if st.pc is .Done && st.t0 is .TimedOut && st.t1_won { saw_timeout_reoffer = true }
+        }
+    }
+    assert_witness(saw_t0_win, "T0 wins wake_one")
+    assert_witness(saw_mid_trap_t1, "mid-Notifying trap re-offers to T1")
+    assert_witness(saw_mid_trap_os, "mid-Notifying trap falls back to OS waiter")
+    assert_witness(saw_early_trap, "pre-lock trap self-unlinks T0")
+    assert_witness(saw_timeout_reoffer, "timeout loss re-offers to T1")
+
+    let fair_ok = verify.spec<WakeFairModel, WakeFairState, WakeFairAct>(
+        WakeFairModel { no_toggle: false },
+    )
+    let fair_exp = fair_ok.try_explore(explore_options("wake-fair", 100))
+    let _ = assert_proved_graph(fair_exp.verdict, 3)
+    fair_ok.try_liveness(fair_exp.space, .{ name: "wake-fair" }).assert_proved()
+    let saw_fair_os = false
+    for i in 0..fair_exp.space.states_len() {
+        if fair_exp.space.get_cloned(i) is .Some(st) && st.os_woken { saw_fair_os = true }
+    }
+    assert_witness(saw_fair_os, "fair toggle wakes pinned OS waiter")
+
+    let fair_bad = verify.spec<WakeFairModel, WakeFairState, WakeFairAct>(
+        WakeFairModel { no_toggle: true },
+    )
+    let fair_bad_exp = fair_bad.try_explore(explore_options("wake-fair-bad", 100))
+    let fair_bad_live = fair_bad.try_liveness(fair_bad_exp.space, .{ name: "wake-fair-bad" })
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("no_reoffer_on_loss",
+            wake_one_run(.NoReofferOnLoss), invariant_break("wake", "lost-wake-one")),
+        verify.breaks("no_os_fallback_after_loss",
+            wake_one_run(.NoOsFallbackAfterLoss), invariant_break("wake", "lost-wake-one")),
+        verify.breaks("ignore_done_result",
+            wake_one_run(.IgnoreDoneResult), invariant_break("wake", "lost-wake-one")),
+        verify.breaks("drop_ref_under_lock",
+            wake_one_run(.DropRefUnderLock), invariant_break("lock", "drop-under-lock")),
+        verify.breaks("no_fair_toggle", fair_bad_live, liveness_break()),
+    ]
+    verify.assert_all_break(checks)
+}

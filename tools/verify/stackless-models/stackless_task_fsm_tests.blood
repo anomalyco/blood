@@ -1,0 +1,977 @@
+/// Exhaustive BFS, liveness, and mutant model checks for the stackless 5-state
+/// Task FSM and its 3-phase `wait_state` single-winner incarnation protocol
+/// (`Armed -> Notifying -> Won`) against a delayed timer and a signal waker.
+///
+/// Memory model and abstractions:
+/// - All transitions are sequentially consistent (SC) interleavings of atomic
+///   micro-steps.
+/// - `ThreePhase` splits `task_wake` into `wait_state` CAS (`Armed ->
+///   Notifying`), `Task.state` CAS, `wait_state` completion store (`Notifying
+///   -> Won`), enqueue, and reference drop.
+/// - The timer waker splits heap pop (under `timer.lock`), unlock, and
+///   `wait_state` CAS; the signal waker merges bucket unlink with the
+///   `wait_state` CAS (snapshot-under-lock unlink is modeled separately in
+///   `netpoll_lease_tests.blood`, and bucket-locked `wake_one` in
+///   `futex_timer_cancel_tests.blood`).
+/// - Early rollback (`BailDisarm`) models the actual `task_disarm_wait` return
+///   value and compares the caller-selected outcome against the independently
+///   recorded winning reason for each wait generation.
+namespace stackless_models
+
+priv const TIMER_UNARMED: u8 = 255
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TaskPhase {
+    Runnable,
+    Running,
+    RunningNotified,
+    Parked,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitTag {
+    Idle,
+    Armed,
+    NotifSignal,
+    NotifTimeout,
+    WonSignal,
+    WonTimeout,
+    WonAbort,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitOutcome {
+    Unset,
+    Idle,
+    Signal,
+    Timeout,
+    Cancelled,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WakeMode {
+    /// Three-phase `wait_state`: `Armed -> Notifying -> Won`.
+    ThreePhase,
+    /// Reference: `(wait_gen, tag, state)` packed in one atomic CAS.
+    Packed,
+    /// Split-word with pre-suspend disarm draining `RunningNotified` on a win.
+    SplitDrain,
+    /// Unsynchronized split-word: CAS `wait_state` straight to `Won`, then
+    /// separately CAS `Task.state` without a `Notifying` guard.
+    SplitUnsynced,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TaskFsmBug {
+    None,
+    NoWaitGen,
+    NoRunningNotified,
+    CommitParkIgnoresNotif,
+    CommitParkSkipsSuspend,
+    DropRefBeforeWake,
+    DoubleEnqueueOnPending,
+    SkipClearNotifOnArm,
+    SkipTimerRefDrop,
+    ClearHeapIdxUnchecked,
+    DisarmIgnoresNotifying,
+    ClearNotifyingBeforeStateCas,
+    BailDiscardsWinner,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TaskFsmOwnerPc {
+    Mount,
+    ClearNotif,
+    Arm,
+    Publish,
+    AfterPublish,
+    BailDisarm,
+    BailDrain,
+    CommitPark,
+    CommitYield,
+    WaitResume,
+    CancelTimer,
+    Disarm,
+    NextOrFinish,
+    TrapAbort,
+    TrapMarkDone,
+    TrapDrop,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TaskFsmTimerPc {
+    Idle,
+    Armed,
+    PoppedLocked,
+    PoppedUnlocked,
+    ClearIdxLate,
+    WakeStateCas,
+    PublishWon,
+    Enqueue,
+    DropRef,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TaskFsmSignalPc {
+    Idle,
+    Ready,
+    WakeStateCas,
+    PublishWon,
+    Enqueue,
+    DropRef,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TaskFsmAct {
+    Owner,
+    OwnerBail,
+    OwnerTrap,
+    OwnerYield,
+    Timer,
+    Signal,
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TaskFsmPred {
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TaskFsmLaw {
+    Owner,
+    Timer,
+    Signal,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct TaskFsmState {
+    priv phase: TaskPhase,
+    priv wait_gen: u8,
+    priv wait_tag: WaitTag,
+    priv refs: i8,
+    priv freed: bool,
+    priv queued: i8,
+    priv mounted: i8,
+    priv parked_cnt: i8,
+    priv round: u8,
+    priv yielded: bool,
+    priv bailed: bool,
+    priv owner: TaskFsmOwnerPc,
+    priv timer_lock: bool,
+    priv timer_heap_idx: u8,
+    priv round2_timer_live: bool,
+    priv timer_pc: TaskFsmTimerPc,
+    priv timer_gen: u8,
+    priv timer_dropped: bool,
+    priv timer_need_enq: bool,
+    priv sig_pc: TaskFsmSignalPc,
+    priv sig_gen: u8,
+    priv sig_linked: bool,
+    priv sig_dropped: bool,
+    priv sig_need_enq: bool,
+    // Independently recorded CAS winner and caller-returned outcome per round.
+    priv r1_winner: WaitOutcome,
+    priv r1_disarm_ret: WaitOutcome,
+    priv r1_outcome: WaitOutcome,
+    priv r2_winner: WaitOutcome,
+    priv r2_outcome: WaitOutcome,
+    priv stale_wake: bool,
+    priv false_lost: bool,
+    priv bad_disarm: bool,
+    priv uaf: bool,
+    priv double_enq: bool,
+}
+
+@derive(Copy)
+priv struct TaskFsmModel {
+    priv mode: WakeMode,
+    priv bug: TaskFsmBug,
+    priv allow_bail: bool,
+    priv allow_trap: bool,
+    priv allow_yield: bool,
+}
+
+priv fn task_fsm_done(s: TaskFsmState) -> bool {
+    s.owner is .Done
+        && (s.timer_pc is .Idle | .Done)
+        && (s.sig_pc is .Idle | .Done)
+        && !s.timer_lock
+}
+
+priv fn task_fsm_drop_ref(mut n: TaskFsmState) {
+    if n.freed || n.refs <= 0 {
+        n.uaf = true
+        return
+    }
+    n.refs -= 1
+    if n.refs == 0 {
+        n.freed = true
+    }
+}
+
+priv fn task_fsm_record_winner(mut n: TaskFsmState, gen: u8, who: WaitOutcome) {
+    if gen == 1 {
+        n.r1_winner = who
+    } else if gen == 2 {
+        n.r2_winner = who
+    }
+}
+
+/// Decodes a `wait_state` tag into the reason returned by `task_disarm_wait`.
+/// `Notif*` carries the winning reason in the low bits, so a mutant that skips
+/// waiting on the notifying bit still decodes the reason and isolates the
+/// cross-generation `Task.state` race.
+priv fn task_fsm_decode_tag(tag: WaitTag) -> WaitOutcome {
+    match tag {
+        .Idle | .Armed | .WonAbort => .Idle,
+        .WonSignal | .NotifSignal => .Signal,
+        .WonTimeout | .NotifTimeout => .Timeout,
+    }
+}
+
+/// Applies the `Task.state` half of `task_wake`. Returns true when the caller
+/// must enqueue the task.
+priv fn task_fsm_apply_state_wake(
+    m: TaskFsmModel,
+    mut n: TaskFsmState,
+    wake_gen: u8,
+) -> bool {
+    if n.freed {
+        n.uaf = true
+        return false
+    }
+    if wake_gen != n.wait_gen && !(n.phase is .Done) {
+        n.stale_wake = true
+    }
+    match n.phase {
+        .Running => {
+            if !(m.bug is .NoRunningNotified) {
+                n.phase = .RunningNotified
+            }
+            m.bug is .DoubleEnqueueOnPending
+        },
+        .Parked => {
+            n.phase = .Runnable
+            n.parked_cnt -= 1
+            true
+        },
+        .RunningNotified | .Runnable => {
+            if wake_gen == n.wait_gen {
+                n.false_lost = true
+            }
+            false
+        },
+        .Done => false,
+    }
+}
+
+priv fn task_fsm_enqueue(mut n: TaskFsmState) {
+    if n.freed {
+        n.uaf = true
+        return
+    }
+    if n.queued > 0 || n.mounted > 0 {
+        n.double_enq = true
+    }
+    n.queued += 1
+}
+
+priv fn task_fsm_must_wait_notifying(m: TaskFsmModel, tag: WaitTag) -> bool {
+    m.mode is .ThreePhase
+        && !(m.bug is .DisarmIgnoresNotifying)
+        && (tag is .NotifSignal | .NotifTimeout)
+}
+
+priv fn task_fsm_step_owner_special(
+    m: TaskFsmModel,
+    s: TaskFsmState,
+    act: TaskFsmAct,
+) -> Option<TaskFsmState> {
+    let n = s
+    match act {
+        .OwnerBail => {
+            if !m.allow_bail || !(s.owner is .AfterPublish) || s.round != 1 || s.bailed {
+                return .None
+            }
+            // Early rollback after registration (for example cancel already fired).
+            if n.sig_linked && n.sig_pc is .Ready {
+                n.sig_linked = false
+                n.sig_pc = .Done
+                task_fsm_drop_ref(mut n)
+            }
+            if n.timer_pc is .Armed {
+                if n.timer_lock { return .None }
+                n.timer_heap_idx = TIMER_UNARMED
+                n.timer_pc = .Done
+                task_fsm_drop_ref(mut n)
+            }
+            n.bailed = true
+            n.owner = .BailDisarm
+            .Some(n)
+        },
+        .OwnerTrap => {
+            if !m.allow_trap || !(s.owner is .AfterPublish) {
+                return .None
+            }
+            n.owner = .TrapAbort
+            .Some(n)
+        },
+        .OwnerYield => {
+            if !m.allow_yield || s.yielded || !(s.owner is .ClearNotif) {
+                return .None
+            }
+            n.yielded = true
+            n.owner = .CommitYield
+            .Some(n)
+        },
+        .Owner | .Timer | .Signal | .Idle => .None,
+    }
+}
+
+priv fn task_fsm_step_owner(m: TaskFsmModel, s: TaskFsmState) -> Option<TaskFsmState> {
+    let n = s
+    match s.owner {
+        .Mount => {
+            if !(s.phase is .Runnable) || s.queued <= 0 { return .None }
+            n.queued -= 1
+            n.mounted += 1
+            n.phase = .Running
+            n.owner = .ClearNotif
+        },
+        .ClearNotif => {
+            if s.phase is .RunningNotified && !(m.bug is .SkipClearNotifOnArm) {
+                n.phase = .Running
+            }
+            n.owner = .Arm
+        },
+        .Arm => {
+            if task_fsm_must_wait_notifying(m, s.wait_tag) { return .None }
+            n.wait_gen += 1
+            n.wait_tag = .Armed
+            n.owner = .Publish
+        },
+        .Publish => {
+            // Round 1 arms both a signal source and a timer (heap index 0).
+            // Round 2 arms a signal and installs timer heap index 1 to catch
+            // an unchecked late clear from round 1's timer.
+            if s.timer_lock { return .None }
+            if s.round == 1 {
+                n.refs += 1
+                n.sig_pc = .Ready
+                n.sig_gen = n.wait_gen
+                n.sig_linked = true
+                n.sig_dropped = false
+                n.refs += 1
+                n.timer_pc = .Armed
+                n.timer_gen = n.wait_gen
+                n.timer_heap_idx = 0
+                n.timer_dropped = false
+            } else {
+                if s.sig_pc is .Idle | .Done {
+                    n.refs += 1
+                    n.sig_pc = .Ready
+                    n.sig_gen = n.wait_gen
+                    n.sig_linked = true
+                    n.sig_dropped = false
+                }
+                n.timer_heap_idx = 1
+                n.round2_timer_live = true
+            }
+            n.owner = .AfterPublish
+        },
+        .AfterPublish => {
+            n.owner = .CommitPark
+        },
+        .BailDisarm => {
+            if task_fsm_must_wait_notifying(m, s.wait_tag) { return .None }
+            let prev = n.wait_tag
+            let disarm_ret = task_fsm_decode_tag(prev)
+            n.wait_tag = .Idle
+            n.r1_disarm_ret = disarm_ret
+            // Caller rolling back an already-cancelled registration must honor
+            // any winner returned by `task_disarm_wait`.
+            n.r1_outcome = if m.bug is .BailDiscardsWinner || disarm_ret is .Idle {
+                .Cancelled
+            } else {
+                disarm_ret
+            }
+            if m.mode is .ThreePhase && (prev is .WonSignal | .WonTimeout) {
+                if n.phase is .RunningNotified && !(m.bug is .SkipClearNotifOnArm) {
+                    n.phase = .Running
+                }
+                n.owner = .NextOrFinish
+            } else if m.mode is .SplitDrain && (prev is .WonSignal | .WonTimeout) {
+                n.owner = .BailDrain
+            } else {
+                n.owner = .NextOrFinish
+            }
+        },
+        .BailDrain => {
+            if !(s.phase is .RunningNotified) { return .None }
+            n.phase = .Running
+            n.owner = .NextOrFinish
+        },
+        .CommitPark => {
+            match s.phase {
+                .Running => {
+                    if m.bug is .CommitParkSkipsSuspend {
+                        n.owner = .CancelTimer
+                    } else {
+                        n.phase = .Parked
+                        n.mounted -= 1
+                        n.parked_cnt += 1
+                        n.owner = .WaitResume
+                    }
+                },
+                .RunningNotified => {
+                    if m.bug is .CommitParkIgnoresNotif {
+                        n.phase = .Parked
+                        n.mounted -= 1
+                        n.parked_cnt += 1
+                    } else {
+                        n.phase = .Runnable
+                        n.mounted -= 1
+                        task_fsm_enqueue(mut n)
+                    }
+                    n.owner = .WaitResume
+                },
+                .Runnable | .Parked | .Done => return .None,
+            }
+        },
+        .CommitYield => {
+            if !(s.phase is .Running | .RunningNotified) { return .None }
+            n.phase = .Runnable
+            n.mounted -= 1
+            task_fsm_enqueue(mut n)
+            n.owner = .Mount
+        },
+        .WaitResume => {
+            if !(s.phase is .Runnable) || s.queued <= 0 { return .None }
+            n.queued -= 1
+            n.mounted += 1
+            n.phase = .Running
+            n.owner = .CancelTimer
+        },
+        .CancelTimer => {
+            if s.timer_lock { return .None }
+            if s.timer_pc is .Armed && s.timer_heap_idx != TIMER_UNARMED {
+                n.timer_heap_idx = TIMER_UNARMED
+                n.timer_pc = .Done
+                task_fsm_drop_ref(mut n)
+            } else if s.round == 2 {
+                n.timer_heap_idx = TIMER_UNARMED
+                n.round2_timer_live = false
+            }
+            if n.sig_linked && n.sig_pc is .Ready && n.sig_gen == n.wait_gen {
+                n.sig_linked = false
+                n.sig_pc = .Done
+                task_fsm_drop_ref(mut n)
+            }
+            n.owner = .Disarm
+        },
+        .Disarm => {
+            if task_fsm_must_wait_notifying(m, s.wait_tag) { return .None }
+            let disarm_ret = task_fsm_decode_tag(n.wait_tag)
+            if disarm_ret is .Idle {
+                // Woke from CommitPark without any winner for this generation.
+                n.bad_disarm = true
+            }
+            if s.round == 1 {
+                n.r1_disarm_ret = disarm_ret
+                n.r1_outcome = disarm_ret
+            } else {
+                n.r2_outcome = disarm_ret
+            }
+            n.wait_tag = .Idle
+            if m.mode is .ThreePhase
+                && n.phase is .RunningNotified
+                && !(m.bug is .SkipClearNotifOnArm)
+            {
+                n.phase = .Running
+            }
+            n.owner = .NextOrFinish
+        },
+        .NextOrFinish => {
+            if s.round == 1 {
+                n.round = 2
+                n.owner = .ClearNotif
+            } else {
+                n.phase = .Done
+                n.mounted -= 1
+                task_fsm_drop_ref(mut n)
+                n.owner = .Done
+            }
+        },
+        .TrapAbort => {
+            if s.timer_lock { return .None }
+            if n.wait_tag is .Armed {
+                n.wait_tag = .WonAbort
+            }
+            if n.sig_linked && n.sig_pc is .Ready {
+                n.sig_linked = false
+                n.sig_pc = .Done
+                task_fsm_drop_ref(mut n)
+            }
+            if n.timer_pc is .Armed {
+                n.timer_heap_idx = TIMER_UNARMED
+                n.timer_pc = .Done
+                task_fsm_drop_ref(mut n)
+            }
+            if s.round == 2 {
+                n.timer_heap_idx = TIMER_UNARMED
+                n.round2_timer_live = false
+            }
+            n.owner = .TrapMarkDone
+        },
+        .TrapMarkDone => {
+            n.phase = .Done
+            n.mounted -= 1
+            n.owner = .TrapDrop
+        },
+        .TrapDrop => {
+            task_fsm_drop_ref(mut n)
+            n.owner = .Done
+        },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn task_fsm_step_timer(m: TaskFsmModel, s: TaskFsmState) -> Option<TaskFsmState> {
+    let n = s
+    match s.timer_pc {
+        .Idle | .Done => return .None,
+        .Armed => {
+            if s.timer_lock { return .None }
+            n.timer_lock = true
+            n.timer_pc = .PoppedLocked
+        },
+        .PoppedLocked => {
+            if m.bug is .ClearHeapIdxUnchecked {
+                n.timer_lock = false
+                n.timer_pc = .ClearIdxLate
+            } else {
+                if n.timer_heap_idx == 0 {
+                    n.timer_heap_idx = TIMER_UNARMED
+                }
+                n.timer_lock = false
+                n.timer_pc = .PoppedUnlocked
+            }
+        },
+        .ClearIdxLate => {
+            n.timer_heap_idx = TIMER_UNARMED
+            n.timer_pc = .PoppedUnlocked
+        },
+        .PoppedUnlocked => {
+            if m.bug is .DropRefBeforeWake && !s.timer_dropped {
+                n.timer_dropped = true
+                task_fsm_drop_ref(mut n)
+                return .Some(n)
+            }
+            if n.freed {
+                n.uaf = true
+                n.timer_pc = .Done
+                return .Some(n)
+            }
+            let gen_ok = m.bug is .NoWaitGen || n.wait_gen == n.timer_gen
+            if gen_ok && n.wait_tag is .Armed {
+                if n.wait_gen != n.timer_gen {
+                    n.stale_wake = true
+                }
+                task_fsm_record_winner(mut n, n.wait_gen, .Timeout)
+                if m.mode is .ThreePhase && !(m.bug is .ClearNotifyingBeforeStateCas) {
+                    n.wait_tag = .NotifTimeout
+                    n.timer_pc = .WakeStateCas
+                } else if m.mode is .Packed {
+                    n.wait_tag = .WonTimeout
+                    let enq = task_fsm_apply_state_wake(m, mut n, n.timer_gen)
+                    n.timer_pc = if enq { .Enqueue } else { .DropRef }
+                } else {
+                    n.wait_tag = .WonTimeout
+                    n.timer_pc = .WakeStateCas
+                }
+            } else if m.bug is .SkipTimerRefDrop {
+                n.timer_pc = .Done
+            } else {
+                n.timer_pc = .DropRef
+            }
+        },
+        .WakeStateCas => {
+            let enq = task_fsm_apply_state_wake(m, mut n, n.timer_gen)
+            if m.mode is .ThreePhase && !(m.bug is .ClearNotifyingBeforeStateCas) {
+                n.timer_need_enq = enq
+                n.timer_pc = .PublishWon
+            } else {
+                n.timer_pc = if enq { .Enqueue } else { .DropRef }
+            }
+        },
+        .PublishWon => {
+            if n.wait_gen == n.timer_gen && n.wait_tag is .NotifTimeout {
+                n.wait_tag = .WonTimeout
+            }
+            let enq = n.timer_need_enq
+            n.timer_need_enq = false
+            n.timer_pc = if enq { .Enqueue } else { .DropRef }
+        },
+        .Enqueue => {
+            task_fsm_enqueue(mut n)
+            n.timer_pc = .DropRef
+        },
+        .DropRef => {
+            if !n.timer_dropped {
+                n.timer_dropped = true
+                task_fsm_drop_ref(mut n)
+            }
+            n.timer_pc = .Done
+        },
+    }
+    .Some(n)
+}
+
+priv fn task_fsm_step_signal(m: TaskFsmModel, s: TaskFsmState) -> Option<TaskFsmState> {
+    let n = s
+    match s.sig_pc {
+        .Idle | .Done => {
+            // Spawn round 2's signal once a delayed round 1 signal waker exits.
+            if s.round == 2
+                && s.wait_gen == 2
+                && s.wait_tag is .Armed
+                && s.sig_gen < 2
+                && !s.freed
+                && (s.owner is .AfterPublish | .CommitPark | .WaitResume)
+            {
+                n.refs += 1
+                n.sig_pc = .Ready
+                n.sig_gen = 2
+                n.sig_linked = true
+                n.sig_dropped = false
+                return .Some(n)
+            }
+            return .None
+        },
+        .Ready => {
+            n.sig_linked = false
+            if n.freed {
+                n.uaf = true
+                n.sig_pc = .Done
+                return .Some(n)
+            }
+            if n.wait_gen == n.sig_gen && n.wait_tag is .Armed {
+                task_fsm_record_winner(mut n, n.wait_gen, .Signal)
+                if m.mode is .ThreePhase && !(m.bug is .ClearNotifyingBeforeStateCas) {
+                    n.wait_tag = .NotifSignal
+                    n.sig_pc = .WakeStateCas
+                } else if m.mode is .Packed {
+                    n.wait_tag = .WonSignal
+                    let enq = task_fsm_apply_state_wake(m, mut n, n.sig_gen)
+                    n.sig_pc = if enq { .Enqueue } else { .DropRef }
+                } else {
+                    n.wait_tag = .WonSignal
+                    n.sig_pc = .WakeStateCas
+                }
+            } else {
+                n.sig_pc = .DropRef
+            }
+        },
+        .WakeStateCas => {
+            let enq = task_fsm_apply_state_wake(m, mut n, n.sig_gen)
+            if m.mode is .ThreePhase && !(m.bug is .ClearNotifyingBeforeStateCas) {
+                n.sig_need_enq = enq
+                n.sig_pc = .PublishWon
+            } else {
+                n.sig_pc = if enq { .Enqueue } else { .DropRef }
+            }
+        },
+        .PublishWon => {
+            if n.wait_gen == n.sig_gen && n.wait_tag is .NotifSignal {
+                n.wait_tag = .WonSignal
+            }
+            let enq = n.sig_need_enq
+            n.sig_need_enq = false
+            n.sig_pc = if enq { .Enqueue } else { .DropRef }
+        },
+        .Enqueue => {
+            task_fsm_enqueue(mut n)
+            n.sig_pc = .DropRef
+        },
+        .DropRef => {
+            if !n.sig_dropped {
+                n.sig_dropped = true
+                task_fsm_drop_ref(mut n)
+            }
+            n.sig_pc = .Done
+        },
+    }
+    .Some(n)
+}
+
+priv fn task_fsm_init() -> TaskFsmState {
+    TaskFsmState {
+        phase: .Runnable, wait_gen: 0, wait_tag: .Idle, refs: 1, freed: false,
+        queued: 1, mounted: 0, parked_cnt: 0, round: 1,
+        yielded: false, bailed: false, owner: .Mount,
+        timer_lock: false, timer_heap_idx: TIMER_UNARMED, round2_timer_live: false,
+        timer_pc: .Idle, timer_gen: 0, timer_dropped: false, timer_need_enq: false,
+        sig_pc: .Idle, sig_gen: 0, sig_linked: false, sig_dropped: false, sig_need_enq: false,
+        r1_winner: .Unset, r1_disarm_ret: .Unset, r1_outcome: .Unset,
+        r2_winner: .Unset, r2_outcome: .Unset,
+        stale_wake: false, false_lost: false, bad_disarm: false,
+        uaf: false, double_enq: false,
+    }
+}
+
+priv fn task_fsm_step(m: TaskFsmModel, s: TaskFsmState, a: TaskFsmAct) -> Option<TaskFsmState> {
+    match a {
+        .Owner => task_fsm_step_owner(m, s),
+        .OwnerBail | .OwnerTrap | .OwnerYield => task_fsm_step_owner_special(m, s, a),
+        .Timer => task_fsm_step_timer(m, s),
+        .Signal => task_fsm_step_signal(m, s),
+        .Idle => if task_fsm_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<TaskFsmState, TaskFsmAct> for TaskFsmModel {
+    fn init(_m: Self, mut out: Vec<TaskFsmState>) { out.push(task_fsm_init()) }
+    fn actions(m: Self, s: TaskFsmState, mut out: Vec<TaskFsmAct>) {
+        let all: [TaskFsmAct; 6] = [.Owner, .OwnerBail, .OwnerTrap, .OwnerYield, .Timer, .Signal]
+        for i in 0..6 {
+            if task_fsm_step(m, s, all[i]) is .Some(_) { out.push(all[i]) }
+        }
+        if out.len() == 0 && task_fsm_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: TaskFsmState, a: TaskFsmAct) -> Option<TaskFsmState> {
+        task_fsm_step(m, s, a)
+    }
+    fn check(_m: Self, s: TaskFsmState, mut broken: Vec<verify.FailureId>) {
+        if s.uaf || s.refs < 0 || (s.freed && s.refs != 0) {
+            broken.push(invariant_id("refs", "uaf"))
+        }
+        if s.double_enq || s.queued > 1 || s.mounted > 1 || s.queued + s.mounted > 1 {
+            broken.push(invariant_id("queue", "double-enqueue"))
+        }
+        if s.stale_wake {
+            broken.push(invariant_id("wake", "stale-wake"))
+        }
+        if s.bad_disarm {
+            broken.push(invariant_id("wake", "bad-disarm"))
+        }
+        if s.false_lost {
+            broken.push(invariant_id("wake", "false-lost"))
+        }
+        // Compare caller-returned outcome against independently recorded winner.
+        if !(s.r1_outcome is .Unset) {
+            let expected: WaitOutcome = if s.r1_winner is .Signal | .Timeout {
+                s.r1_winner
+            } else if s.bailed {
+                .Cancelled
+            } else {
+                .Idle
+            }
+            if s.r1_outcome != expected {
+                broken.push(invariant_id("wake", "dropped-winner"))
+            }
+            if s.r1_winner is .Signal | .Timeout && s.r1_disarm_ret != s.r1_winner {
+                broken.push(invariant_id("wake", "dropped-winner"))
+            }
+        }
+        if !(s.r2_outcome is .Unset) && s.r2_winner is .Signal | .Timeout {
+            if s.r2_outcome != s.r2_winner {
+                broken.push(invariant_id("wake", "dropped-winner"))
+            }
+        }
+        if s.round2_timer_live && s.timer_heap_idx != 1 {
+            broken.push(invariant_id("timer", "clobbered-idx"))
+        }
+        let want_parked: i8 = if s.phase is .Parked { 1 } else { 0 }
+        if s.parked_cnt != want_parked {
+            broken.push(invariant_id("parked", "accounting"))
+        }
+        if task_fsm_done(s) && (s.refs != 0 || !s.freed || s.queued != 0 || s.mounted != 0) {
+            broken.push(invariant_id("refs", "leak"))
+        }
+    }
+}
+
+impl verify.Temporal<TaskFsmState, TaskFsmAct, TaskFsmPred, TaskFsmLaw> for TaskFsmModel {
+    fn holds(_m: Self, p: TaskFsmPred, s: TaskFsmState) -> bool {
+        match p { .Done => task_fsm_done(s) }
+    }
+    fn law(_m: Self, a: TaskFsmAct) -> Option<TaskFsmLaw> {
+        match a {
+            .Owner => .Some(.Owner),
+            .Timer => .Some(.Timer),
+            .Signal => .Some(.Signal),
+            .OwnerBail | .OwnerTrap | .OwnerYield | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: TaskFsmLaw) -> u8 {
+        match law { .Owner => 0, .Timer => 1, .Signal => 2 }
+    }
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<TaskFsmPred>>,
+        mut fair: Vec<verify.Fairness<TaskFsmLaw>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Owner })
+        fair.push(.Weak { law: .Timer })
+        fair.push(.Weak { law: .Signal })
+    }
+}
+
+priv fn task_fsm_run(
+    mode: WakeMode,
+    bug: TaskFsmBug,
+    allow_bail: bool,
+) -> verify.Proof<TaskFsmAct> {
+    let m = TaskFsmModel { mode, bug, allow_bail, allow_trap: false, allow_yield: false }
+    verify.spec<TaskFsmModel, TaskFsmState, TaskFsmAct>(m)
+        .try_explore(explore_options("task-fsm", 200_000))
+        .verdict
+}
+
+priv fn task_fsm_prove_baseline(
+    name: str,
+    mode: WakeMode,
+    allow_bail: bool,
+    allow_trap: bool,
+    allow_yield: bool,
+    cap: u64,
+) -> verify.Space<TaskFsmState, TaskFsmAct, verify.Exact<TaskFsmModel, TaskFsmState>>
+    needs { std.test.Asserts }
+{
+    let spec = verify.spec<TaskFsmModel, TaskFsmState, TaskFsmAct>(TaskFsmModel {
+        mode, bug: .None, allow_bail, allow_trap, allow_yield,
+    })
+    let explored = spec.try_explore(explore_options(name, cap))
+    let _ = assert_proved_graph(explored.verdict, 10)
+    spec.try_liveness(explored.space, .{ name: name.clone() }).assert_proved()
+    explored.space
+}
+
+test "task fsm proves three-phase wait incarnation with bail, trap, and yield" {
+    let tp_space = task_fsm_prove_baseline(
+        "task-fsm-three-phase", .ThreePhase, true, true, true, 300_000,
+    )
+    let saw_notifying = false
+    let saw_delayed_timer = false
+    let saw_bail_sig = false
+    let saw_bail_timeout = false
+    let saw_bail_cancel = false
+    let saw_trap_done = false
+    let saw_yield = false
+    for i in 0..tp_space.states_len() {
+        if tp_space.get_cloned(i) is .Some(st) {
+            if st.wait_tag is .NotifSignal | .NotifTimeout { saw_notifying = true }
+            if st.wait_gen == 2 && st.timer_pc is .PoppedUnlocked && st.timer_gen == 1 {
+                saw_delayed_timer = true
+            }
+            if st.bailed && st.r1_winner is .Signal && st.r1_outcome is .Signal {
+                saw_bail_sig = true
+            }
+            if st.bailed && st.r1_winner is .Timeout && st.r1_outcome is .Timeout {
+                saw_bail_timeout = true
+            }
+            if st.bailed && st.r1_winner is .Unset && st.r1_outcome is .Cancelled {
+                saw_bail_cancel = true
+            }
+            if st.owner is .TrapMarkDone { saw_trap_done = true }
+            if st.yielded { saw_yield = true }
+        }
+    }
+    assert_witness(saw_notifying, "three-phase Notifying tag")
+    assert_witness(saw_delayed_timer, "delayed gen-1 timer overlapping gen-2")
+    assert_witness(saw_bail_sig, "early bail honors signal winner")
+    assert_witness(saw_bail_timeout, "early bail honors timeout winner")
+    assert_witness(saw_bail_cancel, "early bail returns cancelled without winner")
+    assert_witness(saw_trap_done, "trap abort path")
+    assert_witness(saw_yield, "cooperative yield path")
+
+    let packed_space = task_fsm_prove_baseline(
+        "task-fsm-packed", .Packed, true, true, true, 200_000,
+    )
+    let saw_packed_delayed = false
+    for i in 0..packed_space.states_len() {
+        if packed_space.get_cloned(i) is .Some(st)
+            && st.wait_gen == 2 && st.timer_pc is .PoppedUnlocked && st.timer_gen == 1
+        {
+            saw_packed_delayed = true
+        }
+    }
+    assert_witness(saw_packed_delayed, "packed delayed gen-1 timer")
+
+    let drain_space = task_fsm_prove_baseline(
+        "task-fsm-split-drain", .SplitDrain, true, true, false, 200_000,
+    )
+    let saw_drain = false
+    for i in 0..drain_space.states_len() {
+        if drain_space.get_cloned(i) is .Some(st) && st.owner is .BailDrain {
+            saw_drain = true
+        }
+    }
+    assert_witness(saw_drain, "split-drain bail wait")
+
+    // Unsynchronized split-word is sound only without pre-suspend bailout.
+    let unsync_space = task_fsm_prove_baseline(
+        "task-fsm-unsync-nobail", .SplitUnsynced, false, true, false, 200_000,
+    )
+    let saw_unsync_done = false
+    for i in 0..unsync_space.states_len() {
+        if unsync_space.get_cloned(i) is .Some(st) && task_fsm_done(st) && st.round == 2 {
+            saw_unsync_done = true
+        }
+    }
+    assert_witness(saw_unsync_done, "unsynced split-word completes without bail")
+}
+
+test "task fsm kills all mutants in three-phase mode with proved baselines" {
+    // Prove the exact None baseline for every mutant configuration below.
+    let _ = task_fsm_prove_baseline(
+        "task-fsm-base-nobail", .ThreePhase, false, false, false, 200_000,
+    )
+    let _ = task_fsm_prove_baseline(
+        "task-fsm-base-bail", .ThreePhase, true, false, false, 200_000,
+    )
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("no_wait_gen",
+            task_fsm_run(.ThreePhase, .NoWaitGen, false), invariant_break("wake", "stale-wake")),
+        verify.breaks("no_running_notified",
+            task_fsm_run(.ThreePhase, .NoRunningNotified, false), deadlock_break()),
+        verify.breaks("commit_ignores_notif",
+            task_fsm_run(.ThreePhase, .CommitParkIgnoresNotif, false), deadlock_break()),
+        verify.breaks("commit_skips_suspend",
+            task_fsm_run(.ThreePhase, .CommitParkSkipsSuspend, false),
+            invariant_break("wake", "bad-disarm")),
+        verify.breaks("drop_ref_before_wake",
+            task_fsm_run(.ThreePhase, .DropRefBeforeWake, false), invariant_break("refs", "uaf")),
+        verify.breaks("double_enq_on_pending",
+            task_fsm_run(.ThreePhase, .DoubleEnqueueOnPending, false),
+            invariant_break("queue", "double-enqueue")),
+        verify.breaks("skip_clear_notif_on_arm",
+            task_fsm_run(.ThreePhase, .SkipClearNotifOnArm, true),
+            invariant_break("wake", "false-lost")),
+        verify.breaks("skip_timer_ref_drop",
+            task_fsm_run(.ThreePhase, .SkipTimerRefDrop, false), invariant_break("refs", "leak")),
+        verify.breaks("clear_heap_idx_unchecked",
+            task_fsm_run(.ThreePhase, .ClearHeapIdxUnchecked, false),
+            invariant_break("timer", "clobbered-idx")),
+        verify.breaks("split_word_early_bail",
+            task_fsm_run(.SplitUnsynced, .None, true), invariant_break("wake", "stale-wake")),
+        verify.breaks("disarm_ignores_notifying",
+            task_fsm_run(.ThreePhase, .DisarmIgnoresNotifying, true),
+            invariant_break("wake", "stale-wake")),
+        verify.breaks("clear_notifying_before_state_cas",
+            task_fsm_run(.ThreePhase, .ClearNotifyingBeforeStateCas, true),
+            invariant_break("wake", "stale-wake")),
+        verify.breaks("bail_discards_winner",
+            task_fsm_run(.ThreePhase, .BailDiscardsWinner, true),
+            invariant_break("wake", "dropped-winner")),
+    ]
+    verify.assert_all_break(checks)
+}
