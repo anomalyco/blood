@@ -292,6 +292,11 @@ if ($HasDllIrDir -and [string]::IsNullOrWhiteSpace($HeaderDir)) {
 $ExpectDll = $HasBloodExe -or $HasDllIrDir
 
 if ($HasBloodExe) {
+    if (Test-Path -LiteralPath $BloodExe) {
+        $BloodExe = (Resolve-Path -LiteralPath $BloodExe).Path
+    } else {
+        $BloodExe = (Get-Command $BloodExe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    }
     $stageDir = Join-Path $OutDir "stage"
     if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
@@ -299,32 +304,89 @@ if ($HasBloodExe) {
     Copy-Item -Recurse -Force (Join-Path $ScriptDir "dll") (Join-Path $stageDir "dll")
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $stageDir "exe\.blood"), (Join-Path $stageDir "dll\.blood")
 
-    Write-Host "==> Building win_m1_exe.exe via native blood.exe (ZERO C shims)"
-    Push-Location (Join-Path $stageDir "exe")
+    # Unpackaged compilers (such as a raw `bdev bootstrap` stage3 blood.exe) have no sibling
+    # std-store, and $stageDir sits outside the repo checkout. When BLOOD_STD_STORE is unset and
+    # no bundled std-store matches compiler/drive/cli/resolve.blood, seal one from this checkout.
+    $hadStdStore = Test-Path Env:BLOOD_STD_STORE
+    $prevStdStore = if ($hadStdStore) { $env:BLOOD_STD_STORE } else { $null }
+    $restoreStdStore = $false
     try {
-        & $BloodExe load .
-        if ($LASTEXITCODE -ne 0) { throw "blood load exe failed" }
-        & $BloodExe check src/
-        if ($LASTEXITCODE -ne 0) { throw "blood check exe failed" }
-        & $BloodExe lint src/
-        if ($LASTEXITCODE -ne 0) { throw "blood lint exe failed" }
-        # Always name the target: the x64 blood.exe builds for x64 on an ARM64 machine too.
-        & $BloodExe build win_m1_exe.main -o $exePath --target $Target
-        if ($LASTEXITCODE -ne 0) { throw "blood build win_m1_exe failed" }
-    } finally { Pop-Location }
+        if (-not $hadStdStore -or [string]::IsNullOrEmpty($prevStdStore)) {
+            $exeDir = Split-Path -Parent $BloodExe
+            $shareDir = [System.IO.Path]::GetFullPath((Join-Path $exeDir "..\share\blood"))
+            $exeName = Split-Path -Leaf $BloodExe
+            if ($exeName.EndsWith(".exe", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $exeName = $exeName.Substring(0, $exeName.Length - 4)
+            }
+            $stdProbes = @()
+            if ($exeName.Length -gt 6 -and $exeName.StartsWith("blood-", [System.StringComparison]::Ordinal)) {
+                $suffix = $exeName.Substring(6)
+                $stdProbes += (Join-Path (Join-Path $exeDir "std-store-$suffix") "sysroot.k2")
+                $stdProbes += (Join-Path (Join-Path $shareDir "std-store-$suffix") "sysroot.k2")
+            }
+            $stdProbes += @(
+                (Join-Path $exeDir "std-store.current"),
+                (Join-Path $shareDir "std-store.current"),
+                (Join-Path (Join-Path $exeDir "std-store") "sysroot.k2"),
+                (Join-Path (Join-Path $shareDir "std-store") "sysroot.k2")
+            )
+            $hasBundledStd = $false
+            foreach ($probe in $stdProbes) {
+                if (Test-Path -LiteralPath $probe) { $hasBundledStd = $true; break }
+            }
+            if (-not $hasBundledStd) {
+                $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $ScriptDir "..\..\.."))
+                if (Test-Path -LiteralPath (Join-Path $repoRoot "std\package.blood")) {
+                    $sealedStd = Join-Path (Resolve-Path -LiteralPath $OutDir).Path "std-store"
+                    if (Test-Path -LiteralPath $sealedStd) { Remove-Item -LiteralPath $sealedStd -Recurse -Force }
+                    Write-Host "==> Sealing std-store for unpackaged blood.exe ($sealedStd)"
+                    $restoreStdStore = $true
+                    $env:BLOOD_STD_STORE = "0"
+                    Push-Location $repoRoot
+                    try {
+                        & $BloodExe build --std-store $sealedStd
+                        if ($LASTEXITCODE -ne 0) { throw "blood build --std-store failed ($LASTEXITCODE)" }
+                    } finally { Pop-Location }
+                    $env:BLOOD_STD_STORE = $sealedStd
+                }
+            }
+        }
 
-    Write-Host "==> Building win_m1_dll.dll + .lib + .h via native blood.exe ($Target, ZERO C shims)"
-    Push-Location (Join-Path $stageDir "dll")
-    try {
-        & $BloodExe load .
-        if ($LASTEXITCODE -ne 0) { throw "blood load dll failed" }
-        & $BloodExe check src/
-        if ($LASTEXITCODE -ne 0) { throw "blood check dll failed" }
-        & $BloodExe lint src/
-        if ($LASTEXITCODE -ne 0) { throw "blood lint dll failed" }
-        & $BloodExe build win_m1_dll --cdylib --emit-header $hdrPath -o $dllPath --target $Target
-        if ($LASTEXITCODE -ne 0) { throw "blood build win_m1_dll failed" }
-    } finally { Pop-Location }
+        Write-Host "==> Building win_m1_exe.exe via native blood.exe (ZERO C shims)"
+        Push-Location (Join-Path $stageDir "exe")
+        try {
+            & $BloodExe load .
+            if ($LASTEXITCODE -ne 0) { throw "blood load exe failed" }
+            & $BloodExe check src/
+            if ($LASTEXITCODE -ne 0) { throw "blood check exe failed" }
+            & $BloodExe lint src/
+            if ($LASTEXITCODE -ne 0) { throw "blood lint exe failed" }
+            # Always name the target: the x64 blood.exe builds for x64 on an ARM64 machine too.
+            & $BloodExe build win_m1_exe.main -o $exePath --target $Target
+            if ($LASTEXITCODE -ne 0) { throw "blood build win_m1_exe failed" }
+        } finally { Pop-Location }
+
+        Write-Host "==> Building win_m1_dll.dll + .lib + .h via native blood.exe ($Target, ZERO C shims)"
+        Push-Location (Join-Path $stageDir "dll")
+        try {
+            & $BloodExe load .
+            if ($LASTEXITCODE -ne 0) { throw "blood load dll failed" }
+            & $BloodExe check src/
+            if ($LASTEXITCODE -ne 0) { throw "blood check dll failed" }
+            & $BloodExe lint src/
+            if ($LASTEXITCODE -ne 0) { throw "blood lint dll failed" }
+            & $BloodExe build win_m1_dll --cdylib --emit-header $hdrPath -o $dllPath --target $Target
+            if ($LASTEXITCODE -ne 0) { throw "blood build win_m1_dll failed" }
+        } finally { Pop-Location }
+    } finally {
+        if ($restoreStdStore) {
+            if ($hadStdStore) {
+                $env:BLOOD_STD_STORE = $prevStdStore
+            } else {
+                Remove-Item Env:BLOOD_STD_STORE -ErrorAction SilentlyContinue
+            }
+        }
+    }
 } else {
     if ([string]::IsNullOrWhiteSpace($ExeIrDir)) {
         throw "Provide either -BloodExe <path\to\blood.exe> OR -ExeIrDir <path\to\exe-ir>."
