@@ -564,34 +564,160 @@ priv fn push_flat_buf_free_ir(mut out: str, fe: FnEmitter, ptr: str, free_sym: s
     push_ir_label(mut out, done)
 }
 
-/// Whether `ty` is `std.Box<T>` or up to 4 single-field non-union struct wrappers around one.
-priv fn ty_wraps_std_box(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
-    let cur = ty
-    for _ in 0u64..5u64 {
-        if cur.to_u64() >= m.types.len() { return false }
-        let BirTypeNode.Struct { def } = m.types[cur.to_u64()] else { return false }
-        let Option.Some(at) = memo_struct_row(memo, def) else { return false }
-        let s = m.structs[at.to_u64()]
-        if s.repr is BirRepr.Union || s.fields.len() != 1u64 { return false }
-        if is_std_box_struct(s.fields, s.field_ranges, m.types) { return true }
-        cur = s.fields[0].ty
+/// Maximum struct/tuple wrapper layers peeled around a sole flat `buf<T>` (matches
+/// [[unwrap_buf_elem_in]]).
+priv const FLAT_BUF_MAX_WRAPPERS: u64 = 4
+
+/// Required `buf<T>` handle alignment in bytes, matching `push_flat_buf_free_ir`'s `align 8` loads.
+priv const FLAT_BUF_HANDLE_ALIGN: u64 = 8
+
+@derive(Copy)
+priv struct FlatBufField {
+    priv elem_size: u64,
+    priv offset: u64,
+}
+
+priv fn record_sole_owner(
+    mut found: Option<(u64, u32)>, status: ValueReach, idx: u64, fty: u32,
+) -> bool {
+    match status {
+        .No => true
+        .Unknown => false
+        .Yes => {
+            if found is .Some { return false }
+            found = .Some((idx, fty))
+            true
+        }
     }
-    false
+}
+
+priv fn flat_buf_siblings_plain(m: BirModule, mut memo: AbiMemo, ty: u32, skip: u64) -> bool {
+    match m.types[ty.to_u64()] {
+        .Struct { def } => {
+            let at = memo_struct_row(memo, def) ?? return false
+            let s = m.structs[at.to_u64()]
+            for i in 0..s.fields.len() {
+                if i != skip && wraps_linear(m, mut memo, s.fields[i].ty) { return false }
+            }
+            true
+        }
+        .Tuple { items } => {
+            for i in 0..items.len() {
+                if i != skip && wraps_linear(m, mut memo, items[i]) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Locate the sole flat `buf<T>` inside `ty` through at most [[FLAT_BUF_MAX_WRAPPERS]] struct or
+/// tuple layers, returning its element byte size and byte offset from `ty`. Fails closed (`.None`)
+/// on missing memo rows, `std.Box<T>`, `linear`/`copy`/`interior_mut` structs, non-product reprs,
+/// multiple or unknown owners, elements or siblings rejected by [[wraps_linear]] (`linear` values
+/// and `view`/`mut`/`slice` borrows of them, closures, and unresolved rows; `.Fn` signatures are
+/// not traversed), missing layouts, or offsets/alignments that do not satisfy
+/// `push_flat_buf_free_ir` under `memo.ptr`.
+priv fn unwrap_sole_flat_buf(m: BirModule, mut memo: AbiMemo, ty: u32) -> Option<FlatBufField> {
+    // Phase 1: walk the sole-owner chain via indexed memo lookups without layout queries or
+    // wrapper-walk allocations (`owns_buf_status` may still allocate on a cold memo miss).
+    // Array length matches FLAT_BUF_MAX_WRAPPERS (fixed-size arrays take a literal length).
+    let steps: [(u32, u64); 4] = [(0, 0), (0, 0), (0, 0), (0, 0)]
+    let depth: u64 = 0
+    let cur = ty
+    for _ in 0..FLAT_BUF_MAX_WRAPPERS {
+        if cur.to_u64() >= m.types.len() { return .None }
+        let found: Option<(u64, u32)> = .None
+        match m.types[cur.to_u64()] {
+            .Buf => break
+            .Struct { def } => {
+                let at = memo_struct_row(memo, def) ?? return .None
+                let s = m.structs[at.to_u64()]
+                match s.repr {
+                    .Default | .C { nopad: _ } | .Transparent => ()
+                    .Tag | .TargetInt | .Union => return .None
+                }
+                if s.linear || s.copy || s.interior_mut
+                    || is_std_box_struct(s.fields, s.field_ranges, m.types)
+                {
+                    return .None
+                }
+                for i in 0..s.fields.len() {
+                    let fty = s.fields[i].ty
+                    if !record_sole_owner(mut found, owns_buf_status(m, fty, mut memo), i, fty) {
+                        return .None
+                    }
+                }
+            }
+            .Tuple { items } => {
+                for i in 0..items.len() {
+                    let fty = items[i]
+                    if !record_sole_owner(mut found, owns_buf_status(m, fty, mut memo), i, fty) {
+                        return .None
+                    }
+                }
+            }
+            _ => return .None
+        }
+        let (only_idx, only_ty) = found ?? return .None
+        steps[depth] = (cur, only_idx)
+        depth += 1
+        cur = only_ty
+    }
+    if cur.to_u64() >= m.types.len() { return .None }
+    let .Buf { elem } = m.types[cur.to_u64()] else { return .None }
+
+    // Phase 2: validate element, every sibling (before wrapper layout queries), and offset.
+    if elem.to_u64() >= m.types.len()
+        || !(owns_buf_status(m, elem, mut memo) is .No)
+        || wraps_linear(m, mut memo, elem)
+    {
+        return .None
+    }
+    let elem_tl = type_layout(m, mut memo, elem) ?? return .None
+    let buf_tl = type_layout(m, mut memo, cur) ?? return .None
+    if buf_tl.align != FLAT_BUF_HANDLE_ALIGN { return .None }
+    for k in 0..depth {
+        let (step_ty, only_idx) = steps[k]
+        if !flat_buf_siblings_plain(m, mut memo, step_ty, only_idx) { return .None }
+    }
+    let offset: u64 = 0
+    for k in 0..depth {
+        let (step_ty, only_idx) = steps[k]
+        let step_off = field_offset(m, mut memo, step_ty, only_idx) ?? return .None
+        offset = checked_add(offset, step_off) ?? return .None
+    }
+    let outer = type_layout(m, mut memo, ty) ?? return .None
+    let end = checked_add(offset, buf_tl.size) ?? return .None
+    if outer.align < buf_tl.align || offset % buf_tl.align != 0
+        || end > outer.size || end > max_type_bytes(memo.ptr)
+    {
+        return .None
+    }
+    .Some(FlatBufField { elem_size: elem_tl.size, offset })
 }
 
 /// Emit the capacity check and `noinline` `std.rt.buf_free_sized` call directly for flat
-/// (`!owns_buf`) buffers and their single-field struct wrappers (such as `std.Vec<T>`). Keeping the
-/// slot pointer out of a `@__blood_drop_t_*` call lets LLVM's `SROAPass` promote the 24-byte
-/// buffer handle to SSA scalars before `IPSCCPPass` runs (which precedes `AlwaysInlinerPass` in
-/// `default<O3>`), sharing `push_flat_buf_free_ir` with `write_buf_type_glue_in`.
+/// (`owns_buf_status` `.No`) buffers and single-owner struct or tuple wrappers up to
+/// [[FLAT_BUF_MAX_WRAPPERS]] layers deep (such as `std.Vec<T>`, `std.bytes.SpareWriter`, and
+/// `std.bigint.BigInt`), subject to [[unwrap_sole_flat_buf]]'s fail-closed exclusions (including
+/// `std.Box<T>`, `linear`/closure/unresolved elements or siblings, `copy`/`interior_mut`, and
+/// non-product reprs). At non-zero byte offsets, advances `ptr` with [[byte_gep]] using
+/// `fe.ptr_width` (requiring `fe.ptr_width == memo.abi.ptr`). Keeping the slot pointer out of a
+/// `@__blood_drop_t_*` call lets LLVM's `SROAPass` promote the 24-byte buffer handle to SSA scalars
+/// before `IPSCCPPass` runs (which precedes `AlwaysInlinerPass` in `default<O3>`), sharing
+/// `push_flat_buf_free_ir` with `write_buf_type_glue_in`.
 priv fn emit_flat_buf_drop_if_eligible(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str) -> bool fails { BodyGap } {
-    if ty_wraps_std_box(m, memo.abi, ty) { return false }
-    let Option.Some(elem) = unwrap_buf_elem(m, ty) else { return false }
-    if elem.to_u64() >= m.types.len() || owns_buf(m, elem, mut memo.abi) { return false }
+    if fe.ptr_width != memo.abi.ptr { return false }
+    let .Some(flat) = unwrap_sole_flat_buf(m, mut memo.abi, ty) else { return false }
     let free_sym = rt_symbol_in(m, memo, "std.rt.buf_free_sized")?
-    let sz = type_size_align(m, mut memo.abi, elem).size
     let n = fresh_tmp(mut fe)
-    push_flat_buf_free_ir(mut out, fe, ptr, free_sym, sz, FlatBufFreeStyle.Inline { n })
+    let hp = if flat.offset == 0 {
+        ptr.clone()
+    } else {
+        byte_gep(mut out, fe, ir_id("%bdhp_", n), ptr, flat.offset)
+    }
+    push_flat_buf_free_ir(mut out, fe, hp, free_sym, flat.elem_size, .Inline { n })
     true
 }
 
