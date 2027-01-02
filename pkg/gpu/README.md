@@ -64,5 +64,7 @@ creation, safe swapchain presentation, and external-memory sharing through `exte
   limits, and `Gpu.memory_budget` for live device memory headroom. Portable descriptor validation
   still applies. `Gpu.compile_shader_with` accepts a `ShaderDesc` with an optional label and
   `math_mode` (`.Strict` by default; `.Fast` permits backend fast-math on source formats).
-- Partially-bound 2D sampled texture arrays use `Gpu.declare_texture_array` (1..=65_536) and
-  `Gpu.bind_texture_array_slot` (or dense `bind_texture_array`); unbound slots must not be sampled.
+- Partially-bound 2D sampled texture arrays use `Gpu.declare_texture_array` and
+  `Gpu.bind_texture_array_slot` (or dense `bind_texture_array`). Check `supports_bindless_textures`;
+  total declared slots per bind group must not exceed `max_bindless_textures` (at most 65_536), and
+  unbound slots must not be sampled.
