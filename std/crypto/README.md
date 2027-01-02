@@ -22,6 +22,19 @@ unaudited too.
 - **`std.rand.Rng`** is a seeded, predictable generator. Take keys and other secrets from
   `std.sys.Random`, and follow each algorithm's own rules for nonces.
 
+## AES block modes
+
+`std.crypto` provides constant-time, table-free AES-128 and AES-256 bit-plane primitives:
+`AesKey` (`new`, `init_in_place`, `wipe`, `is_wiped`, `rounds`, `encrypt_block`,
+`decrypt_block`), ECB
+(`aes_ecb_encrypt`, `aes_ecb_decrypt`, and `*_into`), CBC
+(`aes_cbc_encrypt`, `aes_cbc_decrypt`, and `*_into`), and PKCS#7 padding helpers
+(`pkcs7_pad_len`, `pkcs7_pad`, `pkcs7_unpad_len`,
+`aes_cbc_pkcs7_encrypt`, `aes_cbc_pkcs7_decrypt`, and `*_into`). These block modes are
+also unaudited and are not covered by BINSEC/Rel, `ctgrind`, or Wycheproof CI yet; they have
+unit tests with FIPS 197 and NIST SP 800-38A vectors. Prefer an authenticated mode such as
+AES-GCM unless a protocol requires raw ECB or CBC.
+
 ## What CI checks
 
 | Check | What it does | Limits |

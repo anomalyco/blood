@@ -1,8 +1,10 @@
 /*
  * Narrow C11 shim bridging Blood's `pkg/crypto/awslc` asymmetric operations (RSA PKCS#1 v1.5 /
- * PSS and NIST P-256 / P-384 ECDSA) to symbol-prefixed AWS-LC (`libanomaly_awslc_crypto`).
+ * PSS with variable salt length, NIST P-256 / P-384 / P-521 ECDSA key generation, sign/verify and
+ * prehash variants, and NIST P-256 / P-384 / P-521 ECDH) to symbol-prefixed AWS-LC
+ * (`libanomaly_awslc_crypto`).
  *
- * - Exports strictly the 6 asymmetric `blood_crypto_*` entry points; all helpers are `static`.
+ * - Exports strictly the 12 asymmetric `blood_crypto_*` entry points; all helpers are `static`.
  * - Completely stateless: no global mutable state, no handle table, no lock, no inline assembly,
  *   and no `OSSL_LIB_CTX` / config-file loading.
  * - Clears the thread-local AWS-LC error queue (`ERR_clear_error()`) on entry and exit.
@@ -20,6 +22,7 @@
 #include <openssl/digest.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
+#include <openssl/ecdh.h>
 #include <openssl/ecdsa.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -38,9 +41,13 @@
 #define BC_OK 0
 #define BC_ERR_BACKEND (-1)
 #define BC_ERR_INVALID_KEY (-3)
+#define BC_ERR_INVALID_PARAMS (-4)
 
 #define BC_RSA_PAD_PKCS1V15 1u
 #define BC_RSA_PAD_PSS 2u
+
+#define BC_PSS_SALT_DIGEST (-1)
+#define BC_PSS_SALT_MAX (-2)
 
 #define BC_DIGEST_SHA256 1u
 #define BC_DIGEST_SHA384 2u
@@ -48,6 +55,7 @@
 
 #define BC_CURVE_P256 256u
 #define BC_CURVE_P384 384u
+#define BC_CURVE_P521 521u
 
 #define BC_RSA_MIN_BITS 2048u
 #define BC_RSA_MAX_BITS 8192u
@@ -80,17 +88,82 @@ static const EVP_MD *select_digest(uint32_t digest) {
     }
 }
 
+static size_t digest_bytes(uint32_t digest) {
+    switch (digest) {
+        case BC_DIGEST_SHA256: return 32u;
+        case BC_DIGEST_SHA384: return 48u;
+        case BC_DIGEST_SHA512: return 64u;
+        default: return 0u;
+    }
+}
+
+static int select_hash_nid(uint32_t digest) {
+    switch (digest) {
+        case BC_DIGEST_SHA256: return NID_sha256;
+        case BC_DIGEST_SHA384: return NID_sha384;
+        case BC_DIGEST_SHA512: return NID_sha512;
+        default: return 0;
+    }
+}
+
 static int valid_rsa_padding(uint32_t padding) {
     return padding == BC_RSA_PAD_PKCS1V15 || padding == BC_RSA_PAD_PSS;
 }
 
-static int configure_rsa_padding(EVP_PKEY_CTX *pctx, uint32_t padding, const EVP_MD *md) {
+/*
+ * Resolves the Blood salt-length mode into an exact non-negative salt length in bytes:
+ * -1 = digest length, -2 = strict maximum em_len - h_len - 2, >= 0 = explicit length.
+ * Returning an explicit int for every case keeps verification strict even for the maximum
+ * (RSA_PSS_SALTLEN_AUTO would accept any salt length on verify).
+ */
+static int resolve_pss_salt(const RSA *rsa, uint32_t digest, int32_t salt_len, int *out_salt) {
+    const BIGNUM *n = NULL;
+    RSA_get0_key(rsa, &n, NULL, NULL);
+    size_t h_len = digest_bytes(digest);
+    if (n == NULL || h_len == 0) {
+        return 0;
+    }
+    unsigned n_bits = BN_num_bits(n);
+    if (n_bits < 2u) {
+        return 0;
+    }
+    size_t em_len = (size_t)(n_bits - 1u + 7u) / 8u;
+    if (em_len < h_len + 2u) {
+        return 0;
+    }
+    size_t max_salt = em_len - h_len - 2u;
+    if (max_salt > (size_t)INT32_MAX) {
+        return 0;
+    }
+    if (salt_len == BC_PSS_SALT_DIGEST) {
+        if (h_len > max_salt) {
+            return 0;
+        }
+        *out_salt = (int)h_len;
+        return 1;
+    }
+    if (salt_len == BC_PSS_SALT_MAX) {
+        *out_salt = (int)max_salt;
+        return 1;
+    }
+    if (salt_len < 0) {
+        return 0;
+    }
+    if ((size_t)salt_len > max_salt) {
+        return 0;
+    }
+    *out_salt = salt_len;
+    return 1;
+}
+
+static int configure_rsa_padding(EVP_PKEY_CTX *pctx, uint32_t padding, const EVP_MD *md,
+                                 int salt_len) {
     if (padding == BC_RSA_PAD_PKCS1V15) {
         return EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING) == 1;
     }
     if (padding == BC_RSA_PAD_PSS) {
         return EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) == 1 &&
-               EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) == 1 &&
+               EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, salt_len) == 1 &&
                EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md) == 1;
     }
     return 0;
@@ -145,6 +218,7 @@ int32_t blood_crypto_rsa_verify(
     const uint8_t *exp, size_t exp_len,
     uint32_t padding,
     uint32_t digest,
+    int32_t salt_len,
     const uint8_t *msg, size_t msg_len,
     const uint8_t *sig, size_t sig_len
 ) {
@@ -190,6 +264,13 @@ int32_t blood_crypto_rsa_verify(
         goto done;
     }
 
+    int pss_salt = 0;
+    if (padding == BC_RSA_PAD_PSS &&
+        !resolve_pss_salt(rsa, digest, salt_len, &pss_salt)) {
+        ret = BC_ERR_INVALID_PARAMS;
+        goto done;
+    }
+
     if (sig_len != (size_t)RSA_size(rsa)) {
         ret = 0;
         goto done;
@@ -206,7 +287,7 @@ int32_t blood_crypto_rsa_verify(
     if (mctx == NULL ||
         EVP_DigestVerifyInit(mctx, &pctx, md, NULL, pkey) != 1 ||
         pctx == NULL ||
-        !configure_rsa_padding(pctx, padding, md)) {
+        !configure_rsa_padding(pctx, padding, md, pss_salt)) {
         goto done;
     }
 
@@ -234,6 +315,7 @@ int32_t blood_crypto_rsa_sign(
     const uint8_t *der, size_t der_len,
     uint32_t padding,
     uint32_t digest,
+    int32_t salt_len,
     const uint8_t *msg, size_t msg_len,
     uint8_t *out, size_t out_len
 ) {
@@ -248,9 +330,20 @@ int32_t blood_crypto_rsa_sign(
     int32_t ret = BC_ERR_BACKEND;
     EVP_PKEY *pkey = parse_rsa_pkcs8(der, der_len);
     EVP_MD_CTX *mctx = NULL;
+    int pss_salt = 0;
     if (pkey == NULL) {
         ret = BC_ERR_INVALID_KEY;
         goto done;
+    }
+    if (padding == BC_RSA_PAD_PSS) {
+        const RSA *rsa = EVP_PKEY_get0_RSA(pkey);
+        if (rsa == NULL) {
+            goto done;
+        }
+        if (!resolve_pss_salt(rsa, digest, salt_len, &pss_salt)) {
+            ret = BC_ERR_INVALID_PARAMS;
+            goto done;
+        }
     }
 
     mctx = EVP_MD_CTX_new();
@@ -258,7 +351,7 @@ int32_t blood_crypto_rsa_sign(
     if (mctx == NULL ||
         EVP_DigestSignInit(mctx, &pctx, md, NULL, pkey) != 1 ||
         pctx == NULL ||
-        !configure_rsa_padding(pctx, padding, md)) {
+        !configure_rsa_padding(pctx, padding, md, pss_salt)) {
         goto done;
     }
 
@@ -274,6 +367,178 @@ done:
         cleanse_opt(out, out_len);
     }
     EVP_MD_CTX_free(mctx);
+    EVP_PKEY_free(pkey);
+    ERR_clear_error();
+    return ret;
+}
+
+int32_t blood_crypto_rsa_verify_prehash(
+    const uint8_t *mod, size_t mod_len,
+    const uint8_t *exp, size_t exp_len,
+    uint32_t padding,
+    uint32_t digest,
+    int32_t salt_len,
+    const uint8_t *prehash, size_t prehash_len,
+    const uint8_t *sig, size_t sig_len
+) {
+    ERR_clear_error();
+    const EVP_MD *md = select_digest(digest);
+    if (md == NULL || !valid_rsa_padding(padding) ||
+        !valid_buf(mod, mod_len) || !valid_buf(exp, exp_len) ||
+        !valid_buf(prehash, prehash_len) || !valid_buf(sig, sig_len)) {
+        return BC_ERR_BACKEND;
+    }
+
+    while (mod_len > 0 && mod[0] == 0) { mod++; mod_len--; }
+    while (exp_len > 0 && exp[0] == 0) { exp++; exp_len--; }
+    if (mod_len == 0 || mod_len > BC_RSA_MAX_MOD_BYTES ||
+        exp_len == 0 || exp_len > BC_RSA_MAX_EXP_BYTES) {
+        return BC_ERR_INVALID_KEY;
+    }
+
+    int32_t ret = BC_ERR_BACKEND;
+    BIGNUM *n = BN_bin2bn(mod, mod_len, NULL);
+    BIGNUM *e = BN_bin2bn(exp, exp_len, NULL);
+    RSA *rsa = NULL;
+
+    if (n == NULL || e == NULL) {
+        goto done;
+    }
+    if (!valid_rsa_pub_bn(n, e)) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
+
+    rsa = RSA_new();
+    if (rsa == NULL || RSA_set0_key(rsa, n, e, NULL) != 1) {
+        goto done;
+    }
+    n = NULL;
+    e = NULL;
+
+    if (RSA_check_key(rsa) != 1) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
+
+    size_t h_len = digest_bytes(digest);
+    int hash_nid = select_hash_nid(digest);
+    if (h_len == 0 || hash_nid == 0 || prehash_len != h_len) {
+        ret = BC_ERR_INVALID_PARAMS;
+        goto done;
+    }
+
+    int pss_salt = 0;
+    if (padding == BC_RSA_PAD_PSS &&
+        !resolve_pss_salt(rsa, digest, salt_len, &pss_salt)) {
+        ret = BC_ERR_INVALID_PARAMS;
+        goto done;
+    }
+
+    if (sig_len != (size_t)RSA_size(rsa)) {
+        ret = 0;
+        goto done;
+    }
+
+    if (padding == BC_RSA_PAD_PKCS1V15) {
+        int vrc = RSA_verify(hash_nid, nonnull_ptr(prehash, prehash_len), prehash_len,
+                             nonnull_ptr(sig, sig_len), sig_len, rsa);
+        if (vrc == 1) {
+            ret = 1;
+        } else if (vrc == 0) {
+            ret = 0;
+        } else {
+            ret = BC_ERR_BACKEND;
+        }
+        goto done;
+    }
+
+    int vrc = RSA_verify_pss_mgf1(rsa, nonnull_ptr(prehash, prehash_len), prehash_len,
+                                  md, md, pss_salt,
+                                  nonnull_ptr(sig, sig_len), sig_len);
+    if (vrc == 1) {
+        ret = 1;
+    } else if (vrc == 0) {
+        ret = 0;
+    } else {
+        ret = BC_ERR_BACKEND;
+    }
+
+done:
+    RSA_free(rsa);
+    BN_free(n);
+    BN_free(e);
+    ERR_clear_error();
+    return ret;
+}
+
+int32_t blood_crypto_rsa_sign_prehash(
+    const uint8_t *der, size_t der_len,
+    uint32_t padding,
+    uint32_t digest,
+    int32_t salt_len,
+    const uint8_t *prehash, size_t prehash_len,
+    uint8_t *out, size_t out_len
+) {
+    ERR_clear_error();
+    const EVP_MD *md = select_digest(digest);
+    if (md == NULL || !valid_rsa_padding(padding) ||
+        out == NULL || out_len == 0 || out_len > BC_RSA_MAX_MOD_BYTES ||
+        !valid_buf(der, der_len) || !valid_buf(prehash, prehash_len)) {
+        return BC_ERR_BACKEND;
+    }
+
+    int32_t ret = BC_ERR_BACKEND;
+    EVP_PKEY *pkey = parse_rsa_pkcs8(der, der_len);
+    if (pkey == NULL) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
+
+    size_t h_len = digest_bytes(digest);
+    int hash_nid = select_hash_nid(digest);
+    if (h_len == 0 || hash_nid == 0 || prehash_len != h_len) {
+        ret = BC_ERR_INVALID_PARAMS;
+        goto done;
+    }
+
+    RSA *rsa = EVP_PKEY_get0_RSA(pkey);
+    if (rsa == NULL) {
+        goto done;
+    }
+    if ((size_t)RSA_size(rsa) > out_len) {
+        goto done;
+    }
+
+    if (padding == BC_RSA_PAD_PKCS1V15) {
+        unsigned int written = 0;
+        if (RSA_sign(hash_nid, nonnull_ptr(prehash, prehash_len), prehash_len,
+                     out, &written, rsa) != 1 ||
+            written == 0 || (size_t)written > out_len) {
+            goto done;
+        }
+        ret = (int32_t)written;
+        goto done;
+    }
+
+    int pss_salt = 0;
+    if (!resolve_pss_salt(rsa, digest, salt_len, &pss_salt)) {
+        ret = BC_ERR_INVALID_PARAMS;
+        goto done;
+    }
+    size_t written = 0;
+    if (RSA_sign_pss_mgf1(rsa, &written, out, out_len,
+                          nonnull_ptr(prehash, prehash_len), prehash_len,
+                          md, md, pss_salt) != 1 ||
+        written == 0 || written > out_len) {
+        goto done;
+    }
+    ret = (int32_t)written;
+
+done:
+    if (ret <= 0) {
+        cleanse_opt(out, out_len);
+    }
     EVP_PKEY_free(pkey);
     ERR_clear_error();
     return ret;
@@ -338,16 +603,40 @@ static int select_curve(uint32_t curve, int *out_nid, size_t *out_coord_len) {
         *out_coord_len = 48u;
         return 1;
     }
+    if (curve == BC_CURVE_P521) {
+        *out_nid = NID_secp521r1;
+        *out_coord_len = 66u;
+        return 1;
+    }
     return 0;
 }
 
-static int hash_for_curve(uint32_t curve, const uint8_t *msg, size_t msg_len, uint8_t out[48]) {
+static int digest_len_for_curve(uint32_t curve, size_t *out_digest_len) {
+    if (curve == BC_CURVE_P256) {
+        *out_digest_len = 32u;
+        return 1;
+    }
+    if (curve == BC_CURVE_P384) {
+        *out_digest_len = 48u;
+        return 1;
+    }
+    if (curve == BC_CURVE_P521) {
+        *out_digest_len = 64u;
+        return 1;
+    }
+    return 0;
+}
+
+static int hash_for_curve(uint32_t curve, const uint8_t *msg, size_t msg_len, uint8_t out[64]) {
     const uint8_t *p = nonnull_ptr(msg, msg_len);
     if (curve == BC_CURVE_P256) {
         return SHA256(p, msg_len, out) != NULL;
     }
     if (curve == BC_CURVE_P384) {
         return SHA384(p, msg_len, out) != NULL;
+    }
+    if (curve == BC_CURVE_P521) {
+        return SHA512(p, msg_len, out) != NULL;
     }
     return 0;
 }
@@ -413,25 +702,16 @@ done:
     return ret;
 }
 
-int32_t blood_crypto_ecdsa_sign(
-    uint32_t curve,
-    const uint8_t *scalar, size_t scalar_len,
-    const uint8_t *msg, size_t msg_len,
-    uint8_t *out_sig, size_t out_sig_len
+static int32_t ecdsa_sign_digest(
+    int nid,
+    size_t coord_len,
+    size_t digest_len,
+    const uint8_t *dgst,
+    const uint8_t *scalar,
+    uint8_t *out_sig,
+    size_t out_sig_len
 ) {
-    ERR_clear_error();
-    int nid = 0;
-    size_t coord_len = 0;
-    if (!select_curve(curve, &nid, &coord_len) ||
-        scalar == NULL || scalar_len != coord_len ||
-        !valid_buf(msg, msg_len) ||
-        out_sig == NULL || out_sig_len != 2u * coord_len) {
-        return BC_ERR_BACKEND;
-    }
-
     int32_t ret = BC_ERR_BACKEND;
-    uint8_t digest[48];
-    memset(digest, 0, sizeof(digest));
     EC_KEY *eckey = EC_KEY_new_by_curve_name(nid);
     BIGNUM *d = NULL;
     ECDSA_SIG *sig = NULL;
@@ -449,12 +729,11 @@ int32_t blood_crypto_ecdsa_sign(
         ret = BC_ERR_INVALID_KEY;
         goto done;
     }
-    if (EC_KEY_set_private_key(eckey, d) != 1 ||
-        !hash_for_curve(curve, msg, msg_len, digest)) {
+    if (EC_KEY_set_private_key(eckey, d) != 1) {
         goto done;
     }
 
-    sig = ECDSA_do_sign(digest, coord_len, eckey);
+    sig = ECDSA_do_sign(dgst, digest_len, eckey);
     if (sig == NULL) {
         goto done;
     }
@@ -469,37 +748,26 @@ int32_t blood_crypto_ecdsa_sign(
     ret = BC_OK;
 
 done:
-    OPENSSL_cleanse(digest, sizeof(digest));
     if (ret != BC_OK) {
         cleanse_opt(out_sig, out_sig_len);
     }
     ECDSA_SIG_free(sig);
     BN_clear_free(d);
     EC_KEY_free(eckey);
-    ERR_clear_error();
     return ret;
 }
 
-int32_t blood_crypto_ecdsa_verify(
-    uint32_t curve,
-    const uint8_t *pub_xy, size_t pub_xy_len,
-    const uint8_t *msg, size_t msg_len,
-    const uint8_t *sig_rs, size_t sig_rs_len
+static int32_t ecdsa_verify_digest(
+    int nid,
+    size_t coord_len,
+    size_t digest_len,
+    const uint8_t *pub_xy,
+    const uint8_t *dgst,
+    const uint8_t *sig_rs
 ) {
-    ERR_clear_error();
-    int nid = 0;
-    size_t coord_len = 0;
-    if (!select_curve(curve, &nid, &coord_len) ||
-        pub_xy == NULL || pub_xy_len != 2u * coord_len ||
-        !valid_buf(msg, msg_len) ||
-        sig_rs == NULL || sig_rs_len != 2u * coord_len) {
-        return BC_ERR_BACKEND;
-    }
-
     int32_t ret = BC_ERR_BACKEND;
-    uint8_t sec1[97];
-    uint8_t digest[48];
-    memset(digest, 0, sizeof(digest));
+    uint8_t sec1[133];
+    memset(sec1, 0, sizeof(sec1));
     sec1[0] = 0x04u;
     memcpy(sec1 + 1, pub_xy, 2u * coord_len);
 
@@ -552,10 +820,7 @@ int32_t blood_crypto_ecdsa_verify(
     r = NULL;
     s = NULL;
 
-    if (!hash_for_curve(curve, msg, msg_len, digest)) {
-        goto done;
-    }
-    int vrc = ECDSA_do_verify(digest, coord_len, sig, eckey);
+    int vrc = ECDSA_do_verify(dgst, digest_len, sig, eckey);
     if (vrc == 1) {
         ret = 1;
     } else if (vrc == 0) {
@@ -565,11 +830,258 @@ int32_t blood_crypto_ecdsa_verify(
     }
 
 done:
-    OPENSSL_cleanse(digest, sizeof(digest));
     ECDSA_SIG_free(sig);
     BN_free(r);
     BN_free(s);
     EC_POINT_free(pub);
+    EC_KEY_free(eckey);
+    return ret;
+}
+
+int32_t blood_crypto_ecdsa_sign(
+    uint32_t curve,
+    const uint8_t *scalar, size_t scalar_len,
+    const uint8_t *msg, size_t msg_len,
+    uint8_t *out_sig, size_t out_sig_len
+) {
+    ERR_clear_error();
+    int nid = 0;
+    size_t coord_len = 0;
+    size_t digest_len = 0;
+    if (!select_curve(curve, &nid, &coord_len) ||
+        !digest_len_for_curve(curve, &digest_len) ||
+        scalar == NULL || scalar_len != coord_len ||
+        !valid_buf(msg, msg_len) ||
+        out_sig == NULL || out_sig_len != 2u * coord_len) {
+        return BC_ERR_BACKEND;
+    }
+
+    uint8_t digest[64];
+    memset(digest, 0, sizeof(digest));
+    int32_t ret = BC_ERR_BACKEND;
+    if (hash_for_curve(curve, msg, msg_len, digest)) {
+        ret = ecdsa_sign_digest(nid, coord_len, digest_len, digest, scalar, out_sig, out_sig_len);
+    }
+    OPENSSL_cleanse(digest, sizeof(digest));
+    if (ret != BC_OK) {
+        cleanse_opt(out_sig, out_sig_len);
+    }
+    ERR_clear_error();
+    return ret;
+}
+
+int32_t blood_crypto_ecdsa_verify(
+    uint32_t curve,
+    const uint8_t *pub_xy, size_t pub_xy_len,
+    const uint8_t *msg, size_t msg_len,
+    const uint8_t *sig_rs, size_t sig_rs_len
+) {
+    ERR_clear_error();
+    int nid = 0;
+    size_t coord_len = 0;
+    size_t digest_len = 0;
+    if (!select_curve(curve, &nid, &coord_len) ||
+        !digest_len_for_curve(curve, &digest_len) ||
+        pub_xy == NULL || pub_xy_len != 2u * coord_len ||
+        !valid_buf(msg, msg_len) ||
+        sig_rs == NULL || sig_rs_len != 2u * coord_len) {
+        return BC_ERR_BACKEND;
+    }
+
+    uint8_t digest[64];
+    memset(digest, 0, sizeof(digest));
+    int32_t ret = BC_ERR_BACKEND;
+    if (hash_for_curve(curve, msg, msg_len, digest)) {
+        ret = ecdsa_verify_digest(nid, coord_len, digest_len, pub_xy, digest, sig_rs);
+    }
+    OPENSSL_cleanse(digest, sizeof(digest));
+    ERR_clear_error();
+    return ret;
+}
+
+int32_t blood_crypto_ecdsa_sign_prehash(
+    uint32_t curve,
+    const uint8_t *scalar, size_t scalar_len,
+    const uint8_t *digest, size_t digest_len,
+    uint8_t *out_sig, size_t out_sig_len
+) {
+    ERR_clear_error();
+    int nid = 0;
+    size_t coord_len = 0;
+    size_t want_digest_len = 0;
+    if (!select_curve(curve, &nid, &coord_len) ||
+        !digest_len_for_curve(curve, &want_digest_len) ||
+        scalar == NULL || scalar_len != coord_len ||
+        out_sig == NULL || out_sig_len != 2u * coord_len) {
+        return BC_ERR_BACKEND;
+    }
+
+    int32_t ret = BC_ERR_BACKEND;
+    if (!valid_buf(digest, digest_len)) {
+        goto done;
+    }
+    if (digest_len != want_digest_len) {
+        ret = BC_ERR_INVALID_PARAMS;
+        goto done;
+    }
+    ret = ecdsa_sign_digest(nid, coord_len, want_digest_len, digest, scalar, out_sig, out_sig_len);
+
+done:
+    if (ret != BC_OK) {
+        cleanse_opt(out_sig, out_sig_len);
+    }
+    ERR_clear_error();
+    return ret;
+}
+
+int32_t blood_crypto_ecdsa_verify_prehash(
+    uint32_t curve,
+    const uint8_t *pub_xy, size_t pub_xy_len,
+    const uint8_t *digest, size_t digest_len,
+    const uint8_t *sig_rs, size_t sig_rs_len
+) {
+    ERR_clear_error();
+    int nid = 0;
+    size_t coord_len = 0;
+    size_t want_digest_len = 0;
+    if (!select_curve(curve, &nid, &coord_len) ||
+        !digest_len_for_curve(curve, &want_digest_len) ||
+        pub_xy == NULL || pub_xy_len != 2u * coord_len ||
+        sig_rs == NULL || sig_rs_len != 2u * coord_len) {
+        return BC_ERR_BACKEND;
+    }
+    if (!valid_buf(digest, digest_len)) {
+        return BC_ERR_BACKEND;
+    }
+    if (digest_len != want_digest_len) {
+        ERR_clear_error();
+        return BC_ERR_INVALID_PARAMS;
+    }
+    int32_t ret = ecdsa_verify_digest(nid, coord_len, want_digest_len, pub_xy, digest, sig_rs);
+    ERR_clear_error();
+    return ret;
+}
+
+int32_t blood_crypto_ecdsa_generate(
+    uint32_t curve,
+    uint8_t *out_scalar, size_t out_scalar_len
+) {
+    ERR_clear_error();
+    int nid = 0;
+    size_t coord_len = 0;
+    if (!select_curve(curve, &nid, &coord_len) ||
+        out_scalar == NULL || out_scalar_len != coord_len) {
+        ERR_clear_error();
+        return BC_ERR_BACKEND;
+    }
+
+    int32_t ret = BC_ERR_BACKEND;
+    EC_KEY *key = EC_KEY_new_by_curve_name(nid);
+    if (key == NULL) {
+        goto done;
+    }
+    if (EC_KEY_generate_key(key) != 1) {
+        goto done;
+    }
+    const BIGNUM *d = EC_KEY_get0_private_key(key);
+    const EC_GROUP *group = EC_KEY_get0_group(key);
+    const BIGNUM *order = group != NULL ? EC_GROUP_get0_order(group) : NULL;
+    if (d == NULL || order == NULL || BN_is_zero(d) || BN_ucmp(d, order) >= 0) {
+        goto done;
+    }
+    if (BN_bn2bin_padded(out_scalar, coord_len, d) != 1) {
+        goto done;
+    }
+    ret = BC_OK;
+
+done:
+    if (ret != BC_OK) {
+        cleanse_opt(out_scalar, out_scalar_len);
+    }
+    EC_KEY_free(key);
+    ERR_clear_error();
+    return ret;
+}
+
+static int all_zero_ct(const uint8_t *p, size_t n) {
+    uint8_t acc = 0;
+    for (size_t i = 0; i < n; i++) {
+        acc |= p[i];
+    }
+    return acc == 0;
+}
+
+int32_t blood_crypto_ecdh(
+    uint32_t curve,
+    const uint8_t *scalar, size_t scalar_len,
+    const uint8_t *peer_xy, size_t peer_xy_len,
+    uint8_t *out, size_t out_len
+) {
+    ERR_clear_error();
+    int nid = 0;
+    size_t coord_len = 0;
+    if (!select_curve(curve, &nid, &coord_len) ||
+        scalar == NULL || scalar_len != coord_len ||
+        peer_xy == NULL || peer_xy_len != 2u * coord_len ||
+        out == NULL || out_len != coord_len) {
+        return BC_ERR_BACKEND;
+    }
+
+    int32_t ret = BC_ERR_BACKEND;
+    uint8_t sec1[133];
+    memset(sec1, 0, sizeof(sec1));
+    sec1[0] = 0x04u;
+    memcpy(sec1 + 1, peer_xy, 2u * coord_len);
+
+    EC_KEY *eckey = EC_KEY_new_by_curve_name(nid);
+    BIGNUM *d = NULL;
+    EC_POINT *pub = NULL;
+
+    if (eckey == NULL) {
+        goto done;
+    }
+    const EC_GROUP *group = EC_KEY_get0_group(eckey);
+    const BIGNUM *order = group != NULL ? EC_GROUP_get0_order(group) : NULL;
+    d = BN_bin2bn(scalar, coord_len, NULL);
+    if (group == NULL || order == NULL || d == NULL) {
+        goto done;
+    }
+    if (BN_is_zero(d) || BN_ucmp(d, order) >= 0) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
+    if (EC_KEY_set_private_key(eckey, d) != 1) {
+        goto done;
+    }
+
+    pub = EC_POINT_new(group);
+    if (pub == NULL) {
+        goto done;
+    }
+    if (EC_POINT_oct2point(group, pub, sec1, 1u + 2u * coord_len, NULL) != 1 ||
+        EC_POINT_is_at_infinity(group, pub) ||
+        EC_POINT_is_on_curve(group, pub, NULL) != 1) {
+        ret = BC_ERR_INVALID_KEY;
+        goto done;
+    }
+
+    int rc = ECDH_compute_key(out, coord_len, pub, eckey, NULL);
+    if (rc != (int)coord_len) {
+        ret = BC_ERR_BACKEND;
+        goto done;
+    }
+    if (all_zero_ct(out, coord_len)) {
+        ret = BC_ERR_BACKEND;
+        goto done;
+    }
+    ret = BC_OK;
+
+done:
+    if (ret != BC_OK) {
+        cleanse_opt(out, out_len);
+    }
+    EC_POINT_free(pub);
+    BN_clear_free(d);
     EC_KEY_free(eckey);
     ERR_clear_error();
     return ret;
