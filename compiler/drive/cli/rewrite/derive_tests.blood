@@ -1,0 +1,253 @@
+/// End-to-end tests for `blood rewrite` on `@derive(...)` trait arguments: tracked `ui.Choice`
+/// migration rules and retired `.Blood` overlays, idempotency, and bounded collision recovery.
+namespace blood.drive
+
+/// Load every rule across tracked `releases/migrations` rows so checks stay valid both before and
+/// after `release-fold-migrations --apply`.
+priv fn load_tracked_migration_rules(
+    mut disk: blood.drive_core.Disk,
+) -> Option<Vec<blood.rewrite.Migration.Rule>> needs { std.os.Libc, std.sys.Fs } {
+    let repo_migs = "${sd_repo_root(mut disk)}releases/migrations"
+    let .Ok((mdir, mlabel, mown)) = open_bundled_migrations_dir(.Some(repo_migs), .None) else {
+        return .None
+    }
+    defer blood.host.StageDir.close(move mdir)
+    let .Ok(mrows) = list_bundled_migrations(mdir, mlabel) else { return .None }
+    let out: Vec<blood.rewrite.Migration.Rule> = []
+    for row in mrows {
+        let .Ok(loaded) = load_release_migration_row(
+            mdir, mlabel, mown, row, REWRITE_MAX_FILE_BYTES, REWRITE_MAX_FILE_BYTES, .Runtime,
+        ) else { return .None }
+        let LoadedMigrationRow { migration: step_mig, .. } = move loaded
+        out.append_move(move step_mig.rules)
+    }
+    .Some(out)
+}
+
+test "rewrite --to migrates retired @derive traits using tracked ui.Choice rules" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let disk = blood.drive_core.system_disk()
+        let .Some(tracked) = load_tracked_migration_rules(mut disk) else { assert false; return }
+        let choice_to: Option<str> = .None
+        for rule in tracked {
+            match rule {
+                .Rename { from, to, origin } if from == "ui.Choice" => {
+                    assert origin is .Some(.Blood)
+                    choice_to = .Some(to.clone())
+                }
+                _ => ()
+            }
+        }
+        let .Some(dest) = choice_to else { assert false; return }
+        assert dest == "ui.tokens.Choice"
+
+        let tmp = std.test.TempDir.with_prefix("blood-rewrite-derive-to")?
+        defer { let _ = try tmp.close() }
+        let ws = "${tmp.path}/ws"
+        let migs = "${tmp.path}/migs"
+        b2b_put(ws, "workspace.blood", """
+            Workspace {
+                toolchain: "9.9.1"
+                members: ["pkg/ui", "pkg/ui/tokens", "pkg/demo", "app"]
+            }
+        """)
+        write_package_manifest(ws, "pkg/ui/tokens", "ui.tokens", [])
+        b2b_put(ws, "pkg/ui/tokens/choice.blood", "namespace ui.tokens\npub trait Choice {}\n")
+        write_package_manifest(ws, "pkg/ui", "ui", ["ui.tokens"])
+        b2b_put(ws, "pkg/ui/local.blood", """
+            namespace ui
+            @derive(Copy, Choice) pub enum Inner { X, Y }
+            @derive(Choice) pub enum Outer.Tab { First }
+        """)
+        write_package_manifest(ws, "pkg/demo", "demo", [])
+        b2b_put(ws, "pkg/demo/tag.blood", "namespace demo\npub trait NewTag {}\n")
+        write_package_manifest(ws, "app", "app", ["ui", "demo"])
+        b2b_put(ws, "app/main.blood", """
+            namespace app
+            @derive(Copy, ui.Choice) pub enum Mode { A, B }
+            @derive(demo.OldTag) pub struct Item {}
+            pub enum Extra { Only }
+            @derive impl ui.Choice for Extra;
+            @derive(demo.Gone) pub struct Legacy {}
+        """)
+        b2b_put(migs, "to-9.9.2.blood", """
+            Migration {
+                schema_version: 1
+                to: "9.9.2"
+                rules: [
+                    .Rename { from: "ui.Choice", to: "$dest", origin: .Blood }
+                    .Rename { from: "demo.OldTag", to: "demo.NewTag", origin: .Blood }
+                    .Note { symbol: "demo.Gone", message: "remove demo.Gone", origin: .Blood }
+                ]
+            }
+        """)
+
+        let first = run_to(mut disk, ws, migs, "9.9.2", .None, .Commit, .Json)
+        assert first.code == 0 && first.text.contains("remove demo.Gone")
+        let app_want = """
+            namespace app
+            @derive(Copy, ui.tokens.Choice) pub enum Mode { A, B }
+            @derive(demo.NewTag) pub struct Item {}
+            pub enum Extra { Only }
+            @derive impl ui.tokens.Choice for Extra;
+            @derive(demo.Gone) pub struct Legacy {}
+        """
+        let ui_want = """
+            namespace ui
+            @derive(Copy, tokens.Choice) pub enum Inner { X, Y }
+            @derive(tokens.Choice) pub enum Outer.Tab { First }
+        """
+        assert std.sys.Fs.read_text("$ws/app/main.blood")? == app_want
+        assert std.sys.Fs.read_text("$ws/pkg/ui/local.blood")? == ui_want
+
+        let second = run_to(mut disk, ws, migs, "9.9.2", .Some("9.9.1"), .Commit, .Json)
+        assert second.code == 0 && second.text.contains("remove demo.Gone")
+        assert std.sys.Fs.read_text("$ws/app/main.blood")? == app_want
+        assert std.sys.Fs.read_text("$ws/pkg/ui/local.blood")? == ui_want
+    }
+}
+
+test "rewrite drops colliding @derive merges within retry cap and blocks local moves" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("blood-rewrite-derive-collide")?
+        defer { let _ = try tmp.close() }
+        let disk = blood.drive_core.system_disk()
+
+        // Within `MAX_DERIVE_DROP_ROUNDS`, same-item, cross-file, and 2-step companion `.Merge`
+        // collisions drop only the colliding `@derive` edits; clean merges, `Copy` upgrade, and
+        // unrelated moves commit.
+        let mws = "${tmp.path}/merge"
+        b2b_put(mws, "workspace.blood", "Workspace { members: [\"app\"] }\n")
+        write_package_manifest(mws, "app", "app", [])
+        b2b_put(mws, "app/main.blood", """
+            namespace app
+            pub fn gen() {}
+            pub trait Old {}
+            pub trait New {}
+            pub trait Foo {}
+            @deriver(gen, outputs: ["fn B2_for_{T}"]) pub trait A1 {}
+            pub trait A2 {}
+            pub trait B1 {}
+            pub trait B2 {}
+            @derive(Old) pub struct Before {}
+            @derive(Old, New) pub struct Mode {}
+            @derive(Old) pub struct Clean {}
+            @derive(Foo) pub struct Upgraded {}
+            @derive(A1, A2) pub struct Step {}
+            pub fn B1_for_Step() {}
+            pub fn New_for_Pair() {}
+            pub fn ping() {}
+        """)
+        let other_src = "namespace app\n@derive(Old) pub struct Pair {}\n"
+        b2b_put(mws, "app/other.blood", other_src)
+        let merge_rules = """
+            Migration {
+                rules: [
+                    .Rename { from: "app.Old", to: "app.New" }
+                    .Rename { from: "app.Foo", to: "app.Copy" }
+                    .Rename { from: "app.A1", to: "app.B1" }
+                    .Rename { from: "app.A2", to: "app.B2" }
+                    .Rename { from: "app.ping", to: "app.pong" }
+                ]
+            }
+        """
+        let ok = run_rules_text(mut disk, mws, tmp.path, "merge.blood", merge_rules)
+        std.test.assert_msg(ok.code == 0, ok.text)
+        for lbl in ["app.New_for_Mode", "app.New_for_Pair", "app.B1_for_Step", "app.B2_for_Step"] {
+            std.test.assert_msg(ok.text.contains(lbl), "missing $lbl in: ${ok.text}")
+        }
+        assert !ok.text.contains("retry limit")
+        let main_out = std.sys.Fs.read_text("$mws/app/main.blood")?
+        assert main_out.contains("@derive(New) pub struct Before {}")
+        assert main_out.contains("@derive(Old, New) pub struct Mode {}")
+        assert main_out.contains("@derive(New) pub struct Clean {}")
+        assert main_out.contains("@derive(app.Copy) pub struct Upgraded {}")
+        assert main_out.contains("@derive(A1, A2) pub struct Step {}")
+        assert main_out.contains("pub fn pong() {}")
+        assert std.sys.Fs.read_text("$mws/app/other.blood")? == other_src
+
+        // Past `MAX_DERIVE_DROP_ROUNDS` (4), `.AllRemaining` drops the colliding edit plus every
+        // remaining optional inline `@derive` edit in one pre-drop span pass (even after a
+        // length-changing `LongB -> C` edit), while keeping local moves and non-`@derive` merges.
+        let kws = "${tmp.path}/cap"
+        b2b_put(kws, "workspace.blood", "Workspace { members: [\"app\"] }\n")
+        write_package_manifest(kws, "app", "app", [])
+        let src_ns = "namespace app.src\n"
+        for t in ["A", "LongB", "C", "D", "E", "F"] { src_ns.push("pub trait $t {}\n") }
+        let dst_ns = "namespace app.dst\n"
+        for t in ["LongB", "C", "D", "E", "F", "G"] { dst_ns.push("pub trait $t {}\n") }
+        b2b_put(kws, "app/src.blood", src_ns)
+        b2b_put(kws, "app/dst.blood", dst_ns)
+        let chain_head = "@derive(app.src.A, app.src.LongB, app.src.C, "
+        let chain_attr = "${chain_head}app.src.D, app.src.E, app.src.F, app.dst.G)"
+        b2b_put(kws, "app/chain.blood", """
+            namespace app
+            pub trait LongOld {}
+            pub trait N {}
+            pub trait Keep {}
+            pub fn old_fn() -> u64 { 1 }
+            pub fn new_fn() -> u64 { 2 }
+            pub fn ping() -> u64 { old_fn() }
+            $chain_attr
+            pub struct Chain {}
+            @derive(LongOld) pub struct After {}
+            @derive(Keep) pub struct Moved {}
+        """)
+        let cap_rules = """
+            Migration {
+                rules: [
+                    .Rename { from: "app.src.A", to: "app.dst.LongB" }
+                    .Rename { from: "app.src.LongB", to: "app.dst.C" }
+                    .Rename { from: "app.src.C", to: "app.dst.D" }
+                    .Rename { from: "app.src.D", to: "app.dst.E" }
+                    .Rename { from: "app.src.E", to: "app.dst.F" }
+                    .Rename { from: "app.src.F", to: "app.dst.G" }
+                    .Rename { from: "app.LongOld", to: "app.N" }
+                    .Rename { from: "app.Keep", to: "app.Kept" }
+                    .Rename { from: "app.old_fn", to: "app.new_fn" }
+                    .Rename { from: "app.ping", to: "app.pong" }
+                ]
+            }
+        """
+        let kok = run_rules_text(mut disk, kws, tmp.path, "cap.blood", cap_rules)
+        std.test.assert_msg(kok.code == 0, kok.text)
+        for lbl in [
+            "app.G_for_Chain", "app.F_for_Chain", "app.E_for_Chain",
+            "app.D_for_Chain", "app.C_for_Chain",
+        ] {
+            std.test.assert_msg(kok.text.contains(lbl), "missing $lbl in: ${kok.text}")
+        }
+        assert !kok.text.contains("app.LongB_for_Chain")
+        assert kok.text.contains("retry limit (4)")
+        let kout = std.sys.Fs.read_text("$kws/app/chain.blood")?
+        std.test.assert_msg(kout.contains(chain_attr), kout)
+        std.test.assert_msg(kout.contains("@derive(LongOld) pub struct After {}"), kout)
+        std.test.assert_msg(kout.contains("@derive(Kept) pub struct Moved {}"), kout)
+        std.test.assert_msg(kout.contains("pub fn pong() -> u64 { new_fn() }"), kout)
+
+        // `.Local` `.Move` marker collisions still block atomically with zero files changed.
+        let cws = "${tmp.path}/local"
+        b2b_put(cws, "workspace.blood", "Workspace { members: [\"app\"] }\n")
+        write_package_manifest(cws, "app", "app", [])
+        let csrc = """
+            namespace app
+            pub trait Old {}
+            @derive(Old) pub struct Mode {}
+            pub fn New_for_Mode() {}
+            pub fn ping() {}
+        """
+        b2b_put(cws, "app/main.blood", csrc)
+        let bad = run_rules_text(mut disk, cws, tmp.path, "local.blood", """
+            Migration {
+                rules: [
+                    .Rename { from: "app.Old", to: "app.New" }
+                    .Rename { from: "app.ping", to: "app.pong" }
+                ]
+            }
+        """)
+        assert bad.code != 0 && bad.text.contains("New_for_Mode")
+        assert std.sys.Fs.read_text("$cws/app/main.blood")? == csrc
+    }
+}

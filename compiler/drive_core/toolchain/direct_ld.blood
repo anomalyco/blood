@@ -1606,25 +1606,60 @@ pub fn elf_mold_purpose_enabled(mode: ElfMoldMode, purpose: EmitPurpose) -> bool
     mode is ElfMoldMode.On && !(purpose is EmitPurpose.Release)
 }
 
-/// Whether this link may use mold directly: small native Linux GNU ELF executable with no
+/// Shared refusal reason for direct `mold` eligibility (excluding `ElfMoldMode`, driver identity,
+/// and `BLOOD_DIRECT_LD`), or `.None` when the link shape, host, knobs, and overrides allow `mold`.
+priv fn elf_mold_ineligible_reason(
+    on_native_linux: bool, target: Target, kind: LinkKind, purpose: EmitPurpose,
+    knobs: LinkKnobs, blood_ld: str, ld_flags: [str],
+) -> Option<str> {
+    if !(target.obj_format() is .Elf) || !(target.os() is .Linux)
+        || !(target.env() is .Gnu) || !(kind is .Executable)
+    {
+        let msg = "--linker=mold is only supported for "
+        msg.push("host-target Linux GNU ELF executables")
+        return .Some(msg)
+    }
+    if !on_native_linux {
+        let msg = "--linker=mold requires a Linux host matching target "
+        msg.push(target.triple())
+        return .Some(msg)
+    }
+    if purpose is .Release {
+        return .Some("--linker=mold is only supported for dev and test builds, not release")
+    }
+    if !(knobs.lto is .Off) || !(knobs.pgo is .Off)
+        || !(knobs.sanitizer is .None) || knobs.emit_relocs
+    {
+        let msg = "--linker=mold cannot combine with "
+        msg.push("LTO, PGO, sanitizers, or BLOOD_EMIT_RELOCS")
+        return .Some(msg)
+    }
+    if blood_ld.trim() != "" {
+        return .Some("--linker=mold cannot combine with BLOOD_LD")
+    }
+    for f in ld_flags {
+        if f == "-fuse-ld" || f == "--ld-path"
+            || f.starts_with("-fuse-ld=") || f.starts_with("--ld-path=")
+        {
+            let msg = "--linker=mold cannot combine with "
+            msg.push("-fuse-ld or --ld-path in ld_flags")
+            return .Some(msg)
+        }
+    }
+    .None
+}
+
+/// Whether this link may use mold directly: native Linux GNU ELF executable with no
 /// LTO/PGO/sanitizer/emit-relocs, no BLOOD_LD override, and no explicit linker override in
 /// ld_flags (even -fuse-ld=lld is honored by staying on ld.lld).
 pub fn elf_mold_eligible(
     mode: ElfMoldMode, on_linux: bool, native_host: bool, target: Target, kind: LinkKind, purpose: EmitPurpose,
     knobs: LinkKnobs, blood_ld: str, ld_flags: [str],
 ) -> bool {
-    if !on_linux || !native_host { return false }
     if !elf_mold_purpose_enabled(mode, purpose) { return false }
-    if !(target.obj_format() is compiler.ObjFormat.Elf) { return false }
-    if !(target.os() is compiler.TargetOsKind.Linux) || !(target.env() is compiler.ParsedEnv.Gnu) { return false }
-    if !(kind is LinkKind.Executable) { return false }
-    if !(knobs.lto is LtoMode.Off) || !(knobs.pgo is PgoMode.Off) { return false }
-    if !(knobs.sanitizer is compiler.Sanitizer.None) || knobs.emit_relocs { return false }
-    if blood_ld.trim() != "" { return false }
-    for f in ld_flags {
-        if f == "-fuse-ld" || f == "--ld-path" || f.starts_with("-fuse-ld=") || f.starts_with("--ld-path=") { return false }
-    }
-    true
+    elf_mold_ineligible_reason(
+        on_linux && native_host, target, kind, purpose, knobs, blood_ld, ld_flags,
+    ) is .None
 }
 
 /// The first executable mold on this host's PATH, or None when absent.
@@ -1715,37 +1750,98 @@ priv fn elf_mold_filter_tokens(args: [str], strip_build_id: bool, strip_no_depli
     !skip_value
 }
 
-/// mold argv for a small Linux ELF executable: every object path is inlined (never a response
-/// file), and ld.lld-only switches are dropped by source or rejected so an unsupported flag falls
-/// back to ld.lld. --gc-sections, the requested build ID, RELRO, and PIE flags are kept untouched.
-pub fn elf_direct_mold_argv(
-    tc: ElfLldToolchain, plan: LinkPlan, inputs: LinkInputs, out_tmp: str, lld: LinkLld, ver_path: str,
-) -> Option<Vec<str>> {
-    // A leading - on out_tmp is normalized with safe_arg_path; a leading @ still names a response file, so bail to Clang.
-    if out_tmp.starts_with("@") || link_inputs_refused(inputs) is .Some(_) { return Option.None }
-    if !(plan.kind is LinkKind.Executable) || plan.purpose is EmitPurpose.Release { return Option.None }
+/// Whether `path` is non-empty and free of NUL, LF, and CR bytes for a `mold` response file path
+/// or `link_rsp_text` object entry.
+priv fn elf_mold_rsp_path_ok(path: str) -> bool {
+    if path.len == 0u64 { return false }
+    for i in 0u64..path.len {
+        let b = path.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 { return false }
+    }
+    true
+}
+
+/// Shared direct `mold` argv builder. When `rsp` is `.None`, only inline-eligible object lists are
+/// accepted; when `rsp` is `.Some(path)` and objects cannot be inlined, emits `@<path>` without
+/// `--rsp-quoting=posix` (unsupported by `mold`) and returns `inlined = false`.
+priv fn elf_direct_mold_argv_core(
+    tc: ElfLldToolchain, plan: LinkPlan, inputs: LinkInputs, rsp: Option<str>,
+    out_tmp: str, lld: LinkLld, ver_path: str,
+) -> Option<(Vec<str>, bool)> {
+    // A leading - on out_tmp is normalized with safe_arg_path; a leading @ still names a response
+    // file, so bail to Clang.
+    if out_tmp.starts_with("@") || link_inputs_refused(inputs) is .Some(_) { return .None }
+    if !(plan.kind is LinkKind.Executable) || plan.purpose is EmitPurpose.Release { return .None }
     let objs = elf_direct_dedup_objects(plan, inputs)
-    if objs.len() == 0u64 || !elf_direct_can_inline(objs.view_of()) { return Option.None }
+    if objs.len() == 0u64 { return .None }
+    let inlined = elf_direct_can_inline(objs.view_of())
+    let rsp_token: str = if !inlined {
+        let .Some(rsp_path) = rsp else { return .None }
+        if !elf_mold_rsp_path_ok(rsp_path) { return .None }
+        for o in objs {
+            if !elf_mold_rsp_path_ok(o) { return .None }
+        }
+        "@${rsp_path}"
+    } else {
+        ""
+    }
     let base_inputs = LinkInputs { ld_flags: [], ..inputs.clone() }
-    let base_driver = link_argv_with_ver(plan, base_inputs, "mold.rsp", out_tmp, lld, plan.knobs, ver_path)
-    let Option.Some(base_translated) = unwrap_posix_driver_ld_argv(base_driver, "@mold.rsp") else { return Option.None }
-    let Option.Some(user_translated) = unwrap_posix_driver_ld_argv(inputs.ld_flags, "") else { return Option.None }
-    for t in user_translated { if t.starts_with("@") { return Option.None } }
+    let base_driver = link_argv_with_ver(
+        plan, base_inputs, "mold.rsp", out_tmp, lld, plan.knobs, ver_path,
+    )
+    let .Some(base_translated) = unwrap_posix_driver_ld_argv(base_driver, "@mold.rsp") else {
+        return .None
+    }
+    let .Some(user_translated) = unwrap_posix_driver_ld_argv(inputs.ld_flags, "") else {
+        return .None
+    }
+    for t in user_translated { if t.starts_with("@") { return .None } }
     let (base_search, base_rest) = link_split_search_args(move base_translated)
     let (user_search, user_rest) = link_split_search_args(move user_translated)
-    let out: Vec<str> = Vec.with_capacity(16u64 + tc.pie_prefix.len() + tc.pie_head.len() + base_search.len() + user_search.len() + tc.pie_lib_dirs.len() + objs.len() + base_rest.len() + user_rest.len() + tc.pie_tail.len())
-    if !elf_mold_filter_tokens(tc.pie_prefix.view_of(), true, false, mut out) { return Option.None }
+    let obj_cap: u64 = if inlined { objs.len() } else { 1u64 }
+    let out: Vec<str> = Vec.with_capacity(
+        16u64 + tc.pie_prefix.len() + tc.pie_head.len() + base_search.len() + user_search.len()
+            + tc.pie_lib_dirs.len() + obj_cap + base_rest.len() + user_rest.len()
+            + tc.pie_tail.len(),
+    )
+    if !elf_mold_filter_tokens(tc.pie_prefix.view_of(), true, false, mut out) { return .None }
     for a in tc.pie_head { out.push(a.clone()) }
     out.append_move(move base_search)
     out.append_move(move user_search)
     for d in tc.pie_lib_dirs { out.push("-L${d}") }
-    out.append_move(move objs)
-    if !elf_mold_filter_tokens(base_rest.view_of(), false, true, mut out) { return Option.None }
-    if !elf_mold_filter_tokens(user_rest.view_of(), false, false, mut out) { return Option.None }
-    if !elf_mold_filter_tokens(tc.pie_tail.view_of(), false, false, mut out) { return Option.None }
+    if inlined {
+        out.append_move(move objs)
+    } else {
+        out.push(rsp_token)
+    }
+    if !elf_mold_filter_tokens(base_rest.view_of(), false, true, mut out) { return .None }
+    if !elf_mold_filter_tokens(user_rest.view_of(), false, false, mut out) { return .None }
+    if !elf_mold_filter_tokens(tc.pie_tail.view_of(), false, false, mut out) { return .None }
     out.push("-o")
     out.push(safe_arg_path(out_tmp))
-    Option.Some(out)
+    .Some((out, inlined))
+}
+
+/// mold argv for a small Linux ELF executable: every object path is inlined (never a response
+/// file), and ld.lld-only switches are dropped by source or rejected so an unsupported flag falls
+/// back to ld.lld. --gc-sections, the requested build ID, RELRO, and PIE flags are kept untouched.
+pub fn elf_direct_mold_argv(
+    tc: ElfLldToolchain, plan: LinkPlan, inputs: LinkInputs,
+    out_tmp: str, lld: LinkLld, ver_path: str,
+) -> Option<Vec<str>> {
+    let .Some((argv, _)) = elf_direct_mold_argv_core(
+        tc, plan, inputs, .None, out_tmp, lld, ver_path,
+    ) else { return .None }
+    .Some(argv)
+}
+
+/// Direct `mold` argv returning `(argv, inlined)`: inlines small safe object lists and otherwise
+/// passes `@${rsp}` (without `--rsp-quoting=posix`) when `rsp` and every object path are valid.
+priv fn elf_direct_mold_argv_with_inline(
+    tc: ElfLldToolchain, plan: LinkPlan, inputs: LinkInputs, rsp: str,
+    out_tmp: str, lld: LinkLld, ver_path: str,
+) -> Option<(Vec<str>, bool)> {
+    elf_direct_mold_argv_core(tc, plan, inputs, .Some(rsp.clone()), out_tmp, lld, ver_path)
 }
 
 /// `plan`'s direct Apple `ld` command line: the probed prefix for the kind's shape, header padding

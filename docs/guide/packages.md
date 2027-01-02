@@ -10,13 +10,14 @@ Package {
     entry: "app.main" // `blood run` starts this
     deps: [
         Dep { name: "regex", source: .Blood }
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood }
+        Dep { name: "http.client", source: .Blood, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
     grants: [
-        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
-        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["http.client", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http.client", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http.client", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -41,7 +42,7 @@ Workspace { members: ["app", "pkg/*"] }
 
 `members` is required (`pkg/*` is one level, `pkg/**` all). Optional: `grants`, `toolchain` (below). Commands cover every member unless you name what to check or test. Start: `blood new [PATH]` (`--lib`, `--workspace`), then `blood test` / `blood build app.main -o ./demo`.
 
-Put tests in a sibling `foo_tests.blood` (`*_spec.blood`, `tests.blood` and inline `test` also work). Canonical test files automatically get their own `.Test` batch (skipped by builds); use `unloaded` to exclude files.
+Put tests in a sibling `foo_tests.blood` (`*_test.blood`, `tests.blood`, `tests/` and inline `test` also work). Canonical test files automatically get their own `.Test` batch (skipped by builds); use `unloaded` to exclude files.
 
 ## `blood pkg`
 
