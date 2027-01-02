@@ -372,10 +372,11 @@ pub enum NativeExec {
 pub enum TestStop { Complete, Skipped, Failed, Timeout, Crash, Gap, Drift }
 
 /// Why a test stopped on a structured non-success condition: all cases were skipped by a
-/// rejected harness tape, a guided failure's strict tape could not be confirmed, or a batch
-/// failure did not reproduce when rerun in isolation.
+/// rejected harness tape, a guided failure's strict tape could not be confirmed, a batch
+/// failure did not reproduce when rerun in isolation, or a `prop` campaign left a recorded
+/// `std.Gen.sometimes` label unmet across accepted trials.
 @derive(Copy, Eq)
-pub enum TestStopNote { None, AllRejected, UnconfirmedGuided, NonReproducing }
+pub enum TestStopNote { None, AllRejected, UnconfirmedGuided, NonReproducing, UnmetSometimes }
 
 /// One invocation-local answer. The engine is the route that actually ran, and `cutover` names
 /// why a VM case handed the run to native code — absence is no cutover, never an empty string.
@@ -894,30 +895,50 @@ priv fn prop_trial_seed(seed: u64, zero_probe: u64, trial: u64) -> u64 {
     }
 }
 
-/// Read and validate the 64-byte native property progress slot at `path`
-/// against the child invocation parameters and `nonce`. Returns `.None` on
-/// any I/O error, malformed record, or inconsistent counter.
-priv fn read_prop_slot(path: str, nonce: u64, seed: u64, target_accepted: u64, max_attempts: u64, zero_probe: u64) -> Option<std.rt.PropSlot> needs { std.os.Libc } {
+@derive(std.Eq, std.Show)
+priv struct ReadPropSlot {
+    slot: std.rt.PropSlot,
+    obs: Option<std.rt.PropObsBatch> = .None,
+}
+
+/// Read and validate the 64-byte native property progress slot (plus optional nonce-bound
+/// `BLDPOBS1` trailer on `.Done` when `has_obs` is set) at `path` against the child invocation
+/// parameters and `nonce`. Returns `.None` on any I/O error, malformed record, or inconsistent
+/// counter.
+priv fn read_prop_slot(path: str, nonce: u64, seed: u64, target_accepted: u64, max_attempts: u64, zero_probe: u64) -> Option<ReadPropSlot> needs { std.os.Libc } {
+    let max_bytes = std.rt.PROP_SLOT_BYTES + std.rt.PROP_OBS_MAX_BYTES
     let raw = provide { std.sys.SystemFs } {
-        (try std.sys.Fs.read_regular_bounded_nofollow(path, std.rt.PROP_SLOT_BYTES)).ok()
+        (try std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)).ok()
     } ?? return .None
-    if raw.len() != std.rt.PROP_SLOT_BYTES { return .None }
-    let slot = (try std.rt.PropSlot.decode(raw.view_of())).ok() ?? return .None
+    if raw.len() < std.rt.PROP_SLOT_BYTES { return .None }
+    let view = raw.view_of()
+    let slot = (try std.rt.PropSlot.decode(view[0..std.rt.PROP_SLOT_BYTES])).ok() ?? return .None
     if slot.nonce != nonce { return .None }
     // Live native campaigns never set strict-replay `exact` or a `fails` `error_tag` yet.
     if slot.exact || slot.error_tag != 0 { return .None }
     if slot.accepted > slot.trial || slot.trial - slot.accepted != slot.rejected { return .None }
+    if slot.has_obs && slot.accepted == 0 { return .None }
+    let obs: Option<std.rt.PropObsBatch> = .None
     match slot.kind {
         .Done => {
             if slot.trial > max_attempts || slot.accepted > target_accepted || slot.seed != seed || slot.zero_probe { return .None }
             if slot.accepted != target_accepted && slot.trial != max_attempts { return .None }
+            if slot.has_obs {
+                let batch = (try std.rt.prop_obs_decode(view[std.rt.PROP_SLOT_BYTES..raw.len()], nonce)).ok() ?? return .None
+                obs = .Some(move batch)
+            } else if raw.len() != std.rt.PROP_SLOT_BYTES {
+                return .None
+            }
         }
         .Active | .Drift => {
+            if raw.len() != std.rt.PROP_SLOT_BYTES { return .None }
+            if slot.kind is .Drift && slot.has_obs { return .None }
             if slot.trial >= max_attempts || slot.accepted >= target_accepted { return .None }
             let want_zp = zero_probe != 0u64 && slot.trial == 0u64
             if slot.zero_probe != want_zp || slot.seed != prop_trial_seed(seed, zero_probe, slot.trial) { return .None }
         }
         .Error => {
+            if raw.len() != std.rt.PROP_SLOT_BYTES || slot.has_obs { return .None }
             if slot.trial > max_attempts || slot.accepted > target_accepted { return .None }
             if slot.trial == max_attempts || slot.accepted == target_accepted {
                 if slot.zero_probe || slot.seed != seed { return .None }
@@ -927,7 +948,7 @@ priv fn read_prop_slot(path: str, nonce: u64, seed: u64, target_accepted: u64, m
             }
         }
     }
-    .Some(slot)
+    .Some(ReadPropSlot { slot, obs })
 }
 
 /// Fresh non-zero progress-slot nonce for one native property child launch.
@@ -990,7 +1011,7 @@ priv fn run_native_prop_child(
     cwd: str,
     mut batch_dir: str,
     mut host_env: Option<Vec<str>>,
-) -> (CapturedCase, Option<std.rt.PropSlot>) needs { std.os.Libc } fails { NativeWindowFault } {
+) -> (CapturedCase, Option<ReadPropSlot>) needs { std.os.Libc } fails { NativeWindowFault } {
     let nonce = prop_next_nonce(seed, seq)
     let cmd = build_native_prop_cmd(
         abs, dispatch, seed, target_accepted, max_attempts, tape_mode, zero_probe, nonce, slot_path,
@@ -1009,7 +1030,7 @@ priv fn is_prop_slot_error(res: blood.drive_core.TestOutcome) -> bool {
     res is .Fail { exit_code, .. } && exit_code == std.rt.PROP_SLOT_ERROR_EXIT.to_u32()
 }
 
-priv fn native_prop_campaign_rerun(t: SelectedTest, p: TestPolicy, engine: TestEngine, guard: GuardMode, sanitizer: compiler.Sanitizer) -> str {
+priv fn prop_campaign_rerun(t: SelectedTest, p: TestPolicy, engine: TestEngine, guard: GuardMode, sanitizer: compiler.Sanitizer) -> str {
     let name = selected_rerun_target(t)
     let args = match p.source {
         .Seeds(span) => "$name --seeds ${span.start}:${span.count}"
@@ -1017,6 +1038,83 @@ priv fn native_prop_campaign_rerun(t: SelectedTest, p: TestPolicy, engine: TestE
         _ => name
     }
     selected_rerun_cmd(args, engine, guard, sanitizer)
+}
+
+priv const PROP_OBS_REPORT_MAX_LABELS: u64 = 8
+priv const PROP_OBS_REPORT_MAX_LABEL_BYTES: u64 = 128
+
+/// Whether a `prop` run enforces recorded `std.Gen.sometimes` observations across its accepted
+/// trials: default campaigns (including `@trials` and `--trials`) and multi-seed `--seeds` sweeps
+/// (`count > 1`), never `--trace`, `--replay`, single-seed `--seed` / saved `SeedOnly` witness
+/// replays (`count == 1`), `--fuzz`, or plain taped tests.
+priv fn prop_enforces_sometimes(t: SelectedTest, p: TestPolicy) -> bool {
+    if t.prop is .None || p.trace { return false }
+    match p.source {
+        .Default => true
+        .Seeds(span) => span.count > 1
+        .Replay(_) | .Search(_) => false
+    }
+}
+
+priv fn format_prop_obs_label(label: str) -> str {
+    let truncated = label.len() > PROP_OBS_REPORT_MAX_LABEL_BYTES
+    let head = if truncated {
+        let cut = std.text.floor_char_boundary(label, PROP_OBS_REPORT_MAX_LABEL_BYTES)
+        label[0..cut].clone()
+    } else {
+        label.clone()
+    }
+    // Quote ASCII controls, quotes, and backslashes first, then escape C1/BiDi/separator hazards.
+    let quoted = std.text.escape_term_hazards(std.text.fmt_quoted(head))
+    if truncated { "${quoted} (truncated)" } else { quoted }
+}
+
+priv fn finish_prop_sometimes(
+    mut out: TestObservation,
+    t: SelectedTest,
+    p: TestPolicy,
+    obs: std.rt.PropObsAcc,
+    accepted: u64,
+    guard: GuardMode,
+    sanitizer: compiler.Sanitizer,
+) {
+    if !prop_enforces_sometimes(t, p) || !obs.has_any() { return }
+    if obs.is_overflow() {
+        out.stop = .Gap
+        out.stop_note = .None
+        out.seed = .None
+        out.original = ""
+        out.reduced = ""
+        out.expect_frame = .None
+        out.detail = "std.Gen.sometimes observation table exceeded limit (max ${std.rt.PROP_OBS_MAX_ROWS} labels, ${std.rt.PROP_OBS_MAX_LABEL_BYTES} bytes/label, or ${std.rt.PROP_OBS_MAX_BYTES} encoded bytes)"
+        out.rerun = prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
+        return
+    }
+    let unmet_total: u64 = 0
+    let shown: Vec<str> = []
+    for row in obs.rows() {
+        if row.hits == 0 {
+            unmet_total += 1
+            if shown.len() < PROP_OBS_REPORT_MAX_LABELS {
+                shown.push("${format_prop_obs_label(row.label)} (seen ${row.seen})")
+            }
+        }
+    }
+    if unmet_total == 0 { return }
+    let list = std.text.join(shown, ", ")
+    let suffix = if unmet_total > shown.len() {
+        ", and ${unmet_total - shown.len()} more"
+    } else {
+        ""
+    }
+    out.stop = .Failed
+    out.stop_note = .UnmetSometimes
+    out.seed = .None
+    out.original = ""
+    out.reduced = ""
+    out.expect_frame = .None
+    out.detail = "unmet std.Gen.sometimes ($unmet_total) across $accepted accepted trial(s): $list$suffix"
+    out.rerun = prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
 }
 
 priv fn finish_native_prop_zero_probe(mut out: TestObservation, t: SelectedTest, guard: GuardMode, sanitizer: compiler.Sanitizer) {
@@ -1077,6 +1175,8 @@ priv fn run_native_prop(
         batch_cap_override ?? seed_batch_limit(tier, p)
     }
     if chunk_cap == 0u64 { chunk_cap = 1u64 }
+    let enforce_sometimes = prop_enforces_sometimes(t, p)
+    let prop_obs = std.rt.PropObsAcc.new()
     let total_trial: u64 = 0u64
     let total_accepted: u64 = 0u64
     let total_rejected: u64 = 0u64
@@ -1105,8 +1205,12 @@ priv fn run_native_prop(
             return TestObservation { stop: .Gap, ran: total_trial, detail: "native test did not start", ..out }
         }
         if res is .Pass {
-            if slot is .Some(s) {
+            if move slot is .Some(rs) {
+                let ReadPropSlot { slot: s, obs: chunk_obs } = move rs
                 if s.kind is .Done {
+                    if enforce_sometimes && move chunk_obs is .Some(batch) {
+                        prop_obs.merge(move batch)
+                    }
                     push_pass_output(mut out, row, p, guard)
                     total_trial += s.trial
                     total_accepted += s.accepted
@@ -1130,7 +1234,7 @@ priv fn run_native_prop(
             out.ran = total_trial
             out.detail = "native property child exited 0 without a valid Done progress slot"
             out.seed = .None
-            out.rerun = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
+            out.rerun = prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
             if p.output { push_child_output(mut out, row) }
             return out
         }
@@ -1139,7 +1243,8 @@ priv fn run_native_prop(
             let detail = "native property child failed to publish its progress slot ($why)"
             return finish_prop_gap(move out, total_trial, move detail, row, p)
         }
-        if slot is .Some(s) {
+        if slot is .Some(rs) {
+            let s = rs.slot
             if s.kind is .Drift {
                 let detail = "native property child reported drift outside replay"
                 return finish_prop_gap(move out, total_trial, move detail, row, p)
@@ -1165,34 +1270,52 @@ priv fn run_native_prop(
                         abs, dispatch, fail_seed, 1u64, 1u64, tape_mode, 0u64, iso_slot_path, seq,
                         tier, t.limit_ms, "prop-iso-$seq", guard, sanitizer, cwd, mut batch_dir, mut host_env,
                     )
-                    if iso is .Ok(pair) {
-                        let (icap, islot) = pair
+                    if move iso is .Ok(pair) {
+                        let (icap, islot) = move pair
                         let irow = icap.output
                         let ires = c3_exit_outcome(irow, "${irow.stdout}${irow.stderr}", irow.elapsed_ms, t.limit_ms, icap.completion)
-                        if ires is .Pass && islot is .Some(ds) && ds.kind is .Done {
-                            if res is .Timeout {
-                                total_trial += s.trial + ds.trial
-                                total_accepted += s.accepted + ds.accepted
-                                total_rejected += s.rejected + ds.rejected
-                                push_pass_output(mut out, row, p, guard)
-                                push_pass_output(mut out, irow, p, guard)
-                                chunk_cap = chunk_attempts / 2u64
-                                continue
+                        if ires is .Pass {
+                            // An isolated rerun that returned Pass without a valid Done slot (even
+                            // with an Active slot) preserves the original batch failure.
+                            if move islot is .Some(owned_drs) && owned_drs.slot.kind is .Done {
+                                let ReadPropSlot { slot: ds, obs: iso_obs } = move owned_drs
+                                if res is .Timeout {
+                                    if enforce_sometimes && s.has_obs {
+                                        // Trials 0..s.trial recorded observations that were never
+                                        // flushed before the batch timed out; shrink strictly below
+                                        // s.trial + 1 and rerun from total_trial (only reachable
+                                        // when cacheable && !lockdep).
+                                        out.append_guard_warnings(row.stderr, guard)
+                                        out.append_guard_warnings(irow.stderr, guard)
+                                        let half = chunk_attempts / 2u64
+                                        let next_cap = if s.trial < half { s.trial } else { half }
+                                        chunk_cap = if next_cap == 0u64 { 1u64 } else { next_cap }
+                                        continue
+                                    }
+                                    if enforce_sometimes && move iso_obs is .Some(batch) {
+                                        prop_obs.merge(move batch)
+                                    }
+                                    total_trial += s.trial + ds.trial
+                                    total_accepted += s.accepted + ds.accepted
+                                    total_rejected += s.rejected + ds.rejected
+                                    push_pass_output(mut out, row, p, guard)
+                                    push_pass_output(mut out, irow, p, guard)
+                                    chunk_cap = chunk_attempts / 2u64
+                                    continue
+                                }
+                                out.ran = global_trial + 1u64
+                                out.stop = if res is .Crash { .Crash } else { .Failed }
+                                out.stop_note = .NonReproducing
+                                let iso_verb = if ds.rejected == ds.trial { "was rejected" } else { "passed" }
+                                out.detail = "trial $global_trial (seed $fail_seed) failed in batch (${range_outcome_detail(res)}) but $iso_verb when rerun in isolation (non-deterministic or cross-trial state)"
+                                out.seed = .Some(fail_seed)
+                                out.rerun = prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
+                                if p.output { push_child_output(mut out, row) }
+                                return out
                             }
-                            out.ran = global_trial + 1u64
-                            out.stop = if res is .Crash { .Crash } else { .Failed }
-                            out.stop_note = .NonReproducing
-                            let iso_verb = if ds.rejected == ds.trial { "was rejected" } else { "passed" }
-                            out.detail = "trial $global_trial (seed $fail_seed) failed in batch (${range_outcome_detail(res)}) but $iso_verb when rerun in isolation (non-deterministic or cross-trial state)"
-                            out.seed = .Some(fail_seed)
-                            out.rerun = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
-                            if p.output { push_child_output(mut out, row) }
-                            return out
-                        }
-                        // An isolated rerun that returned Pass without a valid Done slot (even with an Active slot)
-                        // preserves the original batch failure. A Skipped rerun is accepted only after a batch
-                        // Timeout so it never masks a real batch Fail or Crash (matching bisect_native_range).
-                        if !(ires is .Refused | .Pass) && (!(ires is .Skipped) || res is .Timeout) && !is_prop_slot_error(ires) && islot is .Some(ia) && ia.kind is .Active {
+                        } else if !(ires is .Refused) && (!(ires is .Skipped) || res is .Timeout) && !is_prop_slot_error(ires) && islot is .Some(ia) && ia.slot.kind is .Active {
+                            // A Skipped rerun is accepted only after a batch Timeout so it never
+                            // masks a real batch Fail or Crash (matching bisect_native_range).
                             out.ran = global_trial + 1u64
                             if ires is .Skipped { out.append_guard_warnings(row.stderr, guard) }
                             observe_child(mut out, t, fail_seed, ires, irow, p.output, guard, sanitizer)
@@ -1206,8 +1329,8 @@ priv fn run_native_prop(
                 return out
             }
         }
-        let (ran, note) = if slot is .Some(s) && s.kind is .Done {
-            (total_trial + s.trial, "after completing progress slot")
+        let (ran, note) = if slot is .Some(rs) && rs.slot.kind is .Done {
+            (total_trial + rs.slot.trial, "after completing progress slot")
         } else {
             if res is .Fail { exit_code: 2u32, .. } {
                 let why = range_outcome_detail(res)
@@ -1224,7 +1347,7 @@ priv fn run_native_prop(
         }
         out.detail = "${out.detail} ($note)"
         out.seed = .None
-        let cmd = native_prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
+        let cmd = prop_campaign_rerun(t, p, out.engine, guard, sanitizer)
         out.rerun = if out.stop is .Timeout { format_timeout_rerun_scoped(cmd, t.name, t.limit_ms) } else { cmd }
         return out
     }
@@ -1258,6 +1381,9 @@ priv fn run_native_prop(
             out.ran = total_trial
             out.stop = .Complete
         }
+    }
+    if out.stop is .Complete {
+        finish_prop_sometimes(mut out, t, p, prop_obs, total_accepted, guard, sanitizer)
     }
     out
 }
@@ -2086,6 +2212,8 @@ priv fn observe_vm_cases_raw(
     let max_attempts = if p.trace && target_accepted > 0u64 { 1u64 } else if prop_default && target_accepted > 0u64 { prop_attempt_limit(target_accepted) } else { t.span.count }
     let g = if searching { guided_start(t, m) } else { GuidedCases {} }
     let kept: Option<blood.eval.TraceCapture> = .None
+    let enforce_sometimes = prop_enforces_sometimes(t, p)
+    let prop_obs = std.rt.PropObsAcc.new()
     let rejected: u64 = 0u64
     let accepted: u64 = 0u64
     for i in 0u64..max_attempts {
@@ -2175,8 +2303,27 @@ priv fn observe_vm_cases_raw(
         }
         if searching { guided_record(mut g, mut out, cap, words) }
         if verdict is .Pass { steps } {
-            accepted += 1u64
             out.steps = out.steps.wrapping_add(steps)
+            if enforce_sometimes {
+                let obs_err: Option<str> = match cap.obs_wire {
+                    .Absent => .None
+                    .Bytes(raw) => {
+                        if (try prop_obs.merge_wire(raw.view_of(), 0)) is .Err(_) {
+                            .Some("VM property trial returned malformed observation payload")
+                        } else {
+                            .None
+                        }
+                    }
+                    .Invalid => .Some("VM property trial returned unreadable or oversized observation payload")
+                }
+                if move obs_err is .Some(why) {
+                    out.stop = .Gap
+                    out.detail = why
+                    if p.output { push_vm_stderr(mut out, cap.stderr) }
+                    return VmObserveOut { captured: if p.trace { .Some(cap) } else { .None } }
+                }
+            }
+            accepted += 1u64
             if p.output { push_vm_stderr(mut out, cap.stderr) }
             if p.trace { kept = .Some(cap) }
             continue
@@ -2229,6 +2376,9 @@ priv fn observe_vm_cases_raw(
     } else if rejected == out.ran {
         out.stop = if is_prop && !(p.source is .Replay) { .Failed } else { .Gap }; out.stop_note = TestStopNote.AllRejected
         out.detail = if is_prop && !(p.source is .Replay) { "all ${rejected} trial(s) were rejected" } else { "all ${rejected} case(s) were rejected" }
+    }
+    if out.stop is .Complete {
+        finish_prop_sometimes(mut out, t, p, prop_obs, accepted, .Off, compiler.Sanitizer.None)
     }
     VmObserveOut { captured: kept }
 }
