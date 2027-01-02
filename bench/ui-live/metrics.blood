@@ -1,0 +1,345 @@
+/// Phase-boundary OS resource sampling, percentile math, JSON summary encoding,
+/// and stderr trace parsing for `bench/ui-live`.
+namespace bench.ui_live
+
+/// Native `RUSAGE_INFO_V6` probe implemented in `rusage.c`.
+/// Returns `1` on macOS when `proc_pid_rusage` succeeds, `0` otherwise.
+priv extern service RusageSys {
+    priv fn sample_v6(
+        mut out_instructions: u64,
+        mut out_phys_footprint: u64,
+        mut out_energy_nj: u64,
+        mut out_user_time: u64,
+        mut out_system_time: u64,
+    ) -> i32 = "blood_ui_live_rusage_v6"
+}
+
+/// One `RUSAGE_INFO_V6` snapshot (or phase delta for cumulative counters).
+/// `user_time` and `system_time` are raw `rusage_info_v6` Mach time units on macOS.
+@derive(Copy, Eq)
+priv struct RusageSample {
+    supported: bool
+    instructions: u64
+    phys_footprint_bytes: u64
+    energy_nj: u64
+    user_time: u64
+    system_time: u64
+}
+
+/// Compact one-line JSON summary emitted by each workload run.
+@derive(std.Json, Eq)
+priv struct RunSummary {
+    mode: str
+    frames: u64
+    wall_ns: u64
+    fps: f64
+    frame_p50_ns: u64
+    frame_p95_ns: u64
+    gpu_p50_ns: Option<u64>
+    gpu_p95_ns: Option<u64>
+    instructions: u64
+    instr_per_frame: u64
+    phys_footprint_bytes: u64
+    energy_nj: u64
+    peak_rss_bytes: u64
+    rss_bytes: u64
+    user_time: u64
+    system_time: u64
+    warm_allocs: u64
+    rusage_v6: bool
+}
+
+/// Parsed GPU and startup telemetry extracted from a child process's stderr.
+@derive(Eq)
+priv struct TraceSummary {
+    trace_lines: u64
+    drops: u64
+    gpu_samples: u64
+    gpu_p50_ns: Option<u64>
+    gpu_p95_ns: Option<u64>
+    startup_total_ns: Option<u64>
+    startup_lines: Vec<str>
+}
+
+priv struct GpuBucket {
+    samples: Vec<u64>
+    p50s: Vec<u64>
+    p95s: Vec<u64>
+}
+
+priv fn empty_gpu_bucket() -> GpuBucket {
+    GpuBucket {
+        samples: Vec.new<u64>(),
+        p50s: Vec.new<u64>(),
+        p95s: Vec.new<u64>(),
+    }
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+/// Samples `RUSAGE_INFO_V6` once. Call only at phase boundaries, never per frame.
+priv fn sample_rusage() -> RusageSample needs { RusageSys } {
+    let ins: u64 = 0u64
+    let phys: u64 = 0u64
+    let energy: u64 = 0u64
+    let utime: u64 = 0u64
+    let stime: u64 = 0u64
+    let rc: i32 = RusageSys.sample_v6(mut ins, mut phys, mut energy, mut utime, mut stime)
+    RusageSample {
+        supported: rc == 1i32,
+        instructions: ins,
+        phys_footprint_bytes: phys,
+        energy_nj: energy,
+        user_time: utime,
+        system_time: stime,
+    }
+}
+
+/// Computes the phase delta between `start` and `end`.
+/// `phys_footprint_bytes` is a gauge and retains `end`'s reading.
+priv fn rusage_delta(start: RusageSample, end: RusageSample) -> RusageSample {
+    if !start.supported || !end.supported {
+        return RusageSample {
+            supported: false,
+            instructions: 0u64,
+            phys_footprint_bytes: 0u64,
+            energy_nj: 0u64,
+            user_time: 0u64,
+            system_time: 0u64,
+        }
+    }
+    RusageSample {
+        supported: true,
+        instructions: sat_sub(end.instructions, start.instructions),
+        phys_footprint_bytes: end.phys_footprint_bytes,
+        energy_nj: sat_sub(end.energy_nj, start.energy_nj),
+        user_time: sat_sub(end.user_time, start.user_time),
+        system_time: sat_sub(end.system_time, start.system_time),
+    }
+}
+
+/// Median of an already-sorted slice (overflow-safe midpoint for even lengths).
+priv fn median_sorted(sorted: [u64]) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0u64 }
+    let mid = n / 2u64
+    if n % 2u64 == 1u64 {
+        sorted[mid]
+    } else {
+        let lo = sorted[mid - 1u64]
+        let hi = sorted[mid]
+        lo + (hi - lo) / 2u64
+    }
+}
+
+/// Nearest-rank percentile (`1..=100`) of an already-sorted slice, matching
+/// the host Metal trace formula `ceil(n * pct / 100) - 1`.
+priv fn percentile_sorted(sorted: [u64], pct: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0u64 }
+    let clamped = if pct == 0u64 { 1u64 } else if pct > 100u64 { 100u64 } else { pct }
+    let rank = (n * clamped + 99u64) / 100u64
+    let ix = if rank == 0u64 { 0u64 } else { rank - 1u64 }
+    sorted[if ix < n { ix } else { n - 1u64 }]
+}
+
+/// Sorts `samples` in place and returns `(median, p95)`.
+priv fn summarize_u64(mut samples: Vec<u64>) -> (u64, u64) {
+    if samples.len() == 0u64 { return (0u64, 0u64) }
+    samples.sort()
+    let view = samples.view_of()
+    (median_sorted(view), percentile_sorted(view, 95u64))
+}
+
+priv fn compute_fps(frames: u64, wall_ns: u64) -> f64 {
+    if frames == 0u64 || wall_ns == 0u64 {
+        0.0
+    } else {
+        (frames.to_f64() * 1_000_000_000.0) / wall_ns.to_f64()
+    }
+}
+
+priv fn delta_pct(base: u64, cand: u64) -> f64 {
+    if base == 0u64 {
+        0.0
+    } else {
+        ((cand.to_f64() - base.to_f64()) * 100.0) / base.to_f64()
+    }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    try { .Some(std.text.parse_u64(s)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn build_summary(
+    mode: str,
+    frames: u64,
+    wall_ns: u64,
+    mut frame_ns: Vec<u64>,
+    ru: RusageSample,
+    warm_allocs: u64,
+    peak_rss_bytes: u64,
+    rss_bytes: u64,
+) -> RunSummary {
+    let (p50, p95) = summarize_u64(mut frame_ns)
+    let ipf = if frames > 0u64 { ru.instructions / frames } else { 0u64 }
+    RunSummary {
+        mode: mode.clone(),
+        frames,
+        wall_ns,
+        fps: compute_fps(frames, wall_ns),
+        frame_p50_ns: p50,
+        frame_p95_ns: p95,
+        gpu_p50_ns: .None,
+        gpu_p95_ns: .None,
+        instructions: ru.instructions,
+        instr_per_frame: ipf,
+        phys_footprint_bytes: ru.phys_footprint_bytes,
+        energy_nj: ru.energy_nj,
+        peak_rss_bytes,
+        rss_bytes,
+        user_time: ru.user_time,
+        system_time: ru.system_time,
+        warm_allocs,
+        rusage_v6: ru.supported,
+    }
+}
+
+priv fn format_summary_json(s: RunSummary) -> str {
+    std.json.encode(s)
+}
+
+priv fn parse_summary_json(line: str) -> Option<RunSummary> {
+    let trimmed = std.text.trim(line)
+    if !trimmed.starts_with("{") { return .None }
+    try { .Some(std.json.decode<RunSummary>(trimmed)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Scans `stdout` from the last line backward and returns the first valid `RunSummary`.
+priv fn find_summary_json(stdout: str) -> Option<RunSummary> {
+    if stdout.len() == 0u64 { return .None }
+    let lines = std.text.split(stdout, "\n")
+    let i = lines.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if parse_summary_json(lines[i]) is .Some(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn token_u64(tok: str, prefix: str) -> Option<u64> {
+    if !tok.starts_with(prefix) { return .None }
+    parse_u64_opt(tok[prefix.len()..tok.len()])
+}
+
+priv fn bucket_has_gpu(b: GpuBucket) -> bool {
+    b.samples.len() > 0u64 || b.p50s.len() > 0u64 || b.p95s.len() > 0u64
+}
+
+priv fn resolve_gpu_bucket(mut b: GpuBucket) -> (u64, Option<u64>, Option<u64>) {
+    let count = b.samples.len()
+    if count > 0u64 {
+        let (p50, p95) = summarize_u64(mut b.samples)
+        return (count, .Some(p50), .Some(p95))
+    }
+    let p50: Option<u64> = if b.p50s.len() > 0u64 {
+        let (m, _) = summarize_u64(mut b.p50s)
+        .Some(m)
+    } else {
+        .None
+    }
+    let p95: Option<u64> = if b.p95s.len() > 0u64 {
+        let (_, hi) = summarize_u64(mut b.p95s)
+        .Some(hi)
+    } else {
+        .None
+    }
+    (0u64, p50, p95)
+}
+
+priv fn parse_gpu_tokens(tokens: [str], mut bucket: GpuBucket, mut drops: u64) {
+    for tok in tokens {
+        if token_u64(tok, "gpu_ns=") is .Some(v) {
+            bucket.samples.push(v)
+        } else if token_u64(tok, "gpu_p50_ns=") is .Some(v) {
+            bucket.p50s.push(v)
+        } else if token_u64(tok, "gpu_p95_ns=") is .Some(v) {
+            bucket.p95s.push(v)
+        } else if token_u64(tok, "drops=") is .Some(d) {
+            drops = drops + d
+        }
+    }
+}
+
+/// Parses `BLOOD_UI_METAL_TRACE` and `BLOOD_UI_STARTUP_TRACE` lines from stderr.
+///
+/// GPU trace contract (whitespace-separated tokens on lines starting with
+/// `ui metal trace:` or `ui gpu trace:`):
+/// - `gpu_ns=<u64>`: per-frame GPU duration sample (preferred when present).
+/// - `gpu_p50_ns=<u64>` / `gpu_p95_ns=<u64>`: bucket summary percentiles.
+/// Lines with `offscreen=1` are used only when no live (`offscreen=0`) GPU
+/// tokens are present.
+///
+/// Startup trace contract: lines starting with `ui startup trace:` or
+/// `startup_trace`, with optional `total_ns=<u64>` token.
+priv fn parse_trace_stderr(stderr: str) -> TraceSummary {
+    let live = empty_gpu_bucket()
+    let off = empty_gpu_bucket()
+    let trace_lines: u64 = 0u64
+    let drops: u64 = 0u64
+    let startup_total_ns: Option<u64> = .None
+    let startup_lines = Vec.new<str>()
+
+    if stderr.len() > 0u64 {
+        let lines = std.text.split(stderr, "\n")
+        for raw in lines {
+            let line = std.text.trim(raw)
+            if line.starts_with("ui metal trace:") || line.starts_with("ui gpu trace:") {
+                trace_lines = trace_lines + 1u64
+                let toks = std.text.split_whitespace(line)
+                let is_off = false
+                for tok in toks {
+                    if tok == "offscreen=1" { is_off = true }
+                }
+                if is_off {
+                    parse_gpu_tokens(toks.view_of(), mut off, mut drops)
+                } else {
+                    parse_gpu_tokens(toks.view_of(), mut live, mut drops)
+                }
+            } else if line.starts_with("ui startup trace:") || line.starts_with("startup_trace") {
+                let toks = std.text.split_whitespace(line)
+                for tok in toks {
+                    if token_u64(tok, "total_ns=") is .Some(v) {
+                        startup_total_ns = .Some(v)
+                    }
+                }
+                startup_lines.push(line.clone())
+            }
+        }
+    }
+
+    let (gpu_samples, gpu_p50_ns, gpu_p95_ns) = if bucket_has_gpu(live) {
+        resolve_gpu_bucket(mut live)
+    } else {
+        resolve_gpu_bucket(mut off)
+    }
+    TraceSummary {
+        trace_lines,
+        drops,
+        gpu_samples,
+        gpu_p50_ns,
+        gpu_p95_ns,
+        startup_total_ns,
+        startup_lines: move startup_lines,
+    }
+}
