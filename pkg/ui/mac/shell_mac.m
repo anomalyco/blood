@@ -119,7 +119,6 @@ typedef struct MacShell {
     CGFloat            traffic_light_gap[2];
     bool               traffic_light_has_container_h;
     CGFloat            traffic_light_default_container_h;
-    int32_t            launch_prev_pid;
     bool               changing_policy;
     bool               screen_share_private;
     bool               has_origin;
@@ -175,6 +174,12 @@ typedef struct MacShell {
     bool               in_live_resize;
     bool               in_set_frame_size;
     atomic_bool        sync_next_present;
+    // Main-thread-only: opened with !start_hidden; reveal on frame 0 or first poll/alert/fullscreen.
+    bool               deferred_initial_show;
+    // Main-thread-only: hidden present attached a presentsWithTransaction drawable awaiting flush.
+    bool               pre_show_pending_flush;
+    // Main-thread-only: deferred sync_reason mask for BLOOD_UI_METAL_TRACE.
+    uint32_t           pre_show_sync_reason;
     bool               shadow_dirty;
     bool               resizing_programmatic;
     float              scale;
@@ -256,6 +261,7 @@ static void sync_close_menu_item(bool tabbed);
 static void sync_close_menu_for_key_window(NSWindow *ignoring);
 static bool            g_app_inited = false;
 static int32_t         g_launch_prev_pid = 0;
+static atomic_bool     g_launch_prev_pid_captured = false;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
 
 _Static_assert((UI_COMMIT_COMPOSED & UI_MOD_REPEAT) == 0u, "UI_COMMIT_COMPOSED/UI_MOD_REPEAT overlap");
@@ -824,9 +830,32 @@ static void layout_backdrop(MacShell *s, NSSize size) {
     CGFloat side = (CGFloat)(s->side_w * ui_sc);
     if (side > size.width) side = size.width;
     if (side < 0.0) side = 0.0;
+    if (side > 0.0 && !s->vibrancy && !s->headless && s->window && s->metal_view) {
+        @autoreleasepool {
+            NSView *root = s->window.contentView;
+            if (root) {
+                NSVisualEffectView *vev = [[NSVisualEffectView alloc]
+                    initWithFrame:NSMakeRect(0, 0, side, size.height)];
+                vev.material = NSVisualEffectMaterialSidebar;
+                vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+                vev.state = NSVisualEffectStateFollowsWindowActiveState;
+                bool light = s->glass_was_active
+                    ? (s->glass.appearance == GlassAppearance_Light)
+                    : s->theme_light;
+                vev.appearance = [NSAppearance appearanceNamed:
+                    light ? NSAppearanceNameVibrantLight : NSAppearanceNameVibrantDark];
+                vev.autoresizingMask = NSViewHeightSizable;
+                NSView *above = s->content_bg ?: (s->frost_view ?: (s->glass_view ?: s->metal_view));
+                [root addSubview:vev
+                      positioned:NSWindowBelow
+                      relativeTo:(above && above.superview == root) ? above : nil];
+                s->vibrancy = vev;
+            }
+        }
+    }
     if (s->vibrancy) {
         s->vibrancy.frame = NSMakeRect(0, 0, side, size.height);
-        s->vibrancy.hidden = side <= 0.0;
+        s->vibrancy.hidden = s->glass_was_active || side <= 0.0;
     }
     if (s->content_bg) s->content_bg.frame = NSMakeRect(side, 0, size.width - side, size.height);
 }
@@ -1013,7 +1042,29 @@ static void on_shader_ready(void *ctx) {
 }
 
 static void set_display_link_active(MacShell *s, bool active) {
-    if (!s || s->headless || !s->display_link) return;
+    if (!s || s->headless) return;
+    if (!s->display_link) {
+        if (!active || !s->window || !s->delegate || ![NSThread isMainThread]) return;
+        if (@available(macOS 14.0, *)) {
+            @autoreleasepool {
+                NSWindow *win = s->window;
+                if ([win respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
+                    CADisplayLink *dl = [win displayLinkWithTarget:s->delegate selector:@selector(onDisplayLink:)];
+                    if (dl) {
+                        dl.paused = YES;
+                        // 120 Hz on a ProMotion display: 80 as the floor keeps a slow frame from settling the
+                        // whole window into 60, and 120 as the ceiling and the preferred rate.
+                        if ([dl respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+                            dl.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
+                        }
+                        [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+                        s->display_link = dl;
+                    }
+                }
+            }
+        }
+        if (!s->display_link) return;
+    }
     if (@available(macOS 14.0, *)) {
         CADisplayLink *dl = (CADisplayLink *)s->display_link;
         if (active && !s->link_running) {
@@ -2817,8 +2868,84 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 
 // Unhooks every AppKit callback that names s and drops s's strong fields: ARC releases a field
 // only when it is assigned, and free(s) assigns nothing, so each one goes to nil here first.
+static void capture_launch_prev_pid_once(void) {
+    if (atomic_load_explicit(&g_launch_prev_pid_captured, memory_order_acquire)) return;
+    if (![NSThread isMainThread]) return;
+    @autoreleasepool {
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        pid_t self_pid = getpid();
+        if (front && front.processIdentifier > 0 && front.processIdentifier != self_pid &&
+            ![front.bundleIdentifier isEqualToString:@"com.apple.loginwindow"]) {
+            g_launch_prev_pid = (int32_t)front.processIdentifier;
+        }
+    }
+    atomic_store_explicit(&g_launch_prev_pid_captured, true, memory_order_release);
+}
+
+// Orders s->window front without activating NSApp. Returns true when the caller should call
+// shell_activate_after_flush() after [CATransaction flush]. Main thread only.
+static bool shell_order_front_no_activate(MacShell *s) {
+    bool want_activate = false;
+    if (s->no_key) {
+        [s->window orderFrontRegardless];
+    } else if (s->is_panel && !s->activating) {
+        [s->window orderFrontRegardless];
+        [s->window makeKeyWindow];
+    } else {
+        [s->window makeKeyAndOrderFront:nil];
+        want_activate = true;
+    }
+    if (!s->no_key && s->metal_view && !s->window.attachedSheet) {
+        [s->window makeFirstResponder:s->metal_view];
+    }
+    return want_activate;
+}
+
+static void shell_activate_after_flush(void) {
+    capture_launch_prev_pid_once();
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+// Flushes a deferred hidden presentsWithTransaction drawable on the main thread's implicit
+// CATransaction, activating NSApp only after the flush commits.
+static void shell_flush_pre_show(MacShell *s, bool want_activate) {
+    if (!s || !s->pre_show_pending_flush || ![NSThread isMainThread]) return;
+    uint32_t reason = s->pre_show_sync_reason;
+    s->pre_show_pending_flush = false;
+    s->pre_show_sync_reason = 0u;
+    const bool trace_on = __builtin_expect(s->metal_trace, 0);
+    uint64_t flush_ns = 0uLL;
+    @autoreleasepool {
+        uint64_t ft0 = trace_on ? shell_now_ns(s) : 0uLL;
+        [CATransaction flush];
+        if (trace_on) {
+            uint64_t ft1 = shell_now_ns(s);
+            flush_ns = ft1 >= ft0 ? (ft1 - ft0) : 0uLL;
+        }
+        if (want_activate) shell_activate_after_flush();
+    }
+    if (trace_on && reason != 0u && s->metal) {
+        ui_metal_trace_sync_tx(s->metal, reason, true, flush_ns);
+    }
+}
+
+static void shell_flush_deferred_show(MacShell *s) {
+    if (!s || s->headless || !s->deferred_initial_show || !s->window || ![NSThread isMainThread]) return;
+    s->deferred_initial_show = false;
+    @autoreleasepool {
+        bool want_activate = shell_order_front_no_activate(s);
+        if (s->pre_show_pending_flush) {
+            shell_flush_pre_show(s, want_activate);
+        } else if (want_activate) {
+            shell_activate_after_flush();
+        }
+    }
+}
+
 // Leaves the singleton NSApp delegate intact for any other open or future windows.
 static void detach_appkit(MacShell *s) {
+    s->deferred_initial_show = false;
+    if (s->pre_show_pending_flush) shell_flush_pre_show(s, false);
     if (s->display_link) {
         if (@available(macOS 14.0, *)) {
             CADisplayLink *dl = (CADisplayLink *)s->display_link;
@@ -3150,12 +3277,6 @@ static void ensure_app_initialized(void) {
             andSelector:@selector(handleQuitAppleEvent:withReplyEvent:)
           forEventClass:kCoreEventClass
              andEventID:kAEQuitApplication];
-    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-    pid_t self_pid = getpid();
-    if (front && front.processIdentifier > 0 && front.processIdentifier != self_pid &&
-        ![front.bundleIdentifier isEqualToString:@"com.apple.loginwindow"]) {
-        g_launch_prev_pid = (int32_t)front.processIdentifier;
-    }
     g_app_inited = true;
 }
 
@@ -3298,7 +3419,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         // A title that is not UTF-8 still names the window: the process's own name stands in.
         if (!tstr || tstr.length == 0) tstr = [[NSProcessInfo processInfo] processName];
         ensure_app_initialized();
-        s->launch_prev_pid = g_launch_prev_pid;
 
         UiWinDelegate *del = [[UiWinDelegate alloc] init];
         del.shellHandle = handle;
@@ -3375,17 +3495,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         root.wantsLayer = YES;
         win.contentView = root;
 
-        // Real NSVisualEffectView behind the leading sidebar_w points the host presents with
-        // (hidden until a present asks for one).
-        NSVisualEffectView *vev = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 0.0, (CGFloat)s->h_pt)];
-        vev.hidden = YES;
-        vev.material = NSVisualEffectMaterialSidebar;
-        vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-        vev.state = NSVisualEffectStateFollowsWindowActiveState;
-        vev.appearance = [NSAppearance appearanceNamed:start_light ? NSAppearanceNameVibrantLight : NSAppearanceNameVibrantDark];
-        vev.autoresizingMask = NSViewHeightSizable;
-        [root addSubview:vev];
-
         // Strictly opaque backing behind non-overlay content panes, so the desktop cannot bleed
         // through; OverlayHud windows stay transparent so rounded Metal pills clip cleanly.
         NSView *cbg = nil;
@@ -3410,7 +3519,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         [root addSubview:mv];
 
         s->window = win;
-        s->vibrancy = vev;
         s->content_bg = cbg;
         s->metal_view = mv;
         s->scale = (float)win.backingScaleFactor;
@@ -3438,24 +3546,16 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         }
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
-
-        if (@available(macOS 14.0, *)) {
-            if ([win respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
-                CADisplayLink *dl = [win displayLinkWithTarget:del selector:@selector(onDisplayLink:)];
-                if (dl) {
-                    dl.paused = YES;
-                    // 120 Hz on a ProMotion display: 80 as the floor keeps a slow frame from settling the
-                    // whole window into 60, and 120 as the ceiling and the preferred rate.
-                    if ([dl respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                        dl.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
-                    }
-                    [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-                    s->display_link = dl;
-                }
-            }
-        }
     }
-    if (!start_hidden) blood_ui_set_visible(handle, 1);
+    if (!start_hidden) {
+        bool wake = false;
+        pthread_mutex_lock(&s->mu);
+        ui_shell_core_set_visible(&s->core, true);
+        wake = inbox_flush_repaint_locked(s);
+        pthread_mutex_unlock(&s->mu);
+        s->deferred_initial_show = true;
+        if (wake && !tl_live_poll.in_appkit_send) post_wakeup_event();
+    }
     return handle;
 }
 
@@ -3474,20 +3574,20 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     if (wake && !s->headless && !tl_live_poll.in_appkit_send) post_wakeup_event();
     if (s->headless || !s->window) return 1;
     @autoreleasepool {
+        s->deferred_initial_show = false;
         if (!visible) {
             shell_clear_pointer_latch(s);
             set_display_link_active(s, false);
             [s->window orderOut:nil];
-        } else if (s->no_key) {
-            [s->window orderFrontRegardless];
-        } else if (s->is_panel && !s->activating) {
-            [s->window orderFrontRegardless];
-            [s->window makeKeyWindow];
+            if (s->pre_show_pending_flush) shell_flush_pre_show(s, false);
+        } else if (s->pre_show_pending_flush && [NSThread isMainThread]) {
+            [CATransaction setDisableActions:YES];
+            bool want_activate = shell_order_front_no_activate(s);
+            shell_flush_pre_show(s, want_activate);
         } else {
-            [s->window makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
+            bool want_activate = shell_order_front_no_activate(s);
+            if (want_activate) shell_activate_after_flush();
         }
-        if (visible && !s->no_key && s->metal_view && !s->window.attachedSheet) [s->window makeFirstResponder:s->metal_view];
     }
     return 1;
 }
@@ -3860,6 +3960,8 @@ static uint64_t blood_ui_poll_impl(
         return poll_headless_shell(host, s, wait_ms, ev_buf, ev_cap, on_live, ctx);
     }
 
+    shell_flush_deferred_show(s);
+    if (s->pre_show_pending_flush) shell_flush_pre_show(s, false);
     flush_fd_overflow(host, s);
     pthread_mutex_lock(&s->mu);
     (void)inbox_flush_quit_locked(s);
@@ -3887,6 +3989,7 @@ static uint64_t blood_ui_poll_impl(
     };
 
     @autoreleasepool {
+        capture_launch_prev_pid_once();
         NSDate *until = (has_pending || wait_ms == 0uLL)
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
@@ -4479,13 +4582,23 @@ uint64_t blood_ui_present_frame(
         }
     }
 
+    if (!offscreen_only && !s->headless && on_main && s->pre_show_pending_flush) {
+        // Flush any prior hidden presentsWithTransaction drawable before requesting another so
+        // consecutive hidden presents cannot exhaust CAMetalLayer's drawable pool.
+        shell_flush_pre_show(s, false);
+    }
+
     const bool trace_on = __builtin_expect(s->metal_trace, 0);
     bool programmatic_sync = false;
     bool sync_tx = false;
     bool modal_cb = false;
+    bool reveal_now = false;
+    bool hidden_pre_show = false;
     uint32_t sync_reason = 0u;
     if (!offscreen_only && on_main) {
-        bool pre_show_sync = !s->headless && !ui_shell_core_is_visible(&s->core);
+        reveal_now = !s->headless && s->deferred_initial_show;
+        hidden_pre_show = !s->headless && !ui_shell_core_is_visible(&s->core);
+        bool pre_show_sync = hidden_pre_show || reveal_now;
         bool appkit_resize_tx = s->in_live_resize || s->in_set_frame_size;
         bool next_sync = s->sync_next_present;
         // on_icon_ready suppresses post_wakeup_event() during in_appkit_send, so modal live callbacks
@@ -4526,9 +4639,26 @@ uint64_t blood_ui_present_frame(
 
     uint64_t sync_flush_ns = 0uLL;
     bool sync_flushed = false;
+    bool defer_sync_trace = false;
     if (!offscreen_only && !s->headless && on_main) {
         @autoreleasepool {
-            if (programmatic_sync) {
+            bool do_flush = programmatic_sync;
+            bool want_activate = false;
+            if (reveal_now && mus > 0uLL) {
+                s->deferred_initial_show = false;
+                [CATransaction setDisableActions:YES];
+                if (s->window) want_activate = shell_order_front_no_activate(s);
+            } else if (hidden_pre_show && programmatic_sync && mus > 0uLL) {
+                // Keep the presentsWithTransaction drawable in the implicit CATransaction so the
+                // caller's following blood_ui_set_visible(host, 1) commits drawable and order-front
+                // in a single [CATransaction flush].
+                [CATransaction setDisableActions:YES];
+                s->pre_show_pending_flush = true;
+                s->pre_show_sync_reason = sync_reason;
+                defer_sync_trace = true;
+                do_flush = false;
+            }
+            if (do_flush) {
                 uint64_t ft0 = trace_on ? shell_now_ns(s) : 0uLL;
                 // Flush the implicit CATransaction containing both the programmatic window/layer
                 // resize (disableActions = YES) and the presentsWithTransaction Metal drawable so
@@ -4540,13 +4670,14 @@ uint64_t blood_ui_present_frame(
                 }
                 sync_flushed = true;
             }
+            if (want_activate) shell_activate_after_flush();
             if (s->shadow_dirty && !any_active && !s->in_live_resize && s->window) {
                 s->shadow_dirty = false;
                 [s->window invalidateShadow];
             }
         }
     }
-    if (trace_on && sync_tx) {
+    if (trace_on && sync_tx && !defer_sync_trace) {
         ui_metal_trace_sync_tx(s->metal, sync_reason, sync_flushed, sync_flush_ns);
     }
 
@@ -4569,6 +4700,7 @@ uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->window || s->is_panel) return 0;
     @autoreleasepool {
+        shell_flush_deferred_show(s);
         [s->window toggleFullScreen:nil];
     }
     return 1;
@@ -5359,7 +5491,9 @@ uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t
 int32_t blood_ui_launch_prev_pid(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->headless) return 0;
-    return s->launch_prev_pid;
+    capture_launch_prev_pid_once();
+    if (!atomic_load_explicit(&g_launch_prev_pid_captured, memory_order_acquire)) return 0;
+    return g_launch_prev_pid;
 }
 
 uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) {
@@ -5368,9 +5502,11 @@ uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) {
     ui_shell_core_set_visible(&s->core, false);
     if (s->headless || !s->window) return 1u;
     @autoreleasepool {
+        s->deferred_initial_show = false;
         shell_clear_pointer_latch(s);
         set_display_link_active(s, false);
         [s->window orderOut:nil];
+        if (s->pre_show_pending_flush) shell_flush_pre_show(s, false);
         NSRunningApplication *target = target_pid > 0
             ? [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid]
             : nil;
@@ -5888,6 +6024,7 @@ uint64_t blood_ui_show_alert(
             if (!s || s->headless || s->no_key || !s->window) return 0uLL;
             win = s->window;
             if (!win.canBecomeKeyWindow) return 0uLL;
+            shell_flush_deferred_show(s);
             if (!win.isVisible && !win.isMiniaturized) return 0uLL;
             NSWindow *attached = win.attachedSheet;
             // Never dismiss or queue behind a sheet owned by external AppKit code.
