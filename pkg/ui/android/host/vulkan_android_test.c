@@ -6126,6 +6126,7 @@ static int test_gpu_trace(void) {
         vk_gpu_trace_init(&r);
         CHECK(!r.gpu_trace.enabled);
         CHECK(present_frame(&r, &q, 1u) > 0uLL);
+        free(r.quad_scratch);
     }
     CHECK(g_qp_create_calls == 0 && g_qp_reset_calls == 0 && g_qp_write_calls == 0);
 
@@ -6172,6 +6173,7 @@ static int test_gpu_trace(void) {
     CHECK(strcmp(log_buf,
         "ui gpu trace: seq=1 offscreen=0 gpu_n=2 gpu_p50_ns=320 "
         "gpu_p95_ns=500 gpu_p99_ns=500 gpu_max_ns=500\n") == 0);
+    free(r.quad_scratch);
 
     // 3. Destroy-flush collects pending slots on VK_SUCCESS and destroys the pool.
     qp_reset_state();
