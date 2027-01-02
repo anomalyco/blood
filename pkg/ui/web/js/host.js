@@ -355,6 +355,7 @@ export function semantics(
 ) {
   const containers = accessOverlay ? [access, accessOverlay] : [access]
   const nodes = new Map()
+  const lastRects = new WeakMap()
   const pendingMoves = new Map()
   const pendingBlurDrops = new Map()
   const parked = new Set()
@@ -434,6 +435,7 @@ export function semantics(
   }
   const setClass = (name, on) => { for (const c of containers) c.classList.toggle(name, on) }
   const parkNode = b => {
+    lastRects.delete(b)
     b.dataset.offscreen = '1'
     b.style.position = 'fixed'
     b.style.left = '-9999px'
@@ -446,6 +448,7 @@ export function semantics(
     b.style.transform = ''
   }
   const unparkNode = b => {
+    lastRects.delete(b)
     delete b.dataset.offscreen
     b.style.position = ''
     b.style.left = ''
@@ -464,6 +467,7 @@ export function semantics(
     return entry.id
   }
   const dropNode = (id, b) => {
+    lastRects.delete(b)
     parked.delete(id)
     pendingMoves.delete(id)
     clearBlurDrop(b)
@@ -724,9 +728,27 @@ export function semantics(
           unparkNode(b)
         }
         const [x, y, w, h] = c.rect
-        b.style.transform = `translate3d(${x}px,${y}px,0)`
-        b.style.width = `${w}px`
-        b.style.height = `${h}px`
+        const prevRect = lastRects.get(b)
+        if (!prevRect) {
+          b.style.transform = `translate3d(${x}px,${y}px,0)`
+          b.style.width = `${w}px`
+          b.style.height = `${h}px`
+          lastRects.set(b, [x, y, w, h])
+        } else {
+          if (!Object.is(prevRect[0], x) || !Object.is(prevRect[1], y)) {
+            b.style.transform = `translate3d(${x}px,${y}px,0)`
+            prevRect[0] = x
+            prevRect[1] = y
+          }
+          if (!Object.is(prevRect[2], w)) {
+            b.style.width = `${w}px`
+            prevRect[2] = w
+          }
+          if (!Object.is(prevRect[3], h)) {
+            b.style.height = `${h}px`
+            prevRect[3] = h
+          }
+        }
         const disabled = !!(c.flags & A11Y_FLAG.disabled)
         if (b.disabled !== disabled) b.disabled = disabled
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
@@ -740,15 +762,23 @@ export function semantics(
         if (b.ariaLabel !== c.name) b.ariaLabel = c.name
         if (input) b.syncEditor(c, frame)
         const isPlainButton = !input && c.role !== ROLE.switch
-        if (isPlainButton && (c.flags & A11Y_FLAG.selectable)) b.ariaPressed = String(!!(c.flags & A11Y_FLAG.selected))
-        else b.removeAttribute('aria-pressed')
+        if (isPlainButton && (c.flags & A11Y_FLAG.selectable)) {
+          const pressed = String(!!(c.flags & A11Y_FLAG.selected))
+          if (b.ariaPressed !== pressed) b.ariaPressed = pressed
+        } else if (b.ariaPressed != null || b.getAttribute('aria-pressed') !== null) {
+          b.removeAttribute('aria-pressed')
+          if (b.ariaPressed != null) b.ariaPressed = null
+        }
         // Only emit aria-expanded="true" on plain buttons: the 6-bit A11Y_FLAG ABI has no EXPANDABLE
         // bit, and ARIA 1.2 disallows aria-expanded on textbox/switch (and aria-posinset/aria-setsize
         // on button/switch/checkbox/textbox; posInSet/setSize stay decoded for Phase 1 set roles).
-        if (isPlainButton && (c.flags & A11Y_FLAG.expanded)) b.setAttribute('aria-expanded', 'true')
-        else b.removeAttribute('aria-expanded')
-        b.removeAttribute('aria-posinset')
-        b.removeAttribute('aria-setsize')
+        if (isPlainButton && (c.flags & A11Y_FLAG.expanded)) {
+          if (b.getAttribute('aria-expanded') !== 'true') b.setAttribute('aria-expanded', 'true')
+        } else if (b.getAttribute('aria-expanded') !== null) {
+          b.removeAttribute('aria-expanded')
+        }
+        if (b.getAttribute('aria-posinset') !== null) b.removeAttribute('aria-posinset')
+        if (b.getAttribute('aria-setsize') !== null) b.removeAttribute('aria-setsize')
         const isMixedSwitch = c.role === ROLE.switch && c.value === 'mixed'
         if (c.role === ROLE.switch) {
           const wantRole = isMixedSwitch ? 'checkbox' : 'switch'
@@ -757,11 +787,18 @@ export function semantics(
           if (b.ariaChecked !== checked) b.ariaChecked = checked
         } else if (b.role) {
           b.removeAttribute('role')
-          b.removeAttribute('aria-checked')
+          if (b.ariaChecked != null || b.getAttribute('aria-checked') !== null) {
+            b.removeAttribute('aria-checked')
+            if (b.ariaChecked != null) b.ariaChecked = null
+          }
+          if (b.role) b.role = null
         }
         const desc = !input && c.value && c.value !== c.name && !isMixedSwitch ? c.value : ''
-        if (desc) b.setAttribute('aria-description', desc)
-        else b.removeAttribute('aria-description')
+        if (desc) {
+          if (b.getAttribute('aria-description') !== desc) b.setAttribute('aria-description', desc)
+        } else if (b.getAttribute('aria-description') !== null) {
+          b.removeAttribute('aria-description')
+        }
         const ref = host.children[idx] ?? null
         if (b.parentNode === host && (ref === b || b.nextSibling === ref)) {
           pendingMoves.delete(c.id)

@@ -662,6 +662,9 @@ typedef struct WinShell {
     bool              quit_pending;
     uint32_t          quit_pending_mods;
     uint64_t          quit_pending_ns;
+    // Guarded by s->mu: latched once AT is detected or WM_GETOBJECT runs.
+    bool              a11y_active;
+    bool              a11y_active_pending;
     bool              queued_resize_synthetic;
 
     // IMM32 IME staging
@@ -858,7 +861,7 @@ static bool match_live_inbox_pending(void *ptr, void *ctx) {
     DWORD tid = *(const DWORD *)ctx;
     if (cand->headless || cand->owner_tid != tid) return false;
     AcquireSRWLockShared(&cand->mu);
-    bool pending = (cand->head != cand->tail) || cand->quit_pending || cand->wake_signaled;
+    bool pending = (cand->head != cand->tail) || cand->quit_pending || cand->a11y_active_pending || cand->wake_signaled;
     ReleaseSRWLockShared(&cand->mu);
     return pending;
 }
@@ -1938,6 +1941,58 @@ static void dispatch_live_resize(WinShell *s, HostEvent ev) {
     (void)push_event_shell(s, ev);
 }
 
+static bool win_a11y_at_running(bool headless) {
+    if (headless) return false;
+    BOOL sr = FALSE;
+    return SystemParametersInfoW(SPI_GETSCREENREADER, 0u, &sr, 0u) && sr;
+}
+
+static void win_enqueue_a11y_active_locked(WinShell *s) {
+    HostEvent ev = { .kind = UI_EV_A11Y_ACTIVE, .mods = 0u, .a = 1, .b = 0, .t_ns = mono_ns() };
+    if (push_locked(s, ev)) {
+        s->a11y_active_pending = false;
+    } else {
+        s->a11y_active_pending = true;
+    }
+    if (s->wake_event) (void)SetEvent(s->wake_event);
+}
+
+// Latches accessibility active on first WM_GETOBJECT (UiaRootObjectId). Releases s->mu and never
+// holds s->a11y_mu while invoking tl_win_live_fn so blood_ui_a11y_update can re-enter cleanly;
+// falls back to the inbox (with a11y_active_pending retry latch) outside poll_live or on return 0.
+static void win_request_a11y_active(WinShell *s) {
+    if (!s || ui_shell_core_is_closing(&s->core)) return;
+    AcquireSRWLockExclusive(&s->mu);
+    if (s->a11y_active) {
+        ReleaseSRWLockExclusive(&s->mu);
+        return;
+    }
+    s->a11y_active = true;
+    uint64_t target = s->self_handle;
+    bool can_sync = (tl_win_live_fn != NULL && !tl_win_in_live_cb && target != 0uLL);
+    if (!can_sync) {
+        win_enqueue_a11y_active_locked(s);
+        ReleaseSRWLockExclusive(&s->mu);
+        signal_wake_post_hwnd(s);
+        return;
+    }
+    ReleaseSRWLockExclusive(&s->mu);
+
+    BORROW_SHELL(live_s, target);
+    if (!live_s || ui_shell_core_is_closing(&live_s->core)) return;
+    HostEvent ev = { .kind = UI_EV_A11Y_ACTIVE, .mods = 0u, .a = 1, .b = 0, .t_ns = mono_ns() };
+    bool entered_live = ui_shell_core_live_enter(&live_s->core);
+    tl_win_in_live_cb = true;
+    uint64_t handled = tl_win_live_fn(target, &ev, tl_win_live_ctx);
+    tl_win_in_live_cb = false;
+    if (entered_live) (void)ui_shell_core_live_leave(&live_s->core);
+    if (handled != 0uLL || ui_shell_core_is_closing(&live_s->core)) return;
+    AcquireSRWLockExclusive(&live_s->mu);
+    win_enqueue_a11y_active_locked(live_s);
+    ReleaseSRWLockExclusive(&live_s->mu);
+    signal_wake_post_hwnd(live_s);
+}
+
 // -----------------------------------------------------------------------------
 // Win32 Window Procedure
 // -----------------------------------------------------------------------------
@@ -2200,6 +2255,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_GETOBJECT: {
             if ((long)lp == -25L) {
+                win_request_a11y_active(s);
+                if (ui_shell_core_is_closing(&s->core)) {
+                    return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+                }
                 LRESULT lr = 0;
                 bool handled = false;
                 AcquireSRWLockShared(&s->a11y_mu);
@@ -3405,6 +3464,7 @@ static uint64_t drain_inbox(WinShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0uLL;
     AcquireSRWLockExclusive(&s->mu);
     (void)flush_quit_locked(s);
+    if (s->a11y_active_pending) win_enqueue_a11y_active_locked(s);
     while (s->head != s->tail && written < ev_cap) {
         HostEvent popped = s->inbox[s->head];
         if (popped.kind == EV_RESIZE && popped.mods == 0u) s->queued_resize_synthetic = false;
@@ -3412,7 +3472,14 @@ static uint64_t drain_inbox(WinShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
         s->head = (s->head + 1u) % INBOX_CAP;
     }
     written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
+    if (s->a11y_active_pending && s->head == s->tail && written < ev_cap) {
+        ev_buf[written++] = (HostEvent){
+            .kind = UI_EV_A11Y_ACTIVE, .mods = 0u, .a = 1, .b = 0, .t_ns = mono_ns()
+        };
+        s->a11y_active_pending = false;
+    }
     if (s->quit_pending) (void)flush_quit_locked(s);
+    if (s->a11y_active_pending) win_enqueue_a11y_active_locked(s);
     ReleaseSRWLockExclusive(&s->mu);
     return written;
 }
@@ -3908,6 +3975,14 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         return 0uLL;
     }
     pub_s->self_handle = handle;
+    if (win_a11y_at_running(pub_s->headless)) {
+        AcquireSRWLockExclusive(&pub_s->mu);
+        if (!pub_s->a11y_active) {
+            pub_s->a11y_active = true;
+            win_enqueue_a11y_active_locked(pub_s);
+        }
+        ReleaseSRWLockExclusive(&pub_s->mu);
+    }
 
     if (!pub_s->headless && !pub_s->hidden && win_shell_alive(pub_s)) {
         HWND show_hwnd = pub_s->hwnd;
@@ -4077,6 +4152,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
         .b = 0,
         .t_ns = ts,
     });
+    if (s->a11y_active) win_enqueue_a11y_active_locked(s);
     if (s->wake_event) (void)SetEvent(s->wake_event);
     ReleaseSRWLockExclusive(&s->mu);
     ReleaseSRWLockExclusive(&s->a11y_mu);
@@ -4290,7 +4366,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
     if (s->headless) {
         AcquireSRWLockExclusive(&s->mu);
         bool custom = s->custom_headless;
-        bool empty = (s->head == s->tail) && !s->quit_pending;
+        bool empty = (s->head == s->tail) && !s->quit_pending && !s->a11y_active_pending;
         bool explicit_wake = s->wake_signaled;
         s->wake_signaled = false;
         if (empty && !explicit_wake && s->wake_event) (void)ResetEvent(s->wake_event);
@@ -4326,7 +4402,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
 
     uint64_t now = mono_ns();
     AcquireSRWLockExclusive(&s->mu);
-    bool empty = (s->head == s->tail) && !s->quit_pending;
+    bool empty = (s->head == s->tail) && !s->quit_pending && !s->a11y_active_pending;
     bool explicit_wake = s->wake_signaled;
     s->wake_signaled = false;
     if (empty && !explicit_wake && s->wake_event) (void)ResetEvent(s->wake_event);
@@ -4514,6 +4590,13 @@ uint64_t blood_ui_poll_live(
                 if (entered) (void)win_live_leave(host);
                 return dst;
             }
+            bool entered_here = win_live_enter(host);
+            tl_win_in_live_cb = true;
+            uint64_t handled = on_live(host, &ev, ctx);
+            tl_win_in_live_cb = false;
+            if (entered_here) (void)win_live_leave(host);
+            if (handled != 0uLL) continue;
+        } else if (ev.kind == UI_EV_A11Y_ACTIVE) {
             bool entered_here = win_live_enter(host);
             tl_win_in_live_cb = true;
             uint64_t handled = on_live(host, &ev, ctx);
